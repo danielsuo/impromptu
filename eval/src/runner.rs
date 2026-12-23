@@ -245,6 +245,9 @@ pub(crate) fn scan_telemetry(
         {
             t.quality = Some(ql);
         }
+        if let Some(steps) = obj.get("steps").or_else(|| p.get("steps")).and_then(Value::as_u64) {
+            t.quality.get_or_insert_with(QualityTelemetry::default).steps = Some(steps);
+        }
         if is_ev && skip.is_none() && p.get("skip_grade").and_then(Value::as_bool) == Some(true) {
             let dr = nz_str(&obj, "done_reason").or_else(|| nz_str(p, "done_reason"));
             skip = Some(dr.map_or("early_failure: skip_grade".into(), |r| {
@@ -460,6 +463,7 @@ fn fold_telemetry_event(acc: &mut EventTelAcc, ev: &Value) {
     let is_reviewer = ev.get("actor").and_then(Value::as_str).unwrap_or("").starts_with("reviewer");
     match kind {
         "step.done" => {
+            acc.quality.steps = Some(acc.quality.steps.unwrap_or(0).saturating_add(1));
             if let Some(m) = ev_u64(ev, payload, &["model_ms"]) {
                 acc.llm_ms = acc.llm_ms.saturating_add(m);
                 acc.has_llm = true;
@@ -609,6 +613,7 @@ pub fn extract_phase_quality_from_events(
     let any_quality = acc.quality.tool_calls > 0
         || acc.quality.review_rounds > 0
         || acc.quality.turn_denied > 0
+        || acc.quality.steps.is_some()
         || acc.quality.tokens_thought.is_some()
         || acc.quality.failure_category.is_some();
     (any_phase.then_some(acc.phases), any_quality.then_some(acc.quality))
@@ -691,10 +696,24 @@ async fn run_candidate_and_grade(
     rec.wall_ms = started.elapsed().as_millis() as u64;
     let (mut tel, skip, err) = scan_telemetry(out.stdout.as_bytes(), Some(&tel_file));
     preserve_trajectory(wd, dir, &mut tel, &mut rec.error);
-    if tel.phases.is_none() || tel.quality.is_none() {
+    let steps_only_quality = tel.quality.as_ref().is_some_and(|q| {
+        q.steps.is_some()
+            && q.tool_calls == 0
+            && q.review_rounds == 0
+            && q.turn_denied == 0
+            && q.tokens_thought.is_none()
+            && q.failure_category.is_none()
+    });
+    if tel.phases.is_none() || tel.quality.is_none() || steps_only_quality {
         let (ph, ql) = extract_trajectory_telemetry(&dir.join("trajectory.jsonl"), rec.wall_ms, None, None);
         tel.phases = tel.phases.or(ph);
-        tel.quality = tel.quality.or(ql);
+        tel.quality = match (tel.quality.take(), ql) {
+            (Some(existing), Some(mut from_traj)) if steps_only_quality => {
+                from_traj.steps = existing.steps.or(from_traj.steps);
+                Some(from_traj)
+            }
+            (existing, from_traj) => existing.or(from_traj),
+        };
     }
     (rec.candidate_exit_code, rec.timed_out, rec.telemetry) = (out.exit_code, out.timed_out, tel);
     let act = rec.telemetry.tokens_in.unwrap_or(0)

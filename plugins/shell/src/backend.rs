@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 
 /// Normalized execution request passed from [`crate::Shell`] to [`BashOperations`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct BashExecRequest {
     pub command: String,
     pub timeout_secs: u64,
@@ -17,6 +17,19 @@ pub struct BashExecRequest {
     pub env_passthrough: Vec<String>,
     pub sandbox: SandboxConfig,
     pub cancel: Option<CancellationToken>,
+}
+
+impl Default for BashExecRequest {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            timeout_secs: 0,
+            cwd: None,
+            env_passthrough: Vec::new(),
+            sandbox: SandboxConfig::unconfined(),
+            cancel: None,
+        }
+    }
 }
 
 /// Raw subprocess/remote execution outcome before bounded head+tail formatting & spillover.

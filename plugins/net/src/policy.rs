@@ -9,7 +9,7 @@ use impromptu_turn::{JsonSchema, ToolCall};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const NET_NAME: &str = "net";
 pub const SAFE_NET_NAME: &str = "safe_net";
@@ -227,6 +227,119 @@ impl SafeNet {
         Ok(())
     }
 
+    /// Validates a resolved IP address against metadata, `deny_hosts`, and private/loopback/CGNAT
+    /// CIDR policies (defeating DNS rebinding when called after DNS resolution on every redirect
+    /// hop). Only explicit IP entries in `allow_hosts` waive `deny_private_cidrs`; hostname entries
+    /// in `allow_hosts` never waive private IP blocking, and `deny_hosts`/`deny_metadata` remain
+    /// unconditional.
+    pub fn check_ip(&self, ip: IpAddr) -> Result<(), String> {
+        let canonical = canonical_ip_addr(ip);
+        let canonical_str = canonical.to_string();
+        let raw_str = ip.to_string();
+        let embedded_str = match canonical {
+            IpAddr::V6(v6) => embedded_transition_ipv4(v6).map(|v4| v4.to_string()),
+            IpAddr::V4(_) => None,
+        };
+
+        for pat in &self.deny_hosts {
+            if host_matches(&canonical_str, pat)
+                || host_matches(&raw_str, pat)
+                || embedded_str
+                    .as_deref()
+                    .is_some_and(|emb| host_matches(emb, pat))
+            {
+                return Err(format!(
+                    "SafeNet policy blocked outbound IP '{canonical_str}' (matched deny_hosts '{pat}')"
+                ));
+            }
+        }
+
+        if self.deny_metadata && is_metadata_ip(canonical) {
+            return Err(format!(
+                "SafeNet policy blocked cloud metadata IP '{canonical_str}' (SSRF protection)"
+            ));
+        }
+
+        let ip_explicitly_allowed = self.allow_hosts.iter().any(|pat| {
+            let norm = normalize_host(pat);
+            !norm.is_empty() && canonical_ip(&norm) == Some(canonical)
+        });
+
+        if self.deny_private_cidrs && !ip_explicitly_allowed && is_private_or_loopback_ip(canonical)
+        {
+            return Err(format!(
+                "SafeNet policy blocked private/loopback IP '{canonical_str}' (SSRF protection)"
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Validates `raw_target` via [`Self::check_target`], enforces an explicit HTTP/WS/Webhook
+    /// scheme allowlist before touching DNS, resolves DNS (or parses an IP literal), and validates
+    /// every resolved IP address via [`Self::check_ip`]. Callers (such as M2's `SafeMediaHttp`)
+    /// should invoke this on the initial URL and on every redirect hop, then pin the returned
+    /// [`SocketAddr`]s on the HTTP client to prevent DNS rebinding.
+    pub async fn resolve_and_check_target(
+        &self,
+        raw_target: &str,
+    ) -> Result<Vec<SocketAddr>, String> {
+        let trimmed = raw_target.trim();
+        let Some(colon) = trimmed.find(':') else {
+            return Err(format!(
+                "SafeNet policy rejected URL without scheme '{raw_target}'"
+            ));
+        };
+        let scheme = &trimmed[..colon];
+        let after_colon = &trimmed[colon + 1..];
+        let normalized = if scheme.eq_ignore_ascii_case("webhook") {
+            let Some(rest) = after_colon.strip_prefix("//") else {
+                return Err(format!("SafeNet policy rejected invalid URL '{trimmed}'"));
+            };
+            format!("https://{rest}")
+        } else if scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("ws")
+            || scheme.eq_ignore_ascii_case("wss")
+        {
+            trimmed.to_string()
+        } else {
+            return Err(format!(
+                "SafeNet policy blocked unsupported scheme '{scheme}' in '{trimmed}'"
+            ));
+        };
+
+        self.check_target(trimmed)?;
+        let parsed = Url::parse(&normalized)
+            .map_err(|e| format!("SafeNet policy rejected invalid URL '{raw_target}': {e}"))?;
+        let raw_host = parsed
+            .host_str()
+            .ok_or_else(|| format!("SafeNet policy rejected hostless URL '{raw_target}'"))?;
+        let host = normalize_host(raw_host);
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| format!("SafeNet policy rejected portless URL '{raw_target}'"))?;
+
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            self.check_ip(ip)?;
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+
+        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| format!("SafeNet DNS resolution failed for '{host}': {e}"))?
+            .collect();
+        if resolved.is_empty() {
+            return Err(format!(
+                "SafeNet DNS resolution returned zero addresses for '{host}'"
+            ));
+        }
+        for addr in &resolved {
+            self.check_ip(addr.ip())?;
+        }
+        Ok(resolved)
+    }
+
     pub fn check_event(&self, kind: &str, payload: &Value) -> Result<(), String> {
         match kind {
             EVENT_NET_REQUEST_BEFORE => {
@@ -323,14 +436,60 @@ fn host_matches(host: &str, pattern: &str) -> bool {
     }
 }
 
-fn canonical_ip(host: &str) -> Option<IpAddr> {
-    let ip: IpAddr = host.parse().ok()?;
+fn canonical_ip_addr(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => Some(IpAddr::V4(v4)),
-            None => Some(IpAddr::V6(v6)),
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                // Also unwrap deprecated IPv4-compatible `::a.b.c.d` (`::/96`, excluding `::` and `::1`).
+                let segs = v6.segments();
+                if segs[..6] == [0, 0, 0, 0, 0, 0] && !matches!((segs[6], segs[7]), (0, 0) | (0, 1))
+                {
+                    let hi = segs[6].to_be_bytes();
+                    let lo = segs[7].to_be_bytes();
+                    IpAddr::V4(Ipv4Addr::new(hi[0], hi[1], lo[0], lo[1]))
+                } else {
+                    IpAddr::V6(v6)
+                }
+            }
         },
-        v4 => Some(v4),
+        v4 => v4,
+    }
+}
+
+fn embedded_transition_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segs = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+    if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let hi = segs[6].to_be_bytes();
+        let lo = segs[7].to_be_bytes();
+        return Some(Ipv4Addr::new(hi[0], hi[1], lo[0], lo[1]));
+    }
+    // 6to4 prefix 2002::/16 (RFC 3056)
+    if segs[0] == 0x2002 {
+        let hi = segs[1].to_be_bytes();
+        let lo = segs[2].to_be_bytes();
+        return Some(Ipv4Addr::new(hi[0], hi[1], lo[0], lo[1]));
+    }
+    None
+}
+
+fn canonical_ip(host: &str) -> Option<IpAddr> {
+    let ip: IpAddr = host.parse().ok()?;
+    Some(canonical_ip_addr(ip))
+}
+
+fn is_metadata_ip(ip: IpAddr) -> bool {
+    match canonical_ip_addr(ip) {
+        IpAddr::V4(v4) => {
+            v4 == Ipv4Addr::new(169, 254, 169, 254)
+                || v4 == Ipv4Addr::new(169, 254, 170, 2)
+                || v4 == Ipv4Addr::new(100, 100, 100, 200)
+        }
+        IpAddr::V6(v6) => {
+            v6 == "fd00:ec2::254".parse::<Ipv6Addr>().expect("valid ipv6")
+                || embedded_transition_ipv4(v6).is_some_and(|v4| is_metadata_ip(IpAddr::V4(v4)))
+        }
     }
 }
 
@@ -345,23 +504,12 @@ fn is_metadata_host(host: &str) -> bool {
     ) {
         return true;
     }
-    match canonical_ip(host) {
-        Some(IpAddr::V4(v4)) => {
-            v4 == Ipv4Addr::new(169, 254, 169, 254)
-                || v4 == Ipv4Addr::new(169, 254, 170, 2)
-                || v4 == Ipv4Addr::new(100, 100, 100, 200)
-        }
-        Some(IpAddr::V6(v6)) => v6 == "fd00:ec2::254".parse::<Ipv6Addr>().expect("valid ipv6"),
-        None => false,
-    }
+    canonical_ip(host).is_some_and(is_metadata_ip)
 }
 
-fn is_private_or_loopback_host(host: &str) -> bool {
-    if is_loopback_host(host) || host.ends_with(".localhost") || host.ends_with(".local") {
-        return true;
-    }
-    match canonical_ip(host) {
-        Some(IpAddr::V4(v4)) => {
+fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+    match canonical_ip_addr(ip) {
+        IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
@@ -370,18 +518,32 @@ fn is_private_or_loopback_host(host: &str) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || a == 0
+                || a >= 240 // 240.0.0.0/4 reserved
+                || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
                 || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
         }
-        Some(IpAddr::V6(v6)) => {
-            let seg0 = v6.segments()[0];
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let seg0 = segs[0];
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
                 || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (seg0 & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+                || segs[..4] == [0x0100, 0, 0, 0] // 100::/64 discard-only
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 1) // 64:ff9b:1::/48 local NAT64
+                || embedded_transition_ipv4(v6)
+                    .is_some_and(|v4| is_private_or_loopback_ip(IpAddr::V4(v4)))
         }
-        None => false,
     }
+}
+
+fn is_private_or_loopback_host(host: &str) -> bool {
+    if is_loopback_host(host) || host.ends_with(".localhost") || host.ends_with(".local") {
+        return true;
+    }
+    canonical_ip(host).is_some_and(is_private_or_loopback_ip)
 }
 
 #[cfg(test)]
@@ -428,5 +590,106 @@ mod tests {
         restricted
             .check_event(EVENT_NET_REQUEST_BEFORE, &json!({ "target": "HTTPS://api.example.com/v1" }))
             .expect("allowed public domain with uppercase scheme passes");
+    }
+
+    #[test]
+    fn check_ip_blocks_private_metadata_cgnat_ula_mapped_and_defeats_dns_rebinding() {
+        let policy = SafeNet::default();
+        for raw in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.10",
+            "100.64.0.1",
+            "169.254.169.254",
+            "169.254.170.2",
+            "100.100.100.200",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fd00:ec2::254",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "::ffff:100.64.0.1",
+            "::127.0.0.1",
+            "::0.0.0.2",
+            "::2",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "2002:a9fe:a9fe::",
+            "2002:7f00:1::",
+            "fec0::1",
+            "100::1",
+            "240.0.0.1",
+            "198.18.0.1",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            let err = policy
+                .check_ip(ip)
+                .expect_err(&format!("SafeNet::check_ip must block {raw}"));
+            assert!(err.contains("SafeNet"), "unexpected error for {raw}: {err}");
+        }
+
+        // Public IPv4, public IPv6, and public NAT64/6to4 pass.
+        assert!(policy.check_ip("93.184.216.34".parse().unwrap()).is_ok());
+        assert!(policy.check_ip("2606:4700:4700::1111".parse().unwrap()).is_ok());
+        assert!(policy.check_ip("64:ff9b::93.184.216.34".parse().unwrap()).is_ok());
+        assert!(policy.check_ip("2002:5db8:d822::1".parse().unwrap()).is_ok());
+
+        // Hostname or wildcard in allow_hosts MUST NOT waive private IP blocking (defeats DNS rebinding).
+        let host_allowed = SafeNet::default().with_allow_hosts(["api.example.com", "*"]);
+        assert!(host_allowed.check_target("https://api.example.com/feed.xml").is_ok());
+        assert!(host_allowed.check_ip("127.0.0.1".parse().unwrap()).is_err());
+        assert!(host_allowed.check_ip("::ffff:10.0.0.1".parse().unwrap()).is_err());
+        assert!(host_allowed.check_ip("93.184.216.34".parse().unwrap()).is_ok());
+
+        // Explicit IP in allow_hosts permits loopback in tests, except deny_metadata / deny_hosts always win.
+        let test_allowed = SafeNet::default()
+            .with_allow_hosts(["127.0.0.1", "169.254.169.254", "10.0.0.5"])
+            .with_deny_hosts(["10.0.0.5"]);
+        assert!(test_allowed.check_ip("127.0.0.1".parse().unwrap()).is_ok());
+        assert!(test_allowed.check_ip("::ffff:127.0.0.1".parse().unwrap()).is_ok());
+        assert!(test_allowed.check_ip("169.254.169.254".parse().unwrap()).is_err());
+        assert!(test_allowed.check_ip("10.0.0.5".parse().unwrap()).is_err());
+
+        let deny_pub = SafeNet::default().with_deny_hosts(["93.184.216.34"]);
+        assert!(deny_pub.check_ip("64:ff9b::93.184.216.34".parse().unwrap()).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_and_check_target_pins_and_blocks_private_dns_and_literals() {
+        let policy = SafeNet::default();
+        for bad in [
+            "https://127.0.0.1:443/feed.xml",
+            "https://[::ffff:169.254.169.254]/latest",
+            "https://localhost:8443/rss",
+            "ftp://metadata.google.internal/computeMetadata/v1/",
+            "ftp://evil.example.com/file",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                policy.resolve_and_check_target(bad).await.is_err(),
+                "resolve_and_check_target must reject {bad}"
+            );
+        }
+
+        let local_test = SafeNet::default().with_allow_hosts(["127.0.0.1"]);
+        let addrs = local_test
+            .resolve_and_check_target("http://127.0.0.1:18080/feed.xml")
+            .await
+            .expect("explicitly allowed loopback literal resolves cleanly");
+        assert_eq!(addrs, vec!["127.0.0.1:18080".parse().unwrap()]);
+        let webhook_addrs = local_test
+            .resolve_and_check_target("webhook://127.0.0.1/hook")
+            .await
+            .expect("explicitly allowed webhook:// target resolves cleanly");
+        assert_eq!(webhook_addrs, vec!["127.0.0.1:443".parse().unwrap()]);
     }
 }

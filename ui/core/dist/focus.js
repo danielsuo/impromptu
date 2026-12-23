@@ -14,18 +14,42 @@ const typeaheads = new Set();
 const regions = new Set();
 const preemptors = new Set();
 const escMap = new Map();
-let workFn = null;
+let skipRestore = null;
 let [annAt, annKey, cwBusy] = [-1e9, '', false];
 let annT;
+const AO = 'data-anchor-owner';
+let owners = new WeakMap(), aSeq = 0;
 const isEl = (v) => Boolean(v && typeof v === 'object' && v.nodeType === 1);
+/** Links a portaled overlay to its owning anchor with a collision-free `data-anchor-owner` ID. */
+export function setAnchorOwner(el, o) {
+    const d = el.ownerDocument;
+    if (!o) {
+        owners.delete(el);
+        el.removeAttribute(AO);
+    }
+    else {
+        const od = o.ownerDocument ?? d;
+        if (!o.id) {
+            let i = '';
+            do
+                i = `imp-anc-${++aSeq}`;
+            while (od?.getElementById?.(i));
+            o.id = i;
+        }
+        owners.set(el, o);
+        el.setAttribute(AO, o.id);
+    }
+    if (d && scopes.some((s) => s.root === el))
+        syncInert(d);
+}
 export function getResponderChain(start) {
     const out = [];
     const seen = new Set();
     for (let el = isEl(start) ? start : null; el && !seen.has(el);) {
         seen.add(el);
         out.push(el);
-        const id = el.getAttribute('data-anchor-owner')?.trim();
-        const o = id ? el.ownerDocument?.getElementById(id) ?? null : null;
+        const id = el.getAttribute(AO)?.trim(), w = id ? owners.get(el) : null;
+        const o = w?.isConnected && w.id === id ? w : id ? el.ownerDocument?.getElementById(id) ?? null : null;
         el = o && o !== el && o.isConnected ? o : el.parentElement;
     }
     return out;
@@ -73,12 +97,12 @@ export function isEditableElement(el) {
 }
 const isDis = (el) => Boolean(el.disabled || el.hasAttribute('disabled'));
 const isOk = (el) => Boolean(el && !isDis(el) && !isElementInert(el) && isElementVisible(el));
-const tabs = (r) => isOk(r) ? Array.from(r.querySelectorAll(TAB)).filter((e) => e.tabIndex >= 0 && isOk(e)) : [];
+const tabs = (r) => isOk(r) ? [...r.querySelectorAll(TAB)].filter((e) => e.tabIndex >= 0 && isOk(e)) : [];
 const go = (el) => { el.focus({ preventScroll: true }); ensureFocusVisible(el); };
-const goIn = (r) => {
+const goIn = (r, guard) => {
     if (!isOk(r))
         return false;
-    const f = tabs(r)[0];
+    const f = tabs(r).find((e) => !guard?.(e));
     if (f)
         return (go(f), true);
     if (!r.hasAttribute('tabindex') && r.tabIndex < 0)
@@ -86,11 +110,10 @@ const goIn = (r) => {
     go(r);
     return r.ownerDocument.activeElement === r;
 };
-const above = (s, b) => s.rank > b.rank || (s.rank === b.rank) || inside(s.root, b.root);
+const above = (s, b) => s.rank >= b.rank || inside(s.root, b.root);
 const topOf = (p, nest = false) => {
     let b = null;
-    for (let i = 0; i < scopes.length; i++) {
-        const s = scopes[i];
+    for (const s of scopes) {
         if (s.root.isConnected && p(s) && (!b || (nest ? (above(s, b) && !inside(b.root, s.root)) : s.rank >= b.rank)))
             b = s;
     }
@@ -99,10 +122,12 @@ const topOf = (p, nest = false) => {
 const topDismiss = (doc) => topOf((s) => s.doc === doc && Boolean(s.onClose) && !isElementInert(s.root), true);
 const inside = (el, r) => Boolean(isEl(el) && (r.contains(el) || getResponderChain(el).includes(r)));
 function syncInert(doc) {
-    for (const el of Array.from(inerted))
+    for (const el of inerted)
         if (!el.isConnected || el.ownerDocument === doc) {
-            el.inert = false;
-            el.removeAttribute('inert');
+            if (el.getAttribute('data-state') !== 'exiting') {
+                el.inert = false;
+                el.removeAttribute('inert');
+            }
             inerted.delete(el);
         }
     const m = topOf((s) => s.modal && s.doc === doc);
@@ -118,7 +143,7 @@ function syncInert(doc) {
             if (!p || visited.has(p))
                 continue;
             visited.add(p);
-            for (const c of Array.from(p.children)) {
+            for (const c of p.children) {
                 const h = c;
                 if (!h.hasAttribute('data-focus-live') && !h.inert && !h.hasAttribute('inert') &&
                     !keep.some((r) => h === r || h.contains(r) || r.contains(h))) {
@@ -136,7 +161,8 @@ export function registerEscapePreemptor(fn, signal) {
     preemptors.add(fn);
     signal?.addEventListener('abort', () => { preemptors.delete(fn); }, { once: true });
 }
-const preempt = () => Array.from(preemptors).some((f) => f());
+const preempt = () => [...preemptors].some((f) => f());
+export const setFocusRestoreGuard = (fn) => { skipRestore = fn; };
 export const isRovingTypeaheadActive = (el) => {
     for (let n = isEl(el) ? el : null; n; n = n.parentElement)
         if (typeaheads.has(n))
@@ -179,7 +205,7 @@ export function pushFocusScope(root, opts) {
     let sibs = [];
     for (let c = opener?.parentElement ?? null; c; c = c.parentElement) {
         if (c.hasAttribute('data-focus-collection') || COLS.has(c.getAttribute('role') ?? '')) {
-            const a = Array.from(c.querySelectorAll(TAB)).filter((e) => !isDis(e));
+            const a = [...c.querySelectorAll(TAB)].filter((e) => !isDis(e));
             const i = a.indexOf(opener);
             if (i >= 0)
                 sibs = [...a.slice(i + 1), ...a.slice(0, i).reverse()];
@@ -247,8 +273,8 @@ export function pushFocusScope(root, opts) {
                 goIn(root);
         }
     };
-    doc.addEventListener('keydown', onTab, true);
-    doc.addEventListener('focusin', onIn, true);
+    doc.addEventListener('keydown', onTab, { capture: true, signal: opts.signal });
+    doc.addEventListener('focusin', onIn, { capture: true, signal: opts.signal });
     const init = typeof opts.initialFocus === 'function' ? opts.initialFocus() : opts.initialFocus ?? null;
     if (isOk(init))
         go(entry.last = init);
@@ -257,8 +283,6 @@ export function pushFocusScope(root, opts) {
         entry.last = doc.activeElement;
     }
     opts.signal.addEventListener('abort', () => {
-        doc.removeEventListener('keydown', onTab, true);
-        doc.removeEventListener('focusin', onIn, true);
         try {
             w?.destroy();
         }
@@ -280,15 +304,21 @@ export function pushFocusScope(root, opts) {
         const ae = isEl(doc.activeElement) ? doc.activeElement : null;
         if (up && ae && inside(ae, up.root) && !inside(ae, root) && isOk(ae))
             return;
+        if (!up && opener && skipRestore?.(opener)) {
+            if (opts.modal && ae === opener)
+                opener.blur();
+            return;
+        }
         const allow = (el) => Boolean(el && (!up || inside(el, up.root)));
-        const keyed = fkey ? Array.from(doc.querySelectorAll('[data-focus-key]')).find((e) => e.getAttribute('data-focus-key') === fkey && allow(e) && isOk(e)) ?? null : null;
+        const ok = (el) => allow(el) && isOk(el) && !skipRestore?.(el);
+        const keyed = fkey ? [...doc.querySelectorAll('[data-focus-key]')].find((e) => e.getAttribute('data-focus-key') === fkey && ok(e)) ?? null : null;
         for (const c of [opener, keyed, ...sibs])
-            if (allow(c) && isOk(c) && (c.matches(TAB) || c.hasAttribute('tabindex'))) {
+            if (ok(c) && c.matches(TAB)) {
                 go(c);
                 return;
             }
         for (const r of [pane, doc.querySelector('main,[role="main"]'), up?.root ?? null])
-            if (allow(r) && goIn(r))
+            if (allow(r) && goIn(r, skipRestore))
                 return;
     }, { once: true });
 }
@@ -304,7 +334,7 @@ const gridOf = (c, a) => {
             m.set(r, [...(m.get(r) ?? []), x]);
     }
     if (m.size)
-        return Array.from(m.values());
+        return [...m.values()];
     const n = Number(c.getAttribute('data-grid-cols') ?? c.getAttribute('aria-colcount')) || 0;
     return n > 1 ? Array.from({ length: Math.ceil(a.length / n) }, (_, i) => a.slice(i * n, i * n + n)) : [a];
 };
@@ -315,7 +345,7 @@ export function attachRovingFocus(container, opts) {
     let [cur, col, buf] = [null, 0, ''];
     let t;
     const clr = () => { buf = ''; typeaheads.delete(container); clearTimeout(t); t = undefined; };
-    const list = () => Array.from(container.querySelectorAll(opts.selector)).filter(isOk);
+    const list = () => [...container.querySelectorAll(opts.selector)].filter(isOk);
     const sync = (a = list(), move = false) => {
         if (!a.length)
             return (cur = null);
@@ -401,13 +431,9 @@ export function attachRovingFocus(container, opts) {
             }
         }
     };
-    container.addEventListener('focusin', onIn);
-    container.addEventListener('keydown', onKey);
-    opts.signal.addEventListener('abort', () => {
-        clr();
-        container.removeEventListener('focusin', onIn);
-        container.removeEventListener('keydown', onKey);
-    }, { once: true });
+    container.addEventListener('focusin', onIn, { signal: opts.signal });
+    container.addEventListener('keydown', onKey, { signal: opts.signal });
+    opts.signal.addEventListener('abort', clr, { once: true });
 }
 export function registerFocusRegion(el, signal) {
     if (!signal.aborted) {
@@ -419,8 +445,7 @@ export function cycleFocusRegion(dir = 1, doc = typeof document !== 'undefined' 
     if (!doc)
         return null;
     const m = topOf((s) => s.modal && s.doc === doc);
-    const set = new Set([...doc.querySelectorAll(LAND), ...Array.from(regions).filter((e) => e.ownerDocument === doc)]);
-    const a = Array.from(set).filter((e) => isOk(e) && (!m || inside(e, m.root)))
+    const a = [...new Set([...doc.querySelectorAll(LAND), ...regions])].filter((e) => e.ownerDocument === doc && isOk(e) && (!m || inside(e, m.root)))
         .sort((x, y) => (x.compareDocumentPosition(y) & 2 ? 1 : -1));
     const cur = getResponderChain(doc.activeElement).reduce((r, e) => (r >= 0 ? r : a.indexOf(e)), -1);
     for (let o = 1; o <= a.length; o++) {
@@ -482,7 +507,7 @@ function baseSafeRect(doc) {
     const win = d?.defaultView ?? (typeof window !== 'undefined' ? window : null);
     if (!d || !win)
         return { left: 0, top: 0, right: 0, bottom: 0 };
-    const sh = (d.documentElement?.closest?.('[data-safe-work-rect]') ?? d.querySelector?.('[data-safe-work-rect]'));
+    const sh = (d.querySelector?.('[data-safe-work-rect]'));
     const sw = sh?.safeWorkRect;
     const cr = isRectObj(sw) ? sw : (typeof sw === 'object' && sw !== null && isRectObj(sw.value) ? sw.value : null);
     if (cr)
@@ -498,10 +523,7 @@ function baseSafeRect(doc) {
     const kb = Math.max(0, pv('inset-kb') - Math.max(0, win.innerHeight - vb));
     return { left, top, right: Math.max(left, vr - Math.max(rtl ? rs : re, pv('inset-right'))), bottom: Math.max(top, vb - Math.max(pv('reserve-bottom'), pv('inset-bottom')) - kb) };
 }
-export const setSafeWorkRectProvider = (fn) => { workFn = fn; };
 export function getSafeWorkRect(doc = typeof document !== 'undefined' ? document : undefined) {
-    if (doc && workFn)
-        return workFn(doc);
     let { left, top, right, bottom } = baseSafeRect(doc);
     for (const c of doc?.querySelectorAll('[data-focus-obstruction]') ?? []) {
         if (!isElementVisible(c))
@@ -542,8 +564,8 @@ export function ensureFocusVisible(el) {
             continue;
         const pr = p.getBoundingClientRect();
         let [lo, hi] = [Math.max(pr.top, safe.top), Math.min(pr.bottom, safe.bottom)];
-        const cand = !sy ? [] : p.children.length <= 32 ? Array.from(p.children)
-            : Array.from(p.querySelectorAll(':scope>[data-sticky],:scope>thead,:scope>header,:scope>footer,:scope>[style*="sticky"]'));
+        const cand = !sy ? [] : p.children.length <= 32 ? [...p.children]
+            : [...p.querySelectorAll(':scope>[data-sticky],:scope>thead,:scope>header,:scope>footer,:scope>[style*="sticky"]')];
         for (const ch of cand) {
             if (!ch.contains(el) && win?.getComputedStyle?.(ch)?.position === 'sticky') {
                 const cr = ch.getBoundingClientRect();
@@ -572,14 +594,11 @@ export function resetFocusState() {
         el.inert = false;
         el.removeAttribute('inert');
     }
-    escMap.clear();
-    inerted.clear();
-    typeaheads.clear();
-    regions.clear();
-    preemptors.clear();
+    for (const s of [escMap, inerted, typeaheads, regions, preemptors])
+        s.clear();
+    owners = new WeakMap();
     clearTimeout(annT);
     annT = undefined;
-    workFn = null;
     annAt = -1e9;
     annKey = '';
     cwBusy = false;

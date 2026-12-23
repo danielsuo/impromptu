@@ -20,12 +20,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use {
     crate::store::{
         ensure_skill_tables, read_agent_skill_selection, read_channel_prompt_files,
-        read_dynamic_skill_paths, read_role_skill_bindings, read_shared_decisions,
-        seed_skill_paths_from_config, sync_skills_state_to_store_inner,
+        read_dynamic_skill_paths, read_role_skill_bindings, seed_skill_paths_from_config,
+        sync_skills_state_to_store_inner,
     },
     crate::{
-        ChannelPromptFiles, DynamicSkillPaths, RoleSkillBindings, SharedDecisions, SkillSelection,
-        SkillsState,
+        ChannelPromptFiles, DynamicSkillPaths, RoleSkillBindings, SkillSelection, SkillsState,
     },
     impromptu_core::lock_or_recover,
     impromptu_store::{Caller, RpcStoreOpener, Store, StoreConfig, StoreOpener, StoreTarget},
@@ -117,7 +116,6 @@ struct StoreSnapshot {
     dyn_val: Value,
     sel_val: Value,
     role_bind_val: Value,
-    dec_val: Value,
     chan_prompts_val: Option<Value>,
 }
 
@@ -128,7 +126,6 @@ impl StoreSnapshot {
             (DynamicSkillPaths::KEY, self.dyn_val),
             (SkillSelection::KEY, self.sel_val),
             (RoleSkillBindings::KEY, self.role_bind_val),
-            (SharedDecisions::KEY, self.dec_val),
         ] {
             app.plugin_state.insert(key.into(), val.clone());
             patch.plugin_state_patch.insert(key.into(), val);
@@ -267,15 +264,10 @@ impl SkillsStoreBridge {
         let role_bind_val = serde_json::to_value(&role_bind)
             .map_err(|e| format!("encode role skill bindings: {e}"))?;
 
-        let decisions = read_shared_decisions(primary)?;
-        let dec_val = serde_json::to_value(&decisions)
-            .map_err(|e| format!("encode shared decisions: {e}"))?;
-
         Ok(Some(StoreSnapshot {
             dyn_val,
             sel_val,
             role_bind_val,
-            dec_val,
             chan_prompts_val: None,
         }))
     }
@@ -878,7 +870,12 @@ async fn dispatch_plugin_event(
                 }
                 (br, healthy)
             };
-            let sub = handle_app_start(s, payload).map_err(bad)?;
+            let snap = s.clone();
+            let p_c = payload.clone();
+            let sub = tokio::task::spawn_blocking(move || handle_app_start(&snap, &p_c))
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+                .map_err(bad)?;
             merge_patch(&mut out, sub);
             #[cfg(feature = "store")]
             if store_healthy {
@@ -921,12 +918,19 @@ async fn dispatch_plugin_event(
                 } else {
                     std::borrow::Cow::Borrowed(payload)
                 };
-                let sub = if guards_policy.enabled {
-                    handle_turn_start(s, turn_payload.as_ref()).map_err(bad)?
-                } else {
-                    crate::handle_turn_start_capability_only(s, turn_payload.as_ref())
-                        .map_err(bad)?
-                };
+                let snap = s.clone();
+                let tp_owned = turn_payload.into_owned();
+                let guards_on = guards_policy.enabled;
+                let sub = tokio::task::spawn_blocking(move || {
+                    if guards_on {
+                        handle_turn_start(&snap, &tp_owned)
+                    } else {
+                        crate::handle_turn_start_capability_only(&snap, &tp_owned)
+                    }
+                })
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+                .map_err(bad)?;
                 merge_patch(&mut out, sub);
                 #[cfg(feature = "store")]
                 if store_healthy {
@@ -939,7 +943,12 @@ async fn dispatch_plugin_event(
                     }
                 }
             } else if guards_policy.enabled {
-                out = crate::handle_guard_turn_start(s, guards_policy).map_err(bad)?;
+                let snap = s.clone();
+                let gp = guards_policy.clone();
+                out = tokio::task::spawn_blocking(move || crate::handle_guard_turn_start(&snap, &gp))
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+                    .map_err(bad)?;
             }
             Ok(out)
         }
@@ -961,7 +970,12 @@ async fn dispatch_plugin_event(
             if !skills_enabled {
                 return Ok(StatePatch::default());
             }
-            handle_compaction_done(s, payload).map_err(bad)
+            let snap = s.clone();
+            let p_c = payload.clone();
+            tokio::task::spawn_blocking(move || handle_compaction_done(&snap, &p_c))
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+                .map_err(bad)
         }
         EVENT_TOOL_CALL => {
             let _ = SkillsToolCallPayload::from_event_payload(payload)?;

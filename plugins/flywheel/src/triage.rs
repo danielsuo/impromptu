@@ -1,0 +1,1482 @@
+//! Typed flywheel intake, fail-closed human triage state machine, and Store binding ledger.
+
+use crate::channel::query_all_nodes_by_tag;
+use crate::config::{FlywheelConfig, TriageMode};
+pub use impromptu_store::is_human_principal;
+use impromptu_store::{Caller, CommitOp, Node, Precondition, Store, epoch_now_ms};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+
+pub type ScopedFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub const FLYWHEEL_BINDING_TAG: &str = "flywheel_binding";
+pub const FLYWHEEL_BINDING_PREFIX: &str = "flywheel_binding:";
+pub const METHOD_FLYWHEEL_TRIAGE: &str = "flywheel/triage";
+pub const EVENT_TRACE_FLYWHEEL_TRIAGE: &str = "trace.flywheel_triage";
+
+/// Normalized kind of an ingested flywheel work item.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceItemKind {
+    #[default]
+    Feedback,
+    Issue,
+    PullRequest,
+    ChangeList,
+    Custom(String),
+}
+
+impl SourceItemKind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Feedback => "feedback",
+            Self::Issue => "issue",
+            Self::PullRequest => "pull_request",
+            Self::ChangeList => "change_list",
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+}
+
+/// Normalized work item yielded by a [`crate::source::FlywheelSource`] adapter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourceItem {
+    pub source_name: String,
+    pub source_item_id: String,
+    pub dedup_key: String,
+    pub item_kind: SourceItemKind,
+    pub author: String,
+    pub trusted_author: bool,
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_scopes: Vec<String>,
+    pub revision_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+fn default_priority() -> i64 {
+    2
+}
+
+/// Human-in-the-loop triage decision state persisted on a [`FlywheelBinding`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TriageState {
+    Pending {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        re_triage_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior_revision: Option<String>,
+    },
+    Accepted {
+        accepted_by: String,
+        accepted_at: i64,
+        accepted_revision: String,
+    },
+    Rejected {
+        rejected_by: String,
+        rejected_at: i64,
+        rejected_revision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Deferred {
+        deferred_by: String,
+        deferred_at: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferred_revision: Option<String>,
+    },
+}
+
+impl Default for TriageState {
+    fn default() -> Self {
+        Self::Pending {
+            re_triage_reason: None,
+            prior_revision: None,
+        }
+    }
+}
+
+impl TriageState {
+    pub fn status_str(&self) -> &'static str {
+        match self {
+            Self::Pending { .. } => "pending",
+            Self::Accepted { .. } => "accepted",
+            Self::Rejected { .. } => "rejected",
+            Self::Deferred { .. } => "deferred",
+        }
+    }
+
+    pub fn is_accepted_for(&self, current_revision: &str) -> bool {
+        matches!(
+            self,
+            Self::Accepted { accepted_revision, .. } if accepted_revision == current_revision
+        )
+    }
+
+    pub fn triaged_by(&self) -> Option<&str> {
+        match self {
+            Self::Pending { .. } => None,
+            Self::Accepted { accepted_by, .. } => Some(accepted_by.as_str()),
+            Self::Rejected { rejected_by, .. } => Some(rejected_by.as_str()),
+            Self::Deferred { deferred_by, .. } => Some(deferred_by.as_str()),
+        }
+    }
+
+    pub fn triaged_at(&self) -> Option<i64> {
+        match self {
+            Self::Pending { .. } => None,
+            Self::Accepted { accepted_at, .. } => Some(*accepted_at),
+            Self::Rejected { rejected_at, .. } => Some(*rejected_at),
+            Self::Deferred { deferred_at, .. } => Some(*deferred_at),
+        }
+    }
+
+    pub fn accepted_revision(&self) -> Option<&str> {
+        match self {
+            Self::Accepted {
+                accepted_revision, ..
+            } => Some(accepted_revision.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Rejected { reason, .. } | Self::Deferred { reason, .. } => reason.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn re_triage_info(&self) -> (Option<&str>, Option<&str>) {
+        match self {
+            Self::Pending {
+                re_triage_reason,
+                prior_revision,
+            } => (re_triage_reason.as_deref(), prior_revision.as_deref()),
+            _ => (None, None),
+        }
+    }
+}
+
+/// Immutable audit entry recorded whenever a human triages a [`FlywheelBinding`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TriageAuditEntry {
+    pub action: String,
+    pub actor: String,
+    pub at_ms: i64,
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+}
+
+/// Handle returned by [`crate::executor::FlywheelExecutor::dispatch`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionHandle {
+    pub executor_name: String,
+    pub execution_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub dispatched_at_ms: i64,
+}
+
+/// Normalized execution lifecycle phase across executors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionPhase {
+    #[default]
+    AwaitingTriage,
+    Queued,
+    InProgress,
+    InReview,
+    Approved,
+    Landed,
+    Blocked,
+    Cancelled,
+}
+
+impl ExecutionPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AwaitingTriage => "awaiting_triage",
+            Self::Queued => "queued",
+            Self::InProgress => "in_progress",
+            Self::InReview => "in_review",
+            Self::Approved => "approved",
+            Self::Landed => "landed",
+            Self::Blocked => "blocked",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Landed | Self::Cancelled)
+    }
+}
+
+/// Public or internal landing proof recorded once an execution lands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LandedArtifact {
+    pub change_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oss_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oss_commit_url: Option<String>,
+    #[serde(default)]
+    pub oss_commit_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub landed_at_ms: i64,
+}
+
+/// Executor poll response describing current phase and any landed artifact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionUpdate {
+    pub phase: ExecutionPhase,
+    pub raw_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_artifact: Option<LandedArtifact>,
+    pub updated_at_ms: i64,
+}
+
+/// Durable Store binding (`flywheel_binding` tag) linking a source item, triage decision, and execution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FlywheelBinding {
+    pub binding_id: String,
+    pub source_name: String,
+    pub source_item_id: String,
+    pub dedup_key: String,
+    pub item_kind: SourceItemKind,
+    pub author: String,
+    pub trusted_author: bool,
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_scopes: Vec<String>,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    pub revision_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub triage_state: TriageState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triage_audit: Vec<TriageAuditEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_url: Option<String>,
+    #[serde(default)]
+    pub execution_phase: ExecutionPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reported_phase: Option<ExecutionPhase>,
+    pub progress_comment_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_ref: Option<LandedArtifact>,
+    #[serde(default)]
+    pub landed_reported: bool,
+    #[serde(default)]
+    pub pending_oss_commit: bool,
+    #[serde(default)]
+    pub metadata: Value,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl FlywheelBinding {
+    pub fn from_source_item(
+        item: &SourceItem,
+        triage_state: TriageState,
+        default_executor: Option<&str>,
+        now_ms: i64,
+    ) -> Self {
+        let binding_id = binding_node_id(&item.source_name, &item.source_item_id);
+        let progress_comment_key =
+            format!("fw-progress:{}:{}", item.source_name, item.source_item_id);
+        Self {
+            binding_id,
+            source_name: item.source_name.clone(),
+            source_item_id: item.source_item_id.clone(),
+            dedup_key: item.dedup_key.clone(),
+            item_kind: item.item_kind.clone(),
+            author: item.author.clone(),
+            trusted_author: item.trusted_author,
+            title: item.title.clone(),
+            body: item.body.clone(),
+            url: item.url.clone(),
+            labels: item.labels.clone(),
+            file_scopes: item.file_scopes.clone(),
+            priority: item.priority,
+            revision_fingerprint: item.revision_fingerprint.clone(),
+            head_sha: item.head_sha.clone(),
+            snapshot_id: item.snapshot_id.clone(),
+            triage_state,
+            triage_audit: Vec::new(),
+            executor_name: default_executor.map(str::to_string),
+            execution_id: None,
+            execution_url: None,
+            execution_phase: ExecutionPhase::AwaitingTriage,
+            last_reported_phase: None,
+            progress_comment_key,
+            landed_ref: None,
+            landed_reported: false,
+            pending_oss_commit: false,
+            metadata: item.metadata.clone(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        }
+    }
+
+    pub fn node_tags(&self) -> Vec<String> {
+        let mut tags = vec![
+            FLYWHEEL_BINDING_TAG.to_string(),
+            format!("source:{}", self.source_name),
+            format!("triage:{}", self.triage_state.status_str()),
+            format!("phase:{}", self.execution_phase.as_str()),
+        ];
+        if let Some(ref exec) = self.executor_name {
+            if !exec.trim().is_empty() {
+                tags.push(format!("executor:{}", exec.trim()));
+            }
+        }
+        if self.pending_oss_commit {
+            tags.push("pending_oss_commit".to_string());
+        }
+        tags
+    }
+
+    pub fn execution_handle(&self) -> Option<ExecutionHandle> {
+        let execution_id = self.execution_id.as_ref()?.clone();
+        let executor_name = self
+            .executor_name
+            .clone()
+            .unwrap_or_else(|| "impromptu".to_string());
+        Some(ExecutionHandle {
+            executor_name,
+            execution_id,
+            url: self.execution_url.clone(),
+            dispatched_at_ms: self.created_at_ms,
+        })
+    }
+}
+
+/// Computes a deterministic Store node ID for a `(source_name, source_item_id)` pair.
+pub fn binding_node_id(source_name: &str, source_item_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(source_name.trim().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(source_item_id.trim().as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    format!("{FLYWHEEL_BINDING_PREFIX}{}", &hex[..24])
+}
+
+/// Canonical revision fingerprint for text/issue items (`sha256(title + "\n" + body)`).
+pub fn issue_revision_fingerprint(title: &str, body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(title.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(body.as_bytes());
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+/// Canonical revision fingerprint for pull requests (`head_sha` + title + body).
+pub fn pr_revision_fingerprint(head_sha: Option<&str>, title: &str, body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"pr\n");
+    hasher.update(head_sha.unwrap_or("").trim().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(title.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(body.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    match head_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sha) => format!("pr:{sha}:{}", &digest[..16]),
+        None => format!("pr:{digest}"),
+    }
+}
+
+/// Canonical revision fingerprint for change lists (`cl:<num>:snap:<snapshot>`).
+pub fn cl_revision_fingerprint(change_id: &str, snapshot: &str) -> String {
+    format!("cl:{}:snap:{}", change_id.trim(), snapshot.trim())
+}
+
+/// Normalizes an author/principal token (`human:alice` / `Human:Alice` -> `alice`, lowercased).
+///
+/// Only a single leading `human:` principal scheme is stripped; non-human schemes (`agent:*`,
+/// `github:*`, `role:*`, `store:*`) are preserved so they never collide with bare human handles.
+pub fn normalize_author(raw: &str) -> String {
+    let lowered = raw.trim().to_ascii_lowercase();
+    lowered
+        .strip_prefix("human:")
+        .unwrap_or(lowered.as_str())
+        .trim()
+        .to_string()
+}
+
+/// Returns `true` iff `author` matches a configured entry in `trusted_authors` after
+/// case-insensitive `human:` principal normalization, rejecting empty tokens.
+pub fn author_matches_trusted(author: &str, trusted_authors: &[String]) -> bool {
+    let author_norm = normalize_author(author);
+    !author_norm.is_empty()
+        && trusted_authors
+            .iter()
+            .any(|t| normalize_author(t) == author_norm)
+}
+
+/// Fail-closed policy engine evaluating initial triage and revision-change re-triage.
+pub struct FlywheelTriage;
+
+impl FlywheelTriage {
+    /// Evaluates initial [`TriageState`] for a newly discovered [`SourceItem`].
+    pub fn evaluate_initial(mode: &TriageMode, item: &SourceItem, now_ms: i64) -> TriageState {
+        match mode {
+            TriageMode::Manual => TriageState::Pending {
+                re_triage_reason: None,
+                prior_revision: None,
+            },
+            TriageMode::TrustedOwners { trusted_authors } => {
+                if item.trusted_author && author_matches_trusted(&item.author, trusted_authors) {
+                    let author_norm = normalize_author(&item.author);
+                    TriageState::Accepted {
+                        accepted_by: format!("policy:trusted_owners:{author_norm}"),
+                        accepted_at: now_ms,
+                        accepted_revision: item.revision_fingerprint.clone(),
+                    }
+                } else {
+                    TriageState::Pending {
+                        re_triage_reason: None,
+                        prior_revision: None,
+                    }
+                }
+            }
+            TriageMode::Auto => TriageState::Accepted {
+                accepted_by: "policy:auto".to_string(),
+                accepted_at: now_ms,
+                accepted_revision: item.revision_fingerprint.clone(),
+            },
+        }
+    }
+
+    /// Reconciles an existing [`FlywheelBinding`] with an updated [`SourceItem`].
+    ///
+    /// Returns `true` if the binding mutated and should be committed.
+    pub fn reconcile_item_update(
+        binding: &mut FlywheelBinding,
+        item: &SourceItem,
+        mode: &TriageMode,
+        now_ms: i64,
+    ) -> bool {
+        let mut changed = false;
+        if binding.author != item.author {
+            binding.author = item.author.clone();
+            changed = true;
+        }
+        if binding.trusted_author != item.trusted_author {
+            binding.trusted_author = item.trusted_author;
+            changed = true;
+        }
+        if binding.title != item.title {
+            binding.title = item.title.clone();
+            changed = true;
+        }
+        if binding.body != item.body {
+            binding.body = item.body.clone();
+            changed = true;
+        }
+        if binding.url != item.url {
+            binding.url = item.url.clone();
+            changed = true;
+        }
+        if binding.labels != item.labels {
+            binding.labels = item.labels.clone();
+            changed = true;
+        }
+        if binding.file_scopes != item.file_scopes {
+            binding.file_scopes = item.file_scopes.clone();
+            changed = true;
+        }
+        if binding.head_sha != item.head_sha {
+            binding.head_sha = item.head_sha.clone();
+            changed = true;
+        }
+        if binding.snapshot_id != item.snapshot_id {
+            binding.snapshot_id = item.snapshot_id.clone();
+            changed = true;
+        }
+        if binding.metadata != item.metadata {
+            binding.metadata = item.metadata.clone();
+            changed = true;
+        }
+
+        let rev_changed = binding.revision_fingerprint != item.revision_fingerprint;
+        if rev_changed {
+            let prev_rev = binding.revision_fingerprint.clone();
+            binding.revision_fingerprint = item.revision_fingerprint.clone();
+            changed = true;
+
+            if !binding.execution_phase.is_terminal() {
+                // Invalidate any in-flight execution from the superseded revision so
+                // `FlywheelPipeline` cancels the stale handle and re-dispatches cleanly
+                // once the new revision is accepted.
+                let reset_execution = |b: &mut FlywheelBinding| {
+                    b.execution_id = None;
+                    b.execution_url = None;
+                    b.last_reported_phase = None;
+                    b.execution_phase = ExecutionPhase::AwaitingTriage;
+                    b.landed_ref = None;
+                    b.landed_reported = false;
+                    b.pending_oss_commit = false;
+                };
+                match mode {
+                    TriageMode::Auto => {
+                        binding.triage_state = TriageState::Accepted {
+                            accepted_by: "policy:auto".to_string(),
+                            accepted_at: now_ms,
+                            accepted_revision: item.revision_fingerprint.clone(),
+                        };
+                        reset_execution(binding);
+                    }
+                    TriageMode::TrustedOwners { trusted_authors }
+                        if item.trusted_author
+                            && author_matches_trusted(&item.author, trusted_authors) =>
+                    {
+                        let author_norm = normalize_author(&item.author);
+                        binding.triage_state = TriageState::Accepted {
+                            accepted_by: format!("policy:trusted_owners:{author_norm}"),
+                            accepted_at: now_ms,
+                            accepted_revision: item.revision_fingerprint.clone(),
+                        };
+                        reset_execution(binding);
+                    }
+                    TriageMode::Manual | TriageMode::TrustedOwners { .. } => {
+                        // Force re-triage whenever an item's content/head changes after a
+                        // previous triage decision, and clear any superseded execution.
+                        if !matches!(binding.triage_state, TriageState::Pending { .. }) {
+                            binding.triage_state = TriageState::Pending {
+                                re_triage_reason: Some("revision_changed".to_string()),
+                                prior_revision: Some(prev_rev),
+                            };
+                        }
+                        reset_execution(binding);
+                    }
+                }
+            }
+        } else if let TriageState::Deferred {
+            until_ms: Some(until),
+            ..
+        } = &binding.triage_state
+        {
+            if now_ms >= *until && !binding.execution_phase.is_terminal() {
+                binding.triage_state = TriageState::Pending {
+                    re_triage_reason: Some("defer_expired".to_string()),
+                    prior_revision: None,
+                };
+                changed = true;
+            }
+        } else if matches!(
+            binding.triage_state,
+            TriageState::Pending {
+                re_triage_reason: None,
+                prior_revision: None,
+            }
+        ) && binding.triage_audit.is_empty()
+            && binding.execution_id.is_none()
+            && !binding.execution_phase.is_terminal()
+        {
+            if let TriageMode::TrustedOwners { trusted_authors } = mode {
+                if item.trusted_author && author_matches_trusted(&item.author, trusted_authors) {
+                    let author_norm = normalize_author(&item.author);
+                    binding.triage_state = TriageState::Accepted {
+                        accepted_by: format!("policy:trusted_owners:{author_norm}"),
+                        accepted_at: now_ms,
+                        accepted_revision: item.revision_fingerprint.clone(),
+                    };
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            binding.updated_at_ms = now_ms;
+        }
+        changed
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageAction {
+    List,
+    Accept,
+    Reject,
+    Defer,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TriageReq {
+    pub action: TriageAction,
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    #[serde(default)]
+    pub source_name: Option<String>,
+    #[serde(default)]
+    pub source_item_id: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+    #[serde(default)]
+    pub executor: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub until_ms: Option<i64>,
+    #[serde(default)]
+    pub status_filter: Option<String>,
+    #[serde(default)]
+    pub caller_principal: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TriageResp {
+    pub ok: bool,
+    pub changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<FlywheelBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<FlywheelBinding>,
+}
+
+/// Extended RPC input for `flywheel/triage` supporting UI-detailed payloads & store targeting.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TriageRpcInput {
+    #[serde(flatten)]
+    pub base: TriageReq,
+    #[serde(default)]
+    pub source_filter: Option<String>,
+    #[serde(default)]
+    pub detailed: bool,
+    #[serde(default)]
+    pub store_path: Option<String>,
+}
+
+/// Extended RPC output for `flywheel/triage` preserving [`TriageResp`] fields plus optional `ui_payload`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TriageRpcOutput {
+    #[serde(flatten)]
+    pub base: TriageResp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_payload: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TriageRpcError {
+    PermissionDenied(String),
+    InvalidParams(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for TriageRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PermissionDenied(m)
+            | Self::InvalidParams(m)
+            | Self::NotFound(m)
+            | Self::Conflict(m)
+            | Self::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+/// Fail-closed principal verification: ONLY human principals (`human:<id>`) may accept, reject, or defer.
+pub fn verify_human_triage_caller(
+    caller: &Caller,
+    is_store_host: bool,
+    caller_principal: Option<&str>,
+) -> Result<String, TriageRpcError> {
+    if !caller.is_human() {
+        return Err(TriageRpcError::PermissionDenied(format!(
+            "permission denied: principal '{}' is not human; only human principals may triage flywheel items",
+            caller.principal
+        )));
+    }
+    if is_store_host {
+        let Some(raw) = caller_principal else {
+            return Err(TriageRpcError::PermissionDenied(
+                "permission denied: store-host triage calls require an explicit 'human:<id>' caller_principal"
+                    .to_string(),
+            ));
+        };
+        let trimmed = raw.trim();
+        if !is_human_principal(trimmed) {
+            return Err(TriageRpcError::PermissionDenied(format!(
+                "permission denied: caller_principal '{trimmed}' must be 'human:<id>'"
+            )));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Some(raw) = caller_principal.map(str::trim).filter(|s| !s.is_empty()) {
+        if !raw.eq_ignore_ascii_case(&caller.principal) {
+            return Err(TriageRpcError::PermissionDenied(format!(
+                "permission denied: caller '{}' cannot assert mismatched caller_principal '{raw}'",
+                caller.principal
+            )));
+        }
+    }
+    Ok(caller.principal.clone())
+}
+
+pub fn load_all_bindings(store: &Store) -> Result<Vec<(Node, FlywheelBinding)>, String> {
+    let nodes = query_all_nodes_by_tag(store, FLYWHEEL_BINDING_TAG)?;
+    let mut out = Vec::new();
+    for node in nodes {
+        if node.deleted {
+            continue;
+        }
+        if let Ok(binding) = serde_json::from_value::<FlywheelBinding>(node.body.clone()) {
+            out.push((node, binding));
+        }
+    }
+    out.sort_by(|a, b| b.1.updated_at_ms.cmp(&a.1.updated_at_ms));
+    Ok(out)
+}
+
+pub fn load_binding_node(
+    store: &Store,
+    binding_id: &str,
+) -> Result<Option<(Node, FlywheelBinding)>, String> {
+    let Some(node) = store.node_get(binding_id)? else {
+        return Ok(None);
+    };
+    if node.deleted {
+        return Ok(None);
+    }
+    let binding = serde_json::from_value::<FlywheelBinding>(node.body.clone())
+        .map_err(|e| format!("decode flywheel_binding '{binding_id}': {e}"))?;
+    Ok(Some((node, binding)))
+}
+
+pub fn commit_binding_cas(
+    store: &Store,
+    caller: &Caller,
+    binding: &FlywheelBinding,
+    expected_version: Option<u64>,
+    trace_event: Option<(&str, Value)>,
+) -> Result<(), String> {
+    let body = serde_json::to_value(binding)
+        .map_err(|e| format!("serialize flywheel_binding '{}': {e}", binding.binding_id))?;
+    let mut ops = vec![CommitOp::PutNode {
+        id: Some(binding.binding_id.clone()),
+        tags: binding.node_tags(),
+        owner: caller.principal.clone(),
+        body,
+    }];
+    if let Some((kind, payload)) = trace_event {
+        let event_actor = payload
+            .get("actor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&caller.principal)
+            .to_string();
+        ops.push(CommitOp::EmitEvent {
+            kind: kind.to_string(),
+            actor: event_actor,
+            target: binding.binding_id.clone(),
+            payload,
+        });
+    }
+    let preconditions: Vec<Precondition> = expected_version
+        .into_iter()
+        .map(|expected| Precondition::NodeVersion {
+            id: binding.binding_id.clone(),
+            expected,
+        })
+        .collect();
+    store
+        .commit_as(caller, &preconditions, &ops)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Applies a [`TriageReq`] against Store bindings with human authorization + CAS revision check.
+pub fn handle_triage_rpc(
+    store: &Store,
+    caller: &Caller,
+    is_store_host: bool,
+    config: &FlywheelConfig,
+    req: &TriageReq,
+) -> Result<TriageResp, TriageRpcError> {
+    if req.action == TriageAction::List {
+        let all = load_all_bindings(store).map_err(TriageRpcError::Internal)?;
+        let filter = req
+            .status_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(str::to_ascii_lowercase);
+        let src_filter = req
+            .source_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let id_filter = req
+            .binding_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let bindings = all
+            .into_iter()
+            .map(|(_, b)| b)
+            .filter(|b| {
+                filter
+                    .as_deref()
+                    .is_none_or(|f| b.triage_state.status_str() == f)
+                    && src_filter.is_none_or(|s| b.source_name == s)
+                    && id_filter.is_none_or(|id| b.binding_id == id)
+            })
+            .collect();
+        return Ok(TriageResp {
+            ok: true,
+            changed: false,
+            binding: None,
+            bindings,
+        });
+    }
+
+    let actor = verify_human_triage_caller(caller, is_store_host, req.caller_principal.as_deref())?;
+    let commit_caller = if is_store_host {
+        Caller::from_external(&actor).map_err(TriageRpcError::PermissionDenied)?
+    } else {
+        caller.clone()
+    };
+    let binding_id = resolve_target_binding_id(req)?;
+    let Some((node, mut binding)) =
+        load_binding_node(store, &binding_id).map_err(TriageRpcError::Internal)?
+    else {
+        return Err(TriageRpcError::NotFound(format!(
+            "flywheel binding '{binding_id}' not found"
+        )));
+    };
+
+    let now_ms = epoch_now_ms();
+    match req.action {
+        TriageAction::Accept => {
+            let expected = req
+                .expected_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    TriageRpcError::InvalidParams(
+                        "accept requires 'expected_revision' matching the item's revision_fingerprint"
+                            .to_string(),
+                    )
+                })?;
+            if expected != binding.revision_fingerprint {
+                return Err(TriageRpcError::Conflict(format!(
+                    "stale revision_fingerprint for '{}': expected '{}', current '{}'",
+                    binding.binding_id, expected, binding.revision_fingerprint
+                )));
+            }
+            let requested_exec = if let Some(ref exec) = req.executor {
+                let exec_trimmed = exec.trim();
+                if exec_trimmed.is_empty() {
+                    return Err(TriageRpcError::InvalidParams(
+                        "executor must not be empty".to_string(),
+                    ));
+                }
+                let matched_id = if exec_trimmed.eq_ignore_ascii_case("impromptu") {
+                    "impromptu".to_string()
+                } else if let Some(cfg_exec) = config
+                    .executors
+                    .iter()
+                    .find(|e| e.enabled && e.id.trim().eq_ignore_ascii_case(exec_trimmed))
+                {
+                    cfg_exec.id.trim().to_string()
+                } else {
+                    return Err(TriageRpcError::InvalidParams(format!(
+                        "unknown or disabled flywheel executor '{exec_trimmed}'"
+                    )));
+                };
+                Some(matched_id)
+            } else {
+                None
+            };
+            let already_same = binding.triage_state.is_accepted_for(expected)
+                && requested_exec.as_deref().is_none_or(|e| {
+                    binding
+                        .executor_name
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(e))
+                });
+            if already_same {
+                return Ok(TriageResp {
+                    ok: true,
+                    changed: false,
+                    binding: Some(binding),
+                    bindings: Vec::new(),
+                });
+            }
+            if let Some(exec_id) = requested_exec {
+                if binding.execution_id.is_none() {
+                    binding.executor_name = Some(exec_id);
+                }
+            }
+            binding.triage_state = TriageState::Accepted {
+                accepted_by: actor.clone(),
+                accepted_at: now_ms,
+                accepted_revision: binding.revision_fingerprint.clone(),
+            };
+            binding.triage_audit.push(TriageAuditEntry {
+                action: "accept".to_string(),
+                actor: actor.clone(),
+                at_ms: now_ms,
+                revision: binding.revision_fingerprint.clone(),
+                executor: binding.executor_name.clone(),
+                note: req.reason.clone(),
+                until_ms: None,
+            });
+            binding.updated_at_ms = now_ms;
+            commit_binding_cas(
+                store,
+                &commit_caller,
+                &binding,
+                Some(node.version),
+                Some((
+                    EVENT_TRACE_FLYWHEEL_TRIAGE,
+                    json!({
+                        "action": "accept",
+                        "actor": actor,
+                        "source_name": binding.source_name,
+                        "source_item_id": binding.source_item_id,
+                        "revision_fingerprint": binding.revision_fingerprint,
+                        "executor": binding.executor_name,
+                    }),
+                )),
+            )
+            .map_err(|e| {
+                if e.contains("precondition") || e.contains("version") {
+                    TriageRpcError::Conflict(e)
+                } else {
+                    TriageRpcError::Internal(e)
+                }
+            })?;
+            Ok(TriageResp {
+                ok: true,
+                changed: true,
+                binding: Some(binding),
+                bindings: Vec::new(),
+            })
+        }
+        TriageAction::Reject => {
+            if let Some(expected) = req
+                .expected_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if expected != binding.revision_fingerprint {
+                    return Err(TriageRpcError::Conflict(format!(
+                        "stale revision_fingerprint for '{}': expected '{}', current '{}'",
+                        binding.binding_id, expected, binding.revision_fingerprint
+                    )));
+                }
+            }
+            binding.triage_state = TriageState::Rejected {
+                rejected_by: actor.clone(),
+                rejected_at: now_ms,
+                rejected_revision: binding.revision_fingerprint.clone(),
+                reason: req.reason.clone(),
+            };
+            binding.triage_audit.push(TriageAuditEntry {
+                action: "reject".to_string(),
+                actor: actor.clone(),
+                at_ms: now_ms,
+                revision: binding.revision_fingerprint.clone(),
+                executor: binding.executor_name.clone(),
+                note: req.reason.clone(),
+                until_ms: None,
+            });
+            if !binding.execution_phase.is_terminal() {
+                binding.execution_phase = ExecutionPhase::Cancelled;
+            }
+            binding.updated_at_ms = now_ms;
+            commit_binding_cas(
+                store,
+                &commit_caller,
+                &binding,
+                Some(node.version),
+                Some((
+                    EVENT_TRACE_FLYWHEEL_TRIAGE,
+                    json!({
+                        "action": "reject",
+                        "actor": actor,
+                        "source_name": binding.source_name,
+                        "source_item_id": binding.source_item_id,
+                        "revision_fingerprint": binding.revision_fingerprint,
+                        "reason": req.reason,
+                    }),
+                )),
+            )
+            .map_err(|e| {
+                if e.contains("precondition") || e.contains("version") {
+                    TriageRpcError::Conflict(e)
+                } else {
+                    TriageRpcError::Internal(e)
+                }
+            })?;
+            Ok(TriageResp {
+                ok: true,
+                changed: true,
+                binding: Some(binding),
+                bindings: Vec::new(),
+            })
+        }
+        TriageAction::Defer => {
+            if let Some(expected) = req
+                .expected_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if expected != binding.revision_fingerprint {
+                    return Err(TriageRpcError::Conflict(format!(
+                        "stale revision_fingerprint for '{}': expected '{}', current '{}'",
+                        binding.binding_id, expected, binding.revision_fingerprint
+                    )));
+                }
+            }
+            binding.triage_state = TriageState::Deferred {
+                deferred_by: actor.clone(),
+                deferred_at: now_ms,
+                until_ms: req.until_ms,
+                reason: req.reason.clone(),
+                deferred_revision: Some(binding.revision_fingerprint.clone()),
+            };
+            binding.triage_audit.push(TriageAuditEntry {
+                action: "defer".to_string(),
+                actor: actor.clone(),
+                at_ms: now_ms,
+                revision: binding.revision_fingerprint.clone(),
+                executor: binding.executor_name.clone(),
+                note: req.reason.clone(),
+                until_ms: req.until_ms,
+            });
+            binding.updated_at_ms = now_ms;
+            commit_binding_cas(
+                store,
+                &commit_caller,
+                &binding,
+                Some(node.version),
+                Some((
+                    EVENT_TRACE_FLYWHEEL_TRIAGE,
+                    json!({
+                        "action": "defer",
+                        "actor": actor,
+                        "source_name": binding.source_name,
+                        "source_item_id": binding.source_item_id,
+                        "until_ms": req.until_ms,
+                        "reason": req.reason,
+                    }),
+                )),
+            )
+            .map_err(|e| {
+                if e.contains("precondition") || e.contains("version") {
+                    TriageRpcError::Conflict(e)
+                } else {
+                    TriageRpcError::Internal(e)
+                }
+            })?;
+            Ok(TriageResp {
+                ok: true,
+                changed: true,
+                binding: Some(binding),
+                bindings: Vec::new(),
+            })
+        }
+        TriageAction::List => unreachable!(),
+    }
+}
+
+fn resolve_target_binding_id(req: &TriageReq) -> Result<String, TriageRpcError> {
+    if let Some(id) = req
+        .binding_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(id.to_string());
+    }
+    if let (Some(src), Some(item)) = (
+        req.source_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        req.source_item_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        return Ok(binding_node_id(src, item));
+    }
+    Err(TriageRpcError::InvalidParams(
+        "triage action requires 'binding_id' or both 'source_name' and 'source_item_id'"
+            .to_string(),
+    ))
+}
+
+const MAX_TRIAGE_BODY_PREVIEW: usize = 360;
+
+pub(crate) fn title_case_token(raw: &str) -> String {
+    raw.split(['_', '-', ' '])
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => {
+                    format!(
+                        "{}{}",
+                        first.to_uppercase(),
+                        chars.as_str().to_ascii_lowercase()
+                    )
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Rejects any non-`https://` URL, credentialed authority, whitespace, or control chars.
+pub fn sanitize_https_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.contains('@') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_execution_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.starts_with("/?view=")
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Some(trimmed.to_string());
+    }
+    sanitize_https_url(Some(trimmed))
+}
+
+pub fn effective_triage_status(binding: &FlywheelBinding, now_ms: i64) -> (&'static str, Option<String>) {
+    match &binding.triage_state {
+        TriageState::Pending {
+            re_triage_reason, ..
+        } => ("pending", re_triage_reason.clone()),
+        TriageState::Accepted { .. } => ("accepted", None),
+        TriageState::Rejected { .. } => ("rejected", None),
+        TriageState::Deferred {
+            until_ms: Some(until),
+            ..
+        } if now_ms >= *until && !binding.execution_phase.is_terminal() => {
+            ("pending", Some("defer_expired".to_string()))
+        }
+        TriageState::Deferred { .. } => ("deferred", None),
+    }
+}
+
+fn classify_triage_kind(binding: &FlywheelBinding) -> (&'static str, &'static str) {
+    let src_lc = binding.source_name.to_ascii_lowercase();
+    match &binding.item_kind {
+        SourceItemKind::PullRequest => ("github_pr", "GitHub PR"),
+        SourceItemKind::Issue => ("github_issue", "GitHub Issue"),
+        SourceItemKind::ChangeList => ("inbound_cl", "Inbound CL"),
+        SourceItemKind::Custom(raw) if raw.eq_ignore_ascii_case("media") => ("media", "Media"),
+        SourceItemKind::Feedback => {
+            if src_lc.contains("media") {
+                ("media", "Media")
+            } else if src_lc.contains("github") {
+                ("github_issue", "GitHub Issue")
+            } else {
+                ("channel", "Channel")
+            }
+        }
+        SourceItemKind::Custom(_) => {
+            if src_lc.contains("media") {
+                ("media", "Media")
+            } else {
+                ("channel", "Channel")
+            }
+        }
+    }
+}
+
+fn body_preview_snippet(body: &str) -> String {
+    let mut out = String::with_capacity(body.len().min(MAX_TRIAGE_BODY_PREVIEW + 4));
+    let mut count = 0usize;
+    let mut truncated = false;
+    'words: for word in body.split_whitespace() {
+        if !out.is_empty() {
+            if count >= MAX_TRIAGE_BODY_PREVIEW {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= MAX_TRIAGE_BODY_PREVIEW {
+                truncated = true;
+                break 'words;
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+pub(crate) fn build_source_label_map(config: &FlywheelConfig) -> BTreeMap<String, (String, String)> {
+    let mut map = BTreeMap::new();
+    for src in &config.sources {
+        let id = src.id.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        let label = src
+            .label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| title_case_token(&id));
+        let kind = src
+            .kind
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "external".to_string());
+        map.insert(id, (label, kind));
+    }
+    map
+}
+
+pub fn serialize_triage_binding(
+    binding: &FlywheelBinding,
+    config: &FlywheelConfig,
+    now_ms: i64,
+) -> Value {
+    let source_labels = build_source_label_map(config);
+    serialize_triage_binding_with_labels(binding, &source_labels, now_ms, true)
+}
+
+pub(crate) fn serialize_triage_binding_with_labels(
+    binding: &FlywheelBinding,
+    source_labels: &BTreeMap<String, (String, String)>,
+    now_ms: i64,
+    include_body: bool,
+) -> Value {
+    let (eff_status, re_triage_reason) = effective_triage_status(binding, now_ms);
+    let (_, prior_revision) = binding.triage_state.re_triage_info();
+    let (kind_badge, kind_label) = classify_triage_kind(binding);
+    let source_label = source_labels
+        .get(&binding.source_name.to_ascii_lowercase())
+        .map(|(l, _)| l.clone())
+        .unwrap_or_else(|| title_case_token(&binding.source_name));
+    let safe_url = sanitize_https_url(binding.url.as_deref());
+    let safe_exec_url = sanitize_execution_url(binding.execution_url.as_deref()).or_else(|| {
+        binding
+            .execution_id
+            .as_deref()
+            .filter(|id| id.starts_with("task-"))
+            .map(|id| format!("/?view=tasks&task={id}"))
+    });
+    let (triaged_by, triaged_at, accepted_revision, reason, defer_until_ms) =
+        match &binding.triage_state {
+            TriageState::Accepted {
+                accepted_by,
+                accepted_at,
+                accepted_revision,
+            } => (
+                Some(accepted_by.as_str()),
+                Some(*accepted_at),
+                Some(accepted_revision.as_str()),
+                None,
+                None,
+            ),
+            TriageState::Rejected {
+                rejected_by,
+                rejected_at,
+                reason,
+                ..
+            } => (
+                Some(rejected_by.as_str()),
+                Some(*rejected_at),
+                None,
+                reason.as_deref(),
+                None,
+            ),
+            TriageState::Deferred {
+                deferred_by,
+                deferred_at,
+                until_ms,
+                reason,
+                ..
+            } => (
+                Some(deferred_by.as_str()),
+                Some(*deferred_at),
+                None,
+                reason.as_deref(),
+                *until_ms,
+            ),
+            TriageState::Pending { .. } => (None, None, None, None, None),
+        };
+
+    let mut out = json!({
+        "binding_id": binding.binding_id,
+        "source_name": binding.source_name,
+        "source_label": source_label,
+        "source_item_id": binding.source_item_id,
+        "dedup_key": binding.dedup_key,
+        "item_kind": binding.item_kind.as_str(),
+        "kind_badge": kind_badge,
+        "kind_label": kind_label,
+        "author": binding.author,
+        "trusted_author": binding.trusted_author,
+        "title": binding.title,
+        "body_preview": body_preview_snippet(&binding.body),
+        "url": safe_url,
+        "labels": binding.labels,
+        "file_scopes": binding.file_scopes,
+        "priority": binding.priority,
+        "revision_fingerprint": binding.revision_fingerprint,
+        "head_sha": binding.head_sha,
+        "snapshot_id": binding.snapshot_id,
+        "triage_status": eff_status,
+        "re_triage_reason": re_triage_reason,
+        "prior_revision": prior_revision,
+        "triaged_by": triaged_by,
+        "triaged_at": triaged_at,
+        "accepted_revision": accepted_revision,
+        "reason": reason,
+        "defer_until_ms": defer_until_ms,
+        "executor_name": binding.executor_name,
+        "execution_id": binding.execution_id,
+        "execution_url": safe_exec_url,
+        "execution_phase": binding.execution_phase.as_str(),
+        "triage_audit": binding.triage_audit,
+        "created_at_ms": binding.created_at_ms,
+        "updated_at_ms": binding.updated_at_ms,
+    });
+    if include_body {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("body".to_string(), Value::String(binding.body.clone()));
+        }
+    }
+    out
+}
+
+/// Builds a structured 409 CAS conflict JSON payload with the latest refreshed item.
+pub fn build_triage_conflict_payload(
+    store: &Store,
+    config: &FlywheelConfig,
+    binding_id: &str,
+    expected_revision: Option<&str>,
+    message: &str,
+) -> Value {
+    let now_ms = epoch_now_ms();
+    let latest = load_binding_node(store, binding_id)
+        .ok()
+        .flatten()
+        .map(|(_, b)| b);
+    let current_revision = latest
+        .as_ref()
+        .map(|b| b.revision_fingerprint.clone())
+        .unwrap_or_default();
+    let item_json = latest
+        .as_ref()
+        .map(|b| serialize_triage_binding(b, config, now_ms));
+    json!({
+        "ok": false,
+        "error": format!("Item updated since you started reviewing it ({message}). Review the new revision before acting."),
+        "code": "revision_conflict",
+        "binding_id": binding_id,
+        "expected_revision": expected_revision,
+        "current_revision": current_revision,
+        "new_revision": current_revision,
+        "diff": {
+            "expected_revision": expected_revision,
+            "current_revision": current_revision,
+            "head_sha": latest.as_ref().and_then(|b| b.head_sha.as_deref()),
+            "snapshot_id": latest.as_ref().and_then(|b| b.snapshot_id.as_deref()),
+            "title": latest.as_ref().map(|b| b.title.as_str()),
+            "updated_at_ms": latest.as_ref().map(|b| b.updated_at_ms),
+        },
+        "item": item_json,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_https_url_allows_only_clean_https() {
+        assert_eq!(
+            sanitize_https_url(Some("https://github.com/org/repo/pull/42")).as_deref(),
+            Some("https://github.com/org/repo/pull/42")
+        );
+        assert_eq!(sanitize_https_url(Some("http://example.com")), None);
+        assert_eq!(sanitize_https_url(Some("javascript:alert(1)")), None);
+        assert_eq!(sanitize_https_url(Some("data:text/html,<script>")), None);
+        assert_eq!(sanitize_https_url(Some("https://user:pass@github.com")), None);
+        assert_eq!(sanitize_https_url(Some("https://github.com/a\nb")), None);
+        assert_eq!(sanitize_https_url(Some("")), None);
+        assert_eq!(sanitize_https_url(None), None);
+    }
+}

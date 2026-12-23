@@ -1841,13 +1841,21 @@ async fn shared_decisions_match_by_role_path_tag_task_and_preserve_session_prefi
         .map(|m| m.content.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(tail_joined.contains("decision-worker-rule"));
+    assert!(
+        !tail_joined.contains("decision-worker-rule"),
+        "already-injected decision skill must not repeat in Turn 2 append_messages: {tail_joined}"
+    );
     assert!(tail_joined.contains("decision-net-guard"));
     assert!(tail_joined.contains("decision-task-rule"));
     assert!(tail_joined.contains("decision-tag-rule"));
 
     let st2: SkillsState =
         serde_json::from_value(p2.plugin_state_patch[SkillsState::KEY].clone()).unwrap();
+    assert!(st2.injected_skills.contains(&"decision-worker-rule".to_string()));
+    assert!(st2
+        .turn_usage
+        .iter()
+        .any(|u| u.name == "decision-worker-rule" && u.mode == "deduped"));
     assert_eq!(st2.allowed_patterns, vec!["read_file"]);
     assert!(st2
         .turn_usage
@@ -3561,5 +3569,104 @@ fn pinned_skill_with_workspace_append_overlay_resolves_base_and_preserves_three_
         )),
         "expected index overlays in order:\n{prefix}"
     );
+}
+
+#[test]
+fn per_session_skill_dedup_covers_inline_injections_path_hints_user_invocations_and_compaction_reset() {
+    use impromptu_skills::{
+        handle_compaction_done, handle_turn_start, SharedDecision, SharedDecisions,
+        SkillsConfigState, SkillsState, SkillsSyncState,
+    };
+    use impromptu_turn::TurnState as State;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sk_dir = tmp.path().join("skills");
+    wsk(
+        &sk_dir,
+        "path-hint-skill",
+        "---\nname: path-hint-skill\ndescription: Path hinted skill\ntags: [kvcache]\n---\nHINTED_BODY",
+    );
+    let mut state = State::default();
+    state.plugin_state.insert(
+        SkillsConfigState::KEY.into(),
+        serde_json::to_value(SkillsConfigState {
+            paths: vec![sk_dir.to_string_lossy().into_owned()],
+            no_global_skills: true,
+            role: Some("worker".into()),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    state.plugin_state.insert(
+        SharedDecisions::KEY.into(),
+        serde_json::to_value(SharedDecisions {
+            decisions: vec![SharedDecision {
+                id: "create-layout".into(),
+                title: "Create Layout".into(),
+                body: "INLINE_DECISION_BODY_REPEATED".into(),
+                roles: vec!["worker".into()],
+                enabled: true,
+                ..Default::default()
+            }],
+        })
+        .unwrap(),
+    );
+
+    // Turn 1: both inline decision (`decision-create-layout`) and path hint (`path-hint-skill`) emit once.
+    let p1 = handle_turn_start(&state, &json!({"user_input": "work on kvcache"})).unwrap();
+    let m1: String = p1.append_messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(m1.contains("INLINE_DECISION_BODY_REPEATED"), "turn 1 must inject inline body: {m1}");
+    assert!(m1.contains("<skill_hint name=\"path-hint-skill\""), "turn 1 must hint path skill: {m1}");
+    state.apply_patch(p1);
+
+    // Turn 2 with matching auto triggers: BOTH inline injection and path hint are deduplicated!
+    let p2 = handle_turn_start(&state, &json!({"user_input": "more kvcache work"})).unwrap();
+    assert!(
+        p2.append_messages.is_empty(),
+        "turn 2 repeat auto matches must emit 0 <skill_hint> messages, got: {:?}",
+        p2.append_messages
+    );
+    let st2: SkillsState =
+        serde_json::from_value(p2.plugin_state_patch[SkillsState::KEY].clone()).unwrap();
+    assert!(st2.turn_usage.iter().any(|u| u.name == "decision-create-layout" && u.mode == "deduped"));
+    assert!(st2.turn_usage.iter().any(|u| u.name == "path-hint-skill" && u.mode == "deduped"));
+    state.apply_patch(p2);
+
+    // Turn 3 with explicit `/path-hint-skill` (`user_slash`): still surfaces explicit command, while
+    // `decision-create-layout` (`auto_role`) remains deduplicated.
+    let p3 = handle_turn_start(&state, &json!({"user_input": "please run /path-hint-skill"})).unwrap();
+    let m3: String = p3.append_messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(m3.contains("<skill_hint name=\"path-hint-skill\" trigger=\"user_slash\""), "got: {m3}");
+    assert!(!m3.contains("INLINE_DECISION_BODY_REPEATED"));
+    state.apply_patch(p3);
+
+    // `compaction.done` clears `sent_turn_hints` so Turn 4 after compaction can re-surface cleanly once.
+    let pc = handle_compaction_done(&state, &json!({"compaction_count": 1})).unwrap();
+    state.apply_patch(pc);
+    let sync_after_c: SkillsSyncState =
+        serde_json::from_value(state.plugin_state[SkillsSyncState::KEY].clone()).unwrap();
+    assert!(sync_after_c.sent_turn_hints.is_empty());
+
+    let p4 = handle_turn_start(&state, &json!({"user_input": "post-compaction kvcache"})).unwrap();
+    let m4: String = p4.append_messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(m4.contains("INLINE_DECISION_BODY_REPEATED"));
+    assert!(m4.contains("<skill_hint name=\"path-hint-skill\""));
+    state.apply_patch(p4);
+
+    // Even when a skill catalog reload fails & rolls back (clearing/reusing last-good catalog),
+    // `sent_turn_hints` must stay persisted so Turn 6 does not re-inject already-sent hints.
+    let pc2 = handle_compaction_done(&state, &json!({"compaction_count": 2})).unwrap();
+    state.apply_patch(pc2);
+    wsk(&sk_dir, "broken-skill", "---\nname: [unterminated\n---\nBAD");
+    let p5 = handle_turn_start(&state, &json!({"user_input": "kvcache rollback turn"})).unwrap();
+    let m5: String = p5.append_messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(m5.contains("INLINE_DECISION_BODY_REPEATED"));
+    assert!(m5.contains("skills_reload_error"));
+    state.apply_patch(p5);
+
+    let p6 = handle_turn_start(&state, &json!({"user_input": "kvcache after rollback"})).unwrap();
+    let m6: String = p6.append_messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(!m6.contains("INLINE_DECISION_BODY_REPEATED"), "rollback branch must persist sent_turn_hints: {m6}");
+    assert!(!m6.contains("<skill_hint name=\"path-hint-skill\""), "rollback branch must dedup path hints: {m6}");
 }
 

@@ -226,7 +226,7 @@ struct WidgetActionReq {
 
 /// Drop guard that seals an in-flight same-boot 2-phase `one-way` reservation to `unknown` if the
 /// executing future is cancelled or unwinds before `complete_op` runs.
-struct InflightOpGuard {
+pub(crate) struct InflightOpGuard {
     armed: bool,
     store: Store,
     caller: Caller,
@@ -235,11 +235,11 @@ struct InflightOpGuard {
 }
 
 impl InflightOpGuard {
-    fn arm(store: Store, caller: Caller, client_op_id: String, boot_id: String) -> Self {
+    pub(crate) fn arm(store: Store, caller: Caller, client_op_id: String, boot_id: String) -> Self {
         Self { armed: true, store, caller, client_op_id, boot_id }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -263,7 +263,78 @@ impl Drop for InflightOpGuard {
     }
 }
 
-fn existing_reserved_op_response(rec: OpStatusRecord) -> Response {
+pub(crate) const HEADER_IDEMPOTENCY_KEY: &str = "idempotency-key";
+
+/// Resolves an optional `client_op_id` from a JSON body value and the `Idempotency-Key` header,
+/// failing closed with `400` if either is malformed or the two disagree.
+pub(crate) fn resolve_client_op_id(
+    headers: &HeaderMap,
+    body_op_id: Option<&str>,
+) -> Result<Option<String>, ApiErr> {
+    let from_body = body_op_id.map(validate_client_op_id).transpose().map_err(ApiErr::bad)?;
+    let from_hdr = match headers.get(HEADER_IDEMPOTENCY_KEY) {
+        None => None,
+        Some(v) => {
+            let raw = v
+                .to_str()
+                .map_err(|_| ApiErr::bad("invalid Idempotency-Key header"))?
+                .trim();
+            Some(validate_client_op_id(raw).map_err(ApiErr::bad)?)
+        }
+    };
+    match (from_body, from_hdr) {
+        (Some(b), Some(h)) if b != h => {
+            Err(ApiErr::bad("client_op_id does not match Idempotency-Key header"))
+        }
+        (b, h) => Ok(b.or(h)),
+    }
+}
+
+/// Strips `client_op_id` (plus optional legacy alias keys, e.g. `send_dedupe`/`idempotency_key` on
+/// `/api/reply`) from a JSON request body and reconciles with the `Idempotency-Key` header.
+pub(crate) fn extract_client_op_id(
+    headers: &HeaderMap,
+    val: &mut Value,
+    legacy_keys: &[&str],
+) -> Result<Option<String>, ApiErr> {
+    let mut chosen: Option<String> = None;
+    if let Some(obj) = val.as_object_mut() {
+        for (idx, key) in std::iter::once("client_op_id").chain(legacy_keys.iter().copied()).enumerate() {
+            let Some(raw_v) = obj.remove(key) else {
+                continue;
+            };
+            if raw_v.is_null() {
+                continue;
+            }
+            let raw = raw_v
+                .as_str()
+                .ok_or_else(|| ApiErr::bad(format!("{key} must be a string")))?;
+            let candidate = if idx == 0 { raw } else { raw.trim() };
+            let valid = validate_client_op_id(candidate).map_err(ApiErr::bad)?;
+            if let Some(ref prev) = chosen {
+                if prev != &valid {
+                    return Err(ApiErr::bad(format!("{key} does not match client_op_id")));
+                }
+            } else {
+                chosen = Some(valid);
+            }
+        }
+    }
+    resolve_client_op_id(headers, chosen.as_deref())
+}
+
+pub(crate) fn idempotency_mismatch_pair(msg: String) -> (StatusCode, Value) {
+    (
+        StatusCode::CONFLICT,
+        json!({
+            "ok": false,
+            "code": "E_IDEMPOTENCY_MISMATCH",
+            "error": msg,
+        }),
+    )
+}
+
+pub(crate) fn existing_reserved_op_pair(rec: OpStatusRecord) -> (StatusCode, Value) {
     match rec.status {
         OpStatusKind::Committed => {
             let mut body = match rec.outcome {
@@ -278,9 +349,9 @@ fn existing_reserved_op_response(rec: OpStatusRecord) -> Response {
                     obj.insert("seq".into(), json!(seq));
                 }
             }
-            json_ok(StatusCode::OK, body)
+            (StatusCode::OK, body)
         }
-        OpStatusKind::Pending => json_ok(
+        OpStatusKind::Pending => (
             StatusCode::ACCEPTED,
             json!({
                 "ok": true,
@@ -291,20 +362,30 @@ fn existing_reserved_op_response(rec: OpStatusRecord) -> Response {
         ),
         OpStatusKind::Rejected => {
             let err = rec.error.unwrap_or_else(|| "operation was rejected".into());
+            let mut status = StatusCode::BAD_REQUEST;
             let mut body = match rec.outcome {
                 Some(Value::Object(map)) => Value::Object(map),
                 _ => json!({ "ok": false, "error": err }),
             };
             if let Some(obj) = body.as_object_mut() {
+                if let Some(code) = obj
+                    .remove("http_status")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u16::try_from(n).ok())
+                    .and_then(|n| StatusCode::from_u16(n).ok())
+                    .filter(|s| s.is_client_error())
+                {
+                    status = code;
+                }
                 obj.insert("ok".into(), json!(false));
                 obj.entry("error".to_string()).or_insert_with(|| json!(err));
                 obj.insert("status".into(), json!("rejected"));
                 obj.insert("client_op_id".into(), json!(rec.client_op_id));
                 obj.insert("deduped".into(), json!(true));
             }
-            json_ok(StatusCode::BAD_REQUEST, body)
+            (status, body)
         }
-        OpStatusKind::Unknown => json_ok(
+        OpStatusKind::Unknown => (
             StatusCode::CONFLICT,
             json!({
                 "ok": false,
@@ -314,6 +395,149 @@ fn existing_reserved_op_response(rec: OpStatusRecord) -> Response {
                 "error": "operation outcome is unknown after disconnect or server restart; inspect state before retrying with a new client_op_id",
             }),
         ),
+    }
+}
+
+pub(crate) fn existing_reserved_op_response(rec: OpStatusRecord) -> Response {
+    let (status, body) = existing_reserved_op_pair(rec);
+    json_ok(status, body)
+}
+
+/// Returns `compact()` when `body` exceeds `OP_DEDUPE_MAX_OUTCOME_BYTES` so replayed outcomes keep
+/// key identifiers instead of collapsing to bare `{"truncated": true}`.
+pub(crate) fn bounded_op_outcome(body: &Value, compact: impl FnOnce() -> Value) -> Option<Value> {
+    let oversized = serde_json::to_vec(body)
+        .map(|b| b.len() > impromptu_store::backend::OP_DEDUPE_MAX_OUTCOME_BYTES)
+        .unwrap_or(true);
+    oversized.then(compact)
+}
+
+pub(crate) struct ReservedOpCtx<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) store_id: &'a str,
+    pub(crate) caller: &'a Caller,
+    pub(crate) boot_id: &'a str,
+    pub(crate) presence: &'a crate::api_presence::PresenceRegistry,
+    /// Optional `(client_op_id, request_hash)` pair; `None` executes without reservation.
+    pub(crate) client_op: Option<(&'a str, &'a str)>,
+}
+
+pub(crate) struct OpExecOk<E = ()> {
+    pub(crate) status: StatusCode,
+    pub(crate) body: Value,
+    pub(crate) stored_outcome: Option<Value>,
+    pub(crate) seq: Option<u64>,
+    pub(crate) extra: E,
+}
+
+impl OpExecOk<()> {
+    pub(crate) fn simple(status: StatusCode, body: Value) -> Self {
+        Self { status, body, stored_outcome: None, seq: None, extra: () }
+    }
+}
+
+pub(crate) enum ReservedOpResult<E = ()> {
+    Executed { status: StatusCode, body: Value, extra: E },
+    Replayed { status: StatusCode, body: Value },
+}
+
+impl<E> ReservedOpResult<E> {
+    pub(crate) fn into_pair(self) -> (StatusCode, Value) {
+        match self {
+            Self::Executed { status, body, .. } | Self::Replayed { status, body } => (status, body),
+        }
+    }
+}
+
+/// Runs a blocking Store mutation under canonical 2-phase `boot_id`-leased `client_op_id`
+/// idempotency (`reserve_op` -> `exec` -> `complete_op` / `fail_op_unknown`), serialized per
+/// `(store_id, caller, client_op_id)` within the process so concurrent double-submits replay the
+/// completed outcome instead of duplicating writes or agent wakes.
+pub(crate) fn run_reserved_op_sync<E>(
+    ctx: &ReservedOpCtx<'_>,
+    exec: impl FnOnce() -> Result<OpExecOk<E>, ApiErr>,
+) -> Result<ReservedOpResult<E>, ApiErr> {
+    let Some((op_id, req_hash)) = ctx.client_op else {
+        let ok = exec()?;
+        return Ok(ReservedOpResult::Executed { status: ok.status, body: ok.body, extra: ok.extra });
+    };
+    let lock_key = format!("{}:{}:{op_id}", ctx.caller.principal.len(), ctx.caller.principal);
+    let mtx = ctx.presence.acquire_dedupe_lock(ctx.store_id, &lock_key);
+    let _lock = mtx.lock().unwrap_or_else(|e| e.into_inner());
+
+    match ctx.store.reserve_op(ctx.caller, op_id, ctx.boot_id, req_hash) {
+        Ok(OpReserveResult::Reserved) => {}
+        Ok(OpReserveResult::Existing { record }) => {
+            let (status, body) = existing_reserved_op_pair(record);
+            return Ok(ReservedOpResult::Replayed { status, body });
+        }
+        Err(CommitError::IdempotencyConflict(msg)) => {
+            let (status, body) = idempotency_mismatch_pair(msg);
+            return Ok(ReservedOpResult::Replayed { status, body });
+        }
+        Err(other) => return Err(other.into()),
+    }
+
+    let mut guard = InflightOpGuard::arm(
+        ctx.store.clone(),
+        ctx.caller.clone(),
+        op_id.to_string(),
+        ctx.boot_id.to_string(),
+    );
+    match exec() {
+        Ok(mut ok) => {
+            let seq = ok.seq.or_else(|| ctx.store.head_seq().ok());
+            let outcome = ok.stored_outcome.unwrap_or_else(|| ok.body.clone());
+            match ctx.store.complete_op(
+                ctx.caller,
+                op_id,
+                ctx.boot_id,
+                OpCompletion::Committed { seq, outcome },
+            ) {
+                Ok(_) => guard.disarm(),
+                Err(err) => {
+                    if ctx.store.fail_op_unknown(ctx.caller, op_id, ctx.boot_id).is_ok() {
+                        guard.disarm();
+                    }
+                    return Err(err.into());
+                }
+            }
+            if let Some(obj) = ok.body.as_object_mut() {
+                obj.insert("client_op_id".into(), json!(op_id));
+                obj.entry("deduped".to_string()).or_insert_with(|| json!(false));
+                if let Some(s) = seq {
+                    obj.entry("seq".to_string()).or_insert_with(|| json!(s));
+                }
+            }
+            Ok(ReservedOpResult::Executed { status: ok.status, body: ok.body, extra: ok.extra })
+        }
+        Err(err) => {
+            let finalized = if err.0.is_server_error() {
+                ctx.store.fail_op_unknown(ctx.caller, op_id, ctx.boot_id).is_ok()
+            } else {
+                let mut outcome = json!({
+                    "ok": false,
+                    "error": &err.1,
+                    "http_status": err.0.as_u16(),
+                });
+                if err.0 == StatusCode::CONFLICT {
+                    outcome["code"] = json!("E_CAS_CONFLICT");
+                }
+                ctx.store
+                    .complete_op(
+                        ctx.caller,
+                        op_id,
+                        ctx.boot_id,
+                        OpCompletion::Rejected { error: err.1.clone(), outcome: Some(outcome) },
+                    )
+                    .is_ok()
+                    || ctx.store.fail_op_unknown(ctx.caller, op_id, ctx.boot_id).is_ok()
+            };
+            if finalized {
+                guard.disarm();
+            }
+            Err(err)
+        }
     }
 }
 

@@ -131,6 +131,11 @@ pub struct TurnState {
     pub shutting_down: bool,
     /// Sticky untrusted-input taint flag: when `true`, `ToolPolicy` clamps `max_door` to `Read`.
     pub tainted: bool,
+    /// When `true`, `apply_tool_policy_now` keeps wire `tool_specs` intact for KV-cache prefix
+    /// parity while call-time authorization (`ToolAuthorizer` / `tool.call` hooks) still enforces
+    /// all restrictions.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub preserve_wire_tool_specs: bool,
     #[serde(default, with = "arc_vec_serde")]
     pub messages: Arc<Vec<Message>>,
     pub plugin_state: BTreeMap<String, Value>,
@@ -155,10 +160,12 @@ impl TurnState {
         if let Some(allow) = patch.allow_tools {
             self.tool_specs
                 .retain(|v| v["name"].as_str().is_some_and(|n| allow.iter().any(|a| a == n)));
+            crate::sort_tool_specs(&mut self.tool_specs);
         }
         if let Some(deny) = patch.deny_tools {
             self.tool_specs
                 .retain(|v| v["name"].as_str().is_none_or(|n| !deny.iter().any(|d| d == n)));
+            crate::sort_tool_specs(&mut self.tool_specs);
         }
         if let Some(msgs) = patch.replace_messages {
             self.messages = Arc::new(msgs);

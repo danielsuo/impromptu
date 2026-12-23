@@ -1,8 +1,7 @@
-// Pure capability-driven quota risk, hysteresis, topbar pill & KPI projection (todo/WORKBENCH.md §§4.2-4.4).
+// Pure capability-driven quota risk, hysteresis, topbar pill & KPI projection (specs/workbench.md §§4.2-4.4).
 
 import { MISSING_VALUE, formatDate, formatNumber, formatPercent, formatSI } from '@imp/core/format';
 import {
-  ACTIVE_AGENT_STATUSES,
   BURN_WINDOW_MS,
   DEFAULT_DIAL_DANGER_PCT,
   DEFAULT_DIAL_WARN_PCT,
@@ -42,7 +41,6 @@ import {
   type QuotaTone,
   type QuotaWindowId,
   type UsageRowInput,
-  alignBucketsToSlotWindow,
   boolOf,
   buildQuotaTarget,
   cleanNonNegCount,
@@ -81,10 +79,9 @@ import {
   sanitizeSourceLinks,
   strOf,
 } from './quota_schema';
-import { parseModelEndpointMeta } from './quota_endpoints';
+import { indexAgentModelCounts, parseModelEndpointMeta } from './quota_endpoints';
 import {
   collectModelSlotsAndSynthesizeBuckets,
-  evaluateSlotMetrics,
   isSlotUserTelemetryKnown,
   resolveBucketSlotDetail,
 } from './quota_slots';
@@ -302,7 +299,7 @@ function classifyBucketHealth(args: {
     }
   }
 
-  // Anti-flicker hysteresis within the same reset window (todo/WORKBENCH.md §4.3 & §6.2 #5f).
+  // Anti-flicker hysteresis within the same reset window (specs/workbench.md §4.3 & §6.2 #5f).
   const prior = args.prior;
   const crossedReset =
     prior !== undefined &&
@@ -338,8 +335,9 @@ function classifyBucketHealth(args: {
 
 // Precedence: (1) explicit `models.quota_dial` (`'default'` or plugin `dial.source`/provider),
 // (2) active default model's plugin `dial` wiring when present, (3) max `used / cap` across active metered pools.
+// Intentionally independent of the view's selected `windowId` so shared-slot dials stay pinned to trailing 5m.
 function resolveQuotaPillState(
-  rawBuckets: readonly ProjectedBucket[],
+  buckets: readonly ProjectedBucket[],
   opts: {
     readonly models: readonly ProjectedModel[];
     readonly defaultModel: string | null;
@@ -347,11 +345,9 @@ function resolveQuotaPillState(
     readonly suppressedKeys: ReadonlySet<string>;
     readonly disabledBucketKeys: ReadonlySet<string>;
     readonly usage5mErrByBucket: ReadonlyMap<string, { readonly req: number; readonly err: number }>;
-    readonly windowId: QuotaWindowId;
     readonly nowMs: number;
   },
 ): QuotaPillState {
-  const buckets = alignBucketsToSlotWindow(rawBuckets, opts.windowId, opts.nowMs, evaluateSlotMetrics);
   const allNonHidden = buckets.filter((b) => !b.hidden && b.providerEnabled);
   const totalBuckets = allNonHidden.length;
   const isActive = (b: ProjectedBucket): boolean =>
@@ -516,6 +512,7 @@ function resolveQuotaPillState(
     const newest = worst.metrics5m.reduce<number | null>((a, m) => (m.tsMs !== null ? Math.max(a ?? m.tsMs, m.tsMs) : a), null);
     if (newest !== null) staleAge = formatAgeText(Math.max(0, opts.nowMs - newest), opts.nowMs, newest);
   }
+  const fallbackWindow = worst.window || (worst.regime === 'shared_guardrail' ? '5m' : null);
   return makePillState({
     health,
     severity,
@@ -525,9 +522,9 @@ function resolveQuotaPillState(
     dialSource,
     gaugeFraction: health === 'blocked' ? 1 : null,
     capProximityPct: health === 'blocked' ? 100 : null,
-    windowLabel: worst.window || null,
+    windowLabel: fallbackWindow,
     governingBucket: worst,
-    ...buildQuotaTarget(worst.bucketKey, worst.poolKind, null, worst.window || null),
+    ...buildQuotaTarget(worst.bucketKey, worst.poolKind, null, fallbackWindow),
     headlineText: health === 'blocked' ? 'Blocked' : MISSING_VALUE,
     subheadlineText:
       health === 'blocked' ? `${worst.displayName} · ${worst.reasonText}`
@@ -769,27 +766,12 @@ export function evaluateQuotaRisk(
     }
   }
 
-  // Index active and assigned agent counts by model ID.
-  const activeAgentsByModel = new Map<string, number>();
-  const assignedAgentsByModel = new Map<string, number>();
-  for (const raw of input.agents ?? []) {
-    const r = unwrapRow(raw);
-    const id = strOf(r['id']) || strOf(r['name']);
-    const spec = isRecord(r['spec']) ? r['spec'] : null;
-    const aMeta = parseJsonRecord(r['meta']);
-    const model = strOf(r['model']) || strOf(aMeta['model']) || (spec ? strOf(spec['model']) : '');
-    if (!id || !model) continue;
-    assignedAgentsByModel.set(model, (assignedAgentsByModel.get(model) ?? 0) + 1);
-    const status = (strOf(r['status']) || strOf(r['state'])).toLowerCase();
-    const hbMs = posTimestamp(r['heartbeat_ms']) ?? posTimestamp(aMeta['last_turn_ms']);
-    const activeTurn = boolOf(aMeta['active_turn']);
-    const isActive = status
-      ? ACTIVE_AGENT_STATUSES.has(status)
-      : activeTurn === true || (activeTurn !== false && hbMs !== null && nowMs - hbMs <= WINDOW_5M_MS);
-    if (isActive) {
-      activeAgentsByModel.set(model, (activeAgentsByModel.get(model) ?? 0) + 1);
-    }
-  }
+  // Index active and assigned agent counts by canonical model ID.
+  const { active: activeAgentsByModel, assigned: assignedAgentsByModel } = indexAgentModelCounts(
+    input.agents,
+    input.models,
+    nowMs,
+  );
 
   // Normalize quota_samples and index by bucket_key.
   const sampleRows: QuotaSampleInput[] = [];
@@ -834,20 +816,58 @@ export function evaluateQuotaRisk(
     const available = (rawAvail || cooldownExpired) && !disabledProviders.has(provider.toLowerCase());
     const healthy = available && !inCooldown && !UNAVAILABLE_STATUSES.has(status.toLowerCase());
     const bucketId = strOf(r['bucket_id']) || null;
-    const explicitBucketKey = strOf(meta['bucket_key']) || null;
+    const rawEffKeys = Array.isArray(r['effective_bucket_keys'])
+      ? r['effective_bucket_keys']
+      : Array.isArray(meta['effective_bucket_keys'])
+        ? meta['effective_bucket_keys']
+        : [];
+    const effectiveBucketKeys = rawEffKeys.map((k) => strOf(k)).filter(Boolean);
+    const effSlotKey = effectiveBucketKeys.find((k) => k.startsWith('slot:'));
+    const effNonSlotKey = effectiveBucketKeys.find((k) => !k.startsWith('slot:'));
+    const explicitBucketKey = strOf(meta['bucket_key']) || strOf(r['bucket_key']) || effNonSlotKey || null;
     const bucketKey = explicitBucketKey ?? bucketId;
-    const slotId = strOf(meta['slot_id']) || strOf(meta['slot_family']) || strOf(meta['slotFamily']) || null;
+    const slotId =
+      strOf(meta['slot_id']) ||
+      strOf(r['slot_id']) ||
+      strOf(meta['slot_family']) ||
+      strOf(r['slot_family']) ||
+      strOf(meta['slotFamily']) ||
+      (effSlotKey ? effSlotKey.slice(5) : '') ||
+      null;
     const noLimit = boolOf(r['no_limit']) === true || strOf(r['metering']).toUpperCase() === 'NO_LIMIT';
     const quotaPct = noLimit ? null : cleanPercent(r['quota_pct']);
-    const aliases = Array.isArray(meta['aliases'])
-      ? meta['aliases'].map((a) => strOf(a)).filter(Boolean)
+    const rawAliases = Array.isArray(r['aliases']) ? r['aliases'] : meta['aliases'];
+    const aliases = Array.isArray(rawAliases)
+      ? rawAliases.map((a) => strOf(a)).filter(Boolean)
       : [];
     const endpointLinks: QuotaSourceLink[] = [];
+    const seenEndpointUrls = new Set<string>();
     if (Array.isArray(meta['endpoints'])) {
       for (const ep of meta['endpoints']) {
         if (!isRecord(ep)) continue;
         const cfgUrl = sanitizeHttpUrl(ep['config_url']);
-        if (cfgUrl) endpointLinks.push({ label: strOf(ep['surface']) || 'Endpoint config', url: cfgUrl });
+        if (cfgUrl && !seenEndpointUrls.has(cfgUrl)) {
+          seenEndpointUrls.add(cfgUrl);
+          endpointLinks.push({ label: strOf(ep['surface']) || 'Endpoint config', url: cfgUrl });
+        }
+      }
+    }
+    if (Array.isArray(r['source_links'])) {
+      for (const sl of r['source_links']) {
+        if (!isRecord(sl)) continue;
+        const slUrl = sanitizeHttpUrl(sl['url']);
+        if (slUrl && !seenEndpointUrls.has(slUrl)) {
+          seenEndpointUrls.add(slUrl);
+          endpointLinks.push({ label: strOf(sl['label']) || 'Source', url: slUrl });
+        }
+      }
+    }
+    let tierMaxTokens: number | null = null;
+    if (Array.isArray(r['context_tiers'])) {
+      for (const t of r['context_tiers']) {
+        if (!isRecord(t)) continue;
+        const n = cleanNonNegCount(t['max_input_tokens']);
+        if (n !== null && (tierMaxTokens === null || n > tierMaxTokens)) tierMaxTokens = n;
       }
     }
     const mu = usageByModel.get(id);
@@ -860,7 +880,7 @@ export function evaluateQuotaRisk(
     const projected: ProjectedModel = {
       id,
       provider,
-      displayName: strOf(r['display_name']) || id,
+      displayName: strOf(r['display_name']) || strOf(r['label']) || id,
       tier: strOf(r['tier']) || (noLimit ? 'unlimited' : 'standard'),
       surface: strOf(r['surface']) || strOf(meta['surface']),
       status,
@@ -874,30 +894,45 @@ export function evaluateQuotaRisk(
       explicitBucketKey,
       bucketKey,
       slotId,
-      inConfig: boolOf(meta['in_config']) === true || isDefault || isFallback || isVirtualTarget,
+      inConfig: boolOf(r['in_config']) === true || boolOf(meta['in_config']) === true || isDefault || isFallback || isVirtualTarget,
       isDefault,
       isFallback,
       isVirtualTarget,
       noLimit,
       quotaPct,
-      maxTokens: cleanNonNegCount(r['max_tokens']),
+      maxTokens: cleanNonNegCount(r['max_tokens']) ?? tierMaxTokens,
       maxOutputTokens: cleanNonNegCount(r['max_output_tokens']),
-      costShorthand: strOf(meta['cost_shorthand']) || strOf(meta['cost_summary']) || null,
+      costShorthand: strOf(r['cost_shorthand']) || strOf(meta['cost_shorthand']) || strOf(meta['cost_summary']) || null,
       aliases,
       sourceLinks: endpointLinks,
-      activeAgents: activeAgentsByModel.get(id) ?? cleanNonNegCount(r['active_agents_count']) ?? 0,
-      assignedAgents: assignedAgentsByModel.get(id) ?? cleanNonNegCount(r['assigned_agents_count']) ?? 0,
+      activeAgents: activeAgentsByModel.get(id) ?? cleanNonNegCount(r['active_agents_count'] ?? r['active_agents']) ?? 0,
+      assignedAgents: assignedAgentsByModel.get(id) ?? cleanNonNegCount(r['assigned_agents_count'] ?? r['assigned_agents']) ?? 0,
       requestsWindow: mu?.reqWin ?? 0,
       tokensWindow: mu?.tokWin ?? 0,
       cacheHitPct: mu && mu.inWin > 0 ? round2((mu.cachedWin / mu.inWin) * 100) : null,
       endpoint: parseModelEndpointMeta(r, meta),
     };
     models.push(projected);
-    if (explicitBucketKey) {
-      let arr = modelsByBucket.get(explicitBucketKey);
-      if (!arr) modelsByBucket.set(explicitBucketKey, (arr = []));
-      arr.push(projected);
-    } else if (bucketId) {
+    const linkedBucketKeys = new Set<string>();
+    if (explicitBucketKey) linkedBucketKeys.add(explicitBucketKey);
+    for (const ek of effectiveBucketKeys) {
+      if (ek.startsWith('slot:')) {
+        const sid = ek.slice(5);
+        if (sid) {
+          let sarr = modelsBySlot.get(sid);
+          if (!sarr) modelsBySlot.set(sid, (sarr = []));
+          if (!sarr.includes(projected)) sarr.push(projected);
+        }
+      } else {
+        linkedBucketKeys.add(ek);
+      }
+    }
+    for (const bkey of linkedBucketKeys) {
+      let arr = modelsByBucket.get(bkey);
+      if (!arr) modelsByBucket.set(bkey, (arr = []));
+      if (!arr.includes(projected)) arr.push(projected);
+    }
+    if (linkedBucketKeys.size === 0 && bucketId) {
       const scopedKey = providerBucketIdKey(provider, bucketId);
       let arr = modelsByBucketId.get(scopedKey);
       if (!arr) modelsByBucketId.set(scopedKey, (arr = []));
@@ -906,7 +941,7 @@ export function evaluateQuotaRisk(
     if (slotId) {
       let arr = modelsBySlot.get(slotId);
       if (!arr) modelsBySlot.set(slotId, (arr = []));
-      arr.push(projected);
+      if (!arr.includes(projected)) arr.push(projected);
     }
   }
 
@@ -1014,8 +1049,8 @@ export function evaluateQuotaRisk(
     if (bucketKey !== bucketId) {
       for (const m of modelsByBucketId.get(providerBucketIdKey(provider, bucketKey)) ?? []) memberSet.set(m.id, m);
     }
-    if (guardrail) {
-      for (const m of modelsBySlot.get(guardrail.slotId) ?? []) memberSet.set(m.id, m);
+    if (slotLookupId) {
+      for (const m of modelsBySlot.get(slotLookupId) ?? []) memberSet.set(m.id, m);
     }
     const memberModels = [...memberSet.values()];
 
@@ -1138,12 +1173,14 @@ export function evaluateQuotaRisk(
       cleanPercent(r['user_throttle_pct_15m']) ??
       (uStats.req15m > 0 ? round2(Math.min(100, (uStats.err15m / uStats.req15m) * 100)) : 0);
 
-    const activeAgentsCount =
-      cleanNonNegCount(r['active_agents_count']) ??
-      memberModels.reduce((acc, m) => acc + m.activeAgents, 0);
-    const assignedAgentsCount =
-      cleanNonNegCount(r['assigned_agents_count']) ??
-      memberModels.reduce((acc, m) => acc + m.assignedAgents, 0);
+    const localActive = memberModels.reduce((acc, m) => acc + m.activeAgents, 0);
+    const localAssigned = memberModels.reduce((acc, m) => acc + m.assignedAgents, 0);
+    const backendActive = cleanNonNegCount(r['active_agents_count'] ?? r['active_agents']);
+    const backendAssigned = cleanNonNegCount(r['assigned_agents_count'] ?? r['assigned_agents']);
+    const backendWorking = cleanNonNegCount(r['working_agents']);
+    const activeAgentsCount = backendActive !== null ? backendActive : localActive;
+    const assignedAgentsCount = backendAssigned !== null ? backendAssigned : localAssigned;
+    const workingAgentsCount = backendWorking !== null ? backendWorking : activeAgentsCount;
     const isDefaultOrFallback = memberModels.some((m) => m.isDefault || m.isFallback || m.isVirtualTarget);
     const explicitActive = boolOf(r['active']) ?? boolOf(r['in_config']);
     if (explicitActive === false) disabledBucketKeys.add(bucketKey);
@@ -1451,6 +1488,7 @@ export function evaluateQuotaRisk(
       meta,
       models: memberModels,
       activeAgentsCount,
+      workingAgentsCount,
       assignedAgentsCount,
       mineRequests15m,
       mineRequests1h,
@@ -1530,7 +1568,6 @@ export function evaluateQuotaRisk(
       suppressedKeys,
       disabledBucketKeys,
       usage5mErrByBucket,
-      windowId,
       nowMs,
     }),
     kpi: buildKpiSummary(visibleBuckets),

@@ -1,25 +1,38 @@
 // workbench.topbar — Passive eyes-top strip: calm breadcrumb caption, <=2 icon-only status slots, always-visible refresh icon, and fixed feedback trigger.
 import type { Dispatcher } from '@imp/core/dispatch';
 import { type ReadonlySignal, effect, untrack } from '@imp/core/reactive';
+import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
 import '@imp/components/popover';
 import type { ImpPopover } from '@imp/components/popover';
 import '@imp/components/tooltip';
 import type { ImpTooltip } from '@imp/components/tooltip';
-import { FEEDBACK_BUTTON_ID, FEEDBACK_DIALOG_ID, makeFeedbackBugIcon } from './feedback';
+import { FEEDBACK_BUTTON_ID, FEEDBACK_DIALOG_ID, attachFeedbackTriggerGuard, makeFeedbackBugIcon } from './feedback';
 
 export type ChromeRegion = 'top-status' | 'bottom-nav' | 'bottom-actions';
 
+export type ChromeIndicatorTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger';
+
+export interface ChromeSecondaryBadge {
+  readonly tone: ChromeIndicatorTone;
+  readonly count: number;
+  readonly cap?: number;
+}
+
 export interface ChromeIndicator {
-  readonly tone: 'neutral' | 'accent' | 'ok' | 'warn' | 'danger';
+  readonly tone: ChromeIndicatorTone;
   readonly glyph?: 'dot' | 'triangle' | 'ring';
+  readonly count?: number;
+  readonly cap?: number;
+  /** Optional secondary count badge anchored at the icon's bottom-end corner (hidden when `count < 1`). */
+  readonly secondary?: ChromeSecondaryBadge;
   readonly sprite?: () => SVGSVGElement;
   readonly tooltip: string;
   readonly ariaLabel: string;
 }
 
 export interface ChromeSlotContribution {
-  readonly id: 'quota' | 'agents' | 'back' | 'chat' | 'feedback' | 'settings' | `${string}.${string}`;
+  readonly id: 'tasks' | 'flywheel' | 'quota' | 'agents' | 'back' | 'chat' | 'feedback' | 'settings' | `${string}.${string}`;
   readonly plugin: string;
   readonly region: ChromeRegion;
   readonly order: number;
@@ -39,6 +52,8 @@ export const MAX_TOP_STATUS_SLOTS = 2;
 
 const VIEW_TITLES: Readonly<Record<string, string>> = Object.freeze({
   chat: 'Chat',
+  tasks: 'Tasks',
+  flywheel: 'Flywheel',
   quota: 'Quota',
   agents: 'Agents',
   settings: 'Settings',
@@ -47,17 +62,32 @@ const VIEW_TITLES: Readonly<Record<string, string>> = Object.freeze({
 /** Popup role surfaced on an interactive root breadcrumb trigger. */
 export type BreadcrumbPopupKind = 'dialog' | 'menu' | 'listbox';
 
-/** Generic plugin-supplied action bound to the active view's root breadcrumb control. */
+/** Formats a non-negative navigation/breadcrumb badge count (`''` when `< 1`, capped at `cap+`, default `99`). */
+export function formatNavBadgeCount(count: number, cap = 99): string {
+  if (!Number.isFinite(count) || count < 1) return '';
+  const n = Math.floor(count);
+  const c = Number.isFinite(cap) ? Math.max(1, Math.min(999, Math.floor(cap))) : 99;
+  return n > c ? `${c}+` : String(n);
+}
+
+/** Generic plugin-supplied action bound to the active view's root or leaf breadcrumb control. */
 export interface BreadcrumbAction {
   readonly onActivate: (trigger: HTMLButtonElement) => void;
   readonly hasPopup?: BreadcrumbPopupKind;
   readonly expanded?: boolean;
+  readonly pressed?: boolean;
   readonly controls?: string;
   readonly ariaLabel?: string;
   readonly title?: string;
   /** Subtle non-shifting indicator dot (e.g. unread activity in a sibling section). */
   readonly indicator?: boolean;
   readonly indicatorCount?: number;
+  /** Optional direct unread mention count in sibling sections (upgrades indicator to `@`). */
+  readonly indicatorMentions?: number;
+  /** Optional unread count pill rendered beside the root trigger when it is the sole breadcrumb (depth 1). */
+  readonly badgeCount?: number;
+  /** Optional direct unread mention count pill paired with `badgeCount` at depth 1. */
+  readonly mentionBadgeCount?: number;
   readonly focusKey?: string;
   /** Optional callback receiving the live mounted trigger `<button>` (or `null` when detached). */
   readonly onTriggerChange?: (trigger: HTMLButtonElement | null) => void;
@@ -68,6 +98,8 @@ export interface BreadcrumbSegment {
   readonly label: string;
   readonly title?: string;
   readonly meta?: string;
+  readonly badge?: number;
+  readonly mentionBadge?: number;
   readonly onActivate?: () => void;
   readonly action?: BreadcrumbAction;
 }
@@ -130,7 +162,8 @@ export interface WorkbenchTopbarOptions {
   readonly dispatcher: Dispatcher;
   readonly signal: AbortSignal;
   readonly updateAvailable?: ReadonlySignal<string | null>;
-  readonly onReload?: () => void;
+  readonly onReload?: () => void | Promise<boolean | void>;
+  readonly onOpenSwitcher?: () => void;
   readonly feedback?: WorkbenchTopbarFeedbackOptions;
 }
 
@@ -239,12 +272,44 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     reloadBtn.setAttribute('aria-busy', 'true');
     reloadBtn.dataset['loading'] = 'true';
     if (opts.onReload) {
-      opts.onReload();
+      const res = opts.onReload();
+      if (res && typeof res.then === 'function') {
+        const reset = (): void => {
+          if (!opts.signal.aborted) {
+            reloadBtn.disabled = false;
+            reloadBtn.removeAttribute('aria-busy');
+            delete reloadBtn.dataset['loading'];
+          }
+        };
+        void res.then((reloaded) => {
+          if (reloaded === false) reset();
+        }, reset);
+      }
     } else {
       const source = ev.detail === 0 ? 'keyboard' : 'pointer';
       void opts.dispatcher.dispatch('workbench.reload', undefined, { source, target: reloadBtn });
     }
   }, { signal: opts.signal });
+
+  let switcherBtn: HTMLButtonElement | null = null;
+  if (opts.onOpenSwitcher) {
+    const btn = doc.createElement('button');
+    btn.type = 'button';
+    btn.className = 'imp-wb-icon-btn imp-wb-switcher-btn';
+    btn.dataset['action'] = 'open-instance-switcher';
+    btn.setAttribute('aria-label', 'Switch server');
+    btn.title = 'Switch server';
+    const icon = doc.createElement('imp-icon') as ImpIcon;
+    icon.name = 'chevrons-up-down';
+    icon.size = 'md';
+    icon.setAttribute('aria-hidden', 'true');
+    btn.append(icon);
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      opts.onOpenSwitcher?.();
+    }, { signal: opts.signal });
+    switcherBtn = btn;
+  }
 
   const actionsEl = doc.createElement('div');
   actionsEl.className = 'imp-wb-topbar-actions';
@@ -299,12 +364,11 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     pip.setAttribute('aria-hidden', 'true');
     pip.hidden = true;
 
-    btn.append(icon, pip);
-    btn.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      if (!fbOpts || !feedbackMounted || btn.disabled || btn.hidden) return;
-      if (!fbOpts.enabled.peek() || fbOpts.open.peek() || fbOpts.opening?.peek() || feedbackPending) return;
-      const source: 'pointer' | 'keyboard' = ev.detail === 0 ? 'keyboard' : 'pointer';
+    const isFeedbackActive = (): boolean =>
+      Boolean(fbOpts && feedbackMounted && !btn.disabled && !btn.hidden && fbOpts.enabled.peek() && !fbOpts.open.peek());
+
+    const activateFeedback = (source: 'pointer' | 'keyboard'): void | PromiseLike<unknown> => {
+      if (!fbOpts || !isFeedbackActive() || fbOpts.opening?.peek() || feedbackPending) return;
       const pending = fbOpts.onOpen
         ? fbOpts.onOpen(btn, source)
         : opts.dispatcher.dispatch('workbench.feedback.open', undefined, { source, target: btn });
@@ -316,7 +380,22 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
           syncFeedbackBusy();
         };
         void Promise.resolve(pending).then(clearPending, clearPending);
+        return pending;
       }
+      return undefined;
+    };
+
+    btn.append(icon, pip);
+    attachFeedbackTriggerGuard({
+      button: btn,
+      isActive: isFeedbackActive,
+      onActivate: activateFeedback,
+      signal: opts.signal,
+    });
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      const source: 'pointer' | 'keyboard' = ev.detail === 0 ? 'keyboard' : 'pointer';
+      void activateFeedback(source);
     }, { signal: opts.signal });
 
     feedbackBtn = btn;
@@ -324,7 +403,8 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     return btn;
   };
 
-  rightEl.append(statusEl, reloadBtn);
+  if (switcherBtn) rightEl.append(statusEl, switcherBtn, reloadBtn);
+  else rightEl.append(statusEl, reloadBtn);
   bar.append(titleEl, rightEl);
   root.replaceChildren(bar);
 
@@ -528,6 +608,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   let rootActionDot: HTMLSpanElement | null = null;
   let rootActionSep: HTMLSpanElement | null = null;
   let currentRootAction: BreadcrumbAction | null = null;
+  let currentLeafAction: BreadcrumbAction | null = null;
   let lastTriggerCb: ((trigger: HTMLButtonElement | null) => void) | undefined;
   let lastTriggerEl: HTMLButtonElement | null = null;
 
@@ -628,12 +709,28 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
         );
         li.appendChild(btn);
       } else if (isLast) {
-        const cur = doc.createElement('span');
-        cur.className = 'imp-wb-breadcrumb-current';
+        const leafAct = seg.action;
+        const cur = doc.createElement(leafAct ? 'button' : 'span');
+        if (leafAct) {
+          const btn = cur as HTMLButtonElement;
+          btn.type = 'button';
+          btn.className = 'imp-wb-breadcrumb-link imp-wb-breadcrumb-current imp-wb-breadcrumb-toggle';
+          btn.dataset['crumbIndex'] = String(i);
+          btn.addEventListener(
+            'click',
+            (ev) => {
+              ev.preventDefault();
+              currentLeafAction?.onActivate(btn);
+            },
+            { signal: opts.signal },
+          );
+        } else {
+          cur.className = 'imp-wb-breadcrumb-current';
+        }
         cur.dataset['part'] = 'breadcrumb-current';
         cur.setAttribute('aria-current', 'page');
         cur.textContent = seg.label;
-        if (list.length > 1) cur.title = tooltip;
+        if (!leafAct && list.length > 1) cur.title = tooltip;
         li.appendChild(cur);
         if (seg.meta) {
           const metaEl = doc.createElement('span');
@@ -660,6 +757,96 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       nodes.push(li);
     }
     return nodes;
+  };
+
+  const floorPos = (raw: number | undefined): number =>
+    typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 0;
+
+  const applyCrumbBadge = (
+    li: HTMLElement,
+    existing: ImpBadge | null,
+    beforeEl: Element | null,
+    part: string,
+    className: string,
+    tone: 'accent' | 'warn',
+    variant: 'soft' | 'solid',
+    text: string,
+    aria: string,
+  ): ImpBadge | null => {
+    if (!text) {
+      if (existing) {
+        if (!existing.hidden) existing.hidden = true;
+        if (existing.textContent !== '') existing.textContent = '';
+        existing.removeAttribute('aria-label');
+      }
+      return existing;
+    }
+    let badge = existing;
+    if (!badge) {
+      defineBadge();
+      badge = doc.createElement('imp-badge') as ImpBadge;
+      badge.className = className;
+      badge.tone = tone;
+      badge.variant = variant;
+      badge.size = 'sm';
+      badge.dataset['part'] = part;
+      if (beforeEl) li.insertBefore(badge, beforeEl);
+      else li.appendChild(badge);
+    }
+    if (badge.textContent !== text) badge.textContent = text;
+    if (badge.getAttribute('aria-label') !== aria) badge.setAttribute('aria-label', aria);
+    if (badge.hidden) badge.hidden = false;
+    return badge;
+  };
+
+  const syncCrumbBadge = (li: HTMLElement | null, rawCount: number | undefined, rawMentions?: number): void => {
+    if (!li) return;
+    const total = floorPos(rawCount);
+    const rawM = floorPos(rawMentions);
+    const mentions = rawCount === undefined ? rawM : Math.min(rawM, total);
+    const other = rawCount === undefined ? 0 : total - mentions;
+    let mentionBadge: ImpBadge | null = null;
+    let badge: ImpBadge | null = null;
+    let beforeEl: Element | null = null;
+    for (let i = 0; i < li.children.length; i++) {
+      const ch = li.children[i] as HTMLElement;
+      const part = ch.dataset?.['part'];
+      if (part === 'breadcrumb-mention-badge') mentionBadge = ch as ImpBadge;
+      else if (part === 'breadcrumb-badge') badge = ch as ImpBadge;
+      else if (!beforeEl && (part === 'breadcrumb-meta' || ch.className === 'imp-wb-breadcrumb-sep')) beforeEl = ch;
+    }
+    const mText = mentions > 0 ? `@${formatNavBadgeCount(mentions)}` : '';
+    const mAria = mentions > 0 ? `${mentions} unread ${mentions === 1 ? 'mention' : 'mentions'}` : '';
+    applyCrumbBadge(
+      li, mentionBadge, badge ?? beforeEl,
+      'breadcrumb-mention-badge', 'imp-wb-breadcrumb-badge imp-wb-breadcrumb-mention',
+      'warn', 'solid', mText, mAria,
+    );
+    const uText = formatNavBadgeCount(other);
+    const uAria = other > 0 ? `${other}${mentions > 0 ? ' other' : ''} unread` : '';
+    applyCrumbBadge(
+      li, badge, beforeEl,
+      'breadcrumb-badge', 'imp-wb-breadcrumb-badge',
+      'accent', 'soft', uText, uAria,
+    );
+  };
+
+  const crumbSig = (s: BreadcrumbSegment, isLast: boolean): string =>
+    `${s.label}\0${s.title ?? ''}\0${s.meta ?? ''}\0${!isLast && s.onActivate ? 1 : 0}\0${isLast && s.action ? 1 : 0}`;
+
+  const syncLeafAction = (li: HTMLElement | null, seg: BreadcrumbSegment): void => {
+    const act = seg.action ?? null;
+    currentLeafAction = act;
+    const btn = (li?.children[0] as HTMLButtonElement | undefined) ?? null;
+    if (!act || !btn || btn.tagName !== 'BUTTON') return;
+    syncAttr(btn, 'aria-pressed', typeof act.pressed === 'boolean' ? String(act.pressed) : undefined);
+    syncAttr(btn, 'aria-haspopup', act.hasPopup);
+    syncAttr(btn, 'aria-expanded', typeof act.expanded === 'boolean' ? String(act.expanded) : undefined);
+    syncAttr(btn, 'aria-controls', act.controls);
+    syncAttr(btn, 'aria-label', act.ariaLabel);
+    syncAttr(btn, 'data-focus-key', act.focusKey);
+    const wantTitle = (act.title || seg.title || seg.label).trim();
+    if (btn.title !== wantTitle) btn.title = wantTitle;
   };
 
   const renderBreadcrumbs = (rawSegments: readonly BreadcrumbSegment[], fallbackTitle: string): void => {
@@ -700,20 +887,25 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       const wantTitle = (rootAction.title || rootSeg.title || rootSeg.label).trim();
       if (btn.title !== wantTitle) btn.title = wantTitle;
       const showInd = rootAction.indicator === true;
-      if (dot.hidden !== !showInd) dot.hidden = !showInd;
-      btn.toggleAttribute('data-has-indicator', showInd);
-      const countStr = typeof rootAction.indicatorCount === 'number' && Number.isFinite(rootAction.indicatorCount)
-        ? String(Math.max(0, Math.floor(rootAction.indicatorCount)))
+      const indCount = typeof rootAction.indicatorCount === 'number' && Number.isFinite(rootAction.indicatorCount)
+        ? Math.max(0, Math.floor(rootAction.indicatorCount))
         : undefined;
-      syncAttr(btn, 'data-indicator-count', countStr);
+      const rawIndMentions = floorPos(rootAction.indicatorMentions);
+      const indMentions = indCount !== undefined ? Math.min(rawIndMentions, indCount) : rawIndMentions;
+      const showMentionInd = showInd && indMentions > 0;
+      if (dot.hidden !== !showInd) dot.hidden = !showInd;
+      const dotText = showMentionInd ? '@' : '';
+      if (dot.textContent !== dotText) dot.textContent = dotText;
+      syncAttr(dot, 'data-kind', showMentionInd ? 'mention' : (showInd ? 'unread' : undefined));
+      btn.toggleAttribute('data-has-indicator', showInd);
+      btn.toggleAttribute('data-has-mention-indicator', showMentionInd);
+      syncAttr(btn, 'data-indicator-count', indCount !== undefined ? String(indCount) : undefined);
+      syncAttr(btn, 'data-indicator-mentions', indMentions > 0 ? String(indMentions) : undefined);
 
       if (!isOnly && sep.parentNode !== li) li.appendChild(sep);
       else if (isOnly && sep.parentNode === li) sep.remove();
 
-      const tailSig = `A\x01${list
-        .slice(1)
-        .map((s, j) => `${s.label}\0${s.title ?? ''}\0${s.meta ?? ''}\0${j + 1 < list.length - 1 && s.onActivate ? 1 : 0}`)
-        .join('\x01')}`;
+      const tailSig = `A\x01${list.slice(1).map((s, j) => crumbSig(s, j + 1 === list.length - 1)).join('\x01')}`;
       if (tailSig !== lastCrumbSig || crumbListEl.firstElementChild !== li) {
         lastCrumbSig = tailSig;
         titleEl.dataset['depth'] = String(list.length);
@@ -725,6 +917,16 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
           if (tail.length > 0) crumbListEl.append(...tail);
         }
       }
+      if (isOnly) {
+        currentLeafAction = null;
+        syncCrumbBadge(li, rootAction.badgeCount ?? rootSeg.badge, rootAction.mentionBadgeCount ?? rootSeg.mentionBadge);
+      } else {
+        syncCrumbBadge(li, 0, 0);
+        const leafLi = (crumbListEl.children[crumbListEl.children.length - 1] as HTMLElement | undefined) ?? null;
+        const leafSeg = list[list.length - 1]!;
+        syncLeafAction(leafLi, leafSeg);
+        syncCrumbBadge(leafLi, leafSeg.badge, leafSeg.mentionBadge);
+      }
       if (titleEl.dataset['rootAction'] !== 'true') titleEl.dataset['rootAction'] = 'true';
       notifyRootTrigger(rootAction.onTriggerChange, btn);
       return;
@@ -732,14 +934,16 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
 
     currentRootAction = null;
     if (titleEl.dataset['rootAction'] !== undefined) delete titleEl.dataset['rootAction'];
-    const sig = `P\x01${list
-      .map((s, idx) => `${s.label}\0${s.title ?? ''}\0${s.meta ?? ''}\0${idx < list.length - 1 && s.onActivate ? 1 : 0}`)
-      .join('\x01')}`;
+    const sig = `P\x01${list.map((s, idx) => crumbSig(s, idx === list.length - 1)).join('\x01')}`;
     if (sig !== lastCrumbSig) {
       lastCrumbSig = sig;
       titleEl.dataset['depth'] = String(list.length);
       crumbListEl.replaceChildren(...buildCrumbNodes(list, 0));
     }
+    const leafLi = (crumbListEl.children[crumbListEl.children.length - 1] as HTMLElement | undefined) ?? null;
+    const leafSeg = list[list.length - 1]!;
+    syncLeafAction(leafLi, leafSeg);
+    syncCrumbBadge(leafLi, leafSeg.badge, leafSeg.mentionBadge);
     notifyRootTrigger(undefined, null);
   };
 
@@ -1172,6 +1376,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     stopSlots();
     tabsRo?.disconnect();
     currentRootAction = null;
+    currentLeafAction = null;
     notifyRootTrigger(undefined, null);
     clearMountedActions();
     clearMountedTabs();

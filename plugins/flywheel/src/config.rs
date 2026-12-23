@@ -4,12 +4,27 @@ use impromptu_core::stack::merge_config_leaf_keys;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Component, Path};
 
 pub const DEFAULT_REQUIRED_APPROVALS: u32 = 1;
 pub const DEFAULT_STALE_TTL_SECS: u64 = 86_400;
 pub const DEFAULT_TMP_GRACE_SECS: u64 = 300;
 pub const DEFAULT_TMP_PREFIXES: &[&str] = &["/tmp/imp-task-", "/tmp/impromptu-task-"];
+pub const DEFAULT_MAX_CONCURRENT_SUBMITS: u32 = 4;
+pub const DEFAULT_SUBMIT_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 30_000;
+pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+pub const DEFAULT_CANARY_TIMEOUT_SECS: u64 = 1_200;
+pub const DEFAULT_PROMOTE_POLL_INTERVAL_MS: u64 = 2_000;
+pub const DEFAULT_MAX_CANARY_FAILURES: u32 = 3;
+pub const DEFAULT_SOURCE_POLL_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_EXECUTOR_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_HEALTH_RATCHET_WARN_PCT: u8 = 80;
+pub const DEFAULT_HEALTH_HISTORY_LIMIT: usize = 40;
+pub const DEFAULT_SHIFT_LEFT_MIN_OCCURRENCES: usize = 2;
+pub const DEFAULT_SHIFT_LEFT_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_SHIFT_LEFT_COOLDOWN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 fn default_true() -> bool {
     true
@@ -28,7 +43,38 @@ fn default_tmp_grace_secs() -> u64 {
 }
 
 fn default_tmp_prefixes() -> Vec<String> {
-    DEFAULT_TMP_PREFIXES.iter().map(|s| (*s).to_string()).collect()
+    DEFAULT_TMP_PREFIXES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn default_max_concurrent_submits() -> u32 {
+    DEFAULT_MAX_CONCURRENT_SUBMITS
+}
+
+fn default_submit_timeout_secs() -> u64 {
+    DEFAULT_SUBMIT_TIMEOUT_SECS
+}
+
+fn default_retry_backoff_ms() -> u64 {
+    DEFAULT_RETRY_BACKOFF_MS
+}
+
+fn default_max_consecutive_failures() -> u32 {
+    DEFAULT_MAX_CONSECUTIVE_FAILURES
+}
+
+fn default_canary_timeout_secs() -> u64 {
+    DEFAULT_CANARY_TIMEOUT_SECS
+}
+
+fn default_poll_interval_ms() -> u64 {
+    DEFAULT_PROMOTE_POLL_INTERVAL_MS
+}
+
+fn default_max_canary_failures() -> u32 {
+    DEFAULT_MAX_CANARY_FAILURES
 }
 
 /// Isolated per-task workspace mode.
@@ -76,17 +122,71 @@ pub struct VerifyConfig {
 }
 
 /// `[flywheel.landing]` configuration.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct LandingConfig {
     pub upload_draft_cmd: Option<Vec<String>>,
+    pub pre_submit_guard_cmd: Option<Vec<String>>,
     pub submit_cmd: Option<Vec<String>>,
     pub verify_submitted_cmd: Option<Vec<String>>,
     pub eval_extract_cmd: Option<Vec<String>>,
+    #[serde(default = "default_true")]
+    pub merge_train_enabled: bool,
+    pub integration_workspace_root: Option<String>,
+    pub integration_prepare_cmd: Option<Vec<String>>,
+    pub integration_stack_cmd: Option<Vec<String>>,
+    pub integration_rebase_cmd: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_submit_verify_cmds: Vec<Vec<String>>,
+    #[serde(default = "default_max_concurrent_submits")]
+    pub max_concurrent_submits: u32,
+    #[serde(default = "default_submit_timeout_secs")]
+    pub submit_timeout_secs: u64,
+    #[serde(default = "default_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
+    #[serde(default = "default_max_consecutive_failures")]
+    pub max_consecutive_failures: u32,
+}
+
+impl Default for LandingConfig {
+    fn default() -> Self {
+        Self {
+            upload_draft_cmd: None,
+            pre_submit_guard_cmd: None,
+            submit_cmd: None,
+            verify_submitted_cmd: None,
+            eval_extract_cmd: None,
+            merge_train_enabled: true,
+            integration_workspace_root: None,
+            integration_prepare_cmd: None,
+            integration_stack_cmd: None,
+            integration_rebase_cmd: None,
+            pre_submit_verify_cmds: Vec::new(),
+            max_concurrent_submits: DEFAULT_MAX_CONCURRENT_SUBMITS,
+            submit_timeout_secs: DEFAULT_SUBMIT_TIMEOUT_SECS,
+            retry_backoff_ms: DEFAULT_RETRY_BACKOFF_MS,
+            max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
+        }
+    }
+}
+
+impl LandingConfig {
+    /// Returns `true` when explicit speculative integration-workspace or parallel pre-submit
+    /// verify commands are configured.
+    pub fn has_integration_commands(&self) -> bool {
+        self.integration_prepare_cmd.is_some()
+            || self.integration_stack_cmd.is_some()
+            || self.integration_rebase_cmd.is_some()
+            || !self.pre_submit_verify_cmds.is_empty()
+    }
+}
+
+fn default_plugin_roots() -> Vec<String> {
+    vec!["plugins".to_string()]
 }
 
 /// `[flywheel.promotion]` configuration.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PromotionConfig {
     pub dev_url: Option<String>,
@@ -94,6 +194,50 @@ pub struct PromotionConfig {
     pub stage_dev_cmd: Option<Vec<String>>,
     pub promote_main_cmd: Option<Vec<String>>,
     pub rollback_cmd: Option<Vec<String>>,
+    pub diff_range_cmd: Option<Vec<String>>,
+    pub docs_verify_cmd: Option<Vec<String>>,
+    pub ui_promote_cmd: Option<Vec<String>>,
+    pub workspace_root: Option<String>,
+    #[serde(default = "default_plugin_roots")]
+    pub plugin_roots: Vec<String>,
+    #[serde(default = "default_canary_timeout_secs")]
+    pub canary_timeout_secs: u64,
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_max_canary_failures")]
+    pub max_canary_failures: u32,
+    #[serde(default = "default_true")]
+    pub auto_bisect: bool,
+}
+
+impl Default for PromotionConfig {
+    fn default() -> Self {
+        Self {
+            dev_url: None,
+            main_url: None,
+            stage_dev_cmd: None,
+            promote_main_cmd: None,
+            rollback_cmd: None,
+            diff_range_cmd: None,
+            docs_verify_cmd: None,
+            ui_promote_cmd: None,
+            workspace_root: None,
+            plugin_roots: default_plugin_roots(),
+            canary_timeout_secs: DEFAULT_CANARY_TIMEOUT_SECS,
+            poll_interval_ms: DEFAULT_PROMOTE_POLL_INTERVAL_MS,
+            max_canary_failures: DEFAULT_MAX_CANARY_FAILURES,
+            auto_bisect: true,
+        }
+    }
+}
+
+impl PromotionConfig {
+    pub fn has_promote_pipeline(&self) -> bool {
+        self.stage_dev_cmd.is_some()
+            || self.promote_main_cmd.is_some()
+            || self.ui_promote_cmd.is_some()
+            || self.docs_verify_cmd.is_some()
+    }
 }
 
 /// `[flywheel.cleanup]` configuration.
@@ -129,6 +273,540 @@ impl Default for CleanupConfig {
     }
 }
 
+fn default_source_poll_interval_secs() -> u64 {
+    DEFAULT_SOURCE_POLL_INTERVAL_SECS
+}
+
+fn default_executor_timeout_secs() -> u64 {
+    DEFAULT_EXECUTOR_TIMEOUT_SECS
+}
+
+/// Fail-closed intake triage policy selector in `[[flywheel.sources]]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageModeKind {
+    #[default]
+    Manual,
+    TrustedOwners,
+    Auto,
+}
+
+/// Typed triage mode policy evaluated on every ingested source item.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TriageMode {
+    #[default]
+    Manual,
+    TrustedOwners {
+        #[serde(default)]
+        trusted_authors: Vec<String>,
+    },
+    Auto,
+}
+
+/// `[[flywheel.executors]]` descriptor for multi-executor dispatch and dashboard aggregation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FlywheelExecutorConfig {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(default = "default_executor_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for FlywheelExecutorConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: None,
+            kind: None,
+            enabled: true,
+            state_node_id: None,
+            command: None,
+            timeout_secs: DEFAULT_EXECUTOR_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl FlywheelExecutorConfig {
+    pub fn effective_kind(&self) -> &str {
+        self.kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("impromptu")
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let id = sanitize_slug("flywheel.executors[].id", &self.id)?;
+        let kind = self.effective_kind().to_ascii_lowercase();
+        match kind.as_str() {
+            "impromptu" | "external" => {}
+            "command" => {
+                if self.command.as_ref().is_none_or(Vec::is_empty) {
+                    return Err(format!(
+                        "invalid flywheel.executors['{id}']: kind 'command' requires a non-empty command argv"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "invalid flywheel.executors['{id}'].kind '{other}': expected impromptu, command, or external"
+                ));
+            }
+        }
+        validate_opt_cmd(
+            &format!("flywheel.executors['{id}'].command"),
+            self.command.as_ref(),
+        )?;
+        if self.timeout_secs == 0 {
+            return Err(format!(
+                "invalid flywheel.executors['{id}'].timeout_secs: must be >= 1"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `[[flywheel.sources]]` descriptor for fail-closed intake triage and two-way reporting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FlywheelSourceConfig {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Fail-closed default: `manual` requires explicit human triage acceptance before dispatch.
+    #[serde(default)]
+    pub triage: TriageModeKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_authors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oss_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(default = "default_source_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_true")]
+    pub public_safe: bool,
+    #[serde(default)]
+    pub await_oss_commit: bool,
+    #[serde(default)]
+    pub close_on_land: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_api_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_token_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_token_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_unauthenticated_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_patterns: Vec<String>,
+}
+
+impl Default for FlywheelSourceConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: None,
+            kind: None,
+            enabled: true,
+            triage: TriageModeKind::Manual,
+            trusted_authors: Vec::new(),
+            executor: None,
+            channel: None,
+            repo: None,
+            oss_repo: None,
+            labels: Vec::new(),
+            state: None,
+            command: None,
+            poll_interval_secs: DEFAULT_SOURCE_POLL_INTERVAL_SECS,
+            public_safe: true,
+            await_oss_commit: false,
+            close_on_land: false,
+            github_api_base: None,
+            github_token_env: None,
+            github_token_file: None,
+            allow_unauthenticated_read: None,
+            blocked_hosts: Vec::new(),
+            blocked_patterns: Vec::new(),
+        }
+    }
+}
+
+impl FlywheelSourceConfig {
+    pub fn effective_kind(&self) -> &str {
+        self.kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("store_channel")
+    }
+
+    pub fn triage_mode(&self) -> TriageMode {
+        match self.triage {
+            TriageModeKind::Manual => TriageMode::Manual,
+            TriageModeKind::TrustedOwners => TriageMode::TrustedOwners {
+                trusted_authors: self.trusted_authors.clone(),
+            },
+            TriageModeKind::Auto => TriageMode::Auto,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let id = sanitize_slug("flywheel.sources[].id", &self.id)?;
+        let kind = self.effective_kind().to_ascii_lowercase();
+        match kind.as_str() {
+            "store_channel" | "external" => {}
+            "github_issues" | "github_prs" => {
+                if self
+                    .repo
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    return Err(format!(
+                        "invalid flywheel.sources['{id}']: kind '{kind}' requires a non-empty repo ('owner/repo')"
+                    ));
+                }
+            }
+            "command" => {
+                if self.command.as_ref().is_none_or(Vec::is_empty) {
+                    return Err(format!(
+                        "invalid flywheel.sources['{id}']: kind 'command' requires a non-empty command argv"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "invalid flywheel.sources['{id}'].kind '{other}': expected store_channel, github_issues, github_prs, command, or external"
+                ));
+            }
+        }
+        if self.triage == TriageModeKind::TrustedOwners
+            && !self
+                .trusted_authors
+                .iter()
+                .any(|a| !crate::triage::normalize_author(a).is_empty())
+        {
+            return Err(format!(
+                "invalid flywheel.sources['{id}']: triage = 'trusted_owners' requires a non-empty trusted_authors list"
+            ));
+        }
+        if let Some(ref exec) = self.executor {
+            sanitize_slug(&format!("flywheel.sources['{id}'].executor"), exec)?;
+        }
+        if self.poll_interval_secs == 0 {
+            return Err(format!(
+                "invalid flywheel.sources['{id}'].poll_interval_secs: must be >= 1"
+            ));
+        }
+        validate_opt_cmd(
+            &format!("flywheel.sources['{id}'].command"),
+            self.command.as_ref(),
+        )?;
+        validate_opt_http_url(
+            &format!("flywheel.sources['{id}'].github_api_base"),
+            self.github_api_base.as_deref(),
+        )?;
+        Ok(())
+    }
+}
+
+/// Kind of a configured `[[flywheel.health.suites]]` check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthSuiteKind {
+    #[default]
+    Static,
+    Semantic,
+    Runtime,
+}
+
+impl HealthSuiteKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Semantic => "semantic",
+            Self::Runtime => "runtime",
+        }
+    }
+}
+
+/// Gate semantics applied when a health suite reports violations or a ratchet regression.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthGateMode {
+    Blocking,
+    #[default]
+    Triage,
+    Advisory,
+}
+
+impl HealthGateMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocking => "blocking",
+            Self::Triage => "triage",
+            Self::Advisory => "advisory",
+        }
+    }
+}
+
+/// Repo-generic health suite specification (`[[flywheel.health.suites]]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthSuiteConfig {
+    pub id: String,
+    pub label: Option<String>,
+    pub kind: HealthSuiteKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub check_cmd: Vec<String>,
+    /// Optional `HealthReport.suite_id` emitted on `check_cmd` stdout when it differs from `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_suite_id: Option<String>,
+    pub ratchet_file: Option<String>,
+    pub gate: HealthGateMode,
+    pub schedule_cron: Option<String>,
+    #[serde(default)]
+    pub trigger_paths: Vec<String>,
+    pub timeout_secs: Option<u64>,
+    pub working_dir: Option<String>,
+}
+
+impl Default for HealthSuiteConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: None,
+            kind: HealthSuiteKind::Static,
+            enabled: true,
+            check_cmd: Vec::new(),
+            report_suite_id: None,
+            ratchet_file: None,
+            gate: HealthGateMode::Triage,
+            schedule_cron: None,
+            trigger_paths: Vec::new(),
+            timeout_secs: None,
+            working_dir: None,
+        }
+    }
+}
+
+impl HealthSuiteConfig {
+    pub fn display_label(&self) -> &str {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.id.as_str())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let id = sanitize_slug("flywheel.health.suites[].id", &self.id)?;
+        if self.check_cmd.is_empty() {
+            return Err(format!(
+                "invalid flywheel.health.suites['{id}'].check_cmd: must be non-empty"
+            ));
+        }
+        validate_opt_cmd(
+            &format!("flywheel.health.suites['{id}'].check_cmd"),
+            Some(&self.check_cmd),
+        )?;
+        if let Some(ref rf) = self.ratchet_file {
+            if rf.trim().is_empty() {
+                return Err(format!(
+                    "invalid flywheel.health.suites['{id}'].ratchet_file: must not be empty"
+                ));
+            }
+        }
+        if let Some(ref rsid) = self.report_suite_id {
+            if rsid.trim().is_empty() {
+                return Err(format!(
+                    "invalid flywheel.health.suites['{id}'].report_suite_id: must not be empty"
+                ));
+            }
+        }
+        if let Some(ref cron) = self.schedule_cron {
+            crate::health::validate_cron_expr(cron).map_err(|e| {
+                format!("invalid flywheel.health.suites['{id}'].schedule_cron: {e}")
+            })?;
+        }
+        for (idx, pat) in self.trigger_paths.iter().enumerate() {
+            let trimmed = pat.trim();
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "invalid flywheel.health.suites['{id}'].trigger_paths[{idx}]: must not be empty"
+                ));
+            }
+            globset::Glob::new(trimmed).map_err(|e| {
+                format!("invalid flywheel.health.suites['{id}'].trigger_paths[{idx}] '{trimmed}': {e}")
+            })?;
+        }
+        if self.timeout_secs == Some(0) {
+            return Err(format!(
+                "invalid flywheel.health.suites['{id}'].timeout_secs: must be >= 1"
+            ));
+        }
+        if let Some(ref wd) = self.working_dir {
+            if wd.trim().is_empty() {
+                return Err(format!(
+                    "invalid flywheel.health.suites['{id}'].working_dir: must not be empty"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_health_ratchet_warn_pct() -> u8 {
+    DEFAULT_HEALTH_RATCHET_WARN_PCT
+}
+
+fn default_health_history_limit() -> usize {
+    DEFAULT_HEALTH_HISTORY_LIMIT
+}
+
+/// Top-level `[flywheel.health]` configuration controlling suites, ratchets, and triage emission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_health_ratchet_warn_pct")]
+    pub ratchet_warn_pct: u8,
+    #[serde(default = "default_health_history_limit")]
+    pub history_limit: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suites: Vec<HealthSuiteConfig>,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ratchet_warn_pct: DEFAULT_HEALTH_RATCHET_WARN_PCT,
+            history_limit: DEFAULT_HEALTH_HISTORY_LIMIT,
+            suites: Vec::new(),
+        }
+    }
+}
+
+impl HealthConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.ratchet_warn_pct == 0 || self.ratchet_warn_pct > 100 {
+            return Err(
+                "invalid flywheel.health.ratchet_warn_pct: must be in 1..=100".to_string(),
+            );
+        }
+        if self.history_limit == 0 || self.history_limit > 500 {
+            return Err(
+                "invalid flywheel.health.history_limit: must be in 1..=500".to_string(),
+            );
+        }
+        let mut seen = HashSet::new();
+        for suite in &self.suites {
+            suite.validate()?;
+            let key = suite.id.trim().to_ascii_lowercase();
+            if !seen.insert(key) {
+                return Err(format!("duplicate flywheel.health.suites id '{}'", suite.id));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_shift_left_min_occurrences() -> usize {
+    DEFAULT_SHIFT_LEFT_MIN_OCCURRENCES
+}
+
+fn default_shift_left_window_ms() -> i64 {
+    DEFAULT_SHIFT_LEFT_WINDOW_MS
+}
+
+fn default_shift_left_cooldown_ms() -> i64 {
+    DEFAULT_SHIFT_LEFT_COOLDOWN_MS
+}
+
+/// `[flywheel.shift_left]` configuration for recurring defect & incident verifier-ratchet proposals.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShiftLeftConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Fail-closed default (`manual`) routes ratchet proposals into Flywheel's Human Triage Queue;
+    /// `auto` accepts and files the deduped `audit-key:shift-left:<fp>` task immediately.
+    #[serde(default)]
+    pub triage: TriageModeKind,
+    #[serde(default = "default_shift_left_min_occurrences")]
+    pub min_occurrences: usize,
+    #[serde(default = "default_shift_left_window_ms")]
+    pub window_ms: i64,
+    #[serde(default = "default_shift_left_cooldown_ms")]
+    pub cooldown_ms: i64,
+}
+
+impl Default for ShiftLeftConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            triage: TriageModeKind::Manual,
+            min_occurrences: DEFAULT_SHIFT_LEFT_MIN_OCCURRENCES,
+            window_ms: DEFAULT_SHIFT_LEFT_WINDOW_MS,
+            cooldown_ms: DEFAULT_SHIFT_LEFT_COOLDOWN_MS,
+        }
+    }
+}
+
+impl ShiftLeftConfig {
+    pub fn triage_mode(&self) -> TriageMode {
+        match self.triage {
+            TriageModeKind::Manual | TriageModeKind::TrustedOwners => TriageMode::Manual,
+            TriageModeKind::Auto => TriageMode::Auto,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.min_occurrences < 2 {
+            return Err("invalid flywheel.shift_left.min_occurrences: must be >= 2".to_string());
+        }
+        if self.window_ms <= 0 {
+            return Err("invalid flywheel.shift_left.window_ms: must be >= 1".to_string());
+        }
+        if self.cooldown_ms < 0 {
+            return Err("invalid flywheel.shift_left.cooldown_ms: must be >= 0".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Top-level `[flywheel]` configuration (leaf-mergeable across `[[stack]]` layers).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -142,11 +820,24 @@ pub struct FlywheelConfig {
     pub require_dev_gate: Option<bool>,
     #[serde(default = "default_required_approvals")]
     pub default_required_approvals: u32,
+    #[serde(default)]
+    pub scope_channels: Vec<String>,
+    #[serde(default)]
+    pub scope_repos: Vec<String>,
+    #[serde(default)]
+    pub scope_tags: Vec<String>,
     pub workspace: WorkspaceFlywheelConfig,
     pub verify: VerifyConfig,
     pub landing: LandingConfig,
     pub promotion: PromotionConfig,
     pub cleanup: CleanupConfig,
+    pub media: crate::media::MediaConfig,
+    pub health: HealthConfig,
+    pub shift_left: ShiftLeftConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executors: Vec<FlywheelExecutorConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<FlywheelSourceConfig>,
 }
 
 impl Default for FlywheelConfig {
@@ -157,11 +848,19 @@ impl Default for FlywheelConfig {
             require_submitted_on_done: true,
             require_dev_gate: None,
             default_required_approvals: DEFAULT_REQUIRED_APPROVALS,
+            scope_channels: Vec::new(),
+            scope_repos: Vec::new(),
+            scope_tags: Vec::new(),
             workspace: WorkspaceFlywheelConfig::default(),
             verify: VerifyConfig::default(),
             landing: LandingConfig::default(),
             promotion: PromotionConfig::default(),
             cleanup: CleanupConfig::default(),
+            media: crate::media::MediaConfig::default(),
+            health: HealthConfig::default(),
+            shift_left: ShiftLeftConfig::default(),
+            executors: Vec::new(),
+            sources: Vec::new(),
         }
     }
 }
@@ -198,7 +897,8 @@ impl FlywheelConfig {
     /// Effective `require_dev_gate` boolean: defaults to `true` when `promotion.dev_url` is set,
     /// and `false` in generic single-server mode.
     pub fn effective_require_dev_gate(&self) -> bool {
-        self.require_dev_gate.unwrap_or(self.promotion.dev_url.is_some())
+        self.require_dev_gate
+            .unwrap_or(self.promotion.dev_url.is_some())
     }
 
     /// Returns `true` when the dev gate must be enforced on repo-code tasks.
@@ -206,24 +906,197 @@ impl FlywheelConfig {
         self.effective_require_dev_gate() && self.promotion.dev_url.is_some()
     }
 
+    /// Returns `true` when `enabled` and at least one landing or promotion command is configured
+    /// for the background [`crate::promote_train::PromoteTrain`] engine.
+    pub fn has_promote_train_commands(&self) -> bool {
+        self.enabled && (self.landing.submit_cmd.is_some() || self.promotion.has_promote_pipeline())
+    }
+
+    /// Returns `true` when `enabled` and at least one enabled source adapter is configured.
+    pub fn has_source_pipeline_configs(&self) -> bool {
+        self.enabled && self.sources.iter().any(|s| s.enabled)
+    }
+
+    /// Returns `true` when `enabled`, `health.enabled`, and at least one enabled health suite is configured.
+    pub fn has_health_suites_configured(&self) -> bool {
+        self.enabled && self.health.enabled && self.health.suites.iter().any(|s| s.enabled)
+    }
+
+    /// Returns `true` iff `self.enabled` is `true` AND the task belongs strictly to the configured
+    /// flywheel workflow (`scope_channels`, `scope_repos`, or `scope_tags`).
+    ///
+    /// Non-flywheel tasks in the same Store (user coding on other repos, `cos` tasks, research/docs,
+    /// or non-flywheel channels) ALWAYS return `false` and remain 100% untouched.
+    pub fn is_task_in_scope(&self, tags: &[String], body: &Value) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if body.get("flywheel").and_then(Value::as_bool) == Some(false)
+            || tags.iter().any(|t| {
+                let low = t.trim().to_ascii_lowercase();
+                low == "non_flywheel" || low == "!flywheel"
+            })
+        {
+            return false;
+        }
+
+        let explicit_channel = tags
+            .iter()
+            .find_map(|t| {
+                t.strip_prefix("channel:")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                body.get("channel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+
+        let mut explicit_repos: Vec<String> = Vec::new();
+        for key in ["repo", "target_repo", "workspace_repo"] {
+            if let Some(s) = body
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                explicit_repos.push(s.to_string());
+            }
+        }
+        for t in tags {
+            if let Some(r) = t
+                .strip_prefix("repo:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                explicit_repos.push(r.to_string());
+            }
+        }
+
+        // If `scope_repos` is configured and the task explicitly names a repo, it MUST match.
+        if !self.scope_repos.is_empty()
+            && !explicit_repos.is_empty()
+            && !explicit_repos
+                .iter()
+                .any(|r| repo_matches_scope_list(r, &self.scope_repos))
+        {
+            return false;
+        }
+
+        // Explicit channel check:
+        // - When `scope_channels` is explicitly populated (e.g. `["imp::flywheel"]`), an explicit
+        //   non-matching channel (except `main` when explicitly matched via `scope_repos` or
+        //   `scope_tags`/`flywheel`) is out of scope.
+        // - When `scope_channels` is empty (default), `imp::flywheel`, `main`, and untagged tasks
+        //   stay eligible (unless excluded by `scope_repos` / `non_flywheel`), whereas any other
+        //   named channel (such as `cos`, `ops`, `research`) is strictly out of scope.
+        let channel_matches = explicit_channel.is_some_and(|ch| {
+            if self.scope_channels.is_empty() {
+                ch.eq_ignore_ascii_case("imp::flywheel") || ch.eq_ignore_ascii_case("main")
+            } else {
+                self.scope_channels
+                    .iter()
+                    .any(|sc| sc.eq_ignore_ascii_case(ch))
+            }
+        });
+        if let Some(ch) = explicit_channel {
+            if !channel_matches && !ch.eq_ignore_ascii_case("main") {
+                return false;
+            }
+        }
+        if channel_matches {
+            return true;
+        }
+        if explicit_channel.is_none()
+            && self.scope_channels.is_empty()
+            && self.scope_repos.is_empty()
+        {
+            return true;
+        }
+
+        // Explicit `flywheel` marker or configured `scope_tags`.
+        if body.get("flywheel").and_then(Value::as_bool) == Some(true)
+            || tags.iter().any(|t| {
+                let tr = t.trim();
+                tr.eq_ignore_ascii_case("flywheel")
+                    || self.scope_tags.iter().any(|st| st.eq_ignore_ascii_case(tr))
+            })
+        {
+            return true;
+        }
+
+        // Explicit repo or `file_scopes` prefix match against `scope_repos`.
+        if !self.scope_repos.is_empty() {
+            if explicit_repos
+                .iter()
+                .any(|r| repo_matches_scope_list(r, &self.scope_repos))
+            {
+                return true;
+            }
+            for key in ["file_scopes", "paths", "scopes"] {
+                if let Some(arr) = body.get(key).and_then(Value::as_array) {
+                    if arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|p| path_matches_scope_list(p, &self.scope_repos))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
+    }
+
     /// Strictly validates all command arrays, URLs, roots, and scratch prefixes.
     pub fn validate(&self) -> Result<(), String> {
         if self.default_required_approvals > 10 {
             return Err("invalid flywheel.default_required_approvals: must be <= 10".to_string());
         }
+        for (field, list) in [
+            ("flywheel.scope_channels", &self.scope_channels),
+            ("flywheel.scope_repos", &self.scope_repos),
+            ("flywheel.scope_tags", &self.scope_tags),
+        ] {
+            for item in list {
+                let tr = item.trim();
+                if tr.is_empty() || item.contains('\0') {
+                    return Err(format!("invalid {field} entry '{item}': must be non-empty"));
+                }
+            }
+        }
         if let Some(ref root) = self.workspace.root {
             validate_safe_root_path("flywheel.workspace.root", root)?;
         }
-        validate_opt_cmd("flywheel.workspace.create_cmd", self.workspace.create_cmd.as_ref())?;
-        validate_opt_cmd("flywheel.workspace.status_cmd", self.workspace.status_cmd.as_ref())?;
-        validate_opt_cmd("flywheel.workspace.remove_cmd", self.workspace.remove_cmd.as_ref())?;
+        validate_opt_cmd(
+            "flywheel.workspace.create_cmd",
+            self.workspace.create_cmd.as_ref(),
+        )?;
+        validate_opt_cmd(
+            "flywheel.workspace.status_cmd",
+            self.workspace.status_cmd.as_ref(),
+        )?;
+        validate_opt_cmd(
+            "flywheel.workspace.remove_cmd",
+            self.workspace.remove_cmd.as_ref(),
+        )?;
         validate_opt_cmd("flywheel.verify.fast_cmd", self.verify.fast_cmd.as_ref())?;
         validate_opt_cmd("flywheel.verify.test_cmd", self.verify.test_cmd.as_ref())?;
         validate_opt_cmd(
             "flywheel.landing.upload_draft_cmd",
             self.landing.upload_draft_cmd.as_ref(),
         )?;
-        validate_opt_cmd("flywheel.landing.submit_cmd", self.landing.submit_cmd.as_ref())?;
+        validate_opt_cmd(
+            "flywheel.landing.pre_submit_guard_cmd",
+            self.landing.pre_submit_guard_cmd.as_ref(),
+        )?;
+        validate_opt_cmd(
+            "flywheel.landing.submit_cmd",
+            self.landing.submit_cmd.as_ref(),
+        )?;
         validate_opt_cmd(
             "flywheel.landing.verify_submitted_cmd",
             self.landing.verify_submitted_cmd.as_ref(),
@@ -232,8 +1105,62 @@ impl FlywheelConfig {
             "flywheel.landing.eval_extract_cmd",
             self.landing.eval_extract_cmd.as_ref(),
         )?;
-        validate_opt_http_url("flywheel.promotion.dev_url", self.promotion.dev_url.as_deref())?;
-        validate_opt_http_url("flywheel.promotion.main_url", self.promotion.main_url.as_deref())?;
+        if let Some(ref root) = self.landing.integration_workspace_root {
+            validate_safe_root_path("flywheel.landing.integration_workspace_root", root)?;
+            if let Some(ref ws_root) = self.workspace.root {
+                if paths_alias_or_nest(root, ws_root) {
+                    return Err(format!(
+                        "invalid flywheel.landing.integration_workspace_root '{root}': must not alias or nest inside flywheel.workspace.root '{ws_root}'"
+                    ));
+                }
+            }
+            if let Some(ref prom_root) = self.promotion.workspace_root {
+                if paths_alias_or_nest(root, prom_root) {
+                    return Err(format!(
+                        "invalid flywheel.landing.integration_workspace_root '{root}': must not alias or nest inside flywheel.promotion.workspace_root '{prom_root}'"
+                    ));
+                }
+            }
+        }
+        validate_opt_cmd(
+            "flywheel.landing.integration_prepare_cmd",
+            self.landing.integration_prepare_cmd.as_ref(),
+        )?;
+        validate_opt_cmd(
+            "flywheel.landing.integration_stack_cmd",
+            self.landing.integration_stack_cmd.as_ref(),
+        )?;
+        validate_opt_cmd(
+            "flywheel.landing.integration_rebase_cmd",
+            self.landing.integration_rebase_cmd.as_ref(),
+        )?;
+        for (idx, cmd) in self.landing.pre_submit_verify_cmds.iter().enumerate() {
+            validate_opt_cmd(
+                &format!("flywheel.landing.pre_submit_verify_cmds[{idx}]"),
+                Some(cmd),
+            )?;
+        }
+        if self.landing.max_concurrent_submits == 0 || self.landing.max_concurrent_submits > 32 {
+            return Err(
+                "invalid flywheel.landing.max_concurrent_submits: must be in 1..=32".to_string(),
+            );
+        }
+        if self.landing.submit_timeout_secs == 0 {
+            return Err("invalid flywheel.landing.submit_timeout_secs: must be >= 1".to_string());
+        }
+        if self.landing.max_consecutive_failures == 0 {
+            return Err(
+                "invalid flywheel.landing.max_consecutive_failures: must be >= 1".to_string(),
+            );
+        }
+        validate_opt_http_url(
+            "flywheel.promotion.dev_url",
+            self.promotion.dev_url.as_deref(),
+        )?;
+        validate_opt_http_url(
+            "flywheel.promotion.main_url",
+            self.promotion.main_url.as_deref(),
+        )?;
         validate_opt_cmd(
             "flywheel.promotion.stage_dev_cmd",
             self.promotion.stage_dev_cmd.as_ref(),
@@ -242,15 +1169,120 @@ impl FlywheelConfig {
             "flywheel.promotion.promote_main_cmd",
             self.promotion.promote_main_cmd.as_ref(),
         )?;
-        validate_opt_cmd("flywheel.promotion.rollback_cmd", self.promotion.rollback_cmd.as_ref())?;
+        validate_opt_cmd(
+            "flywheel.promotion.rollback_cmd",
+            self.promotion.rollback_cmd.as_ref(),
+        )?;
+        validate_opt_cmd(
+            "flywheel.promotion.diff_range_cmd",
+            self.promotion.diff_range_cmd.as_ref(),
+        )?;
+        validate_opt_cmd(
+            "flywheel.promotion.docs_verify_cmd",
+            self.promotion.docs_verify_cmd.as_ref(),
+        )?;
+        validate_opt_cmd(
+            "flywheel.promotion.ui_promote_cmd",
+            self.promotion.ui_promote_cmd.as_ref(),
+        )?;
+        if let Some(ref root) = self.promotion.workspace_root {
+            validate_safe_root_path("flywheel.promotion.workspace_root", root)?;
+        }
+        for pr in &self.promotion.plugin_roots {
+            if pr.trim().is_empty() {
+                return Err(
+                    "invalid flywheel.promotion.plugin_roots: entries must be non-empty"
+                        .to_string(),
+                );
+            }
+        }
+        if self.promotion.canary_timeout_secs == 0 {
+            return Err("invalid flywheel.promotion.canary_timeout_secs: must be >= 1".to_string());
+        }
+        if self.promotion.poll_interval_ms < 50 {
+            return Err("invalid flywheel.promotion.poll_interval_ms: must be >= 50".to_string());
+        }
+        if self.promotion.max_canary_failures == 0 {
+            return Err("invalid flywheel.promotion.max_canary_failures: must be >= 1".to_string());
+        }
         if let Some(ref root) = self.cleanup.agent_state_root {
             validate_safe_root_path("flywheel.cleanup.agent_state_root", root)?;
         }
         for prefix in &self.cleanup.tmp_prefixes {
             validate_tmp_prefix(prefix)?;
         }
+        let mut seen_executors = HashSet::new();
+        for exec in &self.executors {
+            exec.validate()?;
+            let key = exec.id.trim().to_ascii_lowercase();
+            if !seen_executors.insert(key) {
+                return Err(format!("duplicate flywheel.executors id '{}'", exec.id));
+            }
+        }
+        let mut seen_sources = HashSet::new();
+        for src in &self.sources {
+            src.validate()?;
+            let key = src.id.trim().to_ascii_lowercase();
+            if !seen_sources.insert(key) {
+                return Err(format!("duplicate flywheel.sources id '{}'", src.id));
+            }
+        }
+        self.media.validate()?;
+        self.health.validate()?;
+        self.shift_left.validate()?;
         Ok(())
     }
+}
+
+fn normalize_lexical_path(raw: &str) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for comp in std::path::Path::new(raw.trim()).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn paths_alias_or_nest(a: &str, b: &str) -> bool {
+    let pa = normalize_lexical_path(a);
+    let pb = normalize_lexical_path(b);
+    !pa.as_os_str().is_empty()
+        && !pb.as_os_str().is_empty()
+        && (pa == pb || pa.starts_with(&pb) || pb.starts_with(&pa))
+}
+
+fn normalize_repo_token(raw: &str) -> String {
+    raw.trim().trim_matches('/').to_ascii_lowercase()
+}
+
+fn repo_matches_scope_list(repo: &str, scope_repos: &[String]) -> bool {
+    let norm = normalize_repo_token(repo);
+    if norm.is_empty() {
+        return false;
+    }
+    scope_repos.iter().any(|s| {
+        let sn = normalize_repo_token(s);
+        !sn.is_empty()
+            && (norm == sn
+                || norm.ends_with(&format!("/{sn}"))
+                || sn.ends_with(&format!("/{norm}")))
+    })
+}
+
+fn path_matches_scope_list(path: &str, scope_repos: &[String]) -> bool {
+    let norm = normalize_repo_token(path);
+    if norm.is_empty() {
+        return false;
+    }
+    scope_repos.iter().any(|s| {
+        let sn = normalize_repo_token(s);
+        !sn.is_empty() && (norm == sn || norm.starts_with(&format!("{sn}/")))
+    })
 }
 
 /// Strictly validates a task or workspace slug to `[A-Za-z0-9._-]+` with no traversal or leading dot.
@@ -260,7 +1292,9 @@ pub fn sanitize_slug<'a>(field: &str, raw: &'a str) -> Result<&'a str, String> {
         || trimmed.len() > 128
         || trimmed.starts_with('.')
         || trimmed.contains("..")
-        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(format!(
             "invalid {field} '{raw}': expected 1..=128 ASCII [A-Za-z0-9._-] characters without leading '.' or '..'"
@@ -274,11 +1308,15 @@ fn validate_opt_cmd(field: &str, cmd: Option<&Vec<String>>) -> Result<(), String
         return Ok(());
     };
     if argv.is_empty() || argv[0].trim().is_empty() {
-        return Err(format!("invalid {field}: command argv must have a non-empty program name"));
+        return Err(format!(
+            "invalid {field}: command argv must have a non-empty program name"
+        ));
     }
     for (idx, arg) in argv.iter().enumerate() {
         if arg.contains('\0') {
-            return Err(format!("invalid {field}[{idx}]: must not contain NUL bytes"));
+            return Err(format!(
+                "invalid {field}[{idx}]: must not contain NUL bytes"
+            ));
         }
     }
     Ok(())
@@ -289,7 +1327,9 @@ fn validate_opt_http_url(field: &str, url: Option<&str>) -> Result<(), String> {
         return Ok(());
     };
     let trimmed = raw.trim();
-    let rest = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://"));
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"));
     let host = rest
         .and_then(|r| r.split(&['/', '?', '#'][..]).next())
         .and_then(|authority| {
@@ -339,7 +1379,9 @@ fn validate_safe_root_path(field: &str, raw: &str) -> Result<(), String> {
     }
     if let Some(home) = std::env::var_os("HOME") {
         if Path::new(&home) == path {
-            return Err(format!("invalid {field} '{raw}': must not be $HOME directly"));
+            return Err(format!(
+                "invalid {field} '{raw}': must not be $HOME directly"
+            ));
         }
     }
     Ok(())

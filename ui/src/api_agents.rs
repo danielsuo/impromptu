@@ -13,19 +13,22 @@ use crate::api::{pick_live_supervisor_principal, require_ui_roster_admin, run_js
 use crate::api_settings::resolve_settings_paths;
 use crate::api_skills::require_agent;
 use crate::auth::{is_http_untrusted, resolve_http_caller};
-use crate::multistore::{extract_and_strip_store_id, extract_store_id_param, MountedStore};
-use crate::server::{parse_req_json, ApiErr, AppState};
+use crate::multistore::{
+    extract_and_strip_store_id, extract_store_id_param, resolve_target_store, MountedStore,
+};
+use crate::server::{blocking, build_json_etag_response, parse_req_json, ApiErr, AppState};
 use crate::{resolve_ui_preferred_default_model, ServerConfig};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use impromptu_core::plugin::{
     discover_config_and_root_plugins_tolerant, discover_config_root_and_builtin_plugins_tolerant,
     is_valid_plugin_ident, Capability, ObjectDescriptor, PluginSpec,
 };
 use impromptu_models::{
-    list_active_models, model_option_from_json, model_row_to_registered_option, pick_default_model,
+    extract_context_tiers, extract_effective_bucket_keys, list_active_models,
+    model_option_from_json, model_row_to_registered_option, pick_default_model,
     status_means_unavailable, validate_model_id_syntax, RegisteredModelOption, MODEL_OBJECT_KIND,
 };
 use impromptu_services::plugin_bridge::{
@@ -38,9 +41,13 @@ use impromptu_store::{
 use impromptu_swarm::role_pool::normalize_pool_role;
 use impromptu_swarm::{
     actor_create_agent, actor_delete_with_report, actor_to_ui_json, actor_update_config,
-    agent_list, read_role_pools_snapshot, set_role_pool_model, strip_actor_prefix, Actor,
-    AgentCreateSpec, AgentCrudError, AgentRole, AgentUpdatePatch, RolePoolConfigError,
-    RolePoolsSnapshot, TAG_ACTOR, TAG_AGENT, TAG_OFFLINE, TAG_PREFIX_ROLE,
+    agent_list, collect_registered_agent_types, default_ui_order_for_type,
+    delete_role_pool_in_store, is_role_pool_suppressed, read_role_pools_snapshot,
+    role_pool_resume_warning, role_pools_snapshot_json, set_role_pool_model, set_role_pool_stopped,
+    strip_actor_prefix, Actor, AgentCreateSpec, AgentCrudError, AgentTypeId, AgentUpdatePatch,
+    RegisteredAgentType, RolePoolConfigError, RolePoolStopReq, RolePoolsSnapshot,
+    SupervisorConfig, DEFAULT_AGENT_TYPE_UI_ORDER, TAG_ACTOR, TAG_AGENT, TAG_OFFLINE,
+    TAG_PREFIX_ROLE,
 };
 use impromptu_turn::plugin::ExecPlugins;
 use serde::{Deserialize, Serialize};
@@ -194,6 +201,46 @@ fn merge_option(
     }
     if existing.option.status.is_none() && (!existing.option.available || fallback.available) {
         existing.option.status = fallback.status;
+    }
+    for bk in fallback.effective_bucket_keys {
+        if !existing.option.effective_bucket_keys.contains(&bk) {
+            existing.option.effective_bucket_keys.push(bk);
+        }
+    }
+    if existing.option.context_tiers.is_empty() && !fallback.context_tiers.is_empty() {
+        existing.option.context_tiers = fallback.context_tiers;
+    }
+    if existing.option.surface.is_none() {
+        existing.option.surface = fallback.surface;
+    }
+    if existing.option.bucket_id.is_none() {
+        existing.option.bucket_id = fallback.bucket_id;
+    }
+    if existing.option.max_tokens.is_none() {
+        existing.option.max_tokens = fallback.max_tokens;
+    }
+    if existing.option.max_output_tokens.is_none() {
+        existing.option.max_output_tokens = fallback.max_output_tokens;
+    }
+    if existing.option.cost_shorthand.is_none() {
+        existing.option.cost_shorthand = fallback.cost_shorthand;
+    }
+    if existing.option.in_config.is_none() {
+        existing.option.in_config = fallback.in_config;
+    }
+    if existing.option.source_links.is_empty() && !fallback.source_links.is_empty() {
+        existing.option.source_links = fallback.source_links;
+    }
+    if !existing.option.available || fallback.available {
+        if existing.option.no_limit.is_none() {
+            existing.option.no_limit = fallback.no_limit;
+        }
+        if existing.option.cooldown_until.is_none() {
+            existing.option.cooldown_until = fallback.cooldown_until;
+        }
+        if existing.option.last_error.is_none() {
+            existing.option.last_error = fallback.last_error;
+        }
     }
     existing.option.sources = sources.into_iter().collect();
     existing.option.aliases = aliases.into_iter().collect();
@@ -363,6 +410,21 @@ fn collect_descriptor_models(
     aliases.retain(|a| !a.trim().is_empty() && a.trim() != id);
     aliases.sort();
     aliases.dedup();
+    let surface = payload.and_then(|p| non_empty_str(p.get("surface")));
+    let bucket_id = payload.and_then(|p| non_empty_str(p.get("bucket_id")));
+    let effective_bucket_keys = extract_effective_bucket_keys(
+        payload,
+        payload.and_then(|p| p.get("meta").and_then(Value::as_object)),
+        provider.as_deref(),
+        surface.as_deref(),
+        bucket_id.as_deref(),
+    );
+    let max_tokens = payload.and_then(|p| p.get("max_tokens").and_then(Value::as_i64));
+    let context_tiers = extract_context_tiers(
+        payload,
+        payload.and_then(|p| p.get("meta").and_then(Value::as_object)),
+        max_tokens,
+    );
     vec![RegisteredModelOption {
         id,
         label,
@@ -373,6 +435,18 @@ fn collect_descriptor_models(
         available,
         aliases,
         sources: vec![desc.plugin.clone()],
+        effective_bucket_keys,
+        context_tiers,
+        surface,
+        bucket_id,
+        no_limit: None,
+        cooldown_until: None,
+        last_error: None,
+        max_tokens,
+        max_output_tokens: None,
+        cost_shorthand: None,
+        in_config: None,
+        source_links: Vec::new(),
     }]
 }
 
@@ -479,6 +553,18 @@ pub(crate) fn collect_plugin_model_catalog(
                         available: true,
                         aliases: Vec::new(),
                         sources: vec![spec.name.clone()],
+                        effective_bucket_keys: Vec::new(),
+                        context_tiers: Vec::new(),
+                        surface: None,
+                        bucket_id: None,
+                        no_limit: None,
+                        cooldown_until: None,
+                        last_error: None,
+                        max_tokens: None,
+                        max_output_tokens: None,
+                        cost_shorthand: None,
+                        in_config: None,
+                        source_links: Vec::new(),
                     },
                     true,
                     &disabled,
@@ -594,19 +680,45 @@ fn current_actor_model(actor: &Actor) -> Option<String> {
         .or_else(|| opt_trimmed(actor.meta.get("model").and_then(Value::as_str)))
 }
 
-fn agent_roles_json() -> Vec<&'static str> {
-    AgentRole::ALL.iter().map(|r| r.as_str()).collect()
+fn registered_agent_types(
+    cfg: &ServerConfig,
+    rows: &[Actor],
+) -> Result<(Vec<String>, Vec<RegisteredAgentType>), ApiErr> {
+    let types = collect_registered_agent_types(cfg.config_path.as_deref(), rows)?;
+    let roles = types.iter().map(|t| t.id.as_str().to_string()).collect();
+    Ok((roles, types))
+}
+
+fn actor_ui_order(row: &Actor, order_by_type: &HashMap<&str, i64>) -> i64 {
+    let mut best: Option<i64> = None;
+    for role in row
+        .tags
+        .iter()
+        .filter_map(|t| t.strip_prefix(TAG_PREFIX_ROLE))
+        .chain(row.spec.get("role").and_then(Value::as_str))
+    {
+        let r = role.trim();
+        if r.is_empty() {
+            continue;
+        }
+        let ord = order_by_type
+            .get(r)
+            .copied()
+            .unwrap_or_else(|| default_ui_order_for_type(r));
+        best = Some(best.map_or(ord, |cur| cur.min(ord)));
+    }
+    best.unwrap_or(DEFAULT_AGENT_TYPE_UI_ORDER)
 }
 
 pub(crate) fn resolve_supervisor_target(
     cfg: &ServerConfig,
     rows: &[Actor],
-    row: &Actor,
+    row: Option<&Actor>,
     principal: &str,
     now_ms: i64,
-) -> String {
+) -> Result<String, ApiErr> {
     let live_parent = row
-        .parent_actor_id()
+        .and_then(Actor::parent_actor_id)
         .map(|p| strip_actor_prefix(&p).to_string())
         .filter(|p| {
             p != principal
@@ -617,11 +729,21 @@ pub(crate) fn resolve_supervisor_target(
                     )
                 })
         });
-    match live_parent.or_else(|| {
-        pick_live_supervisor_principal(rows, cfg.stale_after_secs, now_ms, Some(principal))
-    }) {
-        Some(parent) => format!("supervisor:{parent}"),
-        None => "supervisor:role:lead".into(),
+    let picked = match live_parent {
+        Some(parent) => Some(parent),
+        None => pick_live_supervisor_principal(
+            rows,
+            cfg.stale_after_secs,
+            now_ms,
+            Some(principal),
+            cfg.config_path.as_deref(),
+        )?,
+    };
+    match picked {
+        Some(parent) => Ok(format!("supervisor:{parent}")),
+        None => Ok(SupervisorConfig::default_control_handle_from_path(
+            cfg.config_path.as_deref(),
+        )?),
     }
 }
 
@@ -647,7 +769,7 @@ pub(crate) fn delete_agent_in_store(
         ));
     }
     let rows = agent_list(store, None, None)?;
-    let target = resolve_supervisor_target(cfg, &rows, row, principal, now_ms);
+    let target = resolve_supervisor_target(cfg, &rows, Some(row), principal, now_ms)?;
     let report = actor_delete_with_report(store, caller, principal)?;
     let pl = json!({
         "principal": principal,
@@ -672,35 +794,49 @@ pub(crate) fn delete_agent_in_store(
     ))
 }
 
-/// `GET /api/models/catalog` — returns deduplicated models registered by all enabled plugins.
+/// `GET /api/models/catalog` — returns deduplicated models registered by all enabled plugins
+/// with strong/weak ETag (`If-None-Match` -> `304 Not Modified`), `Vary: Accept-Encoding`,
+/// `Cache-Control: no-cache`, and optional gzip compression.
 pub(crate) async fn handle_get_models_catalog(
     State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let sid = extract_store_id_param(&query, None)?;
     let include_unavailable = parse_bool_param(&query, "include_unavailable");
+    let full_detail = query.get("detail").is_some_and(|v| v.trim().eq_ignore_ascii_case("full"));
     let runtime_objects = state.plugin_host.object_descriptors();
-    run_json_for_store(&state, sid.as_deref(), move |cfg, m| {
-        let cat = collect_plugin_model_catalog(
-            cfg,
-            &m.store,
-            &m.store_path,
+    let target = resolve_target_store(&state, sid.as_deref())?;
+    let cfg = state.cfg.clone();
+    let payload_bytes = blocking(move || {
+        let mut cat = collect_plugin_model_catalog(
+            &cfg,
+            &target.store,
+            &target.store_path,
             now_epoch_ms(),
             &runtime_objects,
             include_unavailable,
         )?;
-        Ok((
-            StatusCode::OK,
-            json!({
-                "store_id": m.store_id,
-                "models": cat.models,
-                "default_model": cat.default_model,
-                "source_plugins": cat.source_plugins,
-                "total_registered": cat.all_models.len(),
-            }),
-        ))
+        let total_registered = cat.all_models.len();
+        if !full_detail {
+            for m in &mut cat.models {
+                m.source_links.clear();
+            }
+        }
+        let body = json!({
+            "store_id": target.store_id,
+            "models": cat.models,
+            "default_model": cat.default_model,
+            "source_plugins": cat.source_plugins,
+            "total_registered": total_registered,
+        });
+        serde_json::to_vec(&body)
+            .map(Bytes::from)
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
     })
-    .await
+    .await?;
+    Ok(build_json_etag_response(&method, &headers, payload_bytes, None))
 }
 
 /// `GET /api/agents` — lists persisted agent actor records and canonical supported roles.
@@ -712,19 +848,25 @@ pub(crate) async fn handle_get_agents(
     run_json_for_store(&state, sid.as_deref(), move |cfg, m| {
         let now_ms = now_epoch_ms();
         let rows = agent_list(&m.store, None, None)?;
-        let mut agents: Vec<Value> = rows
+        let (roles, agent_types) = registered_agent_types(cfg, &rows)?;
+        let order_by_type: HashMap<&str, i64> =
+            agent_types.iter().map(|t| (t.id.as_str(), t.ui_order)).collect();
+        let mut ranked: Vec<(i64, String, Value)> = rows
             .iter()
-            .map(|r| actor_to_ui_json(r, cfg.stale_after_secs, now_ms).3)
+            .map(|r| {
+                let (_, _, id, val) = actor_to_ui_json(r, cfg.stale_after_secs, now_ms);
+                (actor_ui_order(r, &order_by_type), id, val)
+            })
             .collect();
-        agents.sort_by(|a, b| {
-            a["id"].as_str().unwrap_or("").cmp(b["id"].as_str().unwrap_or(""))
-        });
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let agents: Vec<Value> = ranked.into_iter().map(|(_, _, v)| v).collect();
         Ok((
             StatusCode::OK,
             json!({
                 "store_id": m.store_id,
                 "agents": agents,
-                "roles": agent_roles_json(),
+                "roles": roles,
+                "agent_types": agent_types,
             }),
         ))
     })
@@ -740,6 +882,8 @@ pub(crate) async fn handle_get_agent(
     let sid = extract_store_id_param(&query, None)?;
     run_json_for_store(&state, sid.as_deref(), move |cfg, m| {
         let (principal, row) = require_agent(&m.store, &id)?;
+        let rows = agent_list(&m.store, None, None)?;
+        let (roles, agent_types) = registered_agent_types(cfg, &rows)?;
         let (_, _, _, agent) = actor_to_ui_json(&row, cfg.stale_after_secs, now_epoch_ms());
         Ok((
             StatusCode::OK,
@@ -747,7 +891,8 @@ pub(crate) async fn handle_get_agent(
                 "store_id": m.store_id,
                 "principal": principal,
                 "agent": agent,
-                "roles": agent_roles_json(),
+                "roles": roles,
+                "agent_types": agent_types,
             }),
         ))
     })
@@ -772,8 +917,8 @@ pub(crate) async fn handle_post_agents(
         let store = &m.store;
         require_ui_roster_admin(cfg, store, untrusted, &caller)?;
         let role = match req.role.as_deref() {
-            Some(r) => AgentRole::parse(r).map_err(ApiErr::bad)?,
-            None => AgentRole::Worker,
+            Some(r) => AgentTypeId::parse(r).map_err(ApiErr::bad)?,
+            None => AgentTypeId::worker(),
         };
         let now_ms = now_epoch_ms();
         let catalog = collect_plugin_model_catalog(
@@ -805,7 +950,7 @@ pub(crate) async fn handle_post_agents(
             &caller,
             AgentCreateSpec {
                 id: req.id,
-                role,
+                role: role.clone(),
                 model: model.clone(),
                 display_name: req.display_name,
                 description: req.description,
@@ -827,7 +972,8 @@ pub(crate) async fn handle_post_agents(
                 cfg.stale_after_secs,
                 now_ms,
                 Some(&principal),
-            ) {
+                cfg.config_path.as_deref(),
+            )? {
                 let spawn_tags: Vec<&String> = created
                     .tags
                     .iter()
@@ -904,7 +1050,7 @@ pub(crate) async fn handle_patch_agent(
         let store = &m.store;
         require_ui_roster_admin(cfg, store, untrusted, &caller)?;
         let (principal, existing) = require_agent(store, &id)?;
-        let role = req.role.as_deref().map(AgentRole::parse).transpose().map_err(ApiErr::bad)?;
+        let role = req.role.as_deref().map(AgentTypeId::parse).transpose().map_err(ApiErr::bad)?;
         let now_ms = now_epoch_ms();
         let model = match req.model.as_deref() {
             Some(raw_model) => {
@@ -997,25 +1143,59 @@ fn map_role_pool_config_err(err: RolePoolConfigError) -> ApiErr {
     }
 }
 
-fn role_pools_snapshot_json(store_id: &str, snap: RolePoolsSnapshot) -> Value {
-    let pools: Vec<_> = snap.pools.into_values().collect();
-    json!({
-        "store_id": store_id,
-        "enabled": snap.enabled,
-        "disabled_reason": snap.disabled_reason,
-        "pools": pools,
-        "paused": snap.paused,
-        "pause_reason": snap.pause_reason,
-        "paused_at_ms": snap.paused_at_ms,
-        "paused_by_external_override": snap.paused_by_external_override,
-        "config_writable": snap.config_writable,
-        "config_writable_reason": snap.config_writable_reason,
-    })
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RolePoolActionReq {
+    reason: Option<String>,
 }
 
-/// `GET /api/roles/pools` — returns all configured non-standing (`scoped` and `oneshot`)
-/// `[swarm.pools.<role>]` pools (or the synthesized legacy `[swarm.task_dispatch]` pool) in
-/// deterministic role-name order, with explicit reasons when disabled or non-writable.
+fn load_role_pools_snap(
+    cfg: &ServerConfig,
+    store: &Store,
+    protected: &[std::path::PathBuf],
+    now_ms: i64,
+) -> Result<RolePoolsSnapshot, ApiErr> {
+    read_role_pools_snapshot(store, cfg.config_path.as_deref(), protected, None, cfg.stale_after_secs, now_ms)
+        .map_err(ApiErr::bad)
+}
+
+fn require_pool_config_path(cfg: &ServerConfig) -> Result<&FsPath, ApiErr> {
+    cfg.config_path.as_deref().ok_or_else(|| ApiErr::bad("config_path is not configured on this server"))
+}
+
+fn emit_pool_config_updated(store: &Store, caller: &Caller, path: &FsPath, sections: &[&str], now_ms: i64) {
+    let _ = store.emit_event(
+        caller,
+        "config.updated",
+        "ui",
+        Some(json!({ "path": path.to_string_lossy(), "sections": sections, "saved_at_ms": now_ms })),
+    );
+}
+
+fn emit_pool_member_stops(
+    cfg: &ServerConfig,
+    store: &Store,
+    caller: &Caller,
+    principals: &[String],
+    reason: &str,
+    now_ms: i64,
+) -> Result<Vec<Value>, ApiErr> {
+    if principals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = agent_list(store, None, None)?;
+    principals
+        .iter()
+        .map(|p| {
+            let row = rows.iter().find(|r| r.short_id() == p.as_str());
+            let target = resolve_supervisor_target(cfg, &rows, row, p, now_ms)?;
+            let ev = store.emit_event(caller, "agent.stop", &target, Some(json!({ "principal": p, "reason": reason })))?;
+            Ok(json!(ev))
+        })
+        .collect()
+}
+
+/// `GET /api/roles/pools` — returns all configured non-standing (`scoped` and `oneshot`) pools.
 pub(crate) async fn handle_get_role_pools(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
@@ -1023,23 +1203,13 @@ pub(crate) async fn handle_get_role_pools(
     let sid = extract_store_id_param(&query, None)?;
     run_json_for_store(&state, sid.as_deref(), move |cfg, m| {
         let protected = resolve_settings_paths(cfg).protected_paths;
-        let snap = read_role_pools_snapshot(
-            &m.store,
-            cfg.config_path.as_deref(),
-            &protected,
-            None,
-            cfg.stale_after_secs,
-            now_epoch_ms(),
-        )
-        .map_err(ApiErr::bad)?;
+        let snap = load_role_pools_snap(cfg, &m.store, &protected, now_epoch_ms())?;
         Ok((StatusCode::OK, role_pools_snapshot_json(&m.store_id, snap)))
     })
     .await
 }
 
-/// `POST /api/roles/pools/{role}/model` — validates and atomically persists the default model for
-/// an ephemeral role pool via [`set_role_pool_model`] (preserving TOML comments, formatting, and
-/// symlinks), taking effect immediately on the next spawn without restarting the daemon.
+/// `POST /api/roles/pools/{role}/model` — validates and atomically persists a pool's default model.
 pub(crate) async fn handle_post_role_pool_model(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1058,21 +1228,14 @@ pub(crate) async fn handle_post_role_pool_model(
     let resp = run_json_for_store(&state, sid.as_deref(), move |cfg, m| {
         let store = &m.store;
         require_ui_roster_admin(cfg, store, untrusted, &caller)?;
-        let cfg_path = cfg
-            .config_path
-            .as_deref()
-            .ok_or_else(|| ApiErr::bad("config_path is not configured on this server"))?;
+        let cfg_path = require_pool_config_path(cfg)?;
         let now_ms = now_epoch_ms();
-        let catalog = collect_plugin_model_catalog(
-            cfg,
-            store,
-            &m.store_path,
-            now_ms,
-            &runtime_objects,
-            true,
-        )?;
+        let catalog = collect_plugin_model_catalog(cfg, store, &m.store_path, now_ms, &runtime_objects, true)?;
         let protected = resolve_settings_paths(cfg).protected_paths;
         let model = resolve_and_validate_model(&req.model, &catalog, None)?;
+        if is_role_pool_suppressed(store, cfg_path, &norm_role).map_err(map_role_pool_config_err)? {
+            return Err(map_role_pool_config_err(RolePoolConfigError::UnknownRole(norm_role)));
+        }
         let update = set_role_pool_model(cfg_path, &protected, &norm_role, &model)
             .map_err(map_role_pool_config_err)?;
         let mut sections = Vec::with_capacity(2);
@@ -1082,46 +1245,130 @@ pub(crate) async fn handle_post_role_pool_model(
         if update.updated_role_model {
             sections.push("roles");
         }
-        let _ = store.emit_event(
-            &caller,
-            "config.updated",
-            "ui",
-            Some(json!({
-                "path": cfg_path.to_string_lossy(),
-                "sections": sections,
-                "saved_at_ms": now_ms,
-            })),
-        );
-        let snap = read_role_pools_snapshot(
-            store,
-            Some(cfg_path),
-            &protected,
-            None,
-            cfg.stale_after_secs,
-            now_ms,
-        )
-        .map_err(ApiErr::bad)?;
+        emit_pool_config_updated(store, &caller, cfg_path, &sections, now_ms);
+        let snap = load_role_pools_snap(cfg, store, &protected, now_ms)?;
         let pool = snap.pools.get(&update.role).cloned().ok_or_else(|| {
-            ApiErr(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("updated role pool '{}' missing from reloaded snapshot", update.role),
-            )
+            ApiErr(StatusCode::INTERNAL_SERVER_ERROR, format!("updated role pool '{}' missing from reloaded snapshot", update.role))
         })?;
-        let snapshot = role_pools_snapshot_json(&m.store_id, snap);
-        Ok((
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "store_id": m.store_id,
-                "role": update.role,
-                "model": update.model,
-                "updated_role_model": update.updated_role_model,
-                "updated_pool_model": update.updated_pool_model,
-                "updated_legacy_default": update.updated_legacy_default,
-                "pool": pool,
-                "snapshot": snapshot,
-            }),
-        ))
+        Ok((StatusCode::OK, json!({
+            "ok": true, "store_id": m.store_id, "role": update.role, "model": update.model,
+            "updated_role_model": update.updated_role_model, "updated_pool_model": update.updated_pool_model,
+            "updated_legacy_default": update.updated_legacy_default, "pool": pool,
+            "snapshot": role_pools_snapshot_json(&m.store_id, snap),
+        })))
+    })
+    .await?;
+    state.read_cache.invalidate_observatory(None);
+    state.read_cache.invalidate_catalog();
+    Ok(resp)
+}
+
+/// `POST /api/roles/pools/{role}/{stop|resume|start}` — idempotently stops or resumes a role pool.
+pub(crate) async fn handle_post_role_pool_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((role, action)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = is_http_untrusted(&headers);
+    let (stopped, canon_action) = match action.as_str() {
+        "stop" => (true, "stop"),
+        "resume" | "start" => (false, "resume"),
+        _ => return Err(ApiErr::not_found("not found")),
+    };
+    let mut raw: Value = parse_req_json(&body, "role pool action")?;
+    let sid = extract_and_strip_store_id(&query, &mut raw)?;
+    let req: RolePoolActionReq = serde_json::from_value(raw)
+        .map_err(|e| ApiErr::bad(format!("invalid role pool action payload: {e}")))?;
+    let resp = run_json_for_store(&state, sid.as_deref(), move |cfg, m| {
+        let store = &m.store;
+        require_ui_roster_admin(cfg, store, untrusted, &caller)?;
+        let norm_role = normalize_pool_role(&role).map_err(ApiErr::bad)?;
+        let cfg_path = require_pool_config_path(cfg)?;
+        let now_ms = now_epoch_ms();
+        let upd = set_role_pool_stopped(store, &caller, RolePoolStopReq {
+            config_path: Some(cfg_path), role: &norm_role, stopped, reason: req.reason.as_deref(), now_ms,
+        }).map_err(map_role_pool_config_err)?;
+        let protected = resolve_settings_paths(cfg).protected_paths;
+        let snap = load_role_pools_snap(cfg, store, &protected, now_ms)?;
+        let pool = snap.pools.get(&norm_role).cloned().ok_or_else(|| {
+            ApiErr(StatusCode::INTERNAL_SERVER_ERROR, format!("role pool '{norm_role}' missing from reloaded snapshot"))
+        })?;
+        let stopped_principals = if stopped && !upd.already_in_state {
+            pool.active_principals.clone()
+        } else {
+            Vec::new()
+        };
+        let stop_reason = upd.reason.as_deref().unwrap_or("role pool stopped");
+        let events = emit_pool_member_stops(cfg, store, &caller, &stopped_principals, stop_reason, now_ms)?;
+        let warning = (!stopped).then(|| role_pool_resume_warning(&snap, &pool)).flatten();
+        let status = if events.is_empty() { StatusCode::OK } else { StatusCode::ACCEPTED };
+        let mut out = json!({
+            "ok": true, "store_id": m.store_id, "role": norm_role,
+            "principal": format!("pool:{norm_role}"), "action": canon_action,
+            "deleted": false, "ephemeral": true, "stopped": pool.stopped,
+            "already_in_state": upd.already_in_state, "paused": pool.paused,
+            "paused_by_external_override": snap.paused_by_external_override,
+            "stopped_principals": stopped_principals, "events": events, "pool": pool,
+        });
+        if let Some(r) = pool.pause_reason.as_deref() { out["pause_reason"] = json!(r); }
+        if let Some(w) = warning { out["warning"] = json!(w); }
+        out["snapshot"] = role_pools_snapshot_json(&m.store_id, snap);
+        Ok((status, out))
+    })
+    .await?;
+    state.read_cache.invalidate_observatory(None);
+    Ok(resp)
+}
+
+/// `DELETE /api/roles/pools/{role}` — removes an ephemeral pool definition (`force=true` if active).
+pub(crate) async fn handle_delete_role_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(role): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = is_http_untrusted(&headers);
+    let sid = extract_store_id_param(&query, None)?;
+    let force = parse_bool_param(&query, "force");
+    let resp = run_json_for_store(&state, sid.as_deref(), move |cfg, m| {
+        let store = &m.store;
+        require_ui_roster_admin(cfg, store, untrusted, &caller)?;
+        let norm_role = normalize_pool_role(&role).map_err(ApiErr::bad)?;
+        let cfg_path = require_pool_config_path(cfg)?;
+        let protected = resolve_settings_paths(cfg).protected_paths;
+        let now_ms = now_epoch_ms();
+        let before = load_role_pools_snap(cfg, store, &protected, now_ms)?;
+        if !before.config_writable && cfg_path.exists() {
+            return Err(ApiErr(StatusCode::FORBIDDEN, before.config_writable_reason.unwrap_or_else(|| "config file is not writable".into())));
+        }
+        let active = before.pools.get(&norm_role).map(|p| p.active_principals.clone()).unwrap_or_default();
+        if !active.is_empty() && !force {
+            return Err(ApiErr(StatusCode::CONFLICT, format!(
+                "role pool '{norm_role}' has {} active instance(s); pass force=true to stop and delete it",
+                active.len()
+            )));
+        }
+        let upd = delete_role_pool_in_store(store, cfg_path, &protected, &norm_role)
+            .map_err(map_role_pool_config_err)?;
+        let mut sections = Vec::with_capacity(2);
+        if upd.removed_deploy { sections.push("deploy"); }
+        if upd.removed_pool || upd.disabled_dispatch { sections.push("swarm"); }
+        emit_pool_config_updated(store, &caller, cfg_path, &sections, now_ms);
+        let reason = format!("role pool '{norm_role}' deleted");
+        let events = emit_pool_member_stops(cfg, store, &caller, &active, &reason, now_ms)?;
+        let snap = load_role_pools_snap(cfg, store, &protected, now_ms)?;
+        let was_active = !active.is_empty();
+        Ok((StatusCode::OK, json!({
+            "ok": true, "store_id": m.store_id, "role": norm_role,
+            "principal": format!("pool:{norm_role}"), "action": "delete",
+            "deleted": true, "was_active": was_active, "was_online": was_active,
+            "stopped_principals": active, "events": events,
+            "snapshot": role_pools_snapshot_json(&m.store_id, snap),
+        })))
     })
     .await?;
     state.read_cache.invalidate_observatory(None);

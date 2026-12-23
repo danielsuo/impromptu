@@ -430,7 +430,12 @@ impl AgentServices {
             Some(p) => {
                 let (role_m, swarm_m) =
                     resolve_role_and_swarm_models(&root, p, role.as_deref())?;
-                role_m.or(swarm_m).or_else(|| opt_trimmed(root["models"]["default"].as_str()))
+                let agent_m =
+                    crate::policy::resolve_agent_model_from_root(&root, p, role.as_deref())?;
+                agent_m
+                    .or(role_m)
+                    .or(swarm_m)
+                    .or_else(|| opt_trimmed(root["models"]["default"].as_str()))
             }
             None => None,
         };

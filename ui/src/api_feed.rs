@@ -2,7 +2,8 @@
 //! `Store` `node_tag_index` and typed `Edge.kind` relations (zero `tags`/`node_tags`/`edge_tags`
 //! ORM tables).
 
-use crate::api::{require_ui_roster_admin, run_json_for_store};
+use crate::api::{project_waiting_on_with_entries, require_ui_roster_admin, run_json_for_store};
+use crate::api_ops::{extract_client_op_id, run_reserved_op_sync, OpExecOk, ReservedOpCtx};
 use crate::auth::{is_http_untrusted, resolve_http_caller};
 use crate::multistore::{extract_and_strip_store_id, extract_store_id_param};
 use crate::server::{parse_req_json, ApiErr, AppState};
@@ -10,27 +11,36 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use impromptu_store::{list_tag_summaries, Edge, Node, NodeTagEntry, Store};
+use impromptu_store::{
+    Edge, IncomingSummary, IncomingSummarySpec, IncomingTreeQuery, Node, NodeTagEntry,
+    OutEdgeTargetFilter, Store, StoreRead, StoreReadResult, TagExclusion, TagSummary,
+    TaggedPageItem, TaggedPageQuery, MAX_SNAPSHOT_READS,
+};
 #[cfg(test)]
 use impromptu_swarm::DEFAULT_STALE_AFTER_SECS;
 use impromptu_swarm::{
     channel_create, channel_delete, channel_update, channel_usage_counts,
-    collect_activity_snapshot, collect_thread_activity, is_excluded_chat_post_node,
-    is_non_post_node, list_registered_plugin_channels, list_registered_user_channels,
-    parse_channel_name, parse_plugin_channel_node, parse_user_channel_node,
-    resolve_about_tag_plugin_channel, resolve_node_channel, resolve_node_plugin_channel,
-    ChannelCreateReq, ChannelCrudError, ChannelUpdateReq, RegisteredPluginChannel,
-    RegisteredUserChannel, ThreadActivity, ThreadActivityOpts, EDGE_KIND_FORKED_FROM, MAIN_CHANNEL,
-    MESSAGE_TAG,
+    collect_activity_snapshot, collect_thread_activity, derived_work_for_messages,
+    is_excluded_chat_post_node, is_non_post_node, list_registered_plugin_channels,
+    list_registered_user_channels, origin_messages_for, parse_channel_name,
+    parse_plugin_channel_node, parse_user_channel_node, resolve_about_tag_plugin_channel,
+    resolve_node_channel, resolve_node_plugin_channel, ChannelCreateReq, ChannelCrudError,
+    ChannelUpdateReq, DerivedWorkRef, OriginMessageRef, RegisteredPluginChannel,
+    RegisteredUserChannel, ThreadActivity, ThreadActivityOpts, BRANCH_TAG, EDGE_KIND_DERIVED_FROM,
+    EDGE_KIND_FORKED_FROM, EXCLUDED_CHAT_POST_TAGS, MAIN_CHANNEL, MESSAGE_TAG, NON_POST_NODE_TAGS,
+    TAG_GOAL, TAG_PLUGIN_CHANNEL, TAG_TASK, TAG_USER_CHANNEL,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const DEFAULT_CHANNEL_LIMIT: usize = 30;
-const DEFAULT_THREAD_LIMIT: usize = 50;
+const DEFAULT_CHANNEL_LIMIT: usize = 75;
+const DEFAULT_THREAD_LIMIT: usize = 75;
 const MAX_FEED_LIMIT: usize = 100;
 const MAX_THREAD_DESCENDANTS: usize = 2000;
+const MAX_REPLY_SUMMARY_AUTHORS: usize = 3;
+const TYPED_REPLY_EDGE_KINDS: &[&str] = &["reply_to", "replies_to", "parent"];
+const ALL_REPLY_EDGE_KINDS: &[&str] = &["", "parent", "replies_to", "reply_to"];
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -48,25 +58,143 @@ pub(crate) struct FeedQueryStats {
     pub(crate) node_tag_batches: usize,
     pub(crate) node_gets: usize,
     pub(crate) edge_lists: usize,
+    pub(crate) provenance_lookups: usize,
 }
 
-struct DescendantReplies {
-    entries: Vec<(i64, Node)>,
-    edges: Vec<Edge>,
+fn internal_err(e: String) -> ApiErr {
+    ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e)
 }
 
-fn load_node_tags_for_nodes(
-    store: &Store,
-    node_ids: &[String],
-) -> Result<Vec<NodeTagEntry>, ApiErr> {
-    let mut out = Vec::new();
-    for nid in node_ids {
-        let entries = store
-            .tag_entries(Some(nid), None, None)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        out.extend(entries);
+fn reply_edge_kinds() -> Vec<String> {
+    ALL_REPLY_EDGE_KINDS.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn feed_tag_exclusion(
+    include_conditional: bool,
+    extra_exclude: impl IntoIterator<Item = String>,
+) -> TagExclusion {
+    let mut exclude_tags: Vec<String> =
+        NON_POST_NODE_TAGS.iter().map(|s| (*s).to_string()).collect();
+    exclude_tags.extend(extra_exclude);
+    if include_conditional {
+        TagExclusion {
+            exclude_tags,
+            unless_tag: Some(MESSAGE_TAG.to_string()),
+            conditional_exclude_tags: EXCLUDED_CHAT_POST_TAGS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    } else {
+        TagExclusion { exclude_tags, ..Default::default() }
     }
-    Ok(out)
+}
+
+fn untyped_reply_target_filters(include_post: bool) -> Vec<OutEdgeTargetFilter> {
+    let non_post: Vec<String> = NON_POST_NODE_TAGS.iter().map(|s| (*s).to_string()).collect();
+    let mut filters = vec![
+        OutEdgeTargetFilter {
+            kinds: vec![String::new()],
+            target_any_tags: vec![MESSAGE_TAG.to_string()],
+            target_exclude_tags: non_post.clone(),
+        },
+        OutEdgeTargetFilter {
+            kinds: vec![String::new()],
+            target_any_tags: vec![BRANCH_TAG.to_string()],
+            target_exclude_tags: Vec::new(),
+        },
+    ];
+    if include_post {
+        let mut post_excl = non_post;
+        post_excl.extend(EXCLUDED_CHAT_POST_TAGS.iter().map(|s| (*s).to_string()));
+        filters.push(OutEdgeTargetFilter {
+            kinds: vec![String::new()],
+            target_any_tags: vec!["post".to_string()],
+            target_exclude_tags: post_excl,
+        });
+    }
+    filters
+}
+
+fn parse_channel_snapshot_results(
+    store: &Store,
+    plugin_res: Option<StoreReadResult>,
+    user_res: Option<StoreReadResult>,
+) -> Result<(Vec<RegisteredPluginChannel>, Vec<RegisteredUserChannel>), ApiErr> {
+    let plugin_nodes = match plugin_res {
+        Some(StoreReadResult::Nodes(rows)) => rows,
+        other => return Err(internal_err(format!("unexpected plugin_channel result: {other:?}"))),
+    };
+    let mut registered: Vec<RegisteredPluginChannel> =
+        plugin_nodes.iter().filter_map(parse_plugin_channel_node).collect();
+    registered.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+
+    let user_nodes = match user_res {
+        Some(StoreReadResult::Nodes(rows)) => rows,
+        other => return Err(internal_err(format!("unexpected user_channel result: {other:?}"))),
+    };
+    let user_channels = if user_nodes.len() < 500 {
+        let mut out: Vec<RegisteredUserChannel> =
+            user_nodes.iter().filter_map(parse_user_channel_node).collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    } else {
+        list_registered_user_channels(store).map_err(internal_err)?
+    };
+    Ok((registered, user_channels))
+}
+
+fn page_tag_summaries(node_tags: &[NodeTagEntry]) -> Vec<TagSummary> {
+    let mut by_tag: BTreeMap<&str, (usize, i64)> = BTreeMap::new();
+    for nt in node_tags {
+        let slot = by_tag.entry(nt.tag.as_str()).or_insert((0, nt.created_at));
+        slot.0 += 1;
+        if nt.created_at < slot.1 {
+            slot.1 = nt.created_at;
+        }
+    }
+    let mut out: Vec<TagSummary> = by_tag
+        .into_iter()
+        .map(|(name, (count, created_at))| TagSummary {
+            name: name.to_string(),
+            count,
+            node_count: count,
+            created_at,
+        })
+        .collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+fn batch_load_nodes(
+    store: &Store,
+    ids: &[String],
+    cache: &mut HashMap<String, Option<Node>>,
+    stats: &mut FeedQueryStats,
+) -> Result<(), ApiErr> {
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for id in ids {
+        if !id.is_empty() && !cache.contains_key(id) && seen.insert(id.as_str()) {
+            missing.push(id.clone());
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    for chunk in missing.chunks(MAX_SNAPSHOT_READS) {
+        stats.node_gets += chunk.len();
+        let reads = chunk.iter().map(|id| StoreRead::Node { id: id.clone() }).collect();
+        let snap = store.read_snapshot(reads).map_err(internal_err)?;
+        for (id, res) in chunk.iter().zip(snap.results) {
+            let node = match res {
+                StoreReadResult::Node(n) => n.filter(|n| !n.deleted),
+                other => return Err(internal_err(format!("unexpected Node result: {other:?}"))),
+            };
+            cache.insert(id.clone(), node);
+        }
+    }
+    Ok(())
 }
 
 fn is_reply_edge(edge: &Edge) -> bool {
@@ -97,6 +225,7 @@ fn is_reply_edge(edge: &Edge) -> bool {
             | "dismisses"
             | "subscribes"
             | "child_of"
+            | EDGE_KIND_DERIVED_FROM
             | EDGE_KIND_FORKED_FROM
     ) {
         return false;
@@ -159,93 +288,30 @@ fn resolve_effective_feed_channel(
     MAIN_CHANNEL.to_string()
 }
 
-fn resolve_feed_node_channel(
-    store: &Store,
-    node: &Node,
-    registered: &[RegisteredPluginChannel],
-    user_channels: &[RegisteredUserChannel],
-    stats: &mut FeedQueryStats,
-) -> Result<String, ApiErr> {
-    if registered.is_empty() && user_channels.is_empty() {
-        return Ok(MAIN_CHANNEL.to_string());
-    }
-    if let Some(ch) = resolve_node_channel(node, registered, user_channels) {
-        return Ok(ch);
-    }
-    let has_about_routes = registered.iter().any(|rc| !rc.route_about_tags.is_empty());
-    if has_about_routes || !user_channels.is_empty() {
-        for key in ["node_id", "nodeId", "task_id", "taskId", "about"] {
-            if let Some(raw) = node.body.get(key).and_then(Value::as_str) {
-                let id = raw.trim().strip_prefix("node:").unwrap_or(raw.trim()).trim();
-                if id.is_empty() || id == node.id {
-                    continue;
-                }
-                stats.node_gets += 1;
-                if let Some(target) = store
-                    .node_get(id)
-                    .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err))?
-                {
-                    if let Some(ch) = resolve_node_channel(&target, registered, user_channels)
-                        .or_else(|| resolve_about_tag_plugin_channel(&target, registered, true))
-                    {
-                        return Ok(ch);
-                    }
-                }
-            }
-        }
-        if let Some(arr) = node.body.get("about").and_then(Value::as_array) {
-            for item in arr {
-                let Some(raw) = item.as_str() else { continue };
-                let id = raw.trim().strip_prefix("node:").unwrap_or(raw.trim()).trim();
-                if id.is_empty() || id == node.id {
-                    continue;
-                }
-                stats.node_gets += 1;
-                if let Some(target) = store
-                    .node_get(id)
-                    .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err))?
-                {
-                    if let Some(ch) = resolve_node_channel(&target, registered, user_channels)
-                        .or_else(|| resolve_about_tag_plugin_channel(&target, registered, true))
-                    {
-                        return Ok(ch);
-                    }
-                }
+fn body_about_ref_ids(node: &Node) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["node_id", "nodeId", "task_id", "taskId", "about"] {
+        if let Some(raw) = node.body.get(key).and_then(Value::as_str) {
+            let id = raw.trim().strip_prefix("node:").unwrap_or(raw.trim()).trim();
+            if !id.is_empty() && id != node.id {
+                out.push(id.to_string());
             }
         }
     }
-    Ok(MAIN_CHANNEL.to_string())
+    if let Some(arr) = node.body.get("about").and_then(Value::as_array) {
+        for item in arr {
+            let Some(raw) = item.as_str() else { continue };
+            let id = raw.trim().strip_prefix("node:").unwrap_or(raw.trim()).trim();
+            if !id.is_empty() && id != node.id {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
 }
 
-/// Resolves the reply parent of `node` (if any) and returns the node's outgoing edges so the
-/// caller can reuse them without a second `edge_list` query.
-fn find_reply_parent(
-    store: &Store,
-    node: &Node,
-    stats: &mut FeedQueryStats,
-) -> Result<(Option<Node>, Vec<Edge>), ApiErr> {
-    stats.edge_lists += 1;
-    let out_edges = store
-        .edge_list(Some(&node.id), None)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    for e in &out_edges {
-        if is_reply_edge(e) {
-            let target_id = &e.dst["node:".len()..];
-            let is_untyped = e.kind.trim().is_empty();
-            stats.node_gets += 1;
-            if let Some(target) = store
-                .node_get(target_id)
-                .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err))?
-            {
-                // Untyped edges from a task-root audit message to its `task` node express
-                // subject linkage, not a reply to a chat parent.
-                if !is_untyped || is_thread_parent_node(&target) {
-                    return Ok((Some(target), out_edges));
-                }
-            }
-        }
-    }
-    let reply_ref = node.body["reply_to"]
+fn body_reply_ref(node: &Node) -> Option<&str> {
+    node.body["reply_to"]
         .as_str()
         .or_else(|| node.body["replyTo"].as_str())
         .or_else(|| node.body["parent_id"].as_str())
@@ -254,160 +320,151 @@ fn find_reply_parent(
         .or_else(|| node.body["threadId"].as_str())
         .map(str::trim)
         .map(|s| s.strip_prefix("node:").unwrap_or(s))
-        .filter(|s| !s.is_empty() && *s != node.id);
-    if let Some(target_id) = reply_ref {
-        stats.node_gets += 1;
-        if let Some(target) = store
-            .node_get(target_id)
-            .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err))?
-        {
-            return Ok((Some(target), out_edges));
-        }
-    }
-    if let Some(target_id) = node.body["node_id"]
+        .filter(|s| !s.is_empty() && *s != node.id)
+}
+
+fn body_node_id_ref(node: &Node) -> Option<&str> {
+    let has_explicit_thread = node.body["thread_id"]
         .as_str()
+        .or_else(|| node.body["threadId"].as_str())
+        .map(str::trim)
+        .map(|s| s.strip_prefix("node:").unwrap_or(s))
+        .is_some_and(|s| !s.is_empty());
+    if has_explicit_thread {
+        return None;
+    }
+    node.body["node_id"]
+        .as_str()
+        .or_else(|| node.body["nodeId"].as_str())
         .map(str::trim)
         .map(|s| s.strip_prefix("node:").unwrap_or(s))
         .filter(|s| !s.is_empty() && *s != node.id)
-    {
-        stats.node_gets += 1;
-        if let Some(target) = store
-            .node_get(target_id)
-            .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err))?
-            .filter(is_thread_parent_node)
-        {
-            return Ok((Some(target), out_edges));
-        }
-    }
-    Ok((None, out_edges))
 }
 
-fn check_reply_and_edges(
-    store: &Store,
+fn resolve_feed_node_channel_cached(
     node: &Node,
-    stats: &mut FeedQueryStats,
-) -> Result<(bool, Vec<Edge>), ApiErr> {
-    let (parent, out_edges) = find_reply_parent(store, node, stats)?;
-    Ok((parent.is_some(), out_edges))
+    registered: &[RegisteredPluginChannel],
+    user_channels: &[RegisteredUserChannel],
+    cache: &HashMap<String, Option<Node>>,
+) -> String {
+    if registered.is_empty() && user_channels.is_empty() {
+        return MAIN_CHANNEL.to_string();
+    }
+    if let Some(ch) = resolve_node_channel(node, registered, user_channels) {
+        return ch;
+    }
+    let has_about_routes = registered.iter().any(|rc| !rc.route_about_tags.is_empty());
+    if has_about_routes || !user_channels.is_empty() {
+        for id in body_about_ref_ids(node) {
+            if let Some(Some(target)) = cache.get(&id) {
+                if let Some(ch) = resolve_node_channel(target, registered, user_channels)
+                    .or_else(|| resolve_about_tag_plugin_channel(target, registered, true))
+                {
+                    return ch;
+                }
+            }
+        }
+    }
+    MAIN_CHANNEL.to_string()
+}
+
+fn find_reply_parent_cached<'a>(
+    node: &Node,
+    out_edges: &[Edge],
+    cache: &'a HashMap<String, Option<Node>>,
+) -> Option<&'a Node> {
+    for e in out_edges {
+        if is_reply_edge(e) {
+            let target_id = &e.dst["node:".len()..];
+            let is_untyped = e.kind.trim().is_empty();
+            if let Some(Some(target)) = cache.get(target_id) {
+                // Untyped edges from a task-root audit message to its `task` node express
+                // subject linkage, not a reply to a chat parent.
+                if !is_untyped || is_thread_parent_node(target) {
+                    return Some(target);
+                }
+            }
+        }
+    }
+    if let Some(target_id) = body_reply_ref(node) {
+        if let Some(Some(target)) = cache.get(target_id) {
+            return Some(target);
+        }
+    }
+    if let Some(target_id) = body_node_id_ref(node) {
+        if let Some(Some(target)) = cache.get(target_id) {
+            if is_thread_parent_node(target) {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
+fn collect_reply_ref_ids(node: &Node, out_edges: &[Edge], out: &mut Vec<String>) {
+    for e in out_edges {
+        if is_reply_edge(e) {
+            out.push(e.dst["node:".len()..].to_string());
+        }
+    }
+    if let Some(id) = body_reply_ref(node) {
+        out.push(id.to_string());
+    }
+    if let Some(id) = body_node_id_ref(node) {
+        out.push(id.to_string());
+    }
 }
 
 /// Walks reply-parent edges/fields up to the thread root (cycle-safe, max 32 hops) so deep-links
 /// targeting a reply ID resolve to the enclosing thread root.
-fn resolve_thread_root_node(
+fn resolve_thread_root_from(
     store: &Store,
-    start_id: &str,
+    start: Node,
+    mut cur_edges: Vec<Edge>,
+    cache: &mut HashMap<String, Option<Node>>,
     stats: &mut FeedQueryStats,
 ) -> Result<Node, ApiErr> {
-    stats.node_gets += 1;
-    let mut cur = store
-        .node_get(start_id)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .filter(|n| !n.deleted)
-        .ok_or_else(|| ApiErr::not_found("thread root not found"))?;
+    let mut cur = start;
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(cur.id.clone());
     for _ in 0..32 {
-        let (parent, _) = find_reply_parent(store, &cur, stats)?;
-        let Some(p) = parent.filter(|n| !n.deleted && !visited.contains(&n.id)) else {
+        let mut refs = Vec::new();
+        collect_reply_ref_ids(&cur, &cur_edges, &mut refs);
+        batch_load_nodes(store, &refs, cache, stats)?;
+        let Some(parent) = find_reply_parent_cached(&cur, &cur_edges, cache)
+            .filter(|n| !n.deleted && !visited.contains(&n.id))
+            .cloned()
+        else {
             break;
         };
-        visited.insert(p.id.clone());
-        cur = p;
+        visited.insert(parent.id.clone());
+        stats.edge_lists += 1;
+        cur_edges = store.edge_list(Some(&parent.id), None).map_err(internal_err)?;
+        cur = parent;
     }
     Ok(cur)
 }
 
-fn fetch_tag_batch(
-    store: &Store,
-    canonical_tag: &str,
-    cursor: Option<(i64, Option<&str>)>,
-    batch_limit: usize,
-    stats: &mut FeedQueryStats,
-) -> Result<(Vec<NodeTagEntry>, bool), ApiErr> {
-    stats.node_tag_batches += 1;
-    let (before_ts, before_id) = match cursor {
-        Some((ts, bid)) => (Some(ts), bid),
-        None => (None, None),
-    };
-    let rows = store
-        .tag_entries_page(canonical_tag, before_ts, before_id, Some(batch_limit))
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let exhausted = rows.len() < batch_limit;
-    Ok((rows, exhausted))
-}
-
-fn collect_descendant_replies(
-    store: &Store,
-    root_id: &str,
-    exclude_plugin_channels: &[RegisteredPluginChannel],
-    stats: &mut FeedQueryStats,
-) -> Result<DescendantReplies, ApiErr> {
-    let mut visited: HashSet<String> = HashSet::new();
-    visited.insert(root_id.to_string());
-    let mut queue: Vec<String> = vec![root_id.to_string()];
-    let mut entries: Vec<(i64, Node)> = Vec::new();
-    let mut edges: Vec<Edge> = Vec::new();
-
-    while let Some(target_id) = queue.pop() {
-        if entries.len() >= MAX_THREAD_DESCENDANTS {
-            break;
-        }
-        let dst = format!("node:{target_id}");
-        stats.edge_lists += 1;
-        let incoming = store
-            .edge_list(None, Some(&dst))
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        for e in incoming {
-            if !is_reply_edge(&e) || !visited.insert(e.src.clone()) {
-                continue;
-            }
-            stats.node_gets += 1;
-            if let Some(rep) = store
-                .node_get(&e.src)
-                .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err))?
-            {
-                if is_excluded_from_feed(&rep) {
-                    continue;
-                }
-                if !exclude_plugin_channels.is_empty()
-                    && resolve_node_plugin_channel(&rep, exclude_plugin_channels).is_some()
-                {
-                    // Skip before pushing to `queue` so the entire descendant subtree under a
-                    // plugin-channel reply is pruned from `main` threads.
-                    continue;
-                }
-                let edge_ts = e.created_at;
-                edges.push(e);
-                queue.push(rep.id.clone());
-                entries.push((edge_ts, rep));
-            }
-        }
-    }
-    Ok(DescendantReplies { entries, edges })
-}
-
-fn sort_chrono_entries(entries: &mut [(i64, Node)]) {
-    entries.sort_by(|(ta, a), (tb, b)| ta.cmp(tb).then_with(|| a.id.cmp(&b.id)));
-}
-
-fn is_before_cursor(ts: i64, id: &str, before_ts: Option<i64>, before_id: Option<&str>) -> bool {
-    match before_ts {
-        None => true,
-        Some(bts) => ts < bts || (ts == bts && before_id.is_some_and(|bid| id < bid)),
-    }
-}
-
-struct PendingTagEntry {
-    entry: NodeTagEntry,
+struct PendingPageItem {
+    item: TaggedPageItem,
     from_message: bool,
 }
 
-fn cmp_pending_entry_desc(a: &PendingTagEntry, b: &PendingTagEntry) -> std::cmp::Ordering {
-    b.entry
+fn cmp_pending_item_desc(a: &PendingPageItem, b: &PendingPageItem) -> std::cmp::Ordering {
+    b.item
         .created_at
-        .cmp(&a.entry.created_at)
-        .then_with(|| b.entry.node_id.cmp(&a.entry.node_id))
+        .cmp(&a.item.created_at)
+        .then_with(|| b.item.node.id.cmp(&a.item.node.id))
         .then_with(|| a.from_message.cmp(&b.from_message))
+}
+
+fn reply_summary_json(summary: &IncomingSummary) -> Value {
+    json!({
+        "count": summary.count,
+        "last_reply_at": summary.last_created_at,
+        "last_reply_id": summary.last_id,
+        "authors": summary.owners,
+    })
 }
 
 fn parse_before_cursor(q: &FeedQueryParams) -> Result<Option<(i64, Option<String>)>, ApiErr> {
@@ -419,12 +476,55 @@ fn parse_before_cursor(q: &FeedQueryParams) -> Result<Option<(i64, Option<String
     }
 }
 
+fn load_page_derived_goals(
+    store: &Store,
+    message_ids: &[String],
+    stats: &mut FeedQueryStats,
+) -> Result<BTreeMap<String, Vec<DerivedWorkRef>>, ApiErr> {
+    stats.provenance_lookups += message_ids.len();
+    derived_work_for_messages(store, message_ids)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+fn resolve_thread_origin_messages(
+    store: &Store,
+    root: &Node,
+    stats: &mut FeedQueryStats,
+) -> Result<Vec<OriginMessageRef>, ApiErr> {
+    let is_work = |n: &Node| !n.deleted && (n.has_tag(TAG_TASK) || n.has_tag(TAG_GOAL));
+    if is_work(root) {
+        stats.provenance_lookups += 1;
+        return origin_messages_for(store, root)
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
+    for key in ["node_id", "nodeId", "task_id", "taskId", "goal_id", "goalId", "about"] {
+        let Some(raw) = root.body.get(key).and_then(Value::as_str) else { continue };
+        let id = raw.trim().strip_prefix("node:").unwrap_or(raw.trim()).trim();
+        if id.is_empty() || id == root.id {
+            continue;
+        }
+        stats.node_gets += 1;
+        if let Some(target) = store
+            .node_get(id)
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .filter(is_work)
+        {
+            stats.provenance_lookups += 1;
+            return origin_messages_for(store, &target)
+                .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e));
+        }
+    }
+    Ok(Vec::new())
+}
+
 fn node_with_activity(
     node: Node,
     created_at: Option<i64>,
     activity_by_thread: &BTreeMap<String, ThreadActivity>,
+    tag_entries: &[NodeTagEntry],
 ) -> Result<Value, ApiErr> {
     let activity = activity_by_thread.get(&node.id).cloned();
+    let waiting_on = project_waiting_on_with_entries(&node.id, &node.tags, tag_entries);
     let mut val =
         serde_json::to_value(node).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Some(obj) = val.as_object_mut() {
@@ -435,6 +535,7 @@ fn node_with_activity(
             Some(act) => json!(act),
             None => Value::Null,
         });
+        obj.insert("waiting_on".into(), json!(waiting_on));
     }
     Ok(val)
 }
@@ -454,128 +555,268 @@ pub(crate) fn query_channel_feed_with_opts(
     channel: &str,
     stale_after_secs: u64,
 ) -> Result<(StatusCode, Value, FeedQueryStats), ApiErr> {
+    let init_cursor = parse_before_cursor(q)?;
     let mut stats = FeedQueryStats::default();
     let limit = q.limit.unwrap_or(DEFAULT_CHANNEL_LIMIT).clamp(1, MAX_FEED_LIMIT);
-    let registered = list_registered_plugin_channels(store)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let user_channels = list_registered_user_channels(store)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    // Load channel registries and probe whether `message` / legacy `post` streams exist in 1 RPC.
+    let init_snap = store
+        .read_snapshot(vec![
+            StoreRead::Nodes {
+                owner: None,
+                tags: vec![TAG_PLUGIN_CHANNEL.into()],
+                any_tags: Vec::new(),
+                exclude_tags: Vec::new(),
+                limit: Some(64),
+            },
+            StoreRead::Nodes {
+                owner: None,
+                tags: vec![TAG_USER_CHANNEL.into()],
+                any_tags: Vec::new(),
+                exclude_tags: Vec::new(),
+                limit: Some(500),
+            },
+            StoreRead::NodeTagEntries {
+                id: None,
+                tag: Some(MESSAGE_TAG.into()),
+                before_ts: None,
+                before_id: None,
+                limit: Some(1),
+            },
+            StoreRead::NodeTagEntries {
+                id: None,
+                tag: Some("post".into()),
+                before_ts: None,
+                before_id: None,
+                limit: Some(1),
+            },
+        ])
+        .map_err(internal_err)?;
+    let mut init_iter = init_snap.results.into_iter();
+    let (registered, user_channels) =
+        parse_channel_snapshot_results(store, init_iter.next(), init_iter.next())?;
+    let tag_head = |res: Option<StoreReadResult>| -> (bool, Option<i64>) {
+        match res {
+            Some(StoreReadResult::NodeTagEntries(r)) => {
+                (!r.is_empty(), r.first().map(|e| e.created_at))
+            }
+            _ => (false, None),
+        }
+    };
+    let (has_msg, msg_head_ts) = tag_head(init_iter.next());
+    let (has_post, post_head_ts) = tag_head(init_iter.next());
+    let now_ms = store.now_ms();
+    let mut head_ts = now_ms;
+    for ts in [msg_head_ts, post_head_ts].into_iter().flatten() {
+        head_ts = head_ts.max(ts);
+    }
+
     let effective_channel = resolve_effective_feed_channel(channel, &registered, &user_channels);
     let channels = visible_channel_ids(&registered, &user_channels);
-    let all_tags = list_tag_summaries(store, None)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let is_main = effective_channel == MAIN_CHANNEL;
+    let is_plugin_channel = !is_main && registered.iter().any(|rc| rc.id == effective_channel);
 
-    let batch_limit = ((limit + 1) * 3).clamp(64, 500);
-    let init_cursor = parse_before_cursor(q)?;
+    let require_tags = if is_main {
+        Vec::new()
+    } else {
+        vec![format!("channel:{effective_channel}")]
+    };
+    let mut channel_excludes: Vec<String> = Vec::new();
+    if is_main {
+        channel_excludes.extend(registered.iter().map(|rc| format!("channel:{}", rc.id)));
+        channel_excludes.extend(user_channels.iter().map(|uc| format!("channel:{}", uc.id)));
+    } else if !is_plugin_channel {
+        // Plugin channels (including hidden ones) take precedence over user channels on dual-tagged nodes.
+        channel_excludes.extend(registered.iter().map(|rc| format!("channel:{}", rc.id)));
+    }
+    // Dual-tagged `["message", "post"]` nodes are emitted solely from their `"post"` index entry
+    // so a fresh `"message"` tag never jumps them ahead or duplicates across pages.
+    let mut msg_extra_excl = channel_excludes.clone();
+    if has_post {
+        msg_extra_excl.push("post".to_string());
+    }
+    let msg_exclusion = feed_tag_exclusion(false, msg_extra_excl);
+    let post_exclusion = feed_tag_exclusion(true, channel_excludes);
+    let typed_reply_kinds: Vec<String> =
+        TYPED_REPLY_EDGE_KINDS.iter().map(|s| (*s).to_string()).collect();
+    let untyped_filters = untyped_reply_target_filters(has_post);
+    let summary_extra_excl: Vec<String> = if is_main {
+        registered.iter().map(|rc| format!("channel:{}", rc.id)).collect()
+    } else {
+        Vec::new()
+    };
+    let summary_spec = IncomingSummarySpec {
+        edge_kinds: reply_edge_kinds(),
+        exclusion: feed_tag_exclusion(true, summary_extra_excl),
+        max_owners: MAX_REPLY_SUMMARY_AUTHORS,
+        max_descendants: Some(MAX_THREAD_DESCENDANTS),
+    };
+    let check_about_routes =
+        registered.iter().any(|rc| !rc.route_about_tags.is_empty()) || !user_channels.is_empty();
+
     let mut cur_msg: Option<(i64, Option<String>)> = init_cursor.clone();
     let mut cur_post: Option<(i64, Option<String>)> = init_cursor;
-    let mut exhausted_msg = false;
-    let mut exhausted_post = false;
-    let mut pending: Vec<PendingTagEntry> = Vec::new();
+    let mut msg_tail: Option<(i64, String)> = None;
+    let mut post_tail: Option<(i64, String)> = None;
+    let mut exhausted_msg = !has_msg;
+    let mut exhausted_post = !has_post;
+    let mut pending: Vec<PendingPageItem> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut picked_desc: Vec<(i64, Node, Vec<Edge>)> = Vec::with_capacity(limit + 1);
+    let mut ref_cache: HashMap<String, Option<Node>> = HashMap::new();
+    let mut picked_desc: Vec<TaggedPageItem> = Vec::with_capacity(limit + 1);
+    let mut iter_idx = 0usize;
 
-    loop {
-        let mut msg_tail: Option<(i64, String)> = None;
-        let mut post_tail: Option<(i64, String)> = None;
+    while picked_desc.len() <= limit {
+        let need = (limit + 1).saturating_sub(picked_desc.len());
+        let batch_limit = (if iter_idx == 0 { need } else { need.max(16) }).clamp(1, 500);
+        iter_idx += 1;
 
-        if !exhausted_msg {
-            let cursor = cur_msg.as_ref().map(|(ts, bid)| (*ts, bid.as_deref()));
-            let (batch, ex) = fetch_tag_batch(store, MESSAGE_TAG, cursor, batch_limit, &mut stats)?;
-            exhausted_msg = ex;
-            if let Some(last) = batch.last() {
-                let tail = (last.created_at, last.node_id.clone());
-                cur_msg = Some((tail.0, Some(tail.1.clone())));
-                msg_tail = Some(tail);
+        let fetch_msg = !exhausted_msg
+            && (msg_tail.is_none() || exhausted_post || post_tail.is_none() || msg_tail >= post_tail);
+        let fetch_post = !exhausted_post
+            && (post_tail.is_none() || exhausted_msg || msg_tail.is_none() || post_tail >= msg_tail);
+
+        if fetch_msg {
+            let (before_ts, before_id) = match &cur_msg {
+                Some((ts, bid)) => (Some(*ts), bid.clone()),
+                None => (None, None),
+            };
+            stats.node_tag_batches += 1;
+            let res = store
+                .query_tagged_page(&TaggedPageQuery {
+                    tag: MESSAGE_TAG.to_string(),
+                    require_tags: require_tags.clone(),
+                    exclusion: msg_exclusion.clone(),
+                    exclude_out_edge_kinds: typed_reply_kinds.clone(),
+                    exclude_out_edge_to_tagged: untyped_filters.clone(),
+                    before_ts,
+                    before_id,
+                    limit: Some(batch_limit),
+                    include_out_edges: true,
+                    include_tag_entries: true,
+                    incoming_summary: Some(summary_spec.clone()),
+                })
+                .map_err(internal_err)?;
+            stats.node_gets += res.items.len();
+            stats.edge_lists += res.items.len();
+            exhausted_msg = res.exhausted || res.items.is_empty();
+            if let (Some(ts), Some(id)) = (res.next_before_ts, res.next_before_id) {
+                cur_msg = Some((ts, Some(id.clone())));
+                msg_tail = Some((ts, id));
             }
             pending.extend(
-                batch.into_iter().map(|entry| PendingTagEntry { entry, from_message: true }),
+                res.items.into_iter().map(|item| PendingPageItem { item, from_message: true }),
             );
         }
-        if !exhausted_post {
-            let cursor = cur_post.as_ref().map(|(ts, bid)| (*ts, bid.as_deref()));
-            let (batch, ex) = fetch_tag_batch(store, "post", cursor, batch_limit, &mut stats)?;
-            exhausted_post = ex;
-            if let Some(last) = batch.last() {
-                let tail = (last.created_at, last.node_id.clone());
-                cur_post = Some((tail.0, Some(tail.1.clone())));
-                post_tail = Some(tail);
+        if fetch_post {
+            let (before_ts, before_id) = match &cur_post {
+                Some((ts, bid)) => (Some(*ts), bid.clone()),
+                None => (None, None),
+            };
+            stats.node_tag_batches += 1;
+            let res = store
+                .query_tagged_page(&TaggedPageQuery {
+                    tag: "post".to_string(),
+                    require_tags: require_tags.clone(),
+                    exclusion: post_exclusion.clone(),
+                    exclude_out_edge_kinds: typed_reply_kinds.clone(),
+                    exclude_out_edge_to_tagged: untyped_filters.clone(),
+                    before_ts,
+                    before_id,
+                    limit: Some(batch_limit),
+                    include_out_edges: true,
+                    include_tag_entries: true,
+                    incoming_summary: Some(summary_spec.clone()),
+                })
+                .map_err(internal_err)?;
+            stats.node_gets += res.items.len();
+            stats.edge_lists += res.items.len();
+            exhausted_post = res.exhausted || res.items.is_empty();
+            if let (Some(ts), Some(id)) = (res.next_before_ts, res.next_before_id) {
+                cur_post = Some((ts, Some(id.clone())));
+                post_tail = Some((ts, id));
             }
             pending.extend(
-                batch.into_iter().map(|entry| PendingTagEntry { entry, from_message: false }),
+                res.items.into_iter().map(|item| PendingPageItem { item, from_message: false }),
             );
         }
 
         if pending.is_empty() {
-            break;
+            if exhausted_msg && exhausted_post {
+                break;
+            }
+            continue;
         }
-        pending.sort_by(cmp_pending_entry_desc);
+        pending.sort_by(cmp_pending_item_desc);
 
         // Safe floor: we have already seen every entry from both streams >= `safe_floor` (in DESC
-        // order), so items strictly newer-or-equal to `safe_floor` can be emitted deterministically.
-        let safe_floor: Option<(i64, String)> = match (exhausted_msg, exhausted_post) {
+        // order), so items newer-or-equal to `safe_floor` can be emitted deterministically.
+        let safe_floor: Option<(&i64, &String)> = match (exhausted_msg, exhausted_post) {
             (true, true) => None,
-            (false, true) => msg_tail,
-            (true, false) => post_tail,
-            (false, false) => match (msg_tail, post_tail) {
-                (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
+            (false, true) => msg_tail.as_ref().map(|(t, i)| (t, i)),
+            (true, false) => post_tail.as_ref().map(|(t, i)| (t, i)),
+            (false, false) => match (&msg_tail, &post_tail) {
+                (Some(a), Some(b)) => {
+                    let hi = if a >= b { a } else { b };
+                    Some((&hi.0, &hi.1))
+                }
+                (Some(a), None) => Some((&a.0, &a.1)),
+                (None, Some(b)) => Some((&b.0, &b.1)),
                 (None, None) => None,
             },
         };
 
         let mut split_at = pending.len();
-        if let Some((ref f_ts, ref f_id)) = safe_floor {
-            if let Some(idx) =
-                pending.iter().position(|item| (item.entry.created_at, &item.entry.node_id) < (*f_ts, f_id))
+        if let Some((f_ts, f_id)) = safe_floor {
+            if let Some(idx) = pending
+                .iter()
+                .position(|p| (p.item.created_at, &p.item.node.id) < (*f_ts, f_id))
             {
                 split_at = idx;
             }
         }
-
         let tail_rest = pending.split_off(split_at);
         let ready = std::mem::replace(&mut pending, tail_rest);
 
-        for item in &ready {
-            let nt = &item.entry;
-            if seen_ids.contains(&nt.node_id) {
+        // Batch-fetch only residual body-only reply / untyped-edge / about-route targets.
+        let mut ref_ids = Vec::new();
+        for p in &ready {
+            collect_reply_ref_ids(&p.item.node, &p.item.out_edges, &mut ref_ids);
+            if check_about_routes
+                && resolve_node_channel(&p.item.node, &registered, &user_channels).is_none()
+            {
+                ref_ids.extend(body_about_ref_ids(&p.item.node));
+            }
+        }
+        batch_load_nodes(store, &ref_ids, &mut ref_cache, &mut stats)?;
+
+        for p in ready {
+            let item = p.item;
+            if p.from_message && item.node.has_tag("post") {
                 continue;
             }
-            stats.node_gets += 1;
-            let Some(node) = store
-                .node_get(&nt.node_id)
-                .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
-            else {
-                continue;
-            };
-            // Dual-tagged `["message", "post"]` nodes are emitted solely from their `"post"` index
-            // entry so a fresh `"message"` tag never jumps them ahead or duplicates across pages.
-            if item.from_message && node.has_tag("post") {
+            if !seen_ids.insert(item.node.id.clone()) || is_excluded_from_feed(&item.node) {
                 continue;
             }
-            if !seen_ids.insert(nt.node_id.clone()) {
+            if find_reply_parent_cached(&item.node, &item.out_edges, &ref_cache).is_some() {
                 continue;
             }
-            if is_excluded_from_feed(&node) {
-                continue;
-            }
-            let (is_reply, out_edges) = check_reply_and_edges(store, &node, &mut stats)?;
-            if is_reply {
-                continue;
-            }
-            let node_channel =
-                resolve_feed_node_channel(store, &node, &registered, &user_channels, &mut stats)?;
+            let node_channel = resolve_feed_node_channel_cached(
+                &item.node,
+                &registered,
+                &user_channels,
+                &ref_cache,
+            );
             if node_channel != effective_channel {
                 continue;
             }
-            picked_desc.push((nt.created_at, node, out_edges));
+            picked_desc.push(item);
             if picked_desc.len() > limit {
                 break;
             }
         }
 
-        if picked_desc.len() > limit || (exhausted_msg && exhausted_post && pending.is_empty()) {
+        if exhausted_msg && exhausted_post && pending.is_empty() {
             break;
         }
     }
@@ -587,28 +828,48 @@ pub(crate) fn query_channel_feed_with_opts(
     picked_desc.reverse();
 
     let next_cursor = if has_more {
-        picked_desc.first().map(|(ts, n, _)| json!({ "before_ts": ts, "before_id": n.id }))
+        picked_desc
+            .first()
+            .map(|it| json!({ "before_ts": it.created_at, "before_id": it.node.id }))
     } else {
         None
     };
 
-    let post_ids: Vec<String> = picked_desc.iter().map(|(_, p, _)| p.id.clone()).collect();
-    let node_tags = load_node_tags_for_nodes(store, &post_ids)?;
-    let reactions = impromptu_swarm::reactions_for_messages(store, &post_ids, None)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let post_ids: Vec<String> = picked_desc.iter().map(|it| it.node.id.clone()).collect();
+    let mut node_tags: Vec<NodeTagEntry> = Vec::new();
     let mut edges: Vec<Edge> = Vec::new();
-    for (_, _, out) in &picked_desc {
-        edges.extend(out.iter().cloned());
+    let mut reply_summaries = serde_json::Map::new();
+    for it in &mut picked_desc {
+        head_ts = head_ts.max(it.created_at).max(it.node.updated_at);
+        node_tags.append(&mut it.tag_entries);
+        edges.append(&mut it.out_edges);
+        if let Some(ref sum) = it.incoming_summary {
+            if sum.count > 0 {
+                if let Some(last_ts) = sum.last_created_at {
+                    head_ts = head_ts.max(last_ts);
+                }
+                reply_summaries.insert(it.node.id.clone(), reply_summary_json(sum));
+            }
+        }
     }
-    let activity_by_thread = collect_thread_activity(
-        store,
-        store.now_ms(),
-        ThreadActivityOpts { stale_after_secs, ..Default::default() },
-    )
-    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let page_tags = page_tag_summaries(&node_tags);
+    let (reactions, activity_by_thread, derived_goals) = if post_ids.is_empty() {
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+    } else {
+        let rx = impromptu_swarm::reactions_for_messages(store, &post_ids, None)
+            .map_err(internal_err)?;
+        let act = collect_thread_activity(
+            store,
+            now_ms,
+            ThreadActivityOpts { stale_after_secs, ..Default::default() },
+        )
+        .map_err(internal_err)?;
+        let dg = load_page_derived_goals(store, &post_ids, &mut stats)?;
+        (rx, act, dg)
+    };
     let posts: Vec<Value> = picked_desc
         .into_iter()
-        .map(|(ts, n, _)| node_with_activity(n, Some(ts), &activity_by_thread))
+        .map(|it| node_with_activity(it.node, Some(it.created_at), &activity_by_thread, &node_tags))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok((
@@ -620,10 +881,13 @@ pub(crate) fn query_channel_feed_with_opts(
             "posts": posts,
             "has_more": has_more,
             "next_cursor": next_cursor,
-            "tags": all_tags,
+            "head_ts": head_ts,
+            "tags": page_tags,
             "node_tags": node_tags,
             "edges": edges,
+            "reply_summaries": Value::Object(reply_summaries),
             "reactions": reactions,
+            "derived_goals": derived_goals,
         }),
         stats,
     ))
@@ -645,65 +909,152 @@ fn query_thread_feed(
     root_id: &str,
     stale_after_secs: u64,
 ) -> Result<(StatusCode, Value), ApiErr> {
+    let cursor = parse_before_cursor(q)?;
     let mut stats = FeedQueryStats::default();
     let limit = q.limit.unwrap_or(DEFAULT_THREAD_LIMIT).clamp(1, MAX_FEED_LIMIT);
-    let root = resolve_thread_root_node(store, root_id, &mut stats)?;
+
+    // Fetch start node, its outgoing edges, and both channel registries in 1 snapshot RPC.
+    stats.node_gets += 1;
+    stats.edge_lists += 1;
+    let init_snap = store
+        .read_snapshot(vec![
+            StoreRead::Node { id: root_id.to_string() },
+            StoreRead::Edges { src: Some(root_id.to_string()), dst: None, kind: None },
+            StoreRead::Nodes {
+                owner: None,
+                tags: vec![TAG_PLUGIN_CHANNEL.into()],
+                any_tags: Vec::new(),
+                exclude_tags: Vec::new(),
+                limit: Some(64),
+            },
+            StoreRead::Nodes {
+                owner: None,
+                tags: vec![TAG_USER_CHANNEL.into()],
+                any_tags: Vec::new(),
+                exclude_tags: Vec::new(),
+                limit: Some(500),
+            },
+        ])
+        .map_err(internal_err)?;
+    let mut init_iter = init_snap.results.into_iter();
+    let start = match init_iter.next() {
+        Some(StoreReadResult::Node(n)) => n.filter(|n| !n.deleted),
+        other => return Err(internal_err(format!("unexpected root Node result: {other:?}"))),
+    }
+    .ok_or_else(|| ApiErr::not_found("thread root not found"))?;
+    let start_edges = match init_iter.next() {
+        Some(StoreReadResult::Edges(rows)) => rows,
+        other => return Err(internal_err(format!("unexpected root Edges result: {other:?}"))),
+    };
+    let (registered, user_channels) =
+        parse_channel_snapshot_results(store, init_iter.next(), init_iter.next())?;
+
+    let mut ref_cache: HashMap<String, Option<Node>> = HashMap::new();
+    let root = resolve_thread_root_from(store, start, start_edges, &mut ref_cache, &mut stats)?;
     let resolved_root_id = root.id.clone();
 
-    let registered = list_registered_plugin_channels(store)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let user_channels = list_registered_user_channels(store)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let check_about_routes =
+        registered.iter().any(|rc| !rc.route_about_tags.is_empty()) || !user_channels.is_empty();
+    if check_about_routes && resolve_node_channel(&root, &registered, &user_channels).is_none() {
+        let about_ids = body_about_ref_ids(&root);
+        batch_load_nodes(store, &about_ids, &mut ref_cache, &mut stats)?;
+    }
     let root_channel =
-        resolve_feed_node_channel(store, &root, &registered, &user_channels, &mut stats)?;
+        resolve_feed_node_channel_cached(&root, &registered, &user_channels, &ref_cache);
 
     let exclude_channels: &[RegisteredPluginChannel] =
         if root_channel == MAIN_CHANNEL { &registered } else { &[] };
-    let DescendantReplies { entries: mut all_replies, edges: mut all_edges } =
-        collect_descendant_replies(store, &resolved_root_id, exclude_channels, &mut stats)?;
-    sort_chrono_entries(&mut all_replies);
-
-    let cursor = parse_before_cursor(q)?;
-    let (before_ts, before_id) = match cursor.as_ref() {
-        Some((ts, bid)) => (Some(*ts), bid.as_deref()),
+    let exclusion = feed_tag_exclusion(
+        true,
+        exclude_channels.iter().map(|rc| format!("channel:{}", rc.id)),
+    );
+    let (before_ts, before_id) = match cursor {
+        Some((ts, bid)) => (Some(ts), bid),
         None => (None, None),
     };
-    let filtered: Vec<(i64, Node)> = all_replies
-        .into_iter()
-        .filter(|(ts, n)| is_before_cursor(*ts, &n.id, before_ts, before_id))
-        .collect();
-    let has_more = filtered.len() > limit;
-    let slice_start = filtered.len().saturating_sub(limit);
-    let page_entries = filtered[slice_start..].to_vec();
+    let tree = store
+        .query_incoming_tree(&IncomingTreeQuery {
+            root_id: resolved_root_id.clone(),
+            edge_kinds: reply_edge_kinds(),
+            exclusion,
+            before_ts,
+            before_id,
+            limit: Some(limit),
+            max_nodes: Some(MAX_THREAD_DESCENDANTS),
+            include_tag_entries: true,
+        })
+        .map_err(internal_err)?;
+
+    let has_more = tree.has_more;
     let next_cursor = if has_more {
-        page_entries.first().map(|(ts, n)| json!({ "before_ts": ts, "before_id": n.id }))
+        match (tree.next_before_ts, tree.next_before_id) {
+            (Some(ts), Some(id)) => Some(json!({ "before_ts": ts, "before_id": id })),
+            _ => None,
+        }
     } else {
         None
     };
 
-    let mut page_ids: HashSet<String> = page_entries.iter().map(|(_, n)| n.id.clone()).collect();
-    page_ids.insert(root.id.clone());
-    all_edges.retain(|e| page_ids.contains(&e.src));
-    let id_vec: Vec<String> = page_ids.into_iter().collect();
-    let node_tags = load_node_tags_for_nodes(store, &id_vec)?;
+    let mut pruned: HashSet<String> = HashSet::new();
+    let mut page_items = Vec::with_capacity(tree.items.len());
+    let mut page_edges = Vec::with_capacity(tree.items.len());
+    for it in tree.items {
+        let parent_pruned =
+            it.edge.dst.strip_prefix("node:").is_some_and(|pid| pruned.contains(pid));
+        if parent_pruned
+            || (!exclude_channels.is_empty()
+                && resolve_node_plugin_channel(&it.node, exclude_channels).is_some())
+        {
+            pruned.insert(it.node.id);
+            continue;
+        }
+        page_edges.push(it.edge.clone());
+        page_items.push((it.edge.created_at, it.node));
+    }
+    let mut node_tags = tree.tag_entries;
+    if !pruned.is_empty() {
+        node_tags.retain(|nt| !pruned.contains(&nt.node_id));
+    }
     let root_created_at = node_tags
         .iter()
         .filter(|nt| nt.node_id == root.id && (nt.tag == "post" || nt.tag == MESSAGE_TAG))
         .map(|nt| nt.created_at)
         .min();
+
+    let mut id_vec = Vec::with_capacity(page_items.len() + 1);
+    id_vec.push(root.id.clone());
+    id_vec.extend(page_items.iter().map(|(_, n)| n.id.clone()));
     let reactions = impromptu_swarm::reactions_for_messages(store, &id_vec, None)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(internal_err)?;
+    let derived_goals = load_page_derived_goals(store, &id_vec, &mut stats)?;
+    let thread_origins = resolve_thread_origin_messages(store, &root, &mut stats)?;
     let snapshot = collect_activity_snapshot(
         store,
         store.now_ms(),
         ThreadActivityOpts { stale_after_secs, ..Default::default() },
     )
-    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    .map_err(internal_err)?;
     let thread_activity = snapshot.by_thread.get(&root.id).cloned();
-    let root_val = node_with_activity(root, root_created_at, &snapshot.by_message)?;
-    let replies_val: Vec<Value> = page_entries
+    let root_val = node_with_activity(root, root_created_at, &snapshot.by_message, &node_tags)?;
+    let replies_val: Vec<Value> = page_items
         .into_iter()
-        .map(|(ts, n)| node_with_activity(n, Some(ts), &snapshot.by_message))
+        .map(|(ts, mut n)| {
+            let has_reply_anchor =
+                ["thread_id", "threadId", "reply_to", "replyTo", "parent_id", "parentId"]
+                    .iter()
+                    .any(|k| {
+                        n.body
+                            .get(*k)
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    });
+            if !has_reply_anchor {
+                if let Some(obj) = n.body.as_object_mut() {
+                    obj.insert("thread_id".into(), Value::String(resolved_root_id.clone()));
+                }
+            }
+            node_with_activity(n, Some(ts), &snapshot.by_message, &node_tags)
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok((
@@ -718,8 +1069,10 @@ fn query_thread_feed(
             "has_more": has_more,
             "next_cursor": next_cursor,
             "node_tags": node_tags,
-            "edges": all_edges,
+            "edges": page_edges,
             "reactions": reactions,
+            "derived_goals": derived_goals,
+            "thread_origins": thread_origins,
         }),
     ))
 }
@@ -920,21 +1273,43 @@ pub(crate) async fn handle_post_channels(
     let untrusted = is_http_untrusted(&headers);
     let mut raw: Value = parse_req_json(&body, "channel")?;
     let sid = extract_and_strip_store_id(&query, &mut raw)?;
+    let client_op_id = extract_client_op_id(&headers, &mut raw, &[])?;
     let req: CreateChannelBody = serde_json::from_value(raw)
         .map_err(|e| ApiErr::bad(format!("invalid channel payload: {e}")))?;
+    let boot_id = st.boot_id.clone();
+    let presence = std::sync::Arc::clone(&st.presence);
     run_json_for_store(&st, sid.as_deref(), move |cfg, target| {
         require_ui_roster_admin(cfg, &target.store, untrusted, &caller)?;
-        let created = channel_create(
-            &target.store,
-            &caller,
-            ChannelCreateReq { name: req.name, description: req.description },
-        )
-        .map_err(map_channel_crud_err)?;
-        let item = user_channel_json(&target.store, &created)?;
-        Ok((
-            StatusCode::CREATED,
-            json!({ "ok": true, "store_id": target.store_id, "channel": item }),
-        ))
+        let req_hash = client_op_id.as_ref().map(|_| {
+            impromptu_store::sha256_hex_json(&json!({
+                "op": "channel.create",
+                "store_id": &target.store_id,
+                "name": &req.name,
+                "description": &req.description,
+            }))
+        });
+        let ctx = ReservedOpCtx {
+            store: &target.store,
+            store_id: &target.store_id,
+            caller: &caller,
+            boot_id: &boot_id,
+            presence: &presence,
+            client_op: client_op_id.as_deref().zip(req_hash.as_deref()),
+        };
+        Ok(run_reserved_op_sync(&ctx, || {
+            let created = channel_create(
+                &target.store,
+                &caller,
+                ChannelCreateReq { name: req.name, description: req.description },
+            )
+            .map_err(map_channel_crud_err)?;
+            let item = user_channel_json(&target.store, &created)?;
+            Ok(OpExecOk::simple(
+                StatusCode::CREATED,
+                json!({ "ok": true, "store_id": target.store_id, "channel": item }),
+            ))
+        })?
+        .into_pair())
     })
     .await
 }
@@ -950,36 +1325,60 @@ pub(crate) async fn handle_patch_channel(
     let untrusted = is_http_untrusted(&headers);
     let mut raw: Value = parse_req_json(&body, "channel update")?;
     let sid = extract_and_strip_store_id(&query, &mut raw)?;
+    let client_op_id = extract_client_op_id(&headers, &mut raw, &[])?;
     let req: UpdateChannelBody = serde_json::from_value(raw)
         .map_err(|e| ApiErr::bad(format!("invalid channel update payload: {e}")))?;
+    let boot_id = st.boot_id.clone();
+    let presence = std::sync::Arc::clone(&st.presence);
     run_json_for_store(&st, sid.as_deref(), move |cfg, target| {
         require_ui_roster_admin(cfg, &target.store, untrusted, &caller)?;
-        let outcome = channel_update(
-            &target.store,
-            &caller,
-            &raw_id,
-            ChannelUpdateReq {
-                name: req.name,
-                description: req.description,
-                expected_version: req.expected_version,
-            },
-        )
-        .map_err(map_channel_crud_err)?;
-        let item = user_channel_json(&target.store, &outcome.channel)?;
-        Ok((
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "store_id": target.store_id,
-                "channel": item,
-                "previous_id": outcome.previous_id,
-                "renamed": outcome.renamed,
-                "changed": outcome.changed,
-                "migrated_messages": outcome.migrated_messages,
-                "migrated_tasks": outcome.migrated_tasks,
-                "migrated_subscriptions": outcome.migrated_subscriptions,
-            }),
-        ))
+        let req_hash = client_op_id.as_ref().map(|_| {
+            impromptu_store::sha256_hex_json(&json!({
+                "op": "channel.update",
+                "store_id": &target.store_id,
+                "id": &raw_id,
+                "name": &req.name,
+                "description": &req.description,
+                "expected_version": req.expected_version,
+            }))
+        });
+        let ctx = ReservedOpCtx {
+            store: &target.store,
+            store_id: &target.store_id,
+            caller: &caller,
+            boot_id: &boot_id,
+            presence: &presence,
+            client_op: client_op_id.as_deref().zip(req_hash.as_deref()),
+        };
+        Ok(run_reserved_op_sync(&ctx, || {
+            let outcome = channel_update(
+                &target.store,
+                &caller,
+                &raw_id,
+                ChannelUpdateReq {
+                    name: req.name,
+                    description: req.description,
+                    expected_version: req.expected_version,
+                },
+            )
+            .map_err(map_channel_crud_err)?;
+            let item = user_channel_json(&target.store, &outcome.channel)?;
+            Ok(OpExecOk::simple(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "store_id": target.store_id,
+                    "channel": item,
+                    "previous_id": outcome.previous_id,
+                    "renamed": outcome.renamed,
+                    "changed": outcome.changed,
+                    "migrated_messages": outcome.migrated_messages,
+                    "migrated_tasks": outcome.migrated_tasks,
+                    "migrated_subscriptions": outcome.migrated_subscriptions,
+                }),
+            ))
+        })?
+        .into_pair())
     })
     .await
 }
@@ -1754,5 +2153,729 @@ mod tests {
         let err = query_thread_feed(&store, &FeedQueryParams::default(), "old-root", DEFAULT_STALE_AFTER_SECS)
             .unwrap_err();
         assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn channel_feed_hides_escalation_replies_from_root_and_shows_in_thread() {
+        let clock = Arc::new(AtomicI64::new(1000));
+        let c2 = Arc::clone(&clock);
+        let backend = MemoryBackend::new().with_clock(Arc::new(move || c2.load(Ordering::Relaxed)));
+        let store = Store::from_backend(Arc::new(backend));
+        let human = Caller::new("human:owner");
+        let lead = Caller::new("agent:lead");
+        let root_id = "msg-01a29a13-9c20-7019-b8fb-d1eb19c5a1ff";
+        store
+            .commit_as(
+                &human,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("channel:jax-native".into()),
+                        tags: vec!["channel".into(), "user_channel".into()],
+                        owner: human.principal.clone(),
+                        body: json!({ "name": "jax-native", "label": "jax-native", "source": "user" }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some(root_id.into()),
+                        tags: vec!["message".into(), "channel:jax-native".into()],
+                        owner: human.principal.clone(),
+                        body: json!({ "body": "Root question", "channel": "jax-native", "created_at": 1000 }),
+                    },
+                ],
+            )
+            .unwrap();
+        clock.store(1001, Ordering::Relaxed);
+        store
+            .commit_as(
+                &human,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("r1".into()),
+                        tags: vec!["message".into(), "channel:jax-native".into()],
+                        owner: human.principal.clone(),
+                        body: json!({
+                            "body": "Follow-up reply",
+                            "channel": "jax-native",
+                            "node_id": root_id,
+                            "thread_id": root_id,
+                            "created_at": 1001
+                        }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: human.principal.clone(),
+                        src: "r1".into(),
+                        dst: impromptu_store::Handle::Node(root_id.into()),
+                        kind: None,
+                    },
+                ],
+            )
+            .unwrap();
+        clock.store(1002, Ordering::Relaxed);
+        store
+            .commit_as(
+                &lead,
+                &[],
+                &[
+                    // Legacy escalation shape (`thread_id` omitted, `node_id: root_id`)
+                    CommitOp::PutNode {
+                        id: Some("node-1797884258111-6".into()),
+                        tags: vec!["message".into(), "channel:jax-native".into()],
+                        owner: lead.principal.clone(),
+                        body: json!({
+                            "body": "⚠️ **@lead** could not respond (429)",
+                            "channel": "jax-native",
+                            "node_id": root_id,
+                            "created_at": 1002
+                        }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: lead.principal.clone(),
+                        src: "node-1797884258111-6".into(),
+                        dst: impromptu_store::Handle::Node(root_id.into()),
+                        kind: None,
+                    },
+                ],
+            )
+            .unwrap();
+        clock.store(1003, Ordering::Relaxed);
+        store
+            .commit_as(
+                &lead,
+                &[],
+                &[
+                    // Fixed escalation shape (`thread_id: root_id`, `node_id: root_id`)
+                    CommitOp::PutNode {
+                        id: Some("err-fixed".into()),
+                        tags: vec!["message".into(), "channel:jax-native".into()],
+                        owner: lead.principal.clone(),
+                        body: json!({
+                            "body": "⚠️ **@lead** could not respond (503)",
+                            "channel": "jax-native",
+                            "node_id": root_id,
+                            "thread_id": root_id,
+                            "created_at": 1003
+                        }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: lead.principal.clone(),
+                        src: "err-fixed".into(),
+                        dst: impromptu_store::Handle::Node(root_id.into()),
+                        kind: None,
+                    },
+                ],
+            )
+            .unwrap();
+
+        clock.store(1004, Ordering::Relaxed);
+        store
+            .commit_as(
+                &human,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("self-root-citing-node".into()),
+                    tags: vec!["message".into(), "channel:jax-native".into()],
+                    owner: human.principal.clone(),
+                    body: json!({
+                        "body": "New root post referencing earlier thread",
+                        "channel": "jax-native",
+                        "thread_id": "self-root-citing-node",
+                        "node_id": root_id,
+                        "created_at": 1004
+                    }),
+                }],
+            )
+            .unwrap();
+
+        let (st, feed, _) = query_channel_feed_with_stats(&store, &FeedQueryParams::default(), "jax-native")
+            .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(st, StatusCode::OK);
+        let root_ids: Vec<&str> = feed["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(root_ids, vec![root_id, "self-root-citing-node"]);
+
+        let (st, thread) = query_thread_feed(&store, &FeedQueryParams::default(), root_id, DEFAULT_STALE_AFTER_SECS)
+            .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(st, StatusCode::OK);
+        let replies = thread["replies"].as_array().unwrap();
+        let reply_ids: Vec<&str> = replies.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(reply_ids, vec!["r1", "node-1797884258111-6", "err-fixed"]);
+        assert_eq!(replies[1]["body"]["thread_id"], json!(root_id));
+    }
+
+    #[test]
+    fn default_limit_is_multi_screen_and_sparse_channels_and_reply_summaries_are_page_scoped() {
+        let clock = Arc::new(AtomicI64::new(1000));
+        let c2 = Arc::clone(&clock);
+        let backend = MemoryBackend::new().with_clock(Arc::new(move || c2.load(Ordering::Relaxed)));
+        let store = Store::from_backend(Arc::new(backend));
+        let alice = Caller::new("human:alice");
+        let lead = Caller::new("agent:lead");
+        let worker = Caller::new("agent:worker");
+        let reviewer = Caller::new("agent:reviewer");
+
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("channel:sparse".into()),
+                        tags: vec!["channel".into(), "user_channel".into()],
+                        owner: "human:alice".into(),
+                        body: json!({ "name": "sparse", "label": "sparse", "source": "user" }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("channel:imp::flywheel".into()),
+                        tags: vec!["channel".into(), "plugin_channel".into()],
+                        owner: "human:alice".into(),
+                        body: json!({
+                            "id": "imp::flywheel",
+                            "source": "plugin",
+                            "plugin": "flywheel",
+                            "label": "flywheel",
+                            "enabled": true,
+                            "show_in_chat": true,
+                            "visible": true,
+                            "order": 10
+                        }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("unrelated-note".into()),
+                        tags: vec!["note".into(), "global_only_tag".into()],
+                        owner: "human:alice".into(),
+                        body: json!({ "title": "not in feed" }),
+                    },
+                ],
+            )
+            .unwrap();
+
+        // 3 sparse roots at the very beginning of history (two sharing the same timestamp).
+        clock.store(1001, Ordering::Relaxed);
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("sp-a".into()),
+                        tags: vec!["message".into(), "channel:sparse".into()],
+                        owner: "human:alice".into(),
+                        body: json!({ "body": "sparse a", "channel": "sparse" }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("sp-b".into()),
+                        tags: vec!["message".into(), "channel:sparse".into()],
+                        owner: "human:alice".into(),
+                        body: json!({ "body": "sparse b", "channel": "sparse" }),
+                    },
+                ],
+            )
+            .unwrap();
+        clock.store(1002, Ordering::Relaxed);
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("sp-c".into()),
+                    tags: vec!["message".into(), "channel:sparse".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "body": "sparse c", "channel": "sparse" }),
+                }],
+            )
+            .unwrap();
+
+        // 90 `main` roots (alternating untagged legacy and `channel:main`), plus a task-linked root
+        // and a nested thread with a pruned plugin-channel reply subtree on `m-090`.
+        for i in 1..=90 {
+            clock.store(2000 + (i / 2) as i64, Ordering::Relaxed);
+            let tags = if i % 2 == 0 {
+                vec!["message".into(), "channel:main".into()]
+            } else {
+                vec!["message".into()]
+            };
+            store
+                .commit_as(
+                    &alice,
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(format!("m-{i:03}")),
+                        tags,
+                        owner: "human:alice".into(),
+                        body: json!({ "body": format!("main #{i}") }),
+                    }],
+                )
+                .unwrap();
+        }
+
+        // 90 replies on `m-090` (including nested reply + 4 distinct authors) + 1 flywheel reply
+        // subtree that must be excluded from `main`'s reply_summaries and thread feed.
+        for i in 1..=90 {
+            clock.store(3000 + (i / 2) as i64, Ordering::Relaxed);
+            let caller = match i {
+                1 => &lead,
+                2 => &worker,
+                3 => &reviewer,
+                _ => &alice,
+            };
+            let parent = if i == 90 { "mr-089".to_string() } else { "m-090".to_string() };
+            let rid = format!("mr-{i:03}");
+            store
+                .commit_as(
+                    caller,
+                    &[],
+                    &[
+                        CommitOp::PutNode {
+                            id: Some(rid.clone()),
+                            tags: vec!["message".into(), "channel:main".into()],
+                            owner: caller.principal.clone(),
+                            body: json!({ "body": format!("rep #{i}"), "reply_to": parent }),
+                        },
+                        CommitOp::PutEdge {
+                            actor: caller.principal.clone(),
+                            src: rid,
+                            dst: impromptu_store::Handle::Node(parent),
+                            kind: Some("reply_to".into()),
+                        },
+                    ],
+                )
+                .unwrap();
+        }
+        clock.store(3500, Ordering::Relaxed);
+        store
+            .commit_as(
+                &lead,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("mr-fw".into()),
+                        tags: vec!["message".into(), "channel:imp::flywheel".into()],
+                        owner: "agent:lead".into(),
+                        body: json!({ "body": "fw", "channel": "imp::flywheel", "reply_to": "m-090" }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "agent:lead".into(),
+                        src: "mr-fw".into(),
+                        dst: impromptu_store::Handle::Node("m-090".into()),
+                        kind: Some("reply_to".into()),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("mr-fw-child".into()),
+                        tags: vec!["message".into()],
+                        owner: "agent:lead".into(),
+                        body: json!({ "body": "under fw", "reply_to": "mr-fw" }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "agent:lead".into(),
+                        src: "mr-fw-child".into(),
+                        dst: impromptu_store::Handle::Node("mr-fw".into()),
+                        kind: Some("reply_to".into()),
+                    },
+                ],
+            )
+            .unwrap();
+
+        // 120 newer flywheel roots + 1 reply on `m-001` (not on page 1 -> omitted from page 1 summaries).
+        clock.store(4000, Ordering::Relaxed);
+        store
+            .commit_as(
+                &lead,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("mr-old".into()),
+                        tags: vec!["message".into()],
+                        owner: "agent:lead".into(),
+                        body: json!({ "body": "old reply", "reply_to": "m-001" }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "agent:lead".into(),
+                        src: "mr-old".into(),
+                        dst: impromptu_store::Handle::Node("m-001".into()),
+                        kind: Some("reply_to".into()),
+                    },
+                ],
+            )
+            .unwrap();
+        let fw_ops: Vec<CommitOp> = (1..=120)
+            .map(|i| CommitOp::PutNode {
+                id: Some(format!("fw-{i:03}")),
+                tags: vec!["message".into(), "channel:imp::flywheel".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "body": format!("fw #{i}"), "channel": "imp::flywheel" }),
+            })
+            .collect();
+        clock.store(5000, Ordering::Relaxed);
+        store.commit_as(&lead, &[], &fw_ops).unwrap();
+
+        // Default channel feed returns 75 roots (multi-screen), then remaining 15 with zero gaps/dupes.
+        let (st1, m1, stats1) =
+            query_channel_feed_with_stats(&store, &FeedQueryParams::default(), "main")
+                .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(st1, StatusCode::OK);
+        let p1: Vec<&str> =
+            m1["posts"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(p1.len(), DEFAULT_CHANNEL_LIMIT);
+        assert_eq!(DEFAULT_CHANNEL_LIMIT, 75);
+        assert_eq!(m1["has_more"], json!(true));
+        assert_eq!(stats1.node_tag_batches, 1);
+        assert!(stats1.node_gets <= 76, "got {stats1:?}");
+        // Page-scoped tags exclude unrelated global tags.
+        let tag_names: Vec<&str> =
+            m1["tags"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(!tag_names.contains(&"global_only_tag"), "tags leaked globally: {tag_names:?}");
+        assert!(!tag_names.contains(&"channel:imp::flywheel"), "tags leaked: {tag_names:?}");
+        // Page-scoped reply_summaries cover m-090 (pruning mr-fw & mr-fw-child), omit off-page m-001.
+        let sum90 = &m1["reply_summaries"]["m-090"];
+        assert_eq!(sum90["count"], json!(90));
+        assert_eq!(sum90["last_reply_id"], json!("mr-090"));
+        assert_eq!(sum90["last_reply_at"], json!(3045));
+        assert_eq!(sum90["authors"], json!(["agent:lead", "agent:worker", "agent:reviewer"]));
+        assert!(m1["reply_summaries"].get("m-001").is_none());
+
+        let nc = &m1["next_cursor"];
+        let (_, m2, _) = query_channel_feed_with_stats(
+            &store,
+            &FeedQueryParams {
+                before_ts: nc["before_ts"].as_i64(),
+                before_id: nc["before_id"].as_str().map(str::to_string),
+                ..Default::default()
+            },
+            "main",
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(m2["has_more"], json!(false));
+        assert!(m2["next_cursor"].is_null());
+        assert_eq!(m2["reply_summaries"]["m-001"]["count"], json!(1));
+        let mut all_main: Vec<String> = m2["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_string())
+            .collect();
+        all_main.extend(p1.iter().map(|s| (*s).to_string()));
+        let expected_main: Vec<String> = (1..=90).map(|i| format!("m-{i:03}")).collect();
+        assert_eq!(all_main, expected_main);
+
+        // Sparse channel fetches all 3 roots across a tie-breaking boundary with bounded stats.
+        let (_, sp1, sp_stats) = query_channel_feed_with_stats(
+            &store,
+            &FeedQueryParams { limit: Some(2), ..Default::default() },
+            "sparse",
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(sp1["has_more"], json!(true));
+        assert_eq!(sp_stats.node_tag_batches, 1);
+        assert_eq!(sp_stats.node_gets, 3);
+        let sp1_ids: Vec<&str> =
+            sp1["posts"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(sp1_ids, vec!["sp-b", "sp-c"]);
+        let snc = &sp1["next_cursor"];
+        let (_, sp2, _) = query_channel_feed_with_stats(
+            &store,
+            &FeedQueryParams {
+                limit: Some(2),
+                before_ts: snc["before_ts"].as_i64(),
+                before_id: snc["before_id"].as_str().map(str::to_string),
+                ..Default::default()
+            },
+            "sparse",
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(sp2["has_more"], json!(false));
+        let sp2_ids: Vec<&str> =
+            sp2["posts"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(sp2_ids, vec!["sp-a"]);
+
+        // Default thread feed returns 75 newest replies, then remaining 15, excluding flywheel subtree.
+        let (_, t1) = query_thread_feed(
+            &store,
+            &FeedQueryParams::default(),
+            "m-090",
+            DEFAULT_STALE_AFTER_SECS,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(DEFAULT_THREAD_LIMIT, 75);
+        assert_eq!(t1["replies"].as_array().unwrap().len(), 75);
+        assert_eq!(t1["has_more"], json!(true));
+        let tnc = &t1["next_cursor"];
+        let (_, t2) = query_thread_feed(
+            &store,
+            &FeedQueryParams {
+                before_ts: tnc["before_ts"].as_i64(),
+                before_id: tnc["before_id"].as_str().map(str::to_string),
+                ..Default::default()
+            },
+            "m-090",
+            DEFAULT_STALE_AFTER_SECS,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(t2["has_more"], json!(false));
+        let mut all_rep: Vec<String> = t2["replies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        all_rep.extend(
+            t1["replies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string()),
+        );
+        let expected_rep: Vec<String> = (1..=90).map(|i| format!("mr-{i:03}")).collect();
+        assert_eq!(all_rep, expected_rep);
+    }
+
+    #[test]
+    fn feed_and_thread_project_bounded_bidirectional_provenance() {
+        use impromptu_swarm::{configure_swarm_store, reply_in_store, ReplyReq};
+        use impromptu_tasks::{
+            create_task_in_store, update_task_in_store, TaskCreateReq, TaskStatus, TaskUpdateReq,
+            TasksConfig,
+        };
+
+        let cfg = TasksConfig::default();
+        let clock = Arc::new(AtomicI64::new(1_000));
+        let c2 = Arc::clone(&clock);
+        let store = Store::from_backend(Arc::new(
+            MemoryBackend::new().with_clock(Arc::new(move || c2.fetch_add(10, Ordering::Relaxed))),
+        ));
+        configure_swarm_store(&store);
+        let alice = Caller::new("human:alice");
+        let lead = Caller::new("agent:lead");
+
+        // Seed 20 older roots (including one with a linked task outside page 1).
+        let old_msg = reply_in_store(
+            &store,
+            &alice,
+            ReplyReq { body: "Old request".into(), ..Default::default() },
+        )
+        .unwrap()
+        .message;
+        create_task_in_store(
+            &store,
+            &lead,
+            TaskCreateReq {
+                id: Some("t-old".into()),
+                title: "Old task".into(),
+                origin_message_id: Some(old_msg.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for i in 0..18 {
+            reply_in_store(
+                &store,
+                &alice,
+                ReplyReq { body: format!("Filler {i}"), ..Default::default() },
+            )
+            .unwrap();
+        }
+
+        let root = reply_in_store(
+            &store,
+            &alice,
+            ReplyReq { body: "Build live provenance".into(), ..Default::default() },
+        )
+        .unwrap()
+        .message;
+        let rep = reply_in_store(
+            &store,
+            &alice,
+            ReplyReq {
+                thread_id: Some(root.id.clone()),
+                body: "Include back-links".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .message;
+        let t_root = create_task_in_store(
+            &store,
+            &lead,
+            TaskCreateReq {
+                id: Some("t-live".into()),
+                title: "Live provenance".into(),
+                origin_message_id: Some(root.id.clone()),
+                origins: vec![rep.id.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        update_task_in_store(
+            &store,
+            &lead,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-live".into(),
+                status: Some(TaskStatus::InProgress),
+                active_form: Some("Wiring api_feed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Channel page of size 5 inspects provenance strictly for the 5 returned posts.
+        let (st, page, stats) = query_channel_feed_with_stats(
+            &store,
+            &FeedQueryParams { limit: Some(5), ..Default::default() },
+            "main",
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(stats.provenance_lookups, 5);
+        let dg = page["derived_goals"].as_object().unwrap();
+        assert!(!dg.contains_key(&old_msg.id), "off-page message must not be projected");
+        let root_dg = dg.get(&root.id).unwrap().as_array().unwrap();
+        assert_eq!(root_dg.len(), 1);
+        assert_eq!(root_dg[0]["id"], json!("t-live"));
+        assert_eq!(root_dg[0]["status"], json!("in_progress"));
+        assert_eq!(root_dg[0]["active_form"], json!("Wiring api_feed"));
+
+        // Human thread feed exposes both root & reply `derived_goals` without leaking task audit posts.
+        let (_, hthread) =
+            query_thread_feed(&store, &FeedQueryParams::default(), &root.id, DEFAULT_STALE_AFTER_SECS)
+                .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(hthread["replies"].as_array().unwrap().len(), 1);
+        assert_eq!(hthread["derived_goals"][&root.id][0]["id"], json!("t-live"));
+        assert_eq!(hthread["derived_goals"][&rep.id][0]["id"], json!("t-live"));
+        assert_eq!(hthread["thread_origins"], json!([]));
+
+        // Task thread exposes `thread_origins` linking back to the human message, and flags deletion.
+        let task_tid = t_root.task.thread_id.clone().unwrap_or_else(|| t_root.task.id.clone());
+        let (_, tthread) =
+            query_thread_feed(&store, &FeedQueryParams::default(), &task_tid, DEFAULT_STALE_AFTER_SECS)
+                .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        let origins = tthread["thread_origins"].as_array().unwrap();
+        assert_eq!(origins.len(), 2);
+        assert_eq!(origins[0]["message_id"], json!(root.id));
+        assert_eq!(origins[0]["primary"], json!(true));
+        assert_eq!(origins[0]["snippet"], json!("Build live provenance"));
+        assert_eq!(origins[1]["message_id"], json!(rep.id));
+        assert_eq!(origins[1]["thread_id"], json!(root.id));
+
+        store.node_delete(&alice, &root.id, None).unwrap();
+        let (_, tthread_after) =
+            query_thread_feed(&store, &FeedQueryParams::default(), &task_tid, DEFAULT_STALE_AFTER_SECS)
+                .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(tthread_after["thread_origins"][0]["deleted"], json!(true));
+        assert!(tthread_after["thread_origins"][1].get("deleted").is_none());
+    }
+
+    #[test]
+    fn channel_feed_head_ts_covers_off_page_replies_and_clock_skew_in_one_page() {
+        let clock = Arc::new(AtomicI64::new(1_000));
+        let c2 = Arc::clone(&clock);
+        let backend = MemoryBackend::new().with_clock(Arc::new(move || c2.load(Ordering::Relaxed)));
+        let store = Store::from_backend(Arc::new(backend));
+        let lead = Caller::new("agent:lead");
+        let worker = Caller::new("agent:worker");
+
+        // Older root (page 2 under limit=1) and newer root (page 1).
+        store
+            .commit_as(
+                &lead,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("r-old".into()),
+                    tags: vec!["message".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "old root" }),
+                }],
+            )
+            .unwrap();
+        clock.store(2_000, Ordering::Relaxed);
+        store
+            .commit_as(
+                &lead,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("r-new".into()),
+                    tags: vec!["message".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "new root" }),
+                }],
+            )
+            .unwrap();
+
+        // Reply on off-page `r-old` arrives far after `r-new`.
+        clock.store(5_000, Ordering::Relaxed);
+        store
+            .commit_as(
+                &worker,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("rep-old-1".into()),
+                        tags: vec!["message".into()],
+                        owner: "agent:worker".into(),
+                        body: json!({ "body": "late reply", "reply_to": "r-old" }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "agent:worker".into(),
+                        src: "rep-old-1".into(),
+                        dst: impromptu_store::Handle::Node("r-old".into()),
+                        kind: Some("reply_to".into()),
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Even if the clock steps backward, `head_ts` still covers `rep-old-1` from the tag probe.
+        clock.store(4_500, Ordering::Relaxed);
+        let (st, p1) = query_channel_feed(
+            &store,
+            &FeedQueryParams { limit: Some(1), ..Default::default() },
+            MAIN_CHANNEL,
+            60,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(p1["posts"].as_array().unwrap().len(), 1);
+        assert_eq!(p1["posts"][0]["id"], json!("r-new"));
+        assert!(p1["reply_summaries"].get("r-old").is_none());
+        assert_eq!(p1["head_ts"], json!(5_000));
+
+        // When the clock advances (e.g. after a later edge/edit), `head_ts` reflects `now_ms`,
+        // while a subsequent commit at 6_001 remains strictly above the sampled `head_ts`.
+        clock.store(6_000, Ordering::Relaxed);
+        let (_, p2) = query_channel_feed(
+            &store,
+            &FeedQueryParams { limit: Some(1), ..Default::default() },
+            MAIN_CHANNEL,
+            60,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(p2["head_ts"], json!(6_000));
+
+        clock.store(6_001, Ordering::Relaxed);
+        store
+            .commit_as(
+                &worker,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("r-after".into()),
+                    tags: vec!["message".into()],
+                    owner: "agent:worker".into(),
+                    body: json!({ "body": "after mark" }),
+                }],
+            )
+            .unwrap();
+        let (_, p3) = query_channel_feed(
+            &store,
+            &FeedQueryParams { limit: Some(1), ..Default::default() },
+            MAIN_CHANNEL,
+            60,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(p3["posts"][0]["created_at"], json!(6_001));
+        assert_eq!(p3["head_ts"], json!(6_001));
     }
 }

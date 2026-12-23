@@ -1,34 +1,34 @@
-# Widget Reference: Forms, Theme-Matched `<select>` & Collapsible Trees
+# Widget Reference: Forms, Theme-Matched `<imp-select>` & Collapsible Trees
 
 Controls inside live SSE-backed panes must survive background refreshes without
 losing user input, render cleanly in both light and dark modes, and avoid visual
 overlap on compact viewports.
 
-## 1. Theme-Matched `<select>` Controls
+## 1. Theme-Matched `<imp-select>` Controls
 
-Native `<select>` popups fall back to dark/OS-default backgrounds in Light mode
-unless both the closed control and picker rules are configured cleanly:
+Raw native `<select>`/`<option>`/`<optgroup>` elements open OS-themed pickers
+and are rejected in `ui/components/` and `plugins/*/ui/` by
+`verifiers/doctor.sh` (`#10d`, `token-and-primitive-purity`):
 
--   **Use `createField({ kind: 'select', ... })` (`imp-field-select`)**:
-    Inherits `var(--imp-surface-high)`, `border-radius: var(--imp-radius-sm)`,
-    `min-height: 28px` to `32px` (`44px` on coarse/mobile), and
-    `padding-right >= 24px` for the chevron so labels never collide with the
-    arrow.
--   **Separate `appearance: base-select` vs fallback**:
-    -   Inside `@supports not (appearance: base-select)`: set `appearance: none`
-        plus `background-image: var(--select-chev)`,
-        `background-repeat: no-repeat`, `background-position: right 8px center`.
-    -   Style `select option` with `var(--surface)` / `var(--fg)` and keep
-        `color-scheme: light` vs `dark` aligned with `html[data-theme]`.
--   **Never crush `<select>` width**: Always give toolbars `min-width: 0` and
-    sensible `min-width` floors on `<select>` so narrow panes do not collapse
-    labels to 1 character.
+-   **Always use `<imp-select>` (`@imp/components/select`)**: Set `options`
+    (flat or grouped `SelectEntry[]`), `value`, `size` (`'sm' | 'md' | 'lg'`),
+    `placeholder`, `disabled`, and `aria-label` (or wrap in `<imp-field>`), and
+    listen to `imp-change`. Both the trigger and Top-Layer `popover="manual"`
+    listbox render with `--imp-*` tokens, `>= 44px` coarse-pointer targets,
+    viewport/safe-area clamping, and full keyboard/typeahead navigation.
+-   **Keep open menus alive across SSE**: Reuse persistent `<imp-select>` hosts
+    or defer container re-renders while `imp-select[open]` is present (flushing
+    on `imp-open-change`). Do not wrap `<imp-select>` inside an implicit
+    `<label>` element; pair with `<imp-field>` or an explicit label.
+-   **Never crush `<imp-select>` width**: Give toolbars `min-inline-size: 0`
+    and `max-inline-size: 100%` so narrow panes truncate long labels cleanly
+    without overflowing.
 
 ## 2. Native Controls & Interactive Hierarchy
 
 -   **Native HTML first**: Use `<button type="button">` for actions,
     `<label for>` for fields, `<details>` / `<summary>` for progressive
-    disclosure, and `<imp-popup>` (`role="dialog"`, `aria-modal="true"`) for
+    disclosure, and `<imp-dialog>` (`role="dialog"`, `aria-modal="true"`) for
     modal forms.
 -   **No nested interactives**: When a list/tree row is clickable and also has
     trailing buttons/selects/tags, use `<imp-row>` (`createItemRow`:

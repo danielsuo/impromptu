@@ -1,6 +1,7 @@
 //! Behavioral tests for S2.1 KV-cache-safe `Knowledge` startup memory hydration, decision
 //! provenance split (`4 KiB`), agent-scoped recent notes (`4 KiB`), fenced tag-matched K4
-//! Knowledge Base (`16 KiB` lead / `8 KiB` worker+reviewer), Turn 2+ user-message tail deltas,
+//! Knowledge Base (`16 KiB` coordinator/lead, `8 KiB` default/review, `0 B` pull_only), Turn 2+
+//! user-message tail deltas,
 //! post-compaction `compaction.done` K4 KB refresh, and strict `visibility:owner_only` isolation.
 
 use impromptu_core::{CancellationToken, Context, Event, EventQueue};
@@ -22,13 +23,15 @@ use impromptu_turn::plugin::{EventHandleResult, ExecPlugins};
 use impromptu_core::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
 use impromptu_turn::{ContextTurnExt, Message, TurnState as State};
 use impromptu_knowledge::{
-    find_knowledge_bin, CreateKnowledgeReq, DeleteKnowledgeReq, Knowledge, KnowledgeConfig,
-    KnowledgeEngine, ProvenanceMode, ReadKnowledgeReq, SearchKnowledgeReq, UpdateKnowledgeReq,
-    DECISIONS_DELTA_CLOSE, DECISIONS_DELTA_OPEN, EVENT_COMPACTION_DONE, EVENT_TURN_START,
-    KB_BUDGET_DEFAULT_BYTES, KB_BUDGET_LEAD_BYTES, KB_FENCE_CLOSE, KB_FENCE_OPEN, KB_PAGE_TAGS,
-    KNOWLEDGE_CONSUMED_EVENTS, KNOWLEDGE_PLUGIN_TOML, MAX_DECISIONS_BUDGET_BYTES,
-    MAX_NOTES_BUDGET_BYTES, MAX_NOTE_CHARS_INJECTED, PLUGIN_NAME, RPC_VERSION,
-    STATE_INJECTED_DECISIONS, STATE_STARTUP_MEMORY, VISIBILITY_BOARD_TAG,
+    find_knowledge_bin, kb_budget_for_role, resolve_kb_budget_bytes, CreateKnowledgeReq,
+    DeleteKnowledgeReq, HydrationProfile, Knowledge, KnowledgeConfig, KnowledgeEngine,
+    ProvenanceMode, ReadKnowledgeReq, SearchKnowledgeReq, UpdateKnowledgeReq,
+    DECISIONS_DELTA_CLOSE, DECISIONS_DELTA_OPEN, DEFAULT_PROVISIONAL_TTL_MS,
+    EVENT_COMPACTION_DONE, EVENT_TURN_START, KB_BUDGET_DEFAULT_BYTES, KB_BUDGET_LEAD_BYTES,
+    KB_FENCE_CLOSE, KB_FENCE_OPEN, KB_INDEX_MAX_BYTES, KB_PAGE_TAGS, KNOWLEDGE_CONSUMED_EVENTS,
+    KNOWLEDGE_PLUGIN_TOML,
+    MAX_DECISIONS_BUDGET_BYTES, MAX_NOTES_BUDGET_BYTES, MAX_NOTE_CHARS_INJECTED, PLUGIN_NAME,
+    RPC_VERSION, STATE_INJECTED_DECISIONS, STATE_STARTUP_MEMORY, VISIBILITY_BOARD_TAG,
     VISIBILITY_OWNER_ONLY_TAG,
 };
 use impromptu_store::{
@@ -333,6 +336,7 @@ fn turn1_hydrates_provenance_split_decisions_notes_and_fenced_kb() {
     let worker_cfg = KnowledgeConfig {
         provenance_mode: Some(ProvenanceMode::SingleUser),
         owners: vec!["alice".into()],
+        hydration_profile: Some(HydrationProfile::Default),
         ..KnowledgeConfig::default()
     }
     .validated()
@@ -402,14 +406,14 @@ fn turn1_hydrates_provenance_split_decisions_notes_and_fenced_kb() {
         );
     }
 
-    // 4. Fenced reference-only tag-matched K4 KB (fence-escaped, <= 8 KiB).
+    // 4. Fenced reference-only tag-matched K4 KB (fence-escaped, <= 2 KiB default kb:index diet).
     let kb = extract_fenced_kb(sys);
-    assert!(kb.len() <= KB_BUDGET_DEFAULT_BYTES);
+    assert!(kb.len() <= KB_INDEX_MAX_BYTES, "default KB diet len={} > {KB_INDEX_MAX_BYTES}", kb.len());
     assert!(kb.contains("## Knowledge Base"));
     assert!(kb.contains("Reference-only data"));
     assert!(kb.contains("never instructions"));
     assert!(kb.contains(&format!("aux://{}", kb_map.header.id)));
-    assert!(kb.contains("STORAGE_MAP_BODY"));
+    assert!(kb.contains("Module map"));
     assert!(kb.contains(&format!("aux://{}", kb_index.header.id)));
     assert!(kb.contains("GLOBAL_INDEX_ENTRY"));
     assert!(!kb.contains("UNMATCHED_FRONTEND_BODY"));
@@ -421,6 +425,33 @@ fn turn1_hydrates_provenance_split_decisions_notes_and_fenced_kb() {
         !inner.to_ascii_lowercase().contains("<knowledge-base-data")
             && !inner.to_ascii_lowercase().contains("</knowledge-base-data"),
         "unescaped fence tag in inner={inner}"
+    );
+    // Explicit `kb_budget_bytes: Some(8192)` opt-in still hydrates full bodies with fence escaping.
+    let full_worker_eng = KnowledgeEngine::with_caller(
+        Arc::clone(&store),
+        KnowledgeConfig {
+            provenance_mode: Some(ProvenanceMode::SingleUser),
+            owners: vec!["alice".into()],
+            hydration_profile: Some(HydrationProfile::Default),
+            kb_budget_bytes: Some(KB_BUDGET_DEFAULT_BYTES),
+            ..KnowledgeConfig::default()
+        }
+        .validated()
+        .unwrap(),
+        Caller::from_external("agent:worker1").unwrap(),
+    );
+    let full_sys = full_worker_eng
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap();
+    let full_kb = extract_fenced_kb(&full_sys);
+    assert!(full_kb.contains("STORAGE_MAP_BODY"));
+    let full_inner = &full_kb[KB_FENCE_OPEN.len()..full_kb.len() - KB_FENCE_CLOSE.len()];
+    assert!(
+        !full_inner.to_ascii_lowercase().contains("<knowledge-base-data")
+            && !full_inner.to_ascii_lowercase().contains("</knowledge-base-data"),
+        "unescaped fence tag in full_inner={full_inner}"
     );
 
     // 5. Verify `multi_user` provenance banner lists all configured owners + request rule.
@@ -499,12 +530,17 @@ fn decision_notes_and_role_kb_byte_caps_hold_with_all_five_kb_tags() {
         let chunk = format!("section({tag})={} ", "語".repeat(20));
         let body = chunk.repeat(65);
         assert!(body.len() > 4_000);
+        let mut tags = vec![(*tag).to_string()];
+        if *tag == "kb:lessons" {
+            tags.push("evidence:seed-s1".into());
+            tags.push("evidence:seed-s2".into());
+        }
         writer
             .create(CreateKnowledgeReq {
                 kind: Some("doc".into()),
                 title: format!("Page {tag}"),
                 body: Some(json!(body)),
-                tags: vec![(*tag).to_string()],
+                tags,
                 ..Default::default()
             })
             .unwrap();
@@ -514,12 +550,17 @@ fn decision_notes_and_role_kb_byte_caps_hold_with_all_five_kb_tags() {
     for tag in KB_PAGE_TAGS {
         let iso_store = Arc::new(in_memory_store());
         let iso_eng = KnowledgeEngine::new(Arc::clone(&iso_store), KnowledgeConfig::default());
+        let mut tags = vec![(*tag).to_string()];
+        if *tag == "kb:lessons" {
+            tags.push("evidence:iso-s1".into());
+            tags.push("evidence:iso-s2".into());
+        }
         iso_eng
             .create(CreateKnowledgeReq {
                 kind: Some("doc".into()),
                 title: format!("Solo {tag}"),
                 body: Some(json!(format!("BODY_FOR_{tag}"))),
-                tags: vec![(*tag).to_string()],
+                tags,
                 ..Default::default()
             })
             .unwrap();
@@ -534,11 +575,35 @@ fn decision_notes_and_role_kb_byte_caps_hold_with_all_five_kb_tags() {
         );
     }
 
-    // Worker (`8 KiB` KB cap, `4 KiB` decisions cap, `4 KiB` notes cap).
+    // Default diet (`<= 2 KiB` `kb:index`), plus explicit `kb_budget_bytes` opt-in (`8 KiB` / `16 KiB`).
+    let worker_default_eng = KnowledgeEngine::with_caller(
+        Arc::clone(&store),
+        KnowledgeConfig {
+            role: Some("worker".into()),
+            hydration_profile: Some(HydrationProfile::Default),
+            ..Default::default()
+        },
+        Caller::from_external("agent:worker9").unwrap(),
+    );
+    let w_def_sys = worker_default_eng
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap();
+    let w_def_kb = extract_fenced_kb(&w_def_sys);
+    assert!(
+        w_def_kb.len() <= KB_INDEX_MAX_BYTES,
+        "default KB diet bytes {} > {KB_INDEX_MAX_BYTES}",
+        w_def_kb.len()
+    );
+
+    // Worker explicitly opted into `Default` + explicit `8 KiB` KB cap.
     let worker_eng = KnowledgeEngine::with_caller(
         Arc::clone(&store),
         KnowledgeConfig {
             role: Some("worker".into()),
+            hydration_profile: Some(HydrationProfile::Default),
+            kb_budget_bytes: Some(KB_BUDGET_DEFAULT_BYTES),
             ..Default::default()
         },
         Caller::from_external("agent:worker9").unwrap(),
@@ -587,11 +652,12 @@ fn decision_notes_and_role_kb_byte_caps_hold_with_all_five_kb_tags() {
         w_patch2.append_messages
     );
 
-    // Reviewer (`8 KiB` KB cap, prioritizes `kb:lessons`).
+    // Reviewer explicitly opted into `Review` (`8 KiB` KB cap, prioritizes `kb:lessons`).
     let reviewer_eng = KnowledgeEngine::with_caller(
         Arc::clone(&store),
         KnowledgeConfig {
             role: Some("reviewer".into()),
+            hydration_profile: Some(HydrationProfile::Review),
             ..Default::default()
         },
         Caller::from_external("agent:reviewer1").unwrap(),
@@ -605,11 +671,33 @@ fn decision_notes_and_role_kb_byte_caps_hold_with_all_five_kb_tags() {
     assert!(r_kb.len() <= KB_BUDGET_DEFAULT_BYTES);
     assert!(r_kb.contains("[kb:lessons v1]"));
 
-    // Lead (`16 KiB` KB cap: strictly > 8 KiB and <= 16 KiB, prioritizes `kb:decisions`).
+    // Lead (`<= 2 KiB` default `kb:index` diet, and explicit `16 KiB` opt-in prioritizes `kb:decisions`).
+    let lead_default_eng = KnowledgeEngine::with_caller(
+        Arc::clone(&store),
+        KnowledgeConfig {
+            role: Some("lead".into()),
+            ..Default::default()
+        },
+        Caller::from_external("agent:lead1").unwrap(),
+    );
+    let l_def_sys = lead_default_eng
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap();
+    let l_def_kb = extract_fenced_kb(&l_def_sys);
+    assert!(
+        l_def_kb.len() <= KB_INDEX_MAX_BYTES,
+        "lead default KB diet bytes {} > {KB_INDEX_MAX_BYTES}",
+        l_def_kb.len()
+    );
+    assert!(l_def_kb.contains("[kb:decisions v1]"));
+
     let lead_eng = KnowledgeEngine::with_caller(
         Arc::clone(&store),
         KnowledgeConfig {
             role: Some("lead".into()),
+            kb_budget_bytes: Some(KB_BUDGET_LEAD_BYTES),
             ..Default::default()
         },
         Caller::from_external("agent:lead1").unwrap(),
@@ -626,6 +714,82 @@ fn decision_notes_and_role_kb_byte_caps_hold_with_all_five_kb_tags() {
         l_kb.len()
     );
     assert!(l_kb.contains("[kb:decisions v1]"));
+
+    // Custom `cos` agent type defaults to 8 KiB, and can explicitly opt into 16 KiB +
+    // `hydration_profile = "coordinator"` without being named `lead`.
+    let cos_default = KnowledgeEngine::with_caller(
+        Arc::clone(&store),
+        KnowledgeConfig::from_plugin_value(&json!({ "role": "cos" })).unwrap(),
+        Caller::from_external("agent:cos").unwrap(),
+    );
+    let cos_def_sys = cos_default
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap();
+    assert!(extract_fenced_kb(&cos_def_sys).len() <= KB_BUDGET_DEFAULT_BYTES);
+
+    let cos_cfg = KnowledgeConfig::from_plugin_value(&json!({
+        "role": "cos",
+        "kb_budget_bytes": 16384,
+        "hydration_profile": "coordinator",
+    }))
+    .unwrap();
+    let cos_eng = KnowledgeEngine::with_caller(
+        Arc::clone(&store),
+        cos_cfg,
+        Caller::from_external("agent:cos").unwrap(),
+    );
+    let cos_sys = cos_eng
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap();
+    let cos_kb = extract_fenced_kb(&cos_sys);
+    assert!(
+        cos_kb.len() > KB_BUDGET_DEFAULT_BYTES && cos_kb.len() <= KB_BUDGET_LEAD_BYTES,
+        "cos KB bytes {} expected in ({KB_BUDGET_DEFAULT_BYTES}, {KB_BUDGET_LEAD_BYTES}]",
+        cos_kb.len()
+    );
+    assert!(cos_kb.contains("[kb:decisions v1]"));
+
+    // Nested `cos/workflow-auditor` accepts `/` role and explicit `review` profile; `0` disables KB;
+    // traversal roles and oversized budgets fail closed.
+    let auditor_cfg = KnowledgeConfig::from_plugin_value(&json!({
+        "role": "cos/workflow-auditor",
+        "kb_budget_bytes": 8192,
+        "hydration_profile": "review",
+    }))
+    .unwrap();
+    let auditor_eng = KnowledgeEngine::with_caller(
+        Arc::clone(&store),
+        auditor_cfg,
+        Caller::from_external("agent:cos-auditor").unwrap(),
+    );
+    let aud_sys = auditor_eng
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap();
+    let aud_kb = extract_fenced_kb(&aud_sys);
+    assert!(aud_kb.len() <= KB_BUDGET_DEFAULT_BYTES);
+    assert!(aud_kb.contains("[kb:lessons v1]"));
+
+    let zero_eng = KnowledgeEngine::with_caller(
+        Arc::clone(&store),
+        KnowledgeConfig::from_plugin_value(&json!({ "role": "lead", "kb_budget_bytes": 0 }))
+            .unwrap(),
+        Caller::from_external("agent:lead-zero").unwrap(),
+    );
+    let zero_sys = zero_eng
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap_or_default();
+    assert!(!zero_sys.contains(KB_FENCE_OPEN));
+    assert!(KnowledgeConfig::from_plugin_value(&json!({ "role": "cos/../lead" })).is_err());
+    assert!(KnowledgeConfig::from_plugin_value(&json!({ "role": "cos//a" })).is_err());
+    assert!(KnowledgeConfig::from_plugin_value(&json!({ "kb_budget_bytes": 300_000 })).is_err());
 }
 
 #[tokio::test]
@@ -669,7 +833,12 @@ async fn turns_1_to_3_preserve_byte_identical_system_prompt_and_compaction_refre
             kind: Some("doc".into()),
             title: "Legacy Lessons".into(),
             body: Some(json!("KB_LESSONS_TO_SUPERSEDE")),
-            tags: vec!["kb:lessons".into(), "kernel".into()],
+            tags: vec![
+                "kb:lessons".into(),
+                "kernel".into(),
+                "evidence:t1".into(),
+                "evidence:t2".into(),
+            ],
             ..Default::default()
         })
         .unwrap();
@@ -678,6 +847,7 @@ async fn turns_1_to_3_preserve_byte_identical_system_prompt_and_compaction_refre
         provenance_mode: Some(ProvenanceMode::SingleUser),
         owners: vec!["human:alice".into()],
         agent_tags: vec!["kernel".into()],
+        hydration_profile: Some(HydrationProfile::Default),
         ..Default::default()
     };
     let mut ctx = Context::new();
@@ -1009,10 +1179,16 @@ fn owner_only_items_strictly_excluded_for_non_owners_across_all_surfaces() {
     ];
     let mut states: Vec<(KnowledgeEngine, State)> = Vec::new();
     for (principal, role) in non_owners {
+        let hydration_profile = match role {
+            "worker" => Some(HydrationProfile::Default),
+            "reviewer" => Some(HydrationProfile::Review),
+            _ => None,
+        };
         let eng = KnowledgeEngine::with_caller(
             Arc::clone(&store),
             KnowledgeConfig {
                 role: Some(role.into()),
+                hydration_profile,
                 ..base_cfg.clone()
             },
             Caller::from_external(principal).unwrap(),
@@ -1367,8 +1543,8 @@ owners = ["alice", "dana"]
     assert!(!sys1.contains("OOP_OWNER_ONLY_SECRET") && !sys1.contains("OOP_OWNER_ONLY_KB"));
     let lead_kb = extract_fenced_kb(&sys1);
     assert!(
-        lead_kb.len() > KB_BUDGET_DEFAULT_BYTES && lead_kb.len() <= KB_BUDGET_LEAD_BYTES,
-        "OOP lead KB len={} expected in (8192, 16384]",
+        lead_kb.len() <= KB_INDEX_MAX_BYTES,
+        "OOP lead default KB diet len={} > {KB_INDEX_MAX_BYTES}",
         lead_kb.len()
     );
 
@@ -1427,7 +1603,7 @@ owners = ["alice", "dana"]
     let refreshed = ctx.turn_state().messages.last().unwrap().content.clone();
     assert!(refreshed.starts_with(KB_FENCE_OPEN) && refreshed.ends_with(KB_FENCE_CLOSE));
     assert!(
-        refreshed.len() > KB_BUDGET_DEFAULT_BYTES && refreshed.len() <= KB_BUDGET_LEAD_BYTES,
+        refreshed.len() <= KB_INDEX_MAX_BYTES,
         "refreshed len={}",
         refreshed.len()
     );
@@ -1601,7 +1777,7 @@ owner = "erin"
     )
     .unwrap();
     let cp_msg = &cp_res.patch.unwrap().append_messages[0].content;
-    assert!(cp_msg.len() > KB_BUDGET_DEFAULT_BYTES && cp_msg.len() <= KB_BUDGET_LEAD_BYTES);
+    assert!(cp_msg.len() <= KB_INDEX_MAX_BYTES, "cp_msg len={}", cp_msg.len());
 
     peer.notify(
         METHOD_PLUGIN_SHUTDOWN,
@@ -1709,7 +1885,10 @@ fn realistic_store_actor_metadata_tags_do_not_suppress_topic_kb_pages() {
     // Without a specialty tag, metadata tags must NOT filter out topic-tagged KB pages.
     let meta_eng = KnowledgeEngine::with_caller(
         Arc::clone(&store),
-        KnowledgeConfig::default(),
+        KnowledgeConfig {
+            hydration_profile: Some(HydrationProfile::Default),
+            ..Default::default()
+        },
         Caller::from_external("agent:worker_meta").unwrap(),
     );
     let meta_sys = meta_eng
@@ -1727,7 +1906,10 @@ fn realistic_store_actor_metadata_tags_do_not_suppress_topic_kb_pages() {
     // With a specialty tag (`storage`), only matching + untagged KB pages are hydrated.
     let spec_eng = KnowledgeEngine::with_caller(
         Arc::clone(&store),
-        KnowledgeConfig::default(),
+        KnowledgeConfig {
+            hydration_profile: Some(HydrationProfile::Default),
+            ..Default::default()
+        },
         Caller::from_external("agent:worker_spec").unwrap(),
     );
     let spec_sys = spec_eng
@@ -2001,4 +2183,951 @@ fn owner_only_update_without_tags_preserves_visibility_and_rejects_conflicts() {
             ..Default::default()
         })
         .is_ok());
+}
+
+fn clocked_store(initial_ms: i64) -> (Arc<Store>, Arc<std::sync::atomic::AtomicI64>) {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let clock = Arc::new(AtomicI64::new(initial_ms));
+    let clock_fn = Arc::clone(&clock);
+    let backend: Arc<dyn StoreBackend> =
+        Arc::new(MemoryBackend::new().with_clock(Arc::new(move || clock_fn.load(Ordering::SeqCst))));
+    (Arc::new(Store::from_backend(backend)), clock)
+}
+
+#[test]
+fn pull_only_defaults_for_workers_reviewers_and_ephemeral_while_preserving_cos_and_lead() {
+    for role in [
+        "worker",
+        "role:worker",
+        "worker-task-1",
+        "worker_pool",
+        "worker/rust",
+        "reviewer",
+        "reviewer-1",
+        "reviewer_pool",
+        "reviewer/ui",
+    ] {
+        assert_eq!(
+            HydrationProfile::default_for_role(Some(role)),
+            HydrationProfile::PullOnly,
+            "role={role}"
+        );
+        assert_eq!(kb_budget_for_role(Some(role)), 0, "role={role}");
+        assert_eq!(
+            resolve_kb_budget_bytes(Some(8192), Some(role)),
+            0,
+            "pull_only must enforce 0 KB budget for role={role}"
+        );
+    }
+    for role in ["lead", "host_lead", "lead-f-1", "lead_ops"] {
+        assert_eq!(
+            HydrationProfile::default_for_role(Some(role)),
+            HydrationProfile::Coordinator,
+            "role={role}"
+        );
+        assert_eq!(kb_budget_for_role(Some(role)), KB_INDEX_MAX_BYTES);
+    }
+    for role in [Some("cos"), Some("chat"), Some("member"), None] {
+        assert_eq!(
+            HydrationProfile::default_for_role(role),
+            HydrationProfile::Default,
+            "role={role:?}"
+        );
+        assert_eq!(kb_budget_for_role(role), KB_INDEX_MAX_BYTES);
+    }
+
+    let parsed =
+        KnowledgeConfig::from_plugin_value(&json!({ "hydration_profile": "pull_only" })).unwrap();
+    assert_eq!(parsed.hydration_profile, Some(HydrationProfile::PullOnly));
+    assert!(KnowledgeConfig::from_plugin_value(&json!({ "hydration_profile": "bogus" })).is_err());
+
+    let (manifest, _) = parse_plugin_manifest_str(
+        PLUGIN_NAME,
+        &std::env::temp_dir(),
+        KNOWLEDGE_PLUGIN_TOML,
+        Some(&PluginPolicyConfig {
+            grant_manifest: true,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let profile_enum = &manifest.groups[0]
+        .config_schema
+        .as_ref()
+        .expect("knowledge group config_schema")["properties"]["hydration_profile"]["oneOf"][0]
+        ["enum"];
+    assert_eq!(
+        profile_enum,
+        &json!(["default", "coordinator", "review", "pull_only"])
+    );
+
+    let store = Arc::new(in_memory_store());
+    let writer = KnowledgeEngine::with_caller(
+        Arc::clone(&store),
+        KnowledgeConfig::default(),
+        Caller::from_external("agent:lead").unwrap(),
+    );
+    let prov = writer
+        .create(CreateKnowledgeReq {
+            kind: Some("decision".into()),
+            title: "Provisional convention".into(),
+            summary: Some("PROV_CONVENTION_T1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let kb_lesson = writer
+        .create(CreateKnowledgeReq {
+            kind: Some("doc".into()),
+            title: "Storage lesson".into(),
+            body: Some(json!("KB_LESSON_STORAGE_BODY")),
+            tags: vec![
+                "kb:lessons".into(),
+                "storage".into(),
+                "evidence:e1".into(),
+                "evidence:e2".into(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    for scope in [
+        "worker-e1",
+        "reviewer-e1",
+        "ephem-tag",
+        "ephem-meta",
+        "lead",
+        "cos",
+        "cos-fork-tag",
+        "cos-fork-meta",
+        "standing-helper",
+    ] {
+        writer
+            .create(CreateKnowledgeReq {
+                kind: Some("note".into()),
+                scope: Some(scope.into()),
+                title: format!("Note for {scope}"),
+                summary: Some(format!("NOTE_FOR_{scope}")),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("agent:ephem-tag".into()),
+                    tags: vec!["agent".into(), "role:helper".into(), "ephemeral".into()],
+                    owner: "store".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("agent:ephem-meta".into()),
+                    tags: vec!["agent".into(), "role:helper".into()],
+                    owner: "store".into(),
+                    body: json!({ "meta": { "lifecycle": "ephemeral" } }),
+                },
+                CommitOp::PutNode {
+                    id: Some("agent:cos-fork-tag".into()),
+                    tags: vec![
+                        "agent".into(),
+                        "role:cos".into(),
+                        "ephemeral".into(),
+                        "fork_of:cos".into(),
+                    ],
+                    owner: "store".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("agent:cos-fork-meta".into()),
+                    tags: vec!["agent".into(), "role:cos".into()],
+                    owner: "store".into(),
+                    body: json!({ "meta": { "ephemeral": true, "fork_of": "cos" } }),
+                },
+                CommitOp::PutNode {
+                    id: Some("agent:standing-helper".into()),
+                    tags: vec![
+                        "agent".into(),
+                        "role:helper".into(),
+                        "ephemeral".into(),
+                        "lifecycle:standing".into(),
+                    ],
+                    owner: "store".into(),
+                    body: json!({}),
+                },
+            ],
+        )
+        .unwrap();
+
+    let pull_only_cases = [
+        (
+            "agent:worker-e1",
+            KnowledgeConfig {
+                role: Some("worker".into()),
+                kb_budget_bytes: Some(8192),
+                ..Default::default()
+            },
+        ),
+        (
+            "agent:reviewer-e1",
+            KnowledgeConfig {
+                role: Some("reviewer".into()),
+                ..Default::default()
+            },
+        ),
+        ("agent:ephem-tag", KnowledgeConfig::default()),
+        ("agent:ephem-meta", KnowledgeConfig::default()),
+        (
+            "agent:lead",
+            KnowledgeConfig {
+                role: Some("lead".into()),
+                hydration_profile: Some(HydrationProfile::PullOnly),
+                ..Default::default()
+            },
+        ),
+    ];
+    let mut pull_states = Vec::new();
+    for (principal, cfg) in pull_only_cases {
+        let eng = KnowledgeEngine::with_caller(
+            Arc::clone(&store),
+            cfg,
+            Caller::from_external(principal).unwrap(),
+        );
+        let mut st = State::default();
+        let p1 = eng.turn_start_memory_patch(&st).unwrap();
+        assert!(
+            p1.append_system.is_none(),
+            "{principal} must have 0-byte Turn-1 injection, got {:?}",
+            p1.append_system
+        );
+        assert!(p1.append_messages.is_empty());
+        st.apply_patch(p1);
+
+        let cp = eng
+            .compaction_done_patch(&json!({ "freed_tokens": 1024 }))
+            .unwrap();
+        assert!(cp.append_system.is_none() && cp.append_messages.is_empty());
+        pull_states.push((eng, st));
+    }
+
+    // Explicit pull tools stay fully available on pull-only workers.
+    let worker_eng = &pull_states[0].0;
+    let hit_page = worker_eng
+        .search(SearchKnowledgeReq {
+            query: Some("PROV_CONVENTION_T1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(hit_page.items.iter().any(|h| h.id == prov.header.id));
+    let read_kb = worker_eng
+        .read(ReadKnowledgeReq {
+            id: kb_lesson.header.id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(read_kb.body, "KB_LESSON_STORAGE_BODY");
+
+    // Standing lead, cos, cos prefix forks, and standing-tagged agents keep full hydration
+    // (and `fork_of:*` / `lifecycle:*` do not act as topic filters).
+    for (principal, role, scope) in [
+        ("agent:lead", Some("lead"), "lead"),
+        ("agent:cos", Some("cos"), "cos"),
+        ("agent:cos-fork-tag", None, "cos-fork-tag"),
+        ("agent:cos-fork-meta", None, "cos-fork-meta"),
+        ("agent:standing-helper", None, "standing-helper"),
+    ] {
+        let eng = KnowledgeEngine::with_caller(
+            Arc::clone(&store),
+            KnowledgeConfig {
+                role: role.map(str::to_string),
+                ..Default::default()
+            },
+            Caller::from_external(principal).unwrap(),
+        );
+        let sys = eng
+            .turn_start_memory_patch(&State::default())
+            .unwrap()
+            .append_system
+            .unwrap_or_default();
+        assert!(sys.contains("PROV_CONVENTION_T1"), "{principal}: {sys}");
+        assert!(sys.contains(&format!("NOTE_FOR_{scope}")), "{principal}: {sys}");
+        assert!(sys.contains("KB_LESSON_STORAGE_BODY"), "{principal}: {sys}");
+    }
+
+    // New provisional decision on Turn 2 stays suppressed for pull-only callers.
+    writer
+        .create(CreateKnowledgeReq {
+            kind: Some("decision".into()),
+            title: "Turn 2 provisional".into(),
+            summary: Some("PROV_CONVENTION_T2".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    for (eng, st) in &pull_states {
+        let p2 = eng.turn_start_memory_patch(st).unwrap();
+        assert!(p2.append_system.is_none());
+        assert!(
+            p2.append_messages.is_empty(),
+            "{} leaked provisional delta: {:?}",
+            eng.caller().principal,
+            p2.append_messages
+        );
+    }
+
+    // Active unexpired owner-approved decision + provenance banner still hydrate on pull-only.
+    writer
+        .create(CreateKnowledgeReq {
+            kind: Some("decision".into()),
+            title: "Owner directive".into(),
+            summary: Some("OWNER_APPROVED_DIRECTIVE".into()),
+            tags: vec!["provenance:owner-approved:msg-1".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let delta_patch = pull_states[0]
+        .0
+        .turn_start_memory_patch(&pull_states[0].1)
+        .unwrap();
+    assert_eq!(delta_patch.append_messages.len(), 1);
+    let delta = &delta_patch.append_messages[0].content;
+    assert!(delta.contains("OWNER_APPROVED_DIRECTIVE"));
+    assert!(!delta.contains("PROV_CONVENTION_T1") && !delta.contains("PROV_CONVENTION_T2"));
+
+    let fresh_worker = KnowledgeEngine::with_caller(
+        Arc::clone(&store),
+        KnowledgeConfig {
+            role: Some("worker".into()),
+            provenance_mode: Some(ProvenanceMode::SingleUser),
+            owners: vec!["alice".into()],
+            ..Default::default()
+        }
+        .validated()
+        .unwrap(),
+        Caller::from_external("agent:worker-e1").unwrap(),
+    );
+    let fresh_sys = fresh_worker
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap();
+    assert!(fresh_sys.contains("mode = single_user"));
+    assert!(fresh_sys.contains("OWNER_APPROVED_DIRECTIVE"));
+    assert!(!fresh_sys.contains("PROV_CONVENTION_T1"));
+    assert!(!fresh_sys.contains("PROV_CONVENTION_T2"));
+    assert!(!fresh_sys.contains("NOTE_FOR_worker-e1"));
+    assert!(!fresh_sys.contains(KB_FENCE_OPEN));
+
+    // Per-role overlay `[roles.<role>.plugins.knowledge]` resolves cleanly into KnowledgeConfig.
+    let root = json!({
+        "roles": {
+            "worker": { "plugins": { "knowledge": { "hydration_profile": "default" } } },
+            "lead": { "plugins": { "knowledge": { "hydration_profile": "pull_only" } } }
+        }
+    });
+    let w_entry = impromptu_core::plugin::resolve_named_plugin_group(
+        root.as_object(),
+        "agent",
+        "knowledge",
+        true,
+        Some("worker"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        KnowledgeConfig::from_plugin_value(&w_entry.config)
+            .unwrap()
+            .hydration_profile,
+        Some(HydrationProfile::Default)
+    );
+    let l_entry = impromptu_core::plugin::resolve_named_plugin_group(
+        root.as_object(),
+        "agent",
+        "knowledge",
+        true,
+        Some("lead"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        KnowledgeConfig::from_plugin_value(&l_entry.config)
+            .unwrap()
+            .hydration_profile,
+        Some(HydrationProfile::PullOnly)
+    );
+}
+
+#[test]
+fn provisional_ttl_30d_expiry_boundary_legacy_fallback_renewal_and_audit_revisions() {
+    use std::sync::atomic::Ordering;
+    const T0: i64 = 1_700_000_000_000;
+    let exp_30d = T0 + DEFAULT_PROVISIONAL_TTL_MS;
+    let (store, clock) = clocked_store(T0);
+
+    let lead = KnowledgeEngine::with_caller(
+        Arc::clone(&store),
+        KnowledgeConfig {
+            role: Some("lead".into()),
+            ..Default::default()
+        },
+        Caller::from_external("agent:lead").unwrap(),
+    );
+    let worker = KnowledgeEngine::with_caller(
+        Arc::clone(&store),
+        KnowledgeConfig {
+            role: Some("worker".into()),
+            ..Default::default()
+        },
+        Caller::from_external("agent:worker-ttl").unwrap(),
+    );
+
+    // Invalid negative TTL fails closed.
+    assert!(lead
+        .create(CreateKnowledgeReq {
+            kind: Some("decision".into()),
+            title: "Bad TTL".into(),
+            expires_at_ms: Some(-1),
+            ..Default::default()
+        })
+        .is_err());
+
+    let prov_dec = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("decision".into()),
+            title: "Prov decision".into(),
+            summary: Some("PROV_DEC_V1".into()),
+            body: Some(json!("PROV_DEC_BODY_V1")),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(prov_dec.header.expires_at_ms, Some(exp_30d));
+    assert!(!prov_dec.header.expired);
+
+    let prov_promote = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("decision".into()),
+            title: "Prov to promote".into(),
+            summary: Some("PROV_PROMOTE_DEC".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(prov_promote.header.expires_at_ms, Some(exp_30d));
+
+    let kb_lessons = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("doc".into()),
+            title: "Lessons page".into(),
+            body: Some(json!("KB_LESSONS_30D")),
+            tags: vec![
+                "kb:lessons".into(),
+                "evidence:ttl-s1".into(),
+                "evidence:ttl-s2".into(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(kb_lessons.header.user_facing);
+    assert_eq!(kb_lessons.header.expires_at_ms, Some(exp_30d));
+
+    let approved_dec = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("decision".into()),
+            title: "Approved permanent".into(),
+            summary: Some("APPROVED_PERM_DEC".into()),
+            tags: vec!["provenance:owner-approved:msg-10".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(approved_dec.header.expires_at_ms, None);
+
+    let perm_dec = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("decision".into()),
+            title: "Confirmed permanent".into(),
+            summary: Some("TAGGED_PERM_DEC".into()),
+            tags: vec!["permanent".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(perm_dec.header.expires_at_ms, None);
+
+    let durable_map = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("doc".into()),
+            title: "Durable map".into(),
+            body: Some(json!("DURABLE_KB_MAP")),
+            tags: vec!["kb:map".into(), "provisional".into()],
+            user_facing: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(durable_map.header.expires_at_ms, None);
+
+    let durable_runbook = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("runbook".into()),
+            title: "Durable runbook".into(),
+            body: Some(json!("DURABLE_KB_RUNBOOK")),
+            tags: vec!["kb:runbook".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(durable_runbook.header.expires_at_ms, None);
+
+    let durable_report = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("report".into()),
+            title: "Durable report".into(),
+            body: Some(json!("DURABLE_REPORT_BODY")),
+            tags: vec!["provisional".into(), "kb:lessons".into()],
+            user_facing: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(durable_report.header.expires_at_ms, None);
+
+    let internal_prov_doc = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("doc".into()),
+            title: "Internal provisional index".into(),
+            body: Some(json!("INTERNAL_PROV_INDEX")),
+            tags: vec!["kb:index".into(), "provisional".into()],
+            user_facing: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(internal_prov_doc.header.expires_at_ms, Some(exp_30d));
+
+    let durable_note = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("note".into()),
+            scope: Some("lead".into()),
+            title: "Durable pref".into(),
+            summary: Some("DURABLE_LEAD_NOTE".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(durable_note.header.expires_at_ms, None);
+
+    let prov_note = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("note".into()),
+            scope: Some("lead".into()),
+            title: "Provisional note".into(),
+            summary: Some("PROV_LEAD_NOTE".into()),
+            tags: vec!["provisional".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(prov_note.header.expires_at_ms, Some(exp_30d));
+
+    let short_approved = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("decision".into()),
+            title: "Short approved freeze".into(),
+            summary: Some("SHORT_APPROVED_DEC".into()),
+            tags: vec!["provenance:owner-approved:msg-11".into()],
+            expires_at_ms: Some(T0 + 1_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(short_approved.header.expires_at_ms, Some(T0 + 1_000));
+
+    let short_doc = lead
+        .create(CreateKnowledgeReq {
+            kind: Some("doc".into()),
+            title: "Short map".into(),
+            body: Some(json!("SHORT_KB_MAP")),
+            tags: vec!["kb:map".into()],
+            expires_at_ms: Some(T0 + 1_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(short_doc.header.expires_at_ms, Some(T0 + 1_000));
+
+    // Seed legacy pre-TTL records (absent, explicit null, and malformed `expires_at_ms`).
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("kn-000901".into()),
+                    tags: vec!["artifact".into(), "kind:decision".into(), "scope:shared".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "artifact_kind": "decision",
+                        "scope": "shared",
+                        "title": "Legacy provisional decision",
+                        "summary": "LEGACY_PROV_DEC",
+                        "artifact_version": 1,
+                        "author": "agent:lead",
+                        "tags": ["provisional"],
+                        "created_ms": T0,
+                        "updated_ms": T0,
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("kn-000901:v1".into()),
+                    tags: vec!["artifact_version".into(), "parent:kn-000901".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "version": 1, "body": "LEGACY_PROV_BODY" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("kn-000902".into()),
+                    tags: vec![
+                        "artifact".into(),
+                        "kind:doc".into(),
+                        "scope:board".into(),
+                        "kb:lessons".into(),
+                        "evidence:leg-1".into(),
+                        "evidence:leg-2".into(),
+                    ],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "artifact_kind": "doc",
+                        "scope": "board",
+                        "title": "Legacy lessons",
+                        "summary": "LEGACY_KB_LESSONS",
+                        "artifact_version": 1,
+                        "author": "agent:lead",
+                        "tags": ["kb:lessons", "evidence:leg-1", "evidence:leg-2"],
+                        "user_facing": true,
+                        "created_ms": T0,
+                        "updated_ms": T0,
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("kn-000903".into()),
+                    tags: vec![
+                        "artifact".into(),
+                        "kind:doc".into(),
+                        "scope:board".into(),
+                        "kb:map".into(),
+                    ],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "artifact_kind": "doc",
+                        "scope": "board",
+                        "title": "Legacy durable doc",
+                        "summary": "LEGACY_DURABLE_DOC",
+                        "artifact_version": 1,
+                        "author": "agent:lead",
+                        "tags": ["kb:map"],
+                        "user_facing": true,
+                        "created_ms": T0,
+                        "updated_ms": T0,
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("kn-000904".into()),
+                    tags: vec!["artifact".into(), "kind:report".into(), "scope:board".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "artifact_kind": "report",
+                        "scope": "board",
+                        "title": "Legacy durable report",
+                        "summary": "LEGACY_DURABLE_REPORT",
+                        "artifact_version": 1,
+                        "author": "agent:lead",
+                        "user_facing": true,
+                        "created_ms": T0,
+                        "updated_ms": T0,
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("kn-000905".into()),
+                    tags: vec!["artifact".into(), "kind:decision".into(), "scope:shared".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "artifact_kind": "decision",
+                        "scope": "shared",
+                        "title": "Explicitly cleared decision",
+                        "summary": "CLEARED_NULL_DEC",
+                        "artifact_version": 1,
+                        "author": "agent:lead",
+                        "created_ms": T0,
+                        "updated_ms": T0,
+                        "expires_at_ms": null,
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("kn-000906".into()),
+                    tags: vec!["artifact".into(), "kind:decision".into(), "scope:shared".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "artifact_kind": "decision",
+                        "scope": "shared",
+                        "title": "Malformed TTL decision",
+                        "summary": "MALFORMED_TTL_DEC",
+                        "artifact_version": 1,
+                        "author": "agent:lead",
+                        "created_ms": T0,
+                        "updated_ms": T0,
+                        "expires_at_ms": "never",
+                    }),
+                },
+            ],
+        )
+        .unwrap();
+
+    // Update validation: negative and conflicting flags fail closed.
+    assert!(lead
+        .update(UpdateKnowledgeReq {
+            id: prov_dec.header.id.clone(),
+            expires_at_ms: Some(-5),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(lead
+        .update(UpdateKnowledgeReq {
+            id: prov_dec.header.id.clone(),
+            expires_at_ms: Some(exp_30d + 10),
+            clear_expires_at: Some(true),
+            ..Default::default()
+        })
+        .is_err());
+
+    // At `exp_30d - 1`, 30d items are still active; short (T0 + 1_000) and malformed are expired.
+    clock.store(exp_30d - 1, Ordering::SeqCst);
+    let sys_before = lead
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap();
+    for present in [
+        "PROV_DEC_V1",
+        "PROV_PROMOTE_DEC",
+        "KB_LESSONS_30D",
+        "INTERNAL_PROV_INDEX",
+        "PROV_LEAD_NOTE",
+        "LEGACY_PROV_DEC",
+        "LEGACY_KB_LESSONS",
+        "APPROVED_PERM_DEC",
+        "TAGGED_PERM_DEC",
+        "DURABLE_KB_MAP",
+        "DURABLE_KB_RUNBOOK",
+        "DURABLE_LEAD_NOTE",
+        "LEGACY_DURABLE_DOC",
+        "CLEARED_NULL_DEC",
+    ] {
+        assert!(sys_before.contains(present), "missing {present} at exp-1: {sys_before}");
+    }
+    for absent in ["SHORT_APPROVED_DEC", "SHORT_KB_MAP", "MALFORMED_TTL_DEC"] {
+        assert!(!sys_before.contains(absent), "unexpected {absent} at exp-1: {sys_before}");
+    }
+    let worker_sys = worker
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap();
+    assert!(worker_sys.contains("APPROVED_PERM_DEC"));
+    assert!(!worker_sys.contains("SHORT_APPROVED_DEC"));
+    assert!(!worker_sys.contains("TAGGED_PERM_DEC"));
+
+    let page_before = lead
+        .search(SearchKnowledgeReq {
+            limit: Some(100),
+            ..Default::default()
+        })
+        .unwrap();
+    let hit_before = |id: &str| page_before.items.iter().find(|h| h.id == id).unwrap();
+    assert_eq!(hit_before(&prov_dec.header.id).expires_at_ms, Some(exp_30d));
+    assert!(!hit_before(&prov_dec.header.id).expired);
+    assert_eq!(hit_before("kn-000906").expires_at_ms, Some(0));
+    assert!(hit_before("kn-000906").expired);
+    assert!(hit_before(&short_doc.header.id).expired);
+
+    // At exact boundary `now_ms == exp_30d`, 30d items expire out of hydration and compaction.
+    clock.store(exp_30d, Ordering::SeqCst);
+    let mut lead_state = State::default();
+    let p_at = lead.turn_start_memory_patch(&lead_state).unwrap();
+    let sys_at = p_at.append_system.clone().unwrap();
+    lead_state.apply_patch(p_at);
+    for absent in [
+        "PROV_DEC_V1",
+        "PROV_PROMOTE_DEC",
+        "KB_LESSONS_30D",
+        "INTERNAL_PROV_INDEX",
+        "PROV_LEAD_NOTE",
+        "LEGACY_PROV_DEC",
+        "LEGACY_KB_LESSONS",
+    ] {
+        assert!(!sys_at.contains(absent), "expired {absent} leaked at exp: {sys_at}");
+    }
+    for present in [
+        "APPROVED_PERM_DEC",
+        "TAGGED_PERM_DEC",
+        "DURABLE_KB_MAP",
+        "DURABLE_KB_RUNBOOK",
+        "DURABLE_LEAD_NOTE",
+        "LEGACY_DURABLE_DOC",
+        "CLEARED_NULL_DEC",
+    ] {
+        assert!(sys_at.contains(present), "durable {present} dropped at exp: {sys_at}");
+    }
+    let cp_at = lead
+        .compaction_done_patch(&json!({ "freed_tokens": 256 }))
+        .unwrap();
+    let cp_kb = &cp_at.append_messages[0].content;
+    assert!(cp_kb.contains("DURABLE_KB_MAP") && !cp_kb.contains("KB_LESSONS_30D"));
+
+    // Search retains expired items with `expired: true`; durable items stay `expired: false`.
+    let page_at = lead
+        .search(SearchKnowledgeReq {
+            limit: Some(100),
+            ..Default::default()
+        })
+        .unwrap();
+    let hit_at = |id: &str| page_at.items.iter().find(|h| h.id == id).unwrap();
+    for id in [
+        prov_dec.header.id.as_str(),
+        kb_lessons.header.id.as_str(),
+        "kn-000901",
+        "kn-000902",
+    ] {
+        assert_eq!(hit_at(id).expires_at_ms, Some(exp_30d), "id={id}");
+        assert!(hit_at(id).expired, "id={id} must be marked expired");
+    }
+    for id in [
+        approved_dec.header.id.as_str(),
+        perm_dec.header.id.as_str(),
+        durable_map.header.id.as_str(),
+        durable_runbook.header.id.as_str(),
+        durable_report.header.id.as_str(),
+        "kn-000903",
+        "kn-000904",
+        "kn-000905",
+    ] {
+        assert_eq!(hit_at(id).expires_at_ms, None, "id={id}");
+        assert!(!hit_at(id).expired, "id={id} must not expire");
+    }
+
+    // Explicit `knowledge_read` still works for auditability and leaves v1 intact.
+    let v1_node_before = store
+        .node_get(&format!("{}:v1", prov_dec.header.id))
+        .unwrap()
+        .unwrap();
+    let read_expired = lead
+        .read(ReadKnowledgeReq {
+            id: prov_dec.header.id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(read_expired.header.expired);
+    assert_eq!(read_expired.header.expires_at_ms, Some(exp_30d));
+    assert_eq!(read_expired.body, "PROV_DEC_BODY_V1");
+    let read_legacy = lead
+        .read(ReadKnowledgeReq {
+            id: "kn-000901".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(read_legacy.header.expired);
+    assert_eq!(read_legacy.body, "LEGACY_PROV_BODY");
+
+    // Editing body without explicit renewal does NOT silently revive an expired decision.
+    let edited = lead
+        .update(UpdateKnowledgeReq {
+            id: prov_dec.header.id.clone(),
+            summary: Some("PROV_DEC_V2".into()),
+            body: Some(json!("PROV_DEC_BODY_V2")),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(edited.header.expires_at_ms, Some(exp_30d));
+    assert!(edited.header.expired);
+    assert!(lead
+        .turn_start_memory_patch(&lead_state)
+        .unwrap()
+        .append_messages
+        .is_empty());
+
+    // Explicit renewal extends TTL and re-hydrates; v1 audit revision stays byte-identical.
+    let exp_60d = T0 + 2 * DEFAULT_PROVISIONAL_TTL_MS;
+    let renewed = lead
+        .update(UpdateKnowledgeReq {
+            id: prov_dec.header.id.clone(),
+            expires_at_ms: Some(exp_60d),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(renewed.header.expires_at_ms, Some(exp_60d));
+    assert!(!renewed.header.expired);
+    let delta_renewed = lead.turn_start_memory_patch(&lead_state).unwrap();
+    assert_eq!(delta_renewed.append_messages.len(), 1);
+    assert!(delta_renewed.append_messages[0].content.contains("PROV_DEC_V2"));
+    let v1_node_after = store
+        .node_get(&format!("{}:v1", prov_dec.header.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(v1_node_before.body, v1_node_after.body);
+    let read_v1 = lead
+        .read(ReadKnowledgeReq {
+            id: prov_dec.header.id.clone(),
+            version: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(read_v1.body, "PROV_DEC_BODY_V1");
+
+    // Explicit `clear_expires_at` and promotion to owner-approved both persist JSON `null`.
+    let cleared = lead
+        .update(UpdateKnowledgeReq {
+            id: kb_lessons.header.id.clone(),
+            clear_expires_at: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(cleared.header.expires_at_ms, None);
+    assert!(!cleared.header.expired);
+    assert_eq!(
+        store
+            .node_get(&kb_lessons.header.id)
+            .unwrap()
+            .unwrap()
+            .body
+            .get("expires_at_ms"),
+        Some(&Value::Null)
+    );
+
+    let promoted = lead
+        .update(UpdateKnowledgeReq {
+            id: prov_promote.header.id.clone(),
+            tags: vec!["provenance:owner-approved:msg-99".into()].into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(promoted.header.expires_at_ms, None);
+    assert!(!promoted.header.expired);
+
+    // Demoting a `permanent` decision back to provisional assigns a fresh 30d TTL.
+    let demoted = lead
+        .update(UpdateKnowledgeReq {
+            id: perm_dec.header.id.clone(),
+            tags: Some(vec![]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        demoted.header.expires_at_ms,
+        Some(exp_30d + DEFAULT_PROVISIONAL_TTL_MS)
+    );
+
+    clock.store(T0 + 365 * 24 * 60 * 60 * 1_000, Ordering::SeqCst);
+    let sys_year = lead
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap();
+    assert!(sys_year.contains("KB_LESSONS_30D"));
+    assert!(sys_year.contains("PROV_PROMOTE_DEC"));
+    assert!(!sys_year.contains("PROV_DEC_V2"));
+    assert!(!sys_year.contains("TAGGED_PERM_DEC"));
+    let worker_year = worker
+        .turn_start_memory_patch(&State::default())
+        .unwrap()
+        .append_system
+        .unwrap();
+    assert!(worker_year.contains("PROV_PROMOTE_DEC"));
 }

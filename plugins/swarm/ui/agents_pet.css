@@ -42,17 +42,11 @@
       border-radius: var(--imp-radius-md);
       background: none;
       color: var(--imp-fg-muted);
-      cursor: pointer;
       flex: 0 0 auto;
     }
 
     :scope:hover {
       background: var(--imp-state-hover);
-    }
-
-    :scope:focus-visible {
-      outline: 2px solid var(--imp-focus-ring);
-      outline-offset: 2px;
     }
 
     @media (pointer: coarse) {
@@ -73,11 +67,11 @@
       color: var(--imp-ok);
     }
 
-    :scope[data-mood='attention'][data-tone='warn'] {
+    :scope[data-tone='warn'] {
       color: var(--imp-warn);
     }
 
-    :scope[data-mood='attention'][data-tone='danger'] {
+    :scope[data-tone='danger'] {
       color: var(--imp-danger);
     }
 
@@ -137,22 +131,22 @@
 
     :scope[data-mood='sleeping'] .swarm-cat-pose-sleeping,
     :scope[data-mood='working'] .swarm-cat-pose-working,
-    :scope[data-mood='attention'] .swarm-cat-pose-attention {
-      display: inline;
-    }
-
+    :scope[data-mood='attention'] .swarm-cat-pose-attention,
     :scope[data-glyph='dot'] .swarm-cat-cue-dot,
     :scope[data-glyph='triangle'] .swarm-cat-cue-triangle {
       display: inline;
+    }
+
+    .swarm-cat-cue {
       stroke: var(--imp-surface-1);
       stroke-width: 0.85;
     }
 
-    :scope[data-glyph='dot'] .swarm-cat-cue-dot {
+    .swarm-cat-cue-dot {
       fill: var(--imp-danger);
     }
 
-    :scope[data-glyph='triangle'] .swarm-cat-cue-triangle {
+    .swarm-cat-cue-triangle {
       fill: var(--imp-warn);
     }
 
@@ -207,8 +201,7 @@
         fill: Canvas;
       }
 
-      :scope[data-glyph='dot'] .swarm-cat-cue-dot,
-      :scope[data-glyph='triangle'] .swarm-cat-cue-triangle {
+      .swarm-cat-cue {
         fill: Highlight;
         stroke: Canvas;
       }
@@ -222,7 +215,7 @@
       gap: var(--imp-space-2);
       inline-size: min(17.5rem, 86vw);
       color: var(--imp-fg);
-      font-family: var(--imp-font-sans);
+      font-variant-numeric: tabular-nums lining-nums;
     }
 
     .swarm-pet-pop-head {
@@ -245,12 +238,6 @@
       min-inline-size: 0;
       font-size: var(--imp-fs-xs);
       font-weight: var(--imp-fw-semibold);
-      color: var(--imp-fg);
-      font-variant-numeric: tabular-nums lining-nums;
-    }
-
-    .swarm-pet-pop-list[hidden] {
-      display: none;
     }
 
     .swarm-pet-pop-list imp-badge[data-slot='leading'] {
@@ -269,13 +256,11 @@
     .swarm-pet-pop-id {
       font-size: var(--imp-fs-xs);
       font-weight: var(--imp-fw-medium);
-      color: var(--imp-fg);
     }
 
     .swarm-pet-pop-detail {
       font-size: var(--imp-fs-2xs);
       color: var(--imp-fg-muted);
-      font-variant-numeric: tabular-nums lining-nums;
     }
 
     .swarm-pet-pop-foot {

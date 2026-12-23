@@ -1,4 +1,4 @@
-//! Deterministic latency benchmark & strict cache-freshness tests for `/api/usage/history`
+//! Deterministic latency benchmark & strict cache-freshness tests for `/api/usage/series`
 //! and `/api/state` (`kn-025347` P0 `api-p50-budget`).
 
 use impromptu_models::{
@@ -7,7 +7,10 @@ use impromptu_models::{
 };
 use impromptu_store::{epoch_now_ms, human_caller, open_store_path, NodePutReq};
 use impromptu_swarm::{actor_upsert, ActorUpsertReq};
-use impromptu_telemetry::{append_usage_batch, ensure_usage_tables, UsageRecord};
+use impromptu_telemetry::{
+    ensure_usage_events_tables, ingest_usage, CallOutcome, ModelTargetRef, ObservationProvenance,
+    SourceKind, TokenUsage, UsageEvent,
+};
 use impromptu_ui::{start_server, ServerConfig};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -37,15 +40,7 @@ async fn http_req_json(
     let elapsed = t0.elapsed();
     let text = String::from_utf8(buf).unwrap();
     let (hdr, resp_body) = text.split_once("\r\n\r\n").expect("http framing");
-    let code: u16 = hdr
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
+    let code: u16 = hdr.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
     let val: Value = serde_json::from_str(resp_body).expect("json body");
     (code, val, elapsed)
 }
@@ -77,7 +72,7 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
     let db_path = dir.path().join("perf_seed.db");
     let store = open_store_path(&db_path).unwrap();
     ensure_model_tables(&store).unwrap();
-    ensure_usage_tables(&store).unwrap();
+    ensure_usage_events_tables(&store).unwrap();
 
     let caller = human_caller();
     let now = epoch_now_ms();
@@ -90,7 +85,9 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
             &caller,
             ActorUpsertReq {
                 id: Some(format!("worker-{i}")),
-                meta: Some(json!({ "role": "worker", "model": format!("provider-a/model-{}", i % 4) })),
+                meta: Some(
+                    json!({ "role": "worker", "model": format!("provider-a/model-{}", i % 4) }),
+                ),
                 ..Default::default()
             },
         )
@@ -164,26 +161,42 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
         .unwrap();
     }
 
-    let usage_batch: Vec<UsageRecord> = (0..400)
-        .map(|i| UsageRecord {
-            id: format!("rec-{i}"),
+    let usage_batch: Vec<UsageEvent> = (0..400)
+        .map(|i| UsageEvent {
+            event_id: format!("rec-{i}"),
             ts_ms: now - ((400 - i) as i64) * 120_000,
-            agent_id: format!("worker-{}", i % 10),
-            model: format!("provider-a/model-{}", i % 4),
-            provider: "provider-a".into(),
-            endpoint: "api-v1".into(),
-            bucket_key: format!("primary:bucket-{}", i % 6),
-            tokens_in: 1_000 + (i as i64),
-            tokens_cached: 250,
-            tokens_out: 350,
-            tokens_thought: 80,
-            requests: 1,
-            errors_429: 0,
-            latency_ms: Some(95),
+            provenance: ObservationProvenance {
+                source_kind: SourceKind::LiveTurn,
+                source_id: "live".into(),
+                precedence: SourceKind::LiveTurn.default_precedence(),
+                agent_id: format!("worker-{}", i % 10),
+                ..Default::default()
+            },
+            target: ModelTargetRef {
+                provider: "provider-a".into(),
+                endpoint: "api-v1".into(),
+                bucket_key: format!("primary:bucket-{}", i % 6),
+                model: format!("provider-a/model-{}", i % 4),
+                ..Default::default()
+            },
+            tokens: Some(TokenUsage {
+                input_uncached: Some(750 + (i as u64)),
+                cache_read: Some(250),
+                output_visible: Some(350),
+                output_thought: Some(80),
+                ..Default::default()
+            }),
+            outcome: CallOutcome {
+                http_attempts: 1,
+                completed_turns: 1,
+                requests_429_tracked: 1,
+                latency_ms: Some(95),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .collect();
-    append_usage_batch(&store, &caller, &usage_batch).unwrap();
+    ingest_usage(&store, &caller, &usage_batch).unwrap();
 
     for i in 0..50 {
         let _ = store
@@ -220,13 +233,13 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
     let addr = srv.addr();
 
     // Prime 1st request, then benchmark 10 consecutive requests for both endpoints.
-    let (c0, v0, cold_hist) = http_get_json(addr, "/api/usage/history?window=24h").await;
+    let (c0, v0, cold_hist) = http_get_json(addr, "/api/usage/series?window=24h").await;
     assert_eq!(c0, 200);
     assert_eq!(v0["usage_summary"]["requests"].as_u64(), Some(400));
 
     let mut hist_times = Vec::new();
     for _ in 0..10 {
-        let (code, v, dt) = http_get_json(addr, "/api/usage/history?window=24h").await;
+        let (code, v, dt) = http_get_json(addr, "/api/usage/series?window=24h").await;
         assert_eq!(code, 200);
         assert_eq!(v["usage_summary"]["requests"].as_u64(), Some(400));
         hist_times.push(dt);
@@ -246,7 +259,7 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
     let state_p50 = p50_ms(&state_times);
 
     eprintln!(
-        "[api_latency_cache_test] /api/usage/history?window=24h cold={:.2}ms warm_p50={:.2}ms | /api/state cold={:.2}ms warm_p50={:.2}ms",
+        "[api_latency_cache_test] /api/usage/series?window=24h cold={:.2}ms warm_p50={:.2}ms | /api/state cold={:.2}ms warm_p50={:.2}ms",
         cold_hist.as_secs_f64() * 1000.0,
         hist_p50,
         cold_state.as_secs_f64() * 1000.0,
@@ -255,15 +268,35 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
     let budget_ms = p50_budget_ms();
     assert!(
         hist_p50 < budget_ms,
-        "/api/usage/history?window=24h warm p50 {hist_p50:.2}ms exceeded {budget_ms:.0}ms budget"
+        "/api/usage/series?window=24h warm p50 {hist_p50:.2}ms exceeded {budget_ms:.0}ms budget"
     );
     assert!(
         state_p50 < budget_ms,
         "/api/state warm p50 {state_p50:.2}ms exceeded {budget_ms:.0}ms budget"
     );
 
+    let (qs0, qsv0, cold_qs) = http_get_json(addr, "/api/quota/summary?window=5m").await;
+    assert_eq!(qs0, 200);
+    assert!(qsv0["quota_buckets"].as_array().is_some_and(|a| !a.is_empty()));
+    let mut qs_times = Vec::new();
+    for _ in 0..10 {
+        let (code, _, dt) = http_get_json(addr, "/api/quota/summary?window=5m").await;
+        assert_eq!(code, 200);
+        qs_times.push(dt);
+    }
+    let qs_p50 = p50_ms(&qs_times);
+    eprintln!(
+        "[api_latency_cache_test] /api/quota/summary?window=5m cold={:.2}ms warm_p50={:.2}ms",
+        cold_qs.as_secs_f64() * 1000.0,
+        qs_p50
+    );
+    assert!(
+        qs_p50 < 15.0,
+        "/api/quota/summary?window=5m warm p50 {qs_p50:.2}ms exceeded 15ms budget"
+    );
+
     // Query parameter isolation: 1h window & bucket filter must not collide with cached 24h entry.
-    let (c1h, v1h, _) = http_get_json(addr, "/api/usage/history?window=1h").await;
+    let (c1h, v1h, _) = http_get_json(addr, "/api/usage/series?window=1h").await;
     assert_eq!(c1h, 200);
     assert_eq!(v1h["window"].as_str(), Some("1h"));
     assert!(
@@ -272,7 +305,7 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
     );
 
     let (cb, vb, _) =
-        http_get_json(addr, "/api/usage/history?window=24h&bucket=primary:bucket-0").await;
+        http_get_json(addr, "/api/usage/series?window=24h&bucket=primary:bucket-0").await;
     assert_eq!(cb, 200);
     assert_eq!(vb["quota_buckets"].as_array().map(Vec::len), Some(1));
 
@@ -297,59 +330,93 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
         "/api/state returned stale cached snapshot after Store node_put!"
     );
 
-    // Strict write freshness #2: appending a new usage_record immediately updates /api/usage/history!
-    append_usage_batch(
+    // Strict write freshness #2: appending a new usage_record immediately updates /api/usage/series!
+    ingest_usage(
         &store,
         &caller,
-        &[UsageRecord {
-            id: "rec-fresh-401".into(),
+        &[UsageEvent {
+            event_id: "rec-fresh-401".into(),
             ts_ms: now,
-            agent_id: "worker-0".into(),
-            model: "provider-a/model-0".into(),
-            provider: "provider-a".into(),
-            endpoint: "api-v1".into(),
-            bucket_key: "primary:bucket-0".into(),
-            tokens_in: 500,
-            tokens_out: 200,
-            requests: 1,
+            provenance: ObservationProvenance {
+                source_kind: SourceKind::LiveTurn,
+                source_id: "live".into(),
+                precedence: SourceKind::LiveTurn.default_precedence(),
+                agent_id: "worker-0".into(),
+                ..Default::default()
+            },
+            target: ModelTargetRef {
+                provider: "provider-a".into(),
+                endpoint: "api-v1".into(),
+                bucket_key: "primary:bucket-0".into(),
+                model: "provider-a/model-0".into(),
+                ..Default::default()
+            },
+            tokens: Some(TokenUsage {
+                input_uncached: Some(500),
+                output_visible: Some(200),
+                ..Default::default()
+            }),
+            outcome: CallOutcome {
+                http_attempts: 1,
+                completed_turns: 1,
+                requests_429_tracked: 1,
+                ..Default::default()
+            },
             ..Default::default()
         }],
     )
     .unwrap();
-    let (hf_code, hf_val, _) = http_get_json(addr, "/api/usage/history?window=24h").await;
+    let (hf_code, hf_val, _) = http_get_json(addr, "/api/usage/series?window=24h").await;
     assert_eq!(hf_code, 200);
     assert_eq!(
         hf_val["usage_summary"]["requests"].as_u64(),
         Some(401),
-        "/api/usage/history returned stale cached snapshot after usage_record append!"
+        "/api/usage/series returned stale cached snapshot after usage_record append!"
     );
 
     // Strict write freshness #3: appending another silent usage_record WITHOUT any Store event
-    // (cur_seq == head_seq) still immediately invalidates /api/usage/history!
-    append_usage_batch(
+    // (cur_seq == head_seq) still immediately invalidates /api/usage/series!
+    ingest_usage(
         &store,
         &caller,
-        &[UsageRecord {
-            id: "rec-fresh-402".into(),
+        &[UsageEvent {
+            event_id: "rec-fresh-402".into(),
             ts_ms: now + 1,
-            agent_id: "worker-1".into(),
-            model: "provider-a/model-1".into(),
-            provider: "provider-a".into(),
-            endpoint: "api-v1".into(),
-            bucket_key: "primary:bucket-1".into(),
-            tokens_in: 600,
-            tokens_out: 250,
-            requests: 1,
+            provenance: ObservationProvenance {
+                source_kind: SourceKind::LiveTurn,
+                source_id: "live".into(),
+                precedence: SourceKind::LiveTurn.default_precedence(),
+                agent_id: "worker-1".into(),
+                ..Default::default()
+            },
+            target: ModelTargetRef {
+                provider: "provider-a".into(),
+                endpoint: "api-v1".into(),
+                bucket_key: "primary:bucket-1".into(),
+                model: "provider-a/model-1".into(),
+                ..Default::default()
+            },
+            tokens: Some(TokenUsage {
+                input_uncached: Some(600),
+                output_visible: Some(250),
+                ..Default::default()
+            }),
+            outcome: CallOutcome {
+                http_attempts: 1,
+                completed_turns: 1,
+                requests_429_tracked: 1,
+                ..Default::default()
+            },
             ..Default::default()
         }],
     )
     .unwrap();
-    let (hf2_code, hf2_val, _) = http_get_json(addr, "/api/usage/history?window=24h").await;
+    let (hf2_code, hf2_val, _) = http_get_json(addr, "/api/usage/series?window=24h").await;
     assert_eq!(hf2_code, 200);
     assert_eq!(
         hf2_val["usage_summary"]["requests"].as_u64(),
         Some(402),
-        "/api/usage/history returned stale cache after silent-only usage_record append!"
+        "/api/usage/series returned stale cache after silent-only usage_record append!"
     );
 
     srv.shutdown().await;
@@ -447,8 +514,8 @@ async fn api_feedback_meets_p50_budget_with_500_plus_nodes_and_strict_freshness(
     assert_eq!(rc, 200);
     assert_eq!(rv["items"].as_array().unwrap().len(), 198);
 
-    // Strict write freshness #1: POST /api/feedback immediately promotes to P0 flywheel task
-    // (status=triaged) and updates counts & items (>500 nodes!).
+    // Strict write freshness #1: POST /api/feedback immediately persists status=open
+    // and updates counts & items (>500 nodes!).
     let (pc, pv, _) = http_req_json(
         addr,
         "POST",
@@ -457,17 +524,15 @@ async fn api_feedback_meets_p50_budget_with_500_plus_nodes_and_strict_freshness(
     )
     .await;
     assert_eq!(pc, 200);
-    assert_eq!(pv["task_created"], json!(true));
-    assert!(pv["promoted_task_id"].as_str().is_some_and(|s| s.starts_with("task-fb-")));
     let new_id = pv["id"].as_str().unwrap().to_string();
 
     let (fc1, fv1, post_write_dt) = http_get_json(addr, "/api/feedback").await;
     assert_eq!(fc1, 200);
-    assert_eq!(fv1["counts"]["open"], json!(302));
-    assert_eq!(fv1["counts"]["triaged"], json!(1));
+    assert_eq!(fv1["counts"]["open"], json!(303));
+    assert_eq!(fv1["counts"]["triaged"], json!(0));
     assert_eq!(fv1["counts"]["total"], json!(501));
     assert_eq!(fv1["items"][0]["id"], json!(new_id));
-    assert_eq!(fv1["items"][0]["status"], json!("triaged"));
+    assert_eq!(fv1["items"][0]["status"], json!("open"));
 
     // Strict write freshness #2: POST /api/feedback/{id}/status immediately updates status & counts.
     let (sc, _, _) = http_req_json(
@@ -537,7 +602,7 @@ async fn api_state_large_store_excludes_internal_state_nodes_and_preserves_obser
     let db = dir.path().join("large_state.db");
     let store = open_store_path(&db).unwrap();
     ensure_model_tables(&store).unwrap();
-    ensure_usage_tables(&store).unwrap();
+    ensure_usage_events_tables(&store).unwrap();
     ensure_skill_tables(&store).unwrap();
     let caller = human_caller();
     let now = epoch_now_ms();
@@ -599,20 +664,37 @@ async fn api_state_large_store_excludes_internal_state_nodes_and_preserves_obser
         })
         .collect();
     store.commit(&[], &skill_ops).unwrap();
-    append_usage_batch(
+    ingest_usage(
         &store,
         &caller,
-        &[UsageRecord {
-            id: "u-seed-1".into(),
+        &[UsageEvent {
+            event_id: "u-seed-1".into(),
             ts_ms: now - 1_000,
-            agent_id: "worker-0".into(),
-            model: "provider-a/m0".into(),
-            provider: "provider-a".into(),
-            endpoint: "api-v1".into(),
-            bucket_key: "primary:b0".into(),
-            tokens_in: 200,
-            tokens_out: 50,
-            requests: 1,
+            provenance: ObservationProvenance {
+                source_kind: SourceKind::LiveTurn,
+                source_id: "live".into(),
+                precedence: SourceKind::LiveTurn.default_precedence(),
+                agent_id: "worker-0".into(),
+                ..Default::default()
+            },
+            target: ModelTargetRef {
+                provider: "provider-a".into(),
+                endpoint: "api-v1".into(),
+                bucket_key: "primary:b0".into(),
+                model: "provider-a/m0".into(),
+                ..Default::default()
+            },
+            tokens: Some(TokenUsage {
+                input_uncached: Some(200),
+                output_visible: Some(50),
+                ..Default::default()
+            }),
+            outcome: CallOutcome {
+                http_attempts: 1,
+                completed_turns: 1,
+                requests_429_tracked: 1,
+                ..Default::default()
+            },
             ..Default::default()
         }],
     )
@@ -658,11 +740,7 @@ async fn api_state_large_store_excludes_internal_state_nodes_and_preserves_obser
         "/api/state must exclude internal state, blob_ref, and ui_tmux_state nodes"
     );
     assert!(
-        v0["tags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t["name"].as_str() != Some("ui_tmux_state")),
+        v0["tags"].as_array().unwrap().iter().all(|t| t["name"].as_str() != Some("ui_tmux_state")),
         "/api/state tags catalog must exclude internal ui_tmux_state tag"
     );
     assert!(
@@ -800,5 +878,253 @@ async fn api_state_large_store_excludes_internal_state_nodes_and_preserves_obser
     assert!(obs_builds.load(Ordering::SeqCst) > builds_after_prime);
 
     drop(sse);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn quota_summary_cold_post_invalidation_stays_under_15ms_with_heavy_models_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("qs_cold_perf.db");
+    let store = open_store_path(&db_path).unwrap();
+    ensure_model_tables(&store).unwrap();
+    ensure_usage_events_tables(&store).unwrap();
+
+    let caller = human_caller();
+    let now = epoch_now_ms();
+
+    // Seed 50 models each carrying ~50 KB of `slot_telemetry` + `guardrail_bounds` (~2.5 MB total)
+    // matching the :7700 `models.meta` profile.
+    let heavy_series: Vec<Value> = (0..120)
+        .map(|i| json!({ "ts_ms": now - (i as i64) * 60_000, "mine": 100.0 + i as f64, "pool": 500.0 }))
+        .collect();
+    let models: Vec<_> = (0..50)
+        .map(|i| {
+            model_from_json(&json!({
+                "id": format!("provider-a/heavy-{i:02}"),
+                "provider": "provider-a",
+                "tier": "flagship",
+                "display_name": format!("Heavy Model {i}"),
+                "status": "live",
+                "available": true,
+                "bucket_id": format!("bucket-{}", i % 8),
+                "surface": "api-v1",
+                "meta": {
+                    "bucket_key": format!("primary:bucket-{}", i % 8),
+                    "slot_telemetry": { "series_7d": heavy_series, "pad": "x".repeat(32 * 1024) },
+                    "guardrail_bounds": { "series_24h": heavy_series, "pad": "y".repeat(16 * 1024) },
+                }
+            }))
+            .unwrap()
+        })
+        .collect();
+    upsert_models_for_provider(&store, &caller, "provider-a", &models, now).unwrap();
+
+    for i in 0..8 {
+        upsert_quota_bucket(
+            &store,
+            &caller,
+            QuotaBucket {
+                bucket_key: format!("primary:bucket-{i}"),
+                provider: "provider-a".into(),
+                surface: "api-v1".into(),
+                bucket_id: format!("bucket-{i}"),
+                display_name: format!("Bucket {i}"),
+                sharing_scope: "shared".into(),
+                remaining_fraction: Some(0.85),
+                meta: json!({ "poolKind": "slot" }),
+                updated_ms: now,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    for i in 0..8 {
+        store
+            .node_put(
+                &caller,
+                NodePutReq {
+                    id: Some(format!("agent:worker-{i}")),
+                    tags: vec!["actor".into(), "agent".into(), "role:worker".into()],
+                    body: serde_json::to_value(impromptu_swarm::ActorBody {
+                        endpoints: vec![format!("proc://w{i}")],
+                        spec: json!({ "role": "worker", "model": "provider-a/heavy-00" }),
+                        meta: json!({ "model": "provider-a/heavy-00", "active_turn": i % 2 == 0 }),
+                        heartbeat_ms: Some(now),
+                    })
+                    .unwrap(),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let mut cfg = ServerConfig::new(&db_path);
+    cfg.bind = "127.0.0.1:0".into();
+    cfg.hot_reload = false;
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let srv = start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    // First cold call builds `models_projection` without hitting `/api/state` (so `cached_obs` is None).
+    let (c0, v0, dt0) = http_get_json(addr, "/api/quota/summary?window=5m").await;
+    assert_eq!(c0, 200);
+    assert_eq!(v0["quota_buckets"].as_array().map(Vec::len), Some(8));
+
+    // Invalidate ONLY `quota_buckets` (keeping `ObservatorySlot` cold / uncached) and measure cold
+    // post-invalidation rebuild across 5 cycles — `models_projection` avoids re-parsing 2.5 MB.
+    let mut cold_post_inval = Vec::with_capacity(5);
+    for step in 0..5 {
+        upsert_quota_bucket(
+            &store,
+            &caller,
+            QuotaBucket {
+                bucket_key: "primary:bucket-0".into(),
+                provider: "provider-a".into(),
+                surface: "api-v1".into(),
+                bucket_id: "bucket-0".into(),
+                display_name: "Bucket 0".into(),
+                sharing_scope: "shared".into(),
+                remaining_fraction: Some(0.80 - (step as f64) * 0.05),
+                meta: json!({ "poolKind": "slot" }),
+                updated_ms: now + (step as i64 + 1) * 1_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (code, val, dt) = http_get_json(addr, "/api/quota/summary?window=5m").await;
+        assert_eq!(code, 200);
+        let b0 = val["quota_buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["bucket_key"] == "primary:bucket-0")
+            .unwrap();
+        assert!(
+            (b0["remaining_fraction"].as_f64().unwrap() - (0.80 - (step as f64) * 0.05)).abs()
+                < 1e-6
+        );
+        cold_post_inval.push(dt);
+    }
+    let cold_p50 = p50_ms(&cold_post_inval);
+    let cold_budget = if cfg!(debug_assertions) { 35.0 } else { 15.0 };
+    eprintln!(
+        "[api_latency_cache_test] /api/quota/summary cold_initial={:.2}ms cold_post_invalidation_p50={:.2}ms",
+        dt0.as_secs_f64() * 1000.0,
+        cold_p50
+    );
+    assert!(
+        cold_p50 < cold_budget,
+        "/api/quota/summary cold post-invalidation p50 {cold_p50:.2}ms exceeded {cold_budget:.0}ms budget"
+    );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn usage_summary_rollup_latency_task_events_and_retired_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("usage_m3_perf.db");
+    let store = open_store_path(&db_path).unwrap();
+    ensure_usage_events_tables(&store).unwrap();
+
+    let caller = human_caller();
+    let now = epoch_now_ms();
+    // Seed 1,000 events spread over 24h across two tasks & two models (rollup rows ~ 48).
+    let mut batch = Vec::with_capacity(1000);
+    for i in 0..1000 {
+        let task = if i % 5 == 0 { Some("task-6490".to_string()) } else { Some("task-other".to_string()) };
+        let model = if i % 2 == 0 { "provider-a:pro" } else { "provider-a:flash" };
+        batch.push(UsageEvent {
+            event_id: format!("perf-{i:04}"),
+            ts_ms: now - ((i % 24) as i64) * 3_600_000,
+            provenance: ObservationProvenance {
+                source_kind: SourceKind::LiveTurn,
+                source_id: "impromptu".into(),
+                precedence: SourceKind::LiveTurn.default_precedence(),
+                host: "local".into(),
+                agent_id: format!("worker-{}", i % 4),
+                task_id: task,
+                ..Default::default()
+            },
+            target: ModelTargetRef {
+                provider: "provider-a".into(),
+                endpoint: "api-v1".into(),
+                bucket_key: "primary:bucket-0".into(),
+                model: model.into(),
+                ..Default::default()
+            },
+            tokens: Some(TokenUsage {
+                input_uncached: Some(1_000),
+                cache_read: Some(500),
+                output_visible: Some(200),
+                ..Default::default()
+            }),
+            outcome: CallOutcome {
+                http_attempts: 1,
+                completed_turns: 1,
+                requests_429_tracked: 1,
+                latency_ms: Some(120 + (i % 50) as u64),
+                ttft_ms: Some(45),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    ingest_usage(&store, &caller, &batch).unwrap();
+
+    let mut cfg = ServerConfig::new(&db_path);
+    cfg.bind = "127.0.0.1:0".into();
+    cfg.hot_reload = false;
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let srv = start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    // 1. Cold & warm `/api/usage/summary?window=24h&group_by=model` (1m tier) & `window=7d` (1h tier)
+    let (c_cold, v_cold, dt_cold) =
+        http_get_json(addr, "/api/usage/summary?window=24h&group_by=model").await;
+    assert_eq!(c_cold, 200);
+    assert_eq!(v_cold["rollup_tier"], "1m");
+    assert_eq!(v_cold["rows"].as_array().map(Vec::len), Some(2));
+    let (c_7d, v_7d, _) =
+        http_get_json(addr, "/api/usage/summary?window=7d&group_by=model").await;
+    assert_eq!(c_7d, 200);
+    assert_eq!(v_7d["rollup_tier"], "1h");
+    let mut warm = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let (c, _, dt) = http_get_json(addr, "/api/usage/summary?window=24h&group_by=model").await;
+        assert_eq!(c, 200);
+        warm.push(dt);
+    }
+    let warm_p50 = p50_ms(&warm);
+    let warm_budget = if cfg!(debug_assertions) { 15.0 } else { 5.0 };
+    assert!(warm_p50 < warm_budget, "/api/usage/summary warm p50 {warm_p50:.2}ms exceeded {warm_budget:.0}ms");
+    let cold_budget = if cfg!(debug_assertions) { 500.0 } else { 50.0 };
+    assert!(
+        dt_cold.as_secs_f64() * 1000.0 < cold_budget,
+        "/api/usage/summary cold {:.2}ms exceeded {cold_budget:.0}ms",
+        dt_cold.as_secs_f64() * 1000.0
+    );
+
+    // 2. `/api/usage/events?task_id=task-6490` uses indexed (task_id, ts_ms) lookup.
+    let (c_ev, v_ev, _) = http_get_json(addr, "/api/usage/events?task_id=task-6490&limit=500").await;
+    assert_eq!(c_ev, 200);
+    assert_eq!(v_ev["count"], 200);
+    assert!(v_ev["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["provenance"]["task_id"] == "task-6490"));
+
+    // 3. Retired M3 routes return 404; canonical `/api/models/catalog` returns 200.
+    for retired in ["/api/models", "/api/quota/history", "/api/usage/history"] {
+        let (code, _, _) = http_get_json(addr, retired).await;
+        assert_eq!(code, 404, "retired route {retired} must return 404");
+    }
+    let (c_cat, v_cat, _) = http_get_json(addr, "/api/models/catalog").await;
+    assert_eq!(c_cat, 200, "GET /api/models/catalog must return 200");
+    assert!(v_cat["models"].is_array(), "catalog missing models array: {v_cat}");
+    assert_ne!(v_cat.get("warming").and_then(Value::as_bool), Some(true));
+
     srv.shutdown().await;
 }

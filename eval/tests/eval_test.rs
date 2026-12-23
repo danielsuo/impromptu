@@ -10,5 +10,6 @@ mod suite {
     mod loader;
     mod report;
     mod runner;
+    mod skill_suite;
     mod timeout_telemetry;
 }

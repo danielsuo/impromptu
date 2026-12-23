@@ -1,0 +1,88 @@
+// Strict, erasable-syntax TypeScript widget stub for `{{NAME}}`.
+// Uses only `--imp-*` design tokens and patches existing DOM nodes in place.
+
+export const WIDGET_KIND = '{{NAME}}-panel';
+
+export interface {{PASCAL}}WidgetState {
+  readonly title?: string;
+  readonly status?: string;
+  readonly detail?: string;
+}
+
+export interface {{PASCAL}}WidgetHandle {
+  update(data: unknown): void;
+  destroy(): void;
+}
+
+const DEFAULT_TITLE = '{{TITLE}}';
+const DEFAULT_STATUS = 'ready';
+const DEFAULT_DETAIL = 'No data connected yet.';
+
+export function mount(
+  container: HTMLElement,
+  env?: unknown,
+): {{PASCAL}}WidgetHandle {
+  const root = document.createElement('section');
+  root.dataset['widgetKind'] = WIDGET_KIND;
+  root.style.minWidth = '0';
+  root.style.containerType = 'inline-size';
+  root.style.display = 'grid';
+  root.style.gap = 'var(--imp-space-2)';
+  root.style.padding = 'var(--imp-space-3)';
+  root.style.background = 'var(--imp-surface-2)';
+  root.style.color = 'var(--imp-fg)';
+  root.style.border = 'var(--imp-border-width) solid var(--imp-border)';
+  root.style.borderRadius = 'var(--imp-radius-md)';
+  root.style.fontFamily = 'var(--imp-font-sans)';
+
+  const header = document.createElement('header');
+  header.style.display = 'flex';
+  header.style.alignItems = 'center';
+  header.style.justifyContent = 'space-between';
+  header.style.gap = 'var(--imp-space-2)';
+
+  const heading = document.createElement('h2');
+  heading.style.margin = '0';
+  heading.style.fontSize = '1rem';
+
+  const badge = document.createElement('span');
+  badge.style.padding = '0 var(--imp-space-2)';
+  badge.style.borderRadius = 'var(--imp-radius-sm)';
+  badge.style.background = 'var(--imp-accent-soft)';
+  badge.style.color = 'var(--imp-accent-text)';
+  badge.style.fontFamily = 'var(--imp-font-mono)';
+
+  const body = document.createElement('p');
+  body.style.margin = '0';
+  body.style.color = 'var(--imp-fg-muted)';
+
+  header.append(heading, badge);
+  root.append(header, body);
+
+  const update = (data: unknown): void => {
+    const rec =
+      typeof data === 'object' && data !== null
+        ? (data as Record<string, unknown>)
+        : {};
+    const next: Required<{{PASCAL}}WidgetState> = {
+      title: typeof rec['title'] === 'string' ? rec['title'] : DEFAULT_TITLE,
+      status:
+        typeof rec['status'] === 'string' ? rec['status'] : DEFAULT_STATUS,
+      detail:
+        typeof rec['detail'] === 'string' ? rec['detail'] : DEFAULT_DETAIL,
+    };
+    if (heading.textContent !== next.title) heading.textContent = next.title;
+    if (badge.textContent !== next.status) badge.textContent = next.status;
+    if (body.textContent !== next.detail) body.textContent = next.detail;
+  };
+
+  update(env);
+  container.append(root);
+
+  return {
+    update,
+    destroy(): void {
+      root.remove();
+    },
+  };
+}

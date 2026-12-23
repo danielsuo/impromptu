@@ -7,10 +7,11 @@ use crate::asset_pack::{
     fill_os_csprng, is_sha16, load_asset_manifest_for_overlay, AssetManifest, CspNonce,
     UiAssetOverlay,
 };
-use crate::auth::is_https_request;
+use crate::auth::{is_https_request, TrustedProxy};
 use crate::server::{blocking, hdr, json_ok, ApiErr, AppState};
+use crate::settings::strip_base_path;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, State};
 use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -30,8 +31,10 @@ const MAX_PENDING_CAPS: usize = 256;
 const FRAME_CAP_TTL: Duration = Duration::from_secs(60);
 const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
 
-/// Core modules withheld from sandboxed `<imp-frame>` importmaps (no direct network/SW/relay).
+/// Core modules withheld from sandboxed `<imp-frame>` importmaps (no direct network/SW/host/relay).
 const OMITTED_CORE_IMPORTS: &[&str] = &[
+    "ui/core/client.js",
+    "ui/core/platform.js",
     "ui/core/sw.js",
     "ui/core/transports/sse_worker.js",
     "ui/core/transports/store.js",
@@ -186,10 +189,14 @@ pub fn resolve_request_origin(headers: &HeaderMap) -> Result<String, String> {
     resolve_request_origin_with(headers, false)
 }
 
-/// Same as [`resolve_request_origin`], also honoring the outermost `X-Forwarded-Host` when
-/// `allow_remote` reverse-proxy mode is enabled.
-pub fn resolve_request_origin_with(headers: &HeaderMap, allow_remote: bool) -> Result<String, String> {
-    let forwarded = if allow_remote {
+/// Same as [`resolve_request_origin`], also honoring the outermost `X-Forwarded-Host` and
+/// `X-Forwarded-Proto` when `trust_forwarded` is `true` (i.e. immediate peer is in
+/// `[ui].trusted_proxies`).
+pub fn resolve_request_origin_with(
+    headers: &HeaderMap,
+    trust_forwarded: bool,
+) -> Result<String, String> {
+    let forwarded = if trust_forwarded {
         hdr(headers, "x-forwarded-host")
             .and_then(|v| v.split(',').next())
             .map(str::trim)
@@ -210,7 +217,11 @@ pub fn resolve_request_origin_with(headers: &HeaderMap, allow_remote: bool) -> R
     if auth.as_str() != raw_host || auth.host().is_empty() {
         return Err("malformed Host authority".into());
     }
-    let scheme = if is_https_request(headers) { "https" } else { "http" };
+    let scheme = if trust_forwarded && is_https_request(headers) {
+        "https"
+    } else {
+        "http"
+    };
     let host_lc = auth.host().to_ascii_lowercase();
     let non_default_port = auth
         .port_u16()
@@ -258,13 +269,15 @@ fn is_clean_rel_path(rel: &str) -> bool {
 fn resolve_frame_src_url(
     raw: &str,
     origin: &str,
+    base_path: &str,
     manifest: &AssetManifest,
 ) -> Result<(String, Option<String>), String> {
     let u = raw.trim();
     if u.is_empty() || u.len() > MAX_FRAME_URL_BYTES || u.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
         return Err("invalid srcUrl".into());
     }
-    if let Some(rest) = u.strip_prefix("/assets/") {
+    let rel_u = strip_base_path(u, base_path).unwrap_or(u);
+    if let Some(rest) = rel_u.strip_prefix("/assets/") {
         let Some((sha16, logical)) = rest.split_once('/') else {
             return Err("invalid /assets/ srcUrl".into());
         };
@@ -278,24 +291,24 @@ fn resolve_frame_src_url(
         {
             return Err("srcUrl is not a permitted immutable UI module".into());
         }
-        return Ok((format!("{origin}/assets/{sha16}/{logical}"), None));
+        return Ok((format!("{origin}{base_path}/assets/{sha16}/{logical}"), None));
     }
-    if let Some(rest) = u.strip_prefix("/plugin-assets/") {
+    if let Some(rest) = rel_u.strip_prefix("/plugin-assets/") {
         let parts: Vec<&str> = rest.splitn(4, '/').collect();
         if let [plugin, sha16, cap, tail] = parts.as_slice() {
             let prefix = format!("/plugin-assets/{plugin}/{sha16}/{cap}/");
             if validate_cap_prefix(&prefix).is_ok() && tail.ends_with(".js") && is_clean_rel_path(tail) {
-                return Ok((format!("{origin}{prefix}{tail}"), Some(prefix)));
+                return Ok((format!("{origin}{base_path}{prefix}{tail}"), Some(prefix)));
             }
         }
         return Err("plugin srcUrl must carry a single-use capability prefix".into());
     }
-    if let Some(rest) = u.strip_prefix("/user-assets/") {
+    if let Some(rest) = rel_u.strip_prefix("/user-assets/") {
         let parts: Vec<&str> = rest.splitn(3, '/').collect();
         if let [sha16, cap, tail] = parts.as_slice() {
             let prefix = format!("/user-assets/{sha16}/{cap}/");
             if validate_cap_prefix(&prefix).is_ok() && tail.ends_with(".js") && is_clean_rel_path(tail) {
-                return Ok((format!("{origin}{prefix}{tail}"), Some(prefix)));
+                return Ok((format!("{origin}{base_path}{prefix}{tail}"), Some(prefix)));
             }
         }
         return Err("user srcUrl must carry a single-use capability prefix".into());
@@ -310,6 +323,17 @@ pub fn build_frame_csp(
     protocol: FrameProtocol,
     nonce: &str,
     origin: &str,
+    manifest_hash: &str,
+    cap_prefix: Option<&str>,
+) -> Result<String, String> {
+    build_frame_csp_with_base_path(protocol, nonce, origin, "", manifest_hash, cap_prefix)
+}
+
+fn build_frame_csp_with_base_path(
+    protocol: FrameProtocol,
+    nonce: &str,
+    origin: &str,
+    base_path: &str,
     manifest_hash: &str,
     cap_prefix: Option<&str>,
 ) -> Result<String, String> {
@@ -335,11 +359,12 @@ pub fn build_frame_csp(
     {
         return Err("invalid frame origin authority".into());
     }
-    let mut allowed = format!("{origin}/assets/{manifest_hash}/ui/");
+    let mut allowed = format!("{origin}{base_path}/assets/{manifest_hash}/ui/");
     if let Some(prefix) = cap_prefix {
         validate_cap_prefix(prefix)?;
         allowed.push(' ');
         allowed.push_str(origin);
+        allowed.push_str(base_path);
         allowed.push_str(prefix);
     }
     let style_extra = match protocol {
@@ -585,9 +610,14 @@ pub struct FrameDocumentSpec<'a> {
 /// Renders the nonced `<imp-frame>` sandbox HTML document. Guest `src_html` is emitted inside
 /// `<body>` with zero CSP nonces so unnonced `<script>`/`<style>` tags are blocked by HTTP CSP.
 pub fn render_frame_document(spec: &FrameDocumentSpec<'_>) -> String {
+    render_frame_document_with_base_path(spec, "")
+}
+
+fn render_frame_document_with_base_path(spec: &FrameDocumentSpec<'_>, base_path: &str) -> String {
+    let asset_origin = format!("{}{base_path}", spec.origin);
     let theme_css =
-        format!("{}/assets/{}/ui/theme.css", spec.origin, spec.manifest.asset_manifest_hash);
-    let importmap = build_frame_importmap_json(spec.origin, spec.manifest);
+        format!("{asset_origin}/assets/{}/ui/theme.css", spec.manifest.asset_manifest_hash);
+    let importmap = build_frame_importmap_json(&asset_origin, spec.manifest);
     let bootstrap = render_bootstrap_js(spec.origin, spec.init_nonce, spec.protocol);
     let safe_title = escape_html(spec.title);
     let mut theme_links = format!("  <link rel=\"stylesheet\" href=\"{theme_css}\" crossorigin>\n");
@@ -598,8 +628,8 @@ pub fn render_frame_document(spec: &FrameDocumentSpec<'_>) -> String {
     ] {
         if spec.manifest.assets.contains_key(extra_theme) {
             theme_links.push_str(&format!(
-                "  <link rel=\"stylesheet\" href=\"{}/assets/{}/{extra_theme}\" crossorigin>\n",
-                spec.origin, spec.manifest.asset_manifest_hash
+                "  <link rel=\"stylesheet\" href=\"{asset_origin}/assets/{}/{extra_theme}\" crossorigin>\n",
+                spec.manifest.asset_manifest_hash
             ));
         }
     }
@@ -641,6 +671,7 @@ pub fn render_frame_document(spec: &FrameDocumentSpec<'_>) -> String {
 
 async fn handle_post_frame(
     State(s): State<AppState>,
+    trusted_proxy: Option<Extension<TrustedProxy>>,
     headers: HeaderMap,
     Json(req): Json<FrameMintRequest>,
 ) -> Result<Response, ApiErr> {
@@ -649,7 +680,8 @@ async fn handle_post_frame(
             return Err(ApiErr(StatusCode::FORBIDDEN, "cross-site frame mint rejected".into()));
         }
     }
-    let origin = resolve_request_origin_with(&headers, s.cfg.allow_remote).map_err(ApiErr::bad)?;
+    let trust_fwd = trusted_proxy.is_some_and(|Extension(tp)| tp.0);
+    let origin = resolve_request_origin_with(&headers, trust_fwd).map_err(ApiErr::bad)?;
     if let Some(hdr_origin) = hdr(&headers, header::ORIGIN.as_str()) {
         let trimmed = hdr_origin.trim();
         let norm = trimmed
@@ -693,7 +725,8 @@ async fn handle_post_frame(
     let (src_url, cap_prefix) = match req.src_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
     {
         Some(raw) => {
-            let (u, p) = resolve_frame_src_url(raw, &origin, &manifest).map_err(ApiErr::bad)?;
+            let (u, p) = resolve_frame_src_url(raw, &origin, &s.cfg.base_path, &manifest)
+                .map_err(ApiErr::bad)?;
             (Some(u), p)
         }
         None => (None, None),
@@ -717,7 +750,7 @@ async fn handle_post_frame(
         },
         now,
     );
-    let url = format!("/api/frame/{cap}");
+    let url = format!("{}/api/frame/{cap}", s.cfg.base_path);
     let mut resp =
         json_ok(StatusCode::CREATED, FrameMintResponse { cap, url, init_nonce, protocol });
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -726,6 +759,7 @@ async fn handle_post_frame(
 
 async fn handle_get_frame(
     State(s): State<AppState>,
+    trusted_proxy: Option<Extension<TrustedProxy>>,
     method: Method,
     headers: HeaderMap,
     Path(cap): Path<String>,
@@ -743,7 +777,8 @@ async fn handle_get_frame(
             return frame_err(StatusCode::FORBIDDEN, "same-origin parent required");
         }
     }
-    let Ok(req_origin) = resolve_request_origin_with(&headers, s.cfg.allow_remote) else {
+    let trust_fwd = trusted_proxy.is_some_and(|Extension(tp)| tp.0);
+    let Ok(req_origin) = resolve_request_origin_with(&headers, trust_fwd) else {
         return frame_err(StatusCode::BAD_REQUEST, "invalid Host header");
     };
     let Some(entry) = s.frames.take(&cap, Instant::now()) else {
@@ -763,10 +798,11 @@ async fn handle_get_frame(
         return frame_err(StatusCode::INTERNAL_SERVER_ERROR, "nonce generation failed");
     };
     let nonce_str = nonce.to_string();
-    let Ok(csp) = build_frame_csp(
+    let Ok(csp) = build_frame_csp_with_base_path(
         entry.protocol,
         &nonce_str,
         &entry.origin,
+        &s.cfg.base_path,
         &manifest.asset_manifest_hash,
         entry.cap_prefix.as_deref(),
     ) else {
@@ -776,17 +812,20 @@ async fn handle_get_frame(
         return frame_err(StatusCode::INTERNAL_SERVER_ERROR, "invalid frame CSP header");
     };
 
-    let html = render_frame_document(&FrameDocumentSpec {
-        origin: &entry.origin,
-        manifest: &manifest,
-        csp_nonce: &nonce_str,
-        init_nonce: &entry.init_nonce,
-        protocol: entry.protocol,
-        title: &entry.title,
-        src_html: &entry.src_html,
-        src_module: entry.src_module.as_deref(),
-        src_url: entry.src_url.as_deref(),
-    });
+    let html = render_frame_document_with_base_path(
+        &FrameDocumentSpec {
+            origin: &entry.origin,
+            manifest: &manifest,
+            csp_nonce: &nonce_str,
+            init_nonce: &entry.init_nonce,
+            protocol: entry.protocol,
+            title: &entry.title,
+            src_html: &entry.src_html,
+            src_module: entry.src_module.as_deref(),
+            src_url: entry.src_url.as_deref(),
+        },
+        &s.cfg.base_path,
+    );
     let len = html.len();
     let mut resp = Response::new(Body::from(html));
     *resp.status_mut() = StatusCode::OK;
@@ -941,7 +980,18 @@ mod tests {
         let imap = build_frame_importmap_json("http://127.0.0.1:7700", m);
         assert!(!imap.contains('<'));
         let parsed_imap: serde_json::Value = serde_json::from_str(&imap).unwrap();
-        assert!(parsed_imap["imports"].is_object());
+        let imports = parsed_imap["imports"].as_object().expect("imports object");
+        assert!(m.assets.contains_key("ui/core/platform.js"), "manifest must pack ui/core/platform.js");
+        assert!(!imports.contains_key("@imp/core/platform"));
+        assert!(!imports.contains_key("@imp/core/platform.js"));
+        for omitted in OMITTED_CORE_IMPORTS {
+            assert!(!imap.contains(omitted), "{omitted} leaked into frame importmap: {imap}");
+            let src_url = format!("/assets/{}/{omitted}", m.asset_manifest_hash);
+            assert!(
+                resolve_frame_src_url(&src_url, "http://127.0.0.1:7700", "", m).is_err(),
+                "frame srcUrl must reject omitted core module {omitted}"
+            );
+        }
 
         // Tombstone compaction keeps `order` bounded under heavy mint+take churn with live entries.
         let live = format!("{:032x}", u128::MAX);
@@ -1014,8 +1064,8 @@ mod tests {
         h443.insert(header::HOST, HeaderValue::from_static("internal:7700"));
         h443.insert("x-forwarded-proto", HeaderValue::from_static("https"));
         h443.insert("x-forwarded-host", HeaderValue::from_static("App.Example.com:443, proxy:8080"));
-        // Ignored when allow_remote is false; honored (and :443 stripped) when allow_remote is true.
-        assert_eq!(resolve_request_origin_with(&h443, false).unwrap(), "https://internal:7700");
+        // Ignored when trust_forwarded is false; honored (and :443 stripped) when true.
+        assert_eq!(resolve_request_origin_with(&h443, false).unwrap(), "http://internal:7700");
         assert_eq!(resolve_request_origin_with(&h443, true).unwrap(), "https://app.example.com");
 
         let mut bad = HeaderMap::new();
@@ -1032,7 +1082,7 @@ mod tests {
             &format!("/assets/{}/ui/core/transports/store.js", m.asset_manifest_hash),
         ] {
             assert!(
-                resolve_frame_src_url(bad_url, "http://127.0.0.1:8080", m).is_err(),
+                resolve_frame_src_url(bad_url, "http://127.0.0.1:8080", "", m).is_err(),
                 "expected rejection for {bad_url}"
             );
         }
@@ -1173,11 +1223,12 @@ mod tests {
         assert!(!mcp_csp.contains("blob:") && !mcp_csp.contains("unsafe-eval"));
         srv.shutdown().await;
 
-        // 7. Reverse-proxy allow_remote honors X-Forwarded-Host + strips default :443.
+        // 7. Reverse-proxy with trusted_proxies honors X-Forwarded-Host/Proto + strips default :443.
         let mut rcfg = crate::ServerConfig::new(dir.path().join("frame_proxy.db"));
         rcfg.port = 0;
         rcfg.allow_remote = true;
         rcfg.auth_token = Some("proxy-secret".into());
+        rcfg.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
         let rsrv = crate::start_server(rcfg).await.unwrap();
         let raddr = rsrv.addr();
         let proxy_hdrs = [

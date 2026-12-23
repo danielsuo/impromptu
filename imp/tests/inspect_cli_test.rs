@@ -635,3 +635,256 @@ fn imp_inspect_tool_dry_run_matches_safe_fs_safe_shell_and_tool_policy_toggles()
     assert_eq!(tp_allowed["valid"], json!(true), "tp_allowed: {tp_allowed}");
     assert_eq!(tp_allowed["permitted"], json!(true));
 }
+
+#[test]
+fn inspect_config_resolves_canonical_agents_nested_types_and_legacy_roles() {
+    let env = TestEnv::new();
+    let cos_bundle = env.config_path.parent().unwrap().join("bundles/cos");
+    let nested_bundle = cos_bundle.join("agents/workflow-auditor");
+    std::fs::create_dir_all(&nested_bundle).unwrap();
+    std::fs::write(cos_bundle.join("config.toml"), "model = \"cos-bundle-model\"\n").unwrap();
+    std::fs::write(nested_bundle.join("config.toml"), "model = \"auditor-bundle-model\"\n")
+        .unwrap();
+    std::fs::write(
+        &env.config_path,
+        format!(
+            r#"
+model = "base-model"
+
+[store]
+path = "{store}"
+role = "cos"
+
+[agents.cos]
+bundle = "bundles/cos"
+
+[agents."cos/inline-sub".config]
+model = "inline-sub-model"
+
+[roles.lead]
+model = "legacy-lead-model"
+"#,
+            store = env.store_path.display(),
+        ),
+    )
+    .unwrap();
+
+    for (args, role_id, expected_model, expected_label) in [
+        (vec!["inspect", "config", "--json"], "cos", "cos-bundle-model", "[agents.cos.config]"),
+        (
+            vec!["--role", "cos/workflow-auditor", "inspect", "config", "--json"],
+            "cos/workflow-auditor",
+            "auditor-bundle-model",
+            "[agents.cos/workflow-auditor.config]",
+        ),
+        (
+            vec!["--role", "cos/inline-sub", "inspect", "config", "--json"],
+            "cos/inline-sub",
+            "inline-sub-model",
+            "[agents.cos/inline-sub.config]",
+        ),
+        (
+            vec!["--role", "lead", "inspect", "config", "--json"],
+            "lead",
+            "legacy-lead-model",
+            "[roles.lead]",
+        ),
+    ] {
+        let out = env.run_json(&args, &[]);
+        assert_eq!(out["effective"]["model"], json!(expected_model), "role={role_id}");
+        let layers = out["layers"].as_array().expect("layers");
+        let role_layer = layers
+            .iter()
+            .find(|l| l["id"] == format!("role:{role_id}"))
+            .expect("role layer");
+        assert_eq!(role_layer["label"], json!(expected_label), "role={role_id}");
+    }
+
+    // Duplicate same-ID `[roles.<id>]` + `[agents.<id>]` fails loudly.
+    std::fs::write(&env.config_path, "[roles.cos]\n[agents.cos]\n").unwrap();
+    let bad = env
+        .cmd()
+        .args(["--role", "cos", "inspect", "config", "--json"])
+        .output()
+        .expect("run imp inspect on conflict");
+    assert!(!bad.status.success(), "expected conflict error");
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("conflicting agent definition"), "stderr={stderr}");
+}
+
+#[test]
+fn inspect_arch_emits_deterministic_health_report_and_enforces_ratchet() {
+    let env = TestEnv::new();
+    let ws = env.config_path.parent().unwrap().join("arch_ws");
+    let write = |rel: &str, body: &str| {
+        let p = ws.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+
+    write("Cargo.toml", "[workspace]\nmembers = [\"core\", \"imp\", \"plugins/p1\"]\n");
+    write("ARCHITECTURE.md", "# Arch\n- `plugins/p1/`\n");
+    write("plugins/README.md", "# Plugins\n- `plugins/p1/`\n");
+    write("core/Cargo.toml", "[package]\nname = \"impromptu_core\"\nversion = \"0.1.0\"\n[dependencies]\n");
+    write("core/src/lib.rs", "pub fn ok() {}\n");
+    write(
+        "imp/Cargo.toml",
+        "[package]\nname = \"impromptu\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = { path = \"../core\" }\nimpromptu_p1 = { path = \"../plugins/p1\" }\n",
+    );
+    write(
+        "imp/src/builtins.rs",
+        "//! 1 OSS plugins.\npub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[\"p1\"];\n",
+    );
+    write(
+        "plugins/p1/Cargo.toml",
+        "[package]\nname = \"impromptu_p1\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = { path = \"../../core\" }\n",
+    );
+    write(
+        "plugins/p1/plugin.toml",
+        "name = \"p1\"\nrpc_version = 1\ninproc_only = true\n\n[capabilities]\nallow = [\"p1_ping\"]\nemit_allow = [\"p1.done\"]\n\n[[groups]]\nname = \"p1\"\ntools = [\"p1_ping\"]\n\n[groups.config_schema]\ntype = \"object\"\nx-section = \"plugins.p1\"\n",
+    );
+    write("plugins/p1/src/lib.rs", "pub fn p1_ping() {}\n");
+    write(
+        "verifiers/arch_ratchet.toml",
+        "schema_version = 1\n[metrics]\nl2_sibling_dep_edges = 0\nmissing_manifests_or_unbundled = 0\nempty_plugin_groups = 0\nundeclared_or_colliding_tools = 0\nedge_alias_and_unowned_seams = 0\ncross_plugin_state_or_config_peeks = 0\nmissing_config_x_sections = 0\nundeclared_orm_tables = 0\nui_manifest_drift = 0\ndead_or_unmounted_surfaces = 0\nprod_rs_files_over_2500_loc = 0\nui_plugin_dep_count = 0\nui_domain_api_loc = 0\narch_doc_drift = 0\n",
+    );
+
+    let ws_str = ws.display().to_string();
+    let out1 = env
+        .cmd()
+        .args(["inspect", "arch", "--root", &ws_str, "--check", "--json"])
+        .output()
+        .expect("run imp inspect arch 1");
+    let out2 = env
+        .cmd()
+        .args(["inspect", "arch", "--root", &ws_str, "--check", "--json"])
+        .output()
+        .expect("run imp inspect arch 2");
+    assert!(out1.status.success(), "stderr={}", String::from_utf8_lossy(&out1.stderr));
+    assert_eq!(out1.stdout, out2.stdout, "imp inspect arch --json must be byte-identical");
+    let parsed: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(parsed["schema_version"], json!(1));
+    assert_eq!(parsed["suite_id"], json!("arch"));
+    assert_eq!(parsed["kind"], json!("architecture"));
+    assert_eq!(parsed["status"], json!("pass"));
+
+    // Regression fails `--check` non-zero with deterministic violation fingerprint.
+    write("ARCHITECTURE.md", "# Arch\n");
+    let fail = env
+        .cmd()
+        .args(["inspect", "arch", "--root", &ws_str, "--check", "--json"])
+        .output()
+        .expect("run imp inspect arch regressed");
+    assert!(!fail.status.success(), "expected non-zero exit on arch regression");
+    let fail_parsed: serde_json::Value = serde_json::from_slice(&fail.stdout).unwrap();
+    assert_eq!(fail_parsed["status"], json!("fail"));
+    assert!(!fail_parsed["violations"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn inspect_efficiency_emits_canonical_health_report_and_respects_check_and_ratchet() {
+    let env = TestEnv::new();
+    let store_str = env.store_path.display().to_string();
+
+    // Empty store passes cleanly and produces byte-identical JSON across runs.
+    let out1 = env
+        .cmd()
+        .args([
+            "inspect",
+            "efficiency",
+            "--store",
+            &store_str,
+            "--now-ms",
+            "1800000000000",
+            "--check",
+            "--json",
+        ])
+        .output()
+        .expect("run imp inspect efficiency 1");
+    let out2 = env
+        .cmd()
+        .args([
+            "inspect",
+            "efficiency",
+            "--store",
+            &store_str,
+            "--now-ms",
+            "1800000000000",
+            "--check",
+            "--json",
+        ])
+        .output()
+        .expect("run imp inspect efficiency 2");
+    assert!(out1.status.success(), "stderr={}", String::from_utf8_lossy(&out1.stderr));
+    assert_eq!(out1.stdout, out2.stdout, "imp inspect efficiency --json must be byte-identical");
+    let parsed: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(parsed["schema_version"], json!(1));
+    assert_eq!(parsed["suite_id"], json!("runtime-efficiency"));
+    assert_eq!(parsed["kind"], json!("runtime"));
+    assert_eq!(parsed["status"], json!("pass"));
+
+    // Text mode renders cleanly as well.
+    let txt = env
+        .cmd()
+        .args([
+            "inspect",
+            "efficiency",
+            "--store",
+            &store_str,
+            "--now-ms",
+            "1800000000000",
+        ])
+        .output()
+        .expect("run imp inspect efficiency text");
+    assert!(txt.status.success());
+    let txt_str = String::from_utf8_lossy(&txt.stdout);
+    assert!(txt_str.contains("(runtime-efficiency) -> status: pass"), "txt={txt_str}");
+
+    // Seed efficiency violations directly into store.db (`compaction.done` thrash +
+    // repeated `task_dispatch.failed`) -> `--check` and `--ratchet` fail non-zero!
+    let store = open_store_path(&env.store_path).unwrap();
+    let caller = impromptu_store::Caller::human("alice").unwrap();
+    for i in 0..6 {
+        store
+            .emit_event(
+                &caller,
+                "task_dispatch.failed",
+                "role:lead",
+                Some(json!({
+                    "task_id": format!("task-{i}"),
+                    "reason": "env: 'node': No such file or directory",
+                })),
+            )
+            .unwrap();
+    }
+    store
+        .emit_event(
+            &caller,
+            "compaction.limit_reached",
+            "agent:worker-1",
+            Some(json!({ "agent_id": "worker-1", "tokens": 200_000 })),
+        )
+        .unwrap();
+    drop(store);
+
+    let ratchet_path = env._tmp.path().join("eff_ratchet.toml");
+    std::fs::write(&ratchet_path, "schema_version = 1\n[metrics]\n").unwrap();
+    let fail = env
+        .cmd()
+        .args([
+            "inspect",
+            "efficiency",
+            "--store",
+            &store_str,
+            "--check",
+            "--ratchet",
+            &ratchet_path.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .expect("run imp inspect efficiency failing");
+    assert!(!fail.status.success(), "expected non-zero exit on efficiency violations");
+    let fail_parsed: serde_json::Value = serde_json::from_slice(&fail.stdout).unwrap();
+    assert_eq!(fail_parsed["status"], json!("fail"));
+    assert!(!fail_parsed["violations"].as_array().unwrap().is_empty());
+}

@@ -842,7 +842,7 @@ impl StoreWatcher {
         Self {
             store,
             cfg,
-            heartbeat_interval: Duration::from_secs(60),
+            heartbeat_interval: Duration::from_secs(30),
             store_alias: None,
             event_kind: DEFAULT_STORE_EVENT_KIND.into(),
             urgent_predicate: None,
@@ -921,6 +921,7 @@ impl StoreWatcher {
         let mut hb = tokio::time::interval(self.heartbeat_interval);
         hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         hb.tick().await;
+        let mut last_hb = tokio::time::Instant::now();
         let mut worker = WatcherBlockingWorker::new();
         loop {
             let w = self.clone();
@@ -952,6 +953,15 @@ impl StoreWatcher {
                 self.flush_cursor_on_shutdown(cur, persisted_cur).await;
                 return;
             }
+            if last_hb.elapsed() >= self.heartbeat_interval {
+                last_hb = tokio::time::Instant::now();
+                hb.reset();
+                if let Some(hooks) = &self.cfg.hooks {
+                    let (h, s, p) =
+                        (Arc::clone(hooks), self.store.clone(), self.cfg.caller.principal.clone());
+                    let _ = worker.run(&stop, move || h.on_heartbeat(&s, &p, ms)).await;
+                }
+            }
             if std::iter::from_fn(|| sub.try_recv()).any(|n| cur.is_none_or(|c| n.head_seq > c)) {
                 continue;
             }
@@ -961,6 +971,7 @@ impl StoreWatcher {
                     return;
                 }
                 _ = hb.tick() => {
+                    last_hb = tokio::time::Instant::now();
                     if let Some(hooks) = &self.cfg.hooks {
                         let (h, s, p) = (Arc::clone(hooks), self.store.clone(), self.cfg.caller.principal.clone());
                         let _ = worker.run(&stop, move || h.on_heartbeat(&s, &p, ms)).await;
@@ -1363,5 +1374,69 @@ mod tests {
         assert_eq!(matched[0].payload["idx"], json!(10));
         assert_eq!(matched[1].payload["idx"], json!(5090));
         assert_eq!(next_seq, head);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn heartbeat_fires_during_continuous_event_bursts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TestHbHooks(Arc<AtomicUsize>);
+        impl StoreWatcherHooks for TestHbHooks {
+            fn cursor_get(&self, _store: &Store, _principal: &str) -> Result<Option<u64>, String> {
+                Ok(None)
+            }
+            fn cursor_set(&self, _store: &Store, _principal: &str, _seq: u64) -> Result<(), String> {
+                Ok(())
+            }
+            fn on_heartbeat(&self, _store: &Store, _principal: &str, _interval_ms: i64) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let st = crate::in_memory_store();
+        let beats = Arc::new(AtomicUsize::new(0));
+        let mut watcher = StoreWatcher::new(
+            st.clone(),
+            StoreWatcherConfig {
+                caller: Caller::new("lead"),
+                hooks: Some(Arc::new(TestHbHooks(Arc::clone(&beats)))),
+                ..StoreWatcherConfig::default()
+            },
+        );
+        watcher.heartbeat_interval = Duration::from_millis(25);
+
+        let queue = EventQueue::default();
+        let stop = CancellationToken::new();
+
+        let emitter_st = st.clone();
+        let emitter_stop = stop.clone();
+        let emitter = tokio::spawn(async move {
+            let mut idx = 0u64;
+            while !emitter_stop.is_cancelled() {
+                idx += 1;
+                let _ = emitter_st.emit_event(
+                    &Caller::new("worker-x"),
+                    "burst",
+                    "board:general",
+                    Some(serde_json::json!({ "idx": idx })),
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let stop_watch = stop.clone();
+        let watcher_task = tokio::spawn(async move {
+            watcher.run(queue, stop_watch).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        stop.cancel();
+        let _ = emitter.await;
+        let _ = watcher_task.await;
+        assert!(
+            beats.load(Ordering::SeqCst) >= 3,
+            "expected >= 3 heartbeats during continuous event stream, got {}",
+            beats.load(Ordering::SeqCst)
+        );
     }
 }

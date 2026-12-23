@@ -68,6 +68,7 @@
 
     /* Crisp unread divider between last-read item and first unread entry. */
     .imp-feed-unread {
+      box-sizing: border-box;
       display: flex;
       align-items: center;
       gap: var(--imp-space-2);

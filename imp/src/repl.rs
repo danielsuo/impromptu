@@ -5,7 +5,7 @@
 //! - `$EDITOR` / `$VISUAL` compose (`/edit`, `/compose`, `Ctrl-G`, `Ctrl-X Ctrl-E`, vi `v`)
 //! - `/term [cmd...]` raw-mode-suspended PTY/TTY handoff
 //! - RAII `RawModeGuard` restoring original `termios` on exit, `Ctrl-C`, `/term`, `$EDITOR`, or panic
-//! - Pass-through of `/undo`, `/context`, `/compact`, `/btw`, and prompts as `"external"` events
+//! - Pass-through of `/undo`, `/context`, `/compact`, and prompts as `"external"` events
 //!
 //! When stdin is piped (non-TTY), falls back cleanly to line-buffered async stdin.
 

@@ -6,29 +6,18 @@ use crate::contract::{
     NetOkResult, NetPluginConfig, NetProbeParams, NetReconcileParams, NetReconcileResult,
     NetServeParams, NetServeResult, NetUnlockResult, NetWorkspaceLockParams,
     NetWorkspaceUnlockParams, PLUGIN_NAME, PLUGIN_VERSION, RPC_NET_EMIT, RPC_NET_HEARTBEAT,
-    RPC_NET_HOST_HEARTBEAT, RPC_NET_PLACEMENT_POLICY, RPC_NET_PLACEMENT_SNAPSHOT,
-    RPC_NET_PLACE_EMIT, RPC_NET_PROBE, RPC_NET_RECONCILE, RPC_NET_SERVE, RPC_NET_WATCHDOG,
-    RPC_NET_WORKSPACE_LOCK, RPC_NET_WORKSPACE_UNLOCK,
-};
-use crate::placement::{
-    place_and_emit_with, redact_target_string, HostEndpoint, HostRoutingPolicy, NetPlaceEmitParams,
-    PlacementRegistry, PlacementTarget,
+    RPC_NET_PROBE, RPC_NET_RECONCILE, RPC_NET_SERVE, RPC_NET_WATCHDOG, RPC_NET_WORKSPACE_LOCK,
+    RPC_NET_WORKSPACE_UNLOCK,
 };
 use crate::policy::{SafeNet, NET_NAME, SAFE_NET_NAME};
 use crate::server::{start_listeners, EmitMsgSink, ServeHandle, ServerState};
 use crate::watchdog::{self, watchdog_transition_event, SourceWatchdog};
+use crate::workspace_lock::WorkspaceLockTable;
 use crate::{emit_msg_or_buffer, emit_or_buffer};
-use impromptu_core::emit::{EmitReceipt, EmitStatus};
-use impromptu_core::Event;
+use impromptu_core::{lock_or_recover, Event};
 use impromptu_core::plugin::{
-    ConfigReloadParams,
-    ConfigReloadResult,
-    EmitMsg,
-    EventParams,
-    GroupConfigEntry,
-    HelloParams,
+    ConfigReloadParams, ConfigReloadResult, EventParams, GroupConfigEntry, HelloParams,
     PluginPeerSlot,
-    METHOD_EVENT_EMIT,
 };
 use impromptu_turn::plugin::{EventHandleResult, PluginBuilder};
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
@@ -340,134 +329,36 @@ fn register_emit_and_probe_rpcs(
         })
 }
 
-async fn dispatch_place_emit_target(
-    ps: &PluginPeerSlot,
-    target: PlacementTarget,
-    ev: Event,
-    req_targets: Vec<String>,
-    bearer: Option<String>,
-    to: Duration,
-) -> Result<Vec<EmitReceipt>, String> {
-    match target {
-        PlacementTarget::Local => {
-            let Some(peer) = ps.wait().await else {
-                return Err("net plugin peer unavailable".into());
-            };
-            let mut msg = EmitMsg::from(ev);
-            msg.targets = req_targets.clone();
-            let msg_val = serde_json::to_value(&msg).map_err(|e| e.to_string())?;
-            peer.notify(METHOD_EVENT_EMIT, msg_val)
-                .await
-                .map_err(|e| e.to_string())?;
-            if req_targets.is_empty() {
-                Ok(vec![EmitReceipt {
-                    status: EmitStatus::Queued,
-                    target: "self".into(),
-                }])
-            } else {
-                Ok(req_targets
-                    .into_iter()
-                    .map(|t| EmitReceipt {
-                        status: EmitStatus::Sent,
-                        target: redact_target_string(&t),
-                    })
-                    .collect())
-            }
-        }
-        PlacementTarget::Http { url, bearer_token } => {
-            let tok = bearer_token.as_deref().or(bearer.as_deref());
-            client::send_ev_with_targets(&url, &ev, &req_targets, tok, to).await?;
-            Ok(vec![EmitReceipt {
-                status: EmitStatus::Sent,
-                target: redact_target_string(&url),
-            }])
-        }
-        PlacementTarget::Unix { path, bearer_token } => {
-            let uri = format!("unix://{}", path.display());
-            let tok = bearer_token.as_deref().or(bearer.as_deref());
-            client::send_ev_with_targets(&uri, &ev, &req_targets, tok, to).await?;
-            Ok(vec![EmitReceipt {
-                status: EmitStatus::Sent,
-                target: redact_target_string(&uri),
-            }])
-        }
-        PlacementTarget::Uri(uri) => {
-            let Some(peer) = ps.wait().await else {
-                return Err("net plugin peer unavailable".into());
-            };
-            let mut msg = EmitMsg::from(ev);
-            msg.targets = vec![uri.clone()];
-            let msg_val = serde_json::to_value(&msg).map_err(|e| e.to_string())?;
-            peer.notify(METHOD_EVENT_EMIT, msg_val)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(vec![EmitReceipt {
-                status: EmitStatus::Sent,
-                target: redact_target_string(&uri),
-            }])
-        }
-    }
-}
-
-fn register_placement_rpcs(
+fn register_workspace_lock_rpcs(
     builder: PluginBuilder,
-    placement: &PlacementRegistry,
-    slot: &PluginPeerSlot,
+    locks: &Arc<std::sync::Mutex<WorkspaceLockTable>>,
 ) -> PluginBuilder {
-    let (pl_hb, pl_pol, pl_snap, pl_lock, pl_unlock, pl_emit) = (
-        placement.clone(),
-        placement.clone(),
-        placement.clone(),
-        placement.clone(),
-        placement.clone(),
-        placement.clone(),
-    );
-    let ps_emit = slot.clone();
+    let (l_lock, l_unlock) = (Arc::clone(locks), Arc::clone(locks));
 
     builder
-        .rpc_method(RPC_NET_HOST_HEARTBEAT, move |params: HostEndpoint| {
-            let pl = pl_hb.clone();
-            async move {
-                pl.upsert_host(params, watchdog::now_epoch_ms())
-                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
-            }
-        })
-        .rpc_method(RPC_NET_PLACEMENT_POLICY, move |params: HostRoutingPolicy| {
-            let pl = pl_pol.clone();
-            async move {
-                pl.set_policy(params.clone());
-                Ok(params)
-            }
-        })
-        .rpc_method(
-            RPC_NET_PLACEMENT_SNAPSHOT,
-            move |_params: Option<NetEmptyParams>| {
-                let pl = pl_snap.clone();
-                async move { Ok(pl.snapshot(watchdog::now_epoch_ms())) }
-            },
-        )
         .rpc_method(RPC_NET_WORKSPACE_LOCK, move |params: NetWorkspaceLockParams| {
-            let pl = pl_lock.clone();
+            let locks = Arc::clone(&l_lock);
             async move {
                 let now_ms = params.now_ms.unwrap_or_else(watchdog::now_epoch_ms);
-                pl.acquire_workspace_lock(
-                    &params.host_id,
-                    &params.workspace_path,
-                    &params.holder_id,
-                    params.ttl_ms,
-                    now_ms,
-                )
-                .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
+                lock_or_recover(&locks)
+                    .acquire(
+                        &params.host_id,
+                        &params.workspace_path,
+                        &params.holder_id,
+                        params.ttl_ms,
+                        now_ms,
+                    )
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
             }
         })
         .rpc_method(
             RPC_NET_WORKSPACE_UNLOCK,
             move |params: NetWorkspaceUnlockParams| {
-                let pl = pl_unlock.clone();
+                let locks = Arc::clone(&l_unlock);
                 async move {
                     let now_ms = params.now_ms.unwrap_or_else(watchdog::now_epoch_ms);
-                    let released = pl
-                        .release_workspace_lock(
+                    let released = lock_or_recover(&locks)
+                        .release(
                             &params.host_id,
                             &params.workspace_path,
                             &params.holder_id,
@@ -479,23 +370,6 @@ fn register_placement_rpcs(
                 }
             },
         )
-        .rpc_method(RPC_NET_PLACE_EMIT, move |params: NetPlaceEmitParams| {
-            let (pl, ps) = (pl_emit.clone(), ps_emit.clone());
-            async move {
-                let bearer = params.bearer_token.clone();
-                let req_targets = params.targets.clone();
-                place_and_emit_with(&pl, &params, |target, ev, to| {
-                    let ps = ps.clone();
-                    let req_targets = req_targets.clone();
-                    let bearer = bearer.clone();
-                    async move {
-                        dispatch_place_emit_target(&ps, target, ev, req_targets, bearer, to).await
-                    }
-                })
-                .await
-                .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
-            }
-        })
 }
 
 pub(crate) fn net_plugin_builder(
@@ -504,7 +378,7 @@ pub(crate) fn net_plugin_builder(
     peer_ready: Arc<AtomicBool>,
     watchdog: Arc<SourceWatchdog>,
     serve_handle: Arc<Mutex<Option<ServeHandle>>>,
-    placement: PlacementRegistry,
+    locks: Arc<std::sync::Mutex<WorkspaceLockTable>>,
 ) -> PluginBuilder {
     let net_enabled = Arc::new(AtomicBool::new(true));
     let safe_net_state: Arc<RwLock<Option<SafeNet>>> =
@@ -524,5 +398,5 @@ pub(crate) fn net_plugin_builder(
     let builder =
         register_serve_and_watchdog_rpcs(builder, &slot, &peer_ready, &watchdog, &serve_handle);
     let builder = register_emit_and_probe_rpcs(builder, &net_enabled, &safe_net_state);
-    register_placement_rpcs(builder, &placement, &slot)
+    register_workspace_lock_rpcs(builder, &locks)
 }

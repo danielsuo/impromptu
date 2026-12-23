@@ -20,6 +20,10 @@ name = "tool_access_test"
 path = "tests/tool_access_test.rs"
 
 [[test]]
+name = "auto_mode_test"
+path = "tests/auto_mode_test.rs"
+
+[[test]]
 name = "input_bridge_test"
 path = "tests/input_bridge_test.rs"
 
@@ -44,6 +48,10 @@ name = "contract_graph_test"
 path = "tests/contract_graph_test.rs"
 
 [[test]]
+name = "arch_ratchet_test"
+path = "tests/arch_ratchet_test.rs"
+
+[[test]]
 name = "inspect_test"
 path = "tests/inspect_test.rs"
 
@@ -58,6 +66,10 @@ path = "tests/settings_patch_test.rs"
 [[test]]
 name = "config_test"
 path = "tests/config_test.rs"
+
+[[test]]
+name = "stack_policy_property_test"
+path = "tests/stack_policy_property_test.rs"
 
 [dependencies]
 impromptu_turn.workspace = true
@@ -80,4 +92,5 @@ toml_edit.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+proptest = "1.11"
 tempfile.workspace = true

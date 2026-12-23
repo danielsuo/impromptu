@@ -1,0 +1,1048 @@
+// Canonical frozen Zone A <-> native `impZoneA` JSON bridge and web/headless fallback
+// (specs/mobile-native.md §2.3–§2.4, §3.5, §4.2). Shared 1:1 with native iOS Zone A host.
+
+import {
+  APP_VERSION,
+  type ServerProbeResult,
+  isSafeExternalUrl,
+  isValidInstanceId,
+  normalizeServerUrl,
+  parseDiscoveryHandshake,
+  probeServerHttp,
+} from './discovery.js';
+import {
+  type PairErrorCode,
+  classifyPairHttpError,
+  describePairError,
+  isPairErrorCode,
+} from './pairing.js';
+import {
+  FORBIDDEN_PROTO_KEYS,
+  FORBIDDEN_TIER1_KEYS,
+  type InstanceRegistry,
+  clearOfflineShell,
+  createEmptyRegistry,
+  isUuidV4,
+  parseInstanceRegistry,
+  removeInstance,
+} from './registry.js';
+
+export const ZONE_A_BRIDGE_VERSION = 1 as const;
+export const ZONE_A_HANDLER_NAME = 'impZoneA' as const;
+export const ZONE_A_EVENT_NAME = 'imp:zone-a' as const;
+export const ZONE_A_MAX_ENVELOPE_BYTES = 64 * 1024;
+export const ZONE_A_MAX_DEPTH = 16;
+export const ZONE_A_REGISTRY_STORAGE_KEY = 'imp.zone_a.v1:registry';
+const REVOKE_TIMEOUT_MS = 2_000;
+
+export interface InstanceRoute {
+  readonly view: string;
+  readonly channel?: string;
+  readonly thread?: string;
+}
+
+export type InstanceOpenMode = 'auto' | 'online' | 'offline';
+
+export interface RegistryLoadResult {
+  readonly registry: InstanceRegistry;
+  readonly credentialPairingIds: string[];
+}
+
+export interface PairExchangeArgs {
+  readonly pairingId: string;
+  readonly baseUrl: string;
+  readonly expectedInstanceId: string;
+  readonly code: string;
+  readonly deviceLabel: string;
+}
+
+export interface PairExchangeResult {
+  readonly pairingId: string;
+  readonly deviceId: string;
+  readonly instanceId: string;
+  readonly principal: string;
+  readonly scopes: string[];
+}
+
+export interface InstanceOpenArgs {
+  readonly pairingId: string;
+  readonly mode?: InstanceOpenMode;
+  readonly route?: InstanceRoute;
+}
+
+export interface InstanceOpenResult {
+  readonly state: 'opened_online' | 'opened_offline' | 'fallback';
+  readonly reason?: string;
+  readonly registry?: InstanceRegistry;
+}
+
+export interface InstanceDisconnectResult {
+  readonly ok: true;
+  readonly serverRevoked: boolean;
+  readonly registry: InstanceRegistry;
+}
+
+export interface AuthOpenSsoArgs {
+  readonly baseUrl: string;
+  readonly pairingId?: string;
+  readonly oidc?: boolean;
+}
+
+export interface ReportIssueArgs {
+  readonly pairingId?: string;
+  readonly baseUrl?: string;
+  readonly summary: string;
+}
+
+export interface ZoneAOpMap {
+  readonly 'registry.load': {
+    readonly args: Record<string, never>;
+    readonly result: RegistryLoadResult;
+  };
+  readonly 'registry.save': {
+    readonly args: { readonly registry: InstanceRegistry };
+    readonly result: { readonly ok: true };
+  };
+  readonly 'server.probe': {
+    readonly args: { readonly baseUrl: string; readonly timeoutMs?: number };
+    readonly result: ServerProbeResult;
+  };
+  readonly 'pair.scanQr': {
+    readonly args: Record<string, never>;
+    readonly result: { readonly uri: string | null };
+  };
+  readonly 'pair.exchange': {
+    readonly args: PairExchangeArgs;
+    readonly result: PairExchangeResult;
+  };
+  readonly 'instance.open': {
+    readonly args: InstanceOpenArgs;
+    readonly result: InstanceOpenResult;
+  };
+  readonly 'instance.disconnect': {
+    readonly args: { readonly pairingId: string };
+    readonly result: InstanceDisconnectResult;
+  };
+  readonly 'auth.openSso': {
+    readonly args: AuthOpenSsoArgs;
+    readonly result: { readonly completed: boolean };
+  };
+  readonly 'system.openExternal': {
+    readonly args: { readonly url: string };
+    readonly result: { readonly opened: boolean };
+  };
+  readonly 'system.reportIssue': {
+    readonly args: ReportIssueArgs;
+    readonly result: { readonly submitted: boolean };
+  };
+  readonly 'biometric.unlock': {
+    readonly args: { readonly reason: string };
+    readonly result: { readonly unlocked: boolean };
+  };
+}
+
+export type ZoneAOp = keyof ZoneAOpMap;
+
+export interface ZoneARequestEnvelope<K extends ZoneAOp = ZoneAOp> {
+  readonly v: 1;
+  readonly id: string;
+  readonly op: K;
+  readonly args: ZoneAOpMap[K]['args'];
+}
+
+export type ZoneANativeEvent =
+  | {
+      readonly type: 'registry_updated';
+      readonly registry: InstanceRegistry;
+      readonly credentialPairingIds: string[];
+    }
+  | {
+      readonly type: 'instance_fallback';
+      readonly pairingId: string;
+      readonly reason: string;
+      readonly registry: InstanceRegistry;
+    }
+  | { readonly type: 'pair_uri'; readonly uri: string }
+  | { readonly type: 'deep_link'; readonly instanceId: string; readonly route: InstanceRoute };
+
+export type ZoneABridgeErrorCode =
+  | PairErrorCode
+  | 'invalid_envelope'
+  | 'invalid_response'
+  | 'invalid_url'
+  | 'token_leak_rejected'
+  | 'bridge_error';
+
+export class ZoneABridgeError extends Error {
+  readonly code: ZoneABridgeErrorCode;
+
+  constructor(code: ZoneABridgeErrorCode, message: string) {
+    super(message);
+    this.name = 'ZoneABridgeError';
+    this.code = code;
+  }
+}
+
+export interface WebKitMessageHandlerLike {
+  postMessage(message: unknown): Promise<unknown> | unknown;
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+  readonly length?: number;
+  key?(index: number): string | null;
+}
+
+export interface ZoneAHostBridge {
+  readonly version: 1;
+  readonly kind: 'webkit' | 'fallback';
+  call<K extends ZoneAOp>(op: K, args: ZoneAOpMap[K]['args']): Promise<ZoneAOpMap[K]['result']>;
+  loadRegistry(): Promise<RegistryLoadResult>;
+  saveRegistry(registry: InstanceRegistry): Promise<{ readonly ok: true }>;
+  probeServer(args: { readonly baseUrl: string; readonly timeoutMs?: number }): Promise<ServerProbeResult>;
+  scanQr(): Promise<{ readonly uri: string | null }>;
+  exchangePair(args: PairExchangeArgs): Promise<PairExchangeResult>;
+  openInstance(args: InstanceOpenArgs): Promise<InstanceOpenResult>;
+  disconnectInstance(pairingId: string): Promise<InstanceDisconnectResult>;
+  openSso(args: AuthOpenSsoArgs): Promise<{ readonly completed: boolean }>;
+  openExternal(url: string): Promise<{ readonly opened: boolean }>;
+  reportIssue(args: ReportIssueArgs): Promise<{ readonly submitted: boolean }>;
+  unlockBiometric(reason: string): Promise<{ readonly unlocked: boolean }>;
+  onEvent(listener: (event: ZoneANativeEvent) => void, signal?: AbortSignal): () => void;
+}
+
+export interface FallbackZoneABridgeOptions {
+  readonly storage?: StorageLike | null;
+  readonly initialRegistry?: InstanceRegistry;
+  readonly initialCredentialPairingIds?: readonly string[];
+  readonly fetch?: typeof fetch;
+  readonly eventTarget?: EventTarget | null;
+  readonly onProbe?: (args: { readonly baseUrl: string; readonly timeoutMs?: number }) => Promise<ServerProbeResult>;
+  readonly onScanQr?: () => Promise<string | null>;
+  readonly onExchange?: (args: PairExchangeArgs) => Promise<PairExchangeResult>;
+  readonly onOpenInstance?: (
+    args: InstanceOpenArgs,
+    ctx: { readonly registry: InstanceRegistry; readonly hasCredential: boolean },
+  ) => Promise<InstanceOpenResult>;
+  readonly onRevoke?: (args: {
+    readonly pairingId: string;
+    readonly baseUrl: string;
+    readonly deviceId: string | null;
+  }) => Promise<boolean>;
+  readonly onWipePartition?: (args: {
+    readonly pairingId: string;
+    readonly instanceId: string;
+  }) => Promise<void> | void;
+  readonly onOpenSso?: (args: AuthOpenSsoArgs) => Promise<boolean>;
+  readonly onOpenExternal?: (url: string) => Promise<boolean>;
+  readonly onReportIssue?: (args: ReportIssueArgs) => Promise<boolean>;
+  readonly onBiometricUnlock?: (reason: string) => Promise<boolean>;
+}
+
+const VALID_OPS: ReadonlySet<string> = new Set<ZoneAOp>([
+  'registry.load',
+  'registry.save',
+  'server.probe',
+  'pair.scanQr',
+  'pair.exchange',
+  'instance.open',
+  'instance.disconnect',
+  'auth.openSso',
+  'system.openExternal',
+  'system.reportIssue',
+  'biometric.unlock',
+]);
+
+const ROUTE_TOKEN_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const TLS_ERR_RE = /(?:^|[^a-z0-9])(?:tls|ssl|cert|certificate|ats|sec_error|err_cert)(?:$|[^a-z0-9])/i;
+const UTF8 = new TextEncoder();
+
+function cloneAndValidateJson(
+  value: unknown,
+  depth: number,
+  seen: Set<object>,
+  label: string,
+  rejectTier1: boolean,
+): unknown {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new ZoneABridgeError('invalid_envelope', `${label}: non-finite number is not allowed.`);
+    }
+    return value;
+  }
+  if (typeof value !== 'object') {
+    throw new ZoneABridgeError('invalid_envelope', `${label}: unsupported value type "${typeof value}".`);
+  }
+  if (depth > ZONE_A_MAX_DEPTH) {
+    throw new ZoneABridgeError(
+      'invalid_envelope',
+      `${label}: JSON nesting depth exceeds ${ZONE_A_MAX_DEPTH}.`,
+    );
+  }
+  if (seen.has(value)) {
+    throw new ZoneABridgeError('invalid_envelope', `${label}: circular reference is not allowed.`);
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const out: unknown[] = new Array(value.length);
+      for (let i = 0; i < value.length; i += 1) {
+        out[i] = cloneAndValidateJson(value[i], depth + 1, seen, label, rejectTier1);
+      }
+      return out;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new ZoneABridgeError('invalid_envelope', `${label}: only plain JSON objects are allowed.`);
+    }
+    const out: Record<string, unknown> = {};
+    const rec = value as Record<string, unknown>;
+    for (const key of Object.getOwnPropertyNames(rec)) {
+      if (FORBIDDEN_PROTO_KEYS.has(key)) {
+        throw new ZoneABridgeError('invalid_envelope', `${label}: forbidden key "${key}".`);
+      }
+      if (rejectTier1 && FORBIDDEN_TIER1_KEYS.has(key)) {
+        throw new ZoneABridgeError(
+          'token_leak_rejected',
+          `${label}: Tier 1 credential field "${key}" must never cross into Zone A JS.`,
+        );
+      }
+      out[key] = cloneAndValidateJson(rec[key], depth + 1, seen, label, rejectTier1);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Validate and clone a JSON bridge payload: `<= 64 KiB` UTF-8, nesting depth
+ * `<= 16`, plain JSON values only, rejecting `__proto__`/`constructor`/`prototype`
+ * (and optionally Tier 1 secret keys).
+ */
+export function validateBridgeJson(
+  value: unknown,
+  label = 'impZoneA',
+  opts: { readonly rejectTier1?: boolean } = {},
+): { readonly value: unknown; readonly byteLength: number } {
+  const cloned = cloneAndValidateJson(value, 1, new Set(), label, opts.rejectTier1 ?? false);
+  const encoded = UTF8.encode(JSON.stringify(cloned));
+  if (encoded.byteLength > ZONE_A_MAX_ENVELOPE_BYTES) {
+    throw new ZoneABridgeError(
+      'invalid_envelope',
+      `${label}: envelope size ${encoded.byteLength} exceeds ${ZONE_A_MAX_ENVELOPE_BYTES} bytes.`,
+    );
+  }
+  return { value: cloned, byteLength: encoded.byteLength };
+}
+
+function asRecord(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ZoneABridgeError('invalid_response', `${label}: expected object.`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function parseCredentialIds(value: unknown, label: string): string[] {
+  if (!Array.isArray(value) || !value.every((v) => typeof v === 'string' && isUuidV4(v))) {
+    throw new ZoneABridgeError('invalid_response', `${label}: credentialPairingIds must be UUIDv4 strings.`);
+  }
+  return Array.from(new Set(value.map((v) => v.toLowerCase())));
+}
+
+export function parseInstanceRoute(raw: unknown): InstanceRoute | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const view = rec['view'];
+  if (typeof view !== 'string' || !ROUTE_TOKEN_RE.test(view)) return null;
+  const channel = rec['channel'];
+  const thread = rec['thread'];
+  if (channel !== undefined && channel !== null && (typeof channel !== 'string' || !ROUTE_TOKEN_RE.test(channel))) return null;
+  if (thread !== undefined && thread !== null && (typeof thread !== 'string' || !ROUTE_TOKEN_RE.test(thread))) return null;
+  return Object.freeze({
+    view,
+    ...(typeof channel === 'string' ? { channel } : {}),
+    ...(typeof thread === 'string' ? { thread } : {}),
+  });
+}
+
+function parseRegistryOrThrow(raw: unknown, label: string): InstanceRegistry {
+  try {
+    return parseInstanceRegistry(raw);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new ZoneABridgeError('invalid_response', `${label}: ${msg}`);
+  }
+}
+
+function validateRequestArgs<K extends ZoneAOp>(op: K, args: ZoneAOpMap[K]['args']): void {
+  if (!VALID_OPS.has(op)) {
+    throw new ZoneABridgeError('invalid_envelope', `Unsupported impZoneA op "${String(op)}".`);
+  }
+  const rec = asRecord(args, `${op} args`);
+  if (op === 'system.openExternal') {
+    const url = rec['url'];
+    if (typeof url !== 'string' || !isSafeExternalUrl(url)) {
+      throw new ZoneABridgeError('invalid_url', 'system.openExternal accepts http(s) URLs only.');
+    }
+  } else if (op === 'server.probe' || op === 'auth.openSso') {
+    const baseUrl = rec['baseUrl'];
+    if (typeof baseUrl !== 'string' || !normalizeServerUrl(baseUrl).ok) {
+      throw new ZoneABridgeError('invalid_url', `${op} requires a valid server baseUrl.`);
+    }
+    if (op === 'auth.openSso' && rec['pairingId'] !== undefined) {
+      if (typeof rec['pairingId'] !== 'string' || !isUuidV4(rec['pairingId'])) {
+        throw new ZoneABridgeError('invalid_envelope', 'auth.openSso pairingId must be a UUIDv4.');
+      }
+    }
+  } else if (op === 'pair.exchange') {
+    if (typeof rec['pairingId'] !== 'string' || !isUuidV4(rec['pairingId'])) {
+      throw new ZoneABridgeError('invalid_envelope', 'pair.exchange pairingId must be a UUIDv4.');
+    }
+    if (typeof rec['baseUrl'] !== 'string' || !normalizeServerUrl(rec['baseUrl'], { requireExplicitScheme: true }).ok) {
+      throw new ZoneABridgeError('invalid_url', 'pair.exchange requires a valid server baseUrl.');
+    }
+    if (typeof rec['expectedInstanceId'] !== 'string' || !isValidInstanceId(rec['expectedInstanceId'])) {
+      throw new ZoneABridgeError('invalid_envelope', 'pair.exchange requires a valid expectedInstanceId.');
+    }
+    if (typeof rec['code'] !== 'string' || !rec['code'].trim()) {
+      throw new ZoneABridgeError('invalid_envelope', 'pair.exchange requires a non-empty code.');
+    }
+    if (typeof rec['deviceLabel'] !== 'string' || !rec['deviceLabel'].trim()) {
+      throw new ZoneABridgeError('invalid_envelope', 'pair.exchange requires a non-empty deviceLabel.');
+    }
+  } else if (op === 'instance.open' || op === 'instance.disconnect') {
+    if (typeof rec['pairingId'] !== 'string' || !isUuidV4(rec['pairingId'])) {
+      throw new ZoneABridgeError('invalid_envelope', `${op} pairingId must be a UUIDv4.`);
+    }
+    if (op === 'instance.open' && rec['route'] !== undefined && !parseInstanceRoute(rec['route'])) {
+      throw new ZoneABridgeError('invalid_envelope', 'instance.open route is invalid.');
+    }
+    if (
+      op === 'instance.open' &&
+      rec['mode'] !== undefined &&
+      rec['mode'] !== 'auto' &&
+      rec['mode'] !== 'online' &&
+      rec['mode'] !== 'offline'
+    ) {
+      throw new ZoneABridgeError('invalid_envelope', 'instance.open mode must be auto, online, or offline.');
+    }
+  } else if (op === 'registry.save') {
+    parseRegistryOrThrow(rec['registry'], 'registry.save');
+  } else if (op === 'system.reportIssue') {
+    if (typeof rec['summary'] !== 'string' || !rec['summary'].trim()) {
+      throw new ZoneABridgeError('invalid_envelope', 'system.reportIssue requires a non-empty summary.');
+    }
+  } else if (op === 'biometric.unlock') {
+    if (typeof rec['reason'] !== 'string' || !rec['reason'].trim()) {
+      throw new ZoneABridgeError('invalid_envelope', 'biometric.unlock requires a non-empty reason.');
+    }
+  }
+}
+
+function validateResponse<K extends ZoneAOp>(
+  op: K,
+  args: ZoneAOpMap[K]['args'],
+  raw: unknown,
+): ZoneAOpMap[K]['result'] {
+  const { value } = validateBridgeJson(raw, `${op} reply`, { rejectTier1: true });
+  const rec = asRecord(value, `${op} reply`);
+
+  switch (op) {
+    case 'registry.load':
+      return {
+        registry: parseRegistryOrThrow(rec['registry'], op),
+        credentialPairingIds: parseCredentialIds(rec['credentialPairingIds'], op),
+      } as ZoneAOpMap[K]['result'];
+    case 'registry.save':
+      if (rec['ok'] !== true) throw new ZoneABridgeError('invalid_response', 'registry.save expected ok: true.');
+      return { ok: true } as ZoneAOpMap[K]['result'];
+    case 'server.probe': {
+      const status = rec['status'];
+      const baseUrl = rec['baseUrl'];
+      if (typeof baseUrl !== 'string') {
+        throw new ZoneABridgeError('invalid_response', 'server.probe missing baseUrl.');
+      }
+      if (status === 'ok') {
+        const hs = parseDiscoveryHandshake(rec['handshake']);
+        if (!hs.ok) {
+          return { status: 'unreachable', baseUrl, error: hs.error } as ZoneAOpMap[K]['result'];
+        }
+        return { status: 'ok', baseUrl, handshake: hs.value } as ZoneAOpMap[K]['result'];
+      }
+      if (status === 'sso_required' && typeof rec['httpStatus'] === 'number') {
+        const loc = typeof rec['location'] === 'string' ? rec['location'] : undefined;
+        return {
+          status: 'sso_required',
+          baseUrl,
+          httpStatus: rec['httpStatus'],
+          ...(loc !== undefined ? { location: loc } : {}),
+        } as ZoneAOpMap[K]['result'];
+      }
+      if (status === 'legacy' && typeof rec['httpStatus'] === 'number') {
+        return { status: 'legacy', baseUrl, httpStatus: rec['httpStatus'] } as ZoneAOpMap[K]['result'];
+      }
+      if (status === 'unreachable' && typeof rec['error'] === 'string') {
+        return {
+          status: 'unreachable',
+          baseUrl,
+          error: rec['error'],
+          ...(typeof rec['tlsFailed'] === 'boolean' ? { tlsFailed: rec['tlsFailed'] } : {}),
+        } as ZoneAOpMap[K]['result'];
+      }
+      throw new ZoneABridgeError('invalid_response', 'server.probe returned an invalid status payload.');
+    }
+    case 'pair.scanQr':
+      if (rec['uri'] !== null && typeof rec['uri'] !== 'string') {
+        throw new ZoneABridgeError('invalid_response', 'pair.scanQr uri must be string or null.');
+      }
+      return { uri: rec['uri'] } as ZoneAOpMap[K]['result'];
+    case 'pair.exchange': {
+      const req = args as PairExchangeArgs;
+      const pairingId = rec['pairingId'];
+      const deviceId = rec['deviceId'];
+      const instanceId = rec['instanceId'];
+      const principal = rec['principal'];
+      const scopes = rec['scopes'];
+      if (
+        typeof pairingId !== 'string' ||
+        typeof deviceId !== 'string' ||
+        !deviceId.trim() ||
+        typeof instanceId !== 'string' ||
+        !isValidInstanceId(instanceId) ||
+        typeof principal !== 'string' ||
+        !principal.trim() ||
+        !Array.isArray(scopes) ||
+        !scopes.every((s) => typeof s === 'string')
+      ) {
+        throw new ZoneABridgeError('invalid_response', 'pair.exchange returned an invalid payload.');
+      }
+      if (pairingId.toLowerCase() !== req.pairingId.toLowerCase()) {
+        throw new ZoneABridgeError('identity_mismatch', 'pair.exchange returned a mismatched pairingId.');
+      }
+      if (instanceId !== req.expectedInstanceId) {
+        throw new ZoneABridgeError('identity_mismatch', describePairError('identity_mismatch'));
+      }
+      return {
+        pairingId: pairingId.toLowerCase(),
+        deviceId,
+        instanceId,
+        principal,
+        scopes: [...scopes],
+      } as ZoneAOpMap[K]['result'];
+    }
+    case 'instance.open': {
+      const state = rec['state'];
+      if (state !== 'opened_online' && state !== 'opened_offline' && state !== 'fallback') {
+        throw new ZoneABridgeError('invalid_response', 'instance.open returned an invalid state.');
+      }
+      const reason = typeof rec['reason'] === 'string' ? rec['reason'] : undefined;
+      const registry =
+        rec['registry'] !== undefined && rec['registry'] !== null
+          ? parseRegistryOrThrow(rec['registry'], op)
+          : undefined;
+      return {
+        state,
+        ...(reason !== undefined ? { reason } : {}),
+        ...(registry !== undefined ? { registry } : {}),
+      } as ZoneAOpMap[K]['result'];
+    }
+    case 'instance.disconnect':
+      if (rec['ok'] !== true || typeof rec['serverRevoked'] !== 'boolean') {
+        throw new ZoneABridgeError('invalid_response', 'instance.disconnect returned an invalid payload.');
+      }
+      return {
+        ok: true,
+        serverRevoked: rec['serverRevoked'],
+        registry: parseRegistryOrThrow(rec['registry'], op),
+      } as ZoneAOpMap[K]['result'];
+    case 'auth.openSso':
+      if (typeof rec['completed'] !== 'boolean') {
+        throw new ZoneABridgeError('invalid_response', 'auth.openSso expected boolean completed.');
+      }
+      return { completed: rec['completed'] } as ZoneAOpMap[K]['result'];
+    case 'system.openExternal':
+      if (typeof rec['opened'] !== 'boolean') {
+        throw new ZoneABridgeError('invalid_response', 'system.openExternal expected boolean opened.');
+      }
+      return { opened: rec['opened'] } as ZoneAOpMap[K]['result'];
+    case 'system.reportIssue':
+      if (typeof rec['submitted'] !== 'boolean') {
+        throw new ZoneABridgeError('invalid_response', 'system.reportIssue expected boolean submitted.');
+      }
+      return { submitted: rec['submitted'] } as ZoneAOpMap[K]['result'];
+    case 'biometric.unlock':
+      if (typeof rec['unlocked'] !== 'boolean') {
+        throw new ZoneABridgeError('invalid_response', 'biometric.unlock expected boolean unlocked.');
+      }
+      return { unlocked: rec['unlocked'] } as ZoneAOpMap[K]['result'];
+  }
+}
+
+/** Extract a typed `ZoneABridgeError` from a `WKScriptMessageHandlerWithReply` rejection. */
+export function normalizeBridgeError(op: ZoneAOp, err: unknown): ZoneABridgeError {
+  if (err instanceof ZoneABridgeError) return err;
+  if (err && typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    if (isPairErrorCode(rec['code'])) {
+      const msg = typeof rec['message'] === 'string' && rec['message'] ? rec['message'] : describePairError(rec['code']);
+      return new ZoneABridgeError(rec['code'], msg);
+    }
+  }
+  const rawMsg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const trimmed = rawMsg.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        if (isPairErrorCode(rec['code'])) {
+          const msg = typeof rec['message'] === 'string' && rec['message'] ? rec['message'] : describePairError(rec['code']);
+          return new ZoneABridgeError(rec['code'], msg);
+        }
+        if (typeof rec['message'] === 'string' && rec['message']) {
+          return new ZoneABridgeError(op === 'pair.exchange' ? 'network_error' : 'bridge_error', rec['message']);
+        }
+      }
+    } catch {
+      // Fall through to plain-string matching.
+    }
+  }
+  const prefix = trimmed.split(':', 1)[0]?.trim() ?? '';
+  if (isPairErrorCode(prefix)) {
+    return new ZoneABridgeError(prefix, describePairError(prefix));
+  }
+  if (op === 'pair.exchange') {
+    const code: PairErrorCode = TLS_ERR_RE.test(trimmed) ? 'tls_failed' : 'network_error';
+    return new ZoneABridgeError(code, describePairError(code));
+  }
+  return new ZoneABridgeError('bridge_error', trimmed || `impZoneA ${op} failed.`);
+}
+
+/** Validate a native -> Zone A `imp:zone-a` `CustomEvent.detail` payload. */
+export function parseZoneANativeEvent(raw: unknown): ZoneANativeEvent | null {
+  try {
+    const { value } = validateBridgeJson(raw, ZONE_A_EVENT_NAME, { rejectTier1: true });
+    const rec = asRecord(value, ZONE_A_EVENT_NAME);
+    const type = rec['type'];
+    if (type === 'registry_updated') {
+      return Object.freeze({
+        type: 'registry_updated',
+        registry: parseInstanceRegistry(rec['registry']),
+        credentialPairingIds: parseCredentialIds(rec['credentialPairingIds'], type),
+      });
+    }
+    if (type === 'instance_fallback') {
+      const pairingId = rec['pairingId'];
+      const reason = rec['reason'];
+      if (typeof pairingId !== 'string' || !isUuidV4(pairingId) || typeof reason !== 'string') return null;
+      return Object.freeze({
+        type: 'instance_fallback',
+        pairingId: pairingId.toLowerCase(),
+        reason,
+        registry: parseInstanceRegistry(rec['registry']),
+      });
+    }
+    if (type === 'pair_uri') {
+      return typeof rec['uri'] === 'string' ? Object.freeze({ type: 'pair_uri', uri: rec['uri'] }) : null;
+    }
+    if (type === 'deep_link') {
+      const instanceId = rec['instanceId'];
+      const route = parseInstanceRoute(rec['route']);
+      if (typeof instanceId !== 'string' || !isValidInstanceId(instanceId) || !route) return null;
+      return Object.freeze({ type: 'deep_link', instanceId, route });
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function defaultEventTarget(): EventTarget | null {
+  return typeof globalThis.window !== 'undefined' ? globalThis.window : null;
+}
+
+function buildFrozenBridge(
+  kind: 'webkit' | 'fallback',
+  dispatch: <K extends ZoneAOp>(envelope: ZoneARequestEnvelope<K>) => Promise<unknown>,
+  eventTarget: EventTarget | null,
+): ZoneAHostBridge {
+  let seq = 0;
+
+  async function call<K extends ZoneAOp>(
+    op: K,
+    args: ZoneAOpMap[K]['args'],
+  ): Promise<ZoneAOpMap[K]['result']> {
+    seq += 1;
+    const envelope = { v: ZONE_A_BRIDGE_VERSION, id: `za-${seq}`, op, args };
+    const { value } = validateBridgeJson(envelope, `${op} request`, { rejectTier1: true });
+    const clean = value as ZoneARequestEnvelope<K>;
+    validateRequestArgs(op, clean.args);
+    let rawReply: unknown;
+    try {
+      rawReply = await dispatch(clean);
+    } catch (err) {
+      throw normalizeBridgeError(op, err);
+    }
+    if (typeof rawReply === 'string') {
+      if (UTF8.encode(rawReply).byteLength > ZONE_A_MAX_ENVELOPE_BYTES) {
+        throw new ZoneABridgeError('invalid_envelope', `${op} reply exceeds ${ZONE_A_MAX_ENVELOPE_BYTES} bytes.`);
+      }
+      try {
+        rawReply = JSON.parse(rawReply);
+      } catch {
+        throw new ZoneABridgeError('invalid_response', `${op} reply was not valid JSON.`);
+      }
+    }
+    return validateResponse(op, clean.args, rawReply);
+  }
+
+  function onEvent(listener: (event: ZoneANativeEvent) => void, signal?: AbortSignal): () => void {
+    if (!eventTarget || signal?.aborted) return () => {};
+    const handler = (ev: Event): void => {
+      const detail = (ev as CustomEvent<unknown>).detail;
+      const parsed = parseZoneANativeEvent(detail);
+      if (parsed) listener(parsed);
+    };
+    eventTarget.addEventListener(ZONE_A_EVENT_NAME, handler);
+    const unsubscribe = (): void => {
+      eventTarget.removeEventListener(ZONE_A_EVENT_NAME, handler);
+      signal?.removeEventListener('abort', unsubscribe);
+    };
+    signal?.addEventListener('abort', unsubscribe, { once: true });
+    return unsubscribe;
+  }
+
+  return Object.freeze<ZoneAHostBridge>({
+    version: ZONE_A_BRIDGE_VERSION,
+    kind,
+    call,
+    loadRegistry: () => call('registry.load', {}),
+    saveRegistry: (registry) => call('registry.save', { registry }),
+    probeServer: (args) => call('server.probe', args),
+    scanQr: () => call('pair.scanQr', {}),
+    exchangePair: (args) => call('pair.exchange', args),
+    openInstance: (args) => call('instance.open', args),
+    disconnectInstance: (pairingId) => call('instance.disconnect', { pairingId }),
+    openSso: (args) => call('auth.openSso', args),
+    openExternal: (url) => call('system.openExternal', { url }),
+    reportIssue: (args) => call('system.reportIssue', args),
+    unlockBiometric: (reason) => call('biometric.unlock', { reason }),
+    onEvent,
+  });
+}
+
+/** Create a frozen bridge backed by `window.webkit.messageHandlers.impZoneA`. */
+export function createWebKitZoneABridge(
+  handler: WebKitMessageHandlerLike,
+  opts: { readonly eventTarget?: EventTarget | null } = {},
+): ZoneAHostBridge {
+  const target = opts.eventTarget === undefined ? defaultEventTarget() : opts.eventTarget;
+  return buildFrozenBridge('webkit', (envelope) => Promise.resolve(handler.postMessage(envelope)), target);
+}
+
+function defaultStorage(): StorageLike | null {
+  try {
+    return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function purgeScopedInstanceKeys(storage: StorageLike | null, instanceId: string): void {
+  if (!storage || typeof storage.length !== 'number' || typeof storage.key !== 'function') return;
+  const prefixes = [`imp.wb.v2:${instanceId}:`, `imp-ui-v2:lock:${instanceId}:`];
+  const exact = `imp:theme:${instanceId}`;
+  const toRemove: string[] = [];
+  for (let i = 0; i < storage.length; i += 1) {
+    const k = storage.key(i);
+    if (!k) continue;
+    if (k === exact || prefixes.some((p) => k.startsWith(p))) toRemove.push(k);
+  }
+  for (const k of toRemove) storage.removeItem(k);
+}
+
+interface EphemeralCredentialSlot {
+  readonly deviceId: string | null;
+  readonly accessToken: string | null;
+}
+
+/**
+ * Create a frozen web/headless fallback `ZoneAHostBridge`.
+ * Tier 2 `InstanceRegistry` persists to `storage` (only on explicit writes).
+ * Tier 1 credentials live strictly in a private in-memory `Map` and are never
+ * written to DOM storage or returned to callers.
+ */
+export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {}): ZoneAHostBridge {
+  const storage = opts.storage === undefined ? defaultStorage() : opts.storage;
+  const target = opts.eventTarget === undefined ? defaultEventTarget() : opts.eventTarget;
+  const fetchFn = opts.fetch ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+
+  let memoryRegistry: InstanceRegistry = opts.initialRegistry
+    ? parseInstanceRegistry(opts.initialRegistry)
+    : createEmptyRegistry();
+  let loadedFromStorage = false;
+
+  // Private closure-only Tier 1 slot map: never serialized to DOM storage.
+  const credentials = new Map<string, EphemeralCredentialSlot>();
+  for (const id of opts.initialCredentialPairingIds ?? []) {
+    if (isUuidV4(id)) credentials.set(id.toLowerCase(), { deviceId: null, accessToken: null });
+  }
+
+  function readRegistry(): InstanceRegistry {
+    if (!loadedFromStorage && !opts.initialRegistry && storage) {
+      loadedFromStorage = true;
+      const raw = storage.getItem(ZONE_A_REGISTRY_STORAGE_KEY);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        memoryRegistry = parseInstanceRegistry(parsed);
+      }
+    }
+    return memoryRegistry;
+  }
+
+  function writeRegistry(next: InstanceRegistry): void {
+    const validated = parseInstanceRegistry(next);
+    memoryRegistry = validated;
+    loadedFromStorage = true;
+    if (storage) {
+      storage.setItem(ZONE_A_REGISTRY_STORAGE_KEY, JSON.stringify(validated));
+    }
+  }
+
+  async function dispatch<K extends ZoneAOp>(envelope: ZoneARequestEnvelope<K>): Promise<unknown> {
+    switch (envelope.op) {
+      case 'registry.load':
+        return {
+          registry: readRegistry(),
+          credentialPairingIds: Array.from(credentials.keys()),
+        };
+      case 'registry.save': {
+        const { registry } = envelope.args as ZoneAOpMap['registry.save']['args'];
+        writeRegistry(registry);
+        return { ok: true };
+      }
+      case 'server.probe': {
+        const args = envelope.args as ZoneAOpMap['server.probe']['args'];
+        if (opts.onProbe) return opts.onProbe(args);
+        if (!fetchFn) {
+          return { status: 'unreachable', baseUrl: args.baseUrl, error: 'Network fetch is unavailable.' };
+        }
+        return probeServerHttp(args.baseUrl, {
+          ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+          fetch: fetchFn,
+        });
+      }
+      case 'pair.scanQr':
+        return { uri: opts.onScanQr ? await opts.onScanQr() : null };
+      case 'pair.exchange': {
+        const args = envelope.args as PairExchangeArgs;
+        if (opts.onExchange) {
+          const out = await opts.onExchange(args);
+          if (out.instanceId !== args.expectedInstanceId) {
+            throw new ZoneABridgeError('identity_mismatch', describePairError('identity_mismatch'));
+          }
+          credentials.set(args.pairingId.toLowerCase(), { deviceId: out.deviceId, accessToken: null });
+          return out;
+        }
+        if (!fetchFn) {
+          throw new ZoneABridgeError('network_error', describePairError('network_error'));
+        }
+        let res: Response;
+        try {
+          res = await fetchFn(`${args.baseUrl}/api/auth/pair/exchange`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            cache: 'no-store',
+            body: JSON.stringify({
+              code: args.code,
+              device_label: args.deviceLabel,
+              platform: 'web',
+              app_version: APP_VERSION,
+            }),
+          });
+        } catch (err) {
+          const baseMsg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
+          const causeMsg =
+            err instanceof Error && err.cause
+              ? err.cause instanceof Error
+                ? ` ${err.cause.name} ${err.cause.message}`
+                : ` ${String(err.cause)}`
+              : '';
+          const code: PairErrorCode = TLS_ERR_RE.test(baseMsg + causeMsg) ? 'tls_failed' : 'network_error';
+          throw new ZoneABridgeError(code, describePairError(code));
+        }
+        const body: unknown = await res.json().catch(() => null);
+        if (!res.ok) {
+          const code = classifyPairHttpError(res.status, body);
+          throw new ZoneABridgeError(code, describePairError(code));
+        }
+        const rec = asRecord(body, 'pair.exchange HTTP');
+        const deviceId = rec['device_id'];
+        const instanceId = rec['instance_id'];
+        const principal = rec['principal'];
+        const scopes = rec['scopes'];
+        if (
+          typeof deviceId !== 'string' ||
+          typeof instanceId !== 'string' ||
+          typeof principal !== 'string' ||
+          !Array.isArray(scopes) ||
+          !scopes.every((s) => typeof s === 'string')
+        ) {
+          throw new ZoneABridgeError('invalid_response', 'Server returned malformed pairing response.');
+        }
+        if (instanceId !== args.expectedInstanceId) {
+          throw new ZoneABridgeError('identity_mismatch', describePairError('identity_mismatch'));
+        }
+        const accessToken = typeof rec['access_token'] === 'string' ? rec['access_token'] : null;
+        credentials.set(args.pairingId.toLowerCase(), { deviceId, accessToken });
+        // Never return access_token or refresh_token to Zone A callers.
+        return {
+          pairingId: args.pairingId.toLowerCase(),
+          deviceId,
+          instanceId,
+          principal,
+          scopes: [...scopes],
+        };
+      }
+      case 'instance.open': {
+        const args = envelope.args as InstanceOpenArgs;
+        const key = args.pairingId.toLowerCase();
+        const current = readRegistry();
+        const hasCredential = credentials.has(key);
+        if (opts.onOpenInstance) {
+          const res = await opts.onOpenInstance(args, { registry: current, hasCredential });
+          if (res.registry) writeRegistry(res.registry);
+          return res;
+        }
+        if (!hasCredential) {
+          return { state: 'fallback', reason: 'auth_required', registry: current };
+        }
+        if (args.mode === 'offline') {
+          const cleared = clearOfflineShell(current, key);
+          if (cleared !== current) writeRegistry(cleared);
+          return {
+            state: 'fallback',
+            reason: 'Cached offline shell is unavailable in the web fallback host.',
+            registry: cleared,
+          };
+        }
+        return { state: 'opened_online', registry: current };
+      }
+      case 'instance.disconnect': {
+        const { pairingId } = envelope.args as ZoneAOpMap['instance.disconnect']['args'];
+        const key = pairingId.toLowerCase();
+        const current = readRegistry();
+        const inst = current.instances.find((i) => i.pairing_id === key);
+        const slot = credentials.get(key) ?? null;
+        let serverRevoked = false;
+        if (inst) {
+          try {
+            if (opts.onRevoke) {
+              serverRevoked = await opts.onRevoke({
+                pairingId: key,
+                baseUrl: inst.base_url,
+                deviceId: slot?.deviceId ?? null,
+              });
+            } else if (fetchFn && slot?.deviceId && slot.accessToken) {
+              const ac = new AbortController();
+              const timer = setTimeout(() => ac.abort(), REVOKE_TIMEOUT_MS);
+              try {
+                const res = await fetchFn(
+                  `${inst.base_url}/api/auth/devices/${encodeURIComponent(slot.deviceId)}`,
+                  {
+                    method: 'DELETE',
+                    headers: { Authorization: `Bearer ${slot.accessToken}` },
+                    cache: 'no-store',
+                    signal: ac.signal,
+                  },
+                );
+                serverRevoked = res.ok || res.status === 404;
+              } finally {
+                clearTimeout(timer);
+              }
+            }
+          } catch {
+            serverRevoked = false;
+          }
+        }
+        // Unconditional local teardown even when offline or server revoke fails (§3.5).
+        const next = removeInstance(current, key);
+        if (inst) {
+          try {
+            await opts.onWipePartition?.({ pairingId: key, instanceId: inst.instance_id });
+          } catch {
+            // Continue deleting Tier 1 and Tier 2 records.
+          }
+          const sharedInstanceId = next.instances.some((i) => i.instance_id === inst.instance_id);
+          if (!sharedInstanceId) {
+            purgeScopedInstanceKeys(storage, inst.instance_id);
+          }
+        }
+        credentials.delete(key);
+        writeRegistry(next);
+        return { ok: true, serverRevoked, registry: next };
+      }
+      case 'auth.openSso': {
+        const args = envelope.args as AuthOpenSsoArgs;
+        return { completed: opts.onOpenSso ? await opts.onOpenSso(args) : false };
+      }
+      case 'system.openExternal': {
+        const { url } = envelope.args as ZoneAOpMap['system.openExternal']['args'];
+        if (opts.onOpenExternal) return { opened: await opts.onOpenExternal(url) };
+        if (typeof globalThis.window !== 'undefined' && typeof globalThis.window.open === 'function') {
+          const win = globalThis.window.open(url, '_blank', 'noopener,noreferrer');
+          return { opened: win !== null };
+        }
+        return { opened: false };
+      }
+      case 'system.reportIssue': {
+        const args = envelope.args as ReportIssueArgs;
+        return { submitted: opts.onReportIssue ? await opts.onReportIssue(args) : true };
+      }
+      case 'biometric.unlock': {
+        const { reason } = envelope.args as ZoneAOpMap['biometric.unlock']['args'];
+        return { unlocked: opts.onBiometricUnlock ? await opts.onBiometricUnlock(reason) : true };
+      }
+    }
+  }
+
+  return buildFrozenBridge('fallback', dispatch, target);
+}
+
+/** Detect `window.webkit.messageHandlers.impZoneA` if running inside native WKWebView. */
+export function detectWebKitZoneAHandler(): WebKitMessageHandlerLike | null {
+  if (typeof globalThis.window === 'undefined') return null;
+  const win = globalThis.window as unknown as {
+    readonly webkit?: {
+      readonly messageHandlers?: {
+        readonly impZoneA?: WebKitMessageHandlerLike;
+      };
+    };
+  };
+  const handler = win.webkit?.messageHandlers?.impZoneA;
+  return handler && typeof handler.postMessage === 'function' ? handler : null;
+}
+
+/** Create the active frozen `ZoneAHostBridge` (native WebKit when present, else fallback). */
+export function createZoneAHostBridge(opts: {
+  readonly handler?: WebKitMessageHandlerLike | null;
+  readonly fallback?: FallbackZoneABridgeOptions;
+  readonly eventTarget?: EventTarget | null;
+} = {}): ZoneAHostBridge {
+  const handler = opts.handler === undefined ? detectWebKitZoneAHandler() : opts.handler;
+  if (handler) {
+    return createWebKitZoneABridge(handler, {
+      ...(opts.eventTarget !== undefined ? { eventTarget: opts.eventTarget } : {}),
+    });
+  }
+  return createFallbackZoneABridge({
+    ...opts.fallback,
+    ...(opts.eventTarget !== undefined ? { eventTarget: opts.eventTarget } : {}),
+  });
+}

@@ -6,7 +6,36 @@
 pub mod channel;
 pub mod cleanup;
 pub mod config;
+pub mod diff_stat;
+pub mod efficiency;
+pub mod executor;
+mod github_http;
+pub mod health;
 pub mod landing_gate;
+pub mod media;
+pub mod merge_train;
+pub mod pipeline;
+pub mod promote_train;
+pub mod shift_left;
+pub mod source;
+pub mod triage;
+pub mod triage_hot;
+pub mod ui_assets;
+pub mod ui_fast;
+pub mod ui_overlay;
+
+/// Compile-time embedded `/plugin-assets/flywheel/<sha16>/*` bundle for standalone `imp` binaries.
+pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
+    ("plugin.toml", include_bytes!("../plugin.toml")),
+    ("ui/dist/flywheel_render.js", include_bytes!("../ui/dist/flywheel_render.js")),
+    ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
+    ("ui/flywheel.css", include_bytes!("../ui/flywheel.css")),
+];
+
+/// Returns compile-time embedded v2 UI assets for `plugins/flywheel`.
+pub const fn embedded_ui_assets() -> &'static [(&'static str, &'static [u8])] {
+    EMBEDDED_UI_ASSETS
+}
 
 pub use channel::{
     build_cleanup_reply_commit, cleanup_reply_message_id, flywheel_channel_node_body,
@@ -22,22 +51,104 @@ pub use cleanup::{
     CLEANUP_GROUP_NAME, EVENT_TRACE_CLEANUP,
 };
 pub use config::{
-    sanitize_slug, CleanupConfig, FlywheelConfig, LandingConfig, PromotionConfig, VerifyConfig,
-    WorkspaceFlywheelConfig, WorkspaceMode, DEFAULT_REQUIRED_APPROVALS, DEFAULT_STALE_TTL_SECS,
+    paths_alias_or_nest, sanitize_slug, CleanupConfig, FlywheelConfig, FlywheelExecutorConfig,
+    FlywheelSourceConfig, HealthConfig, HealthGateMode, HealthSuiteConfig, HealthSuiteKind,
+    LandingConfig, PromotionConfig, ShiftLeftConfig, TriageMode, TriageModeKind, VerifyConfig,
+    WorkspaceFlywheelConfig, WorkspaceMode, DEFAULT_HEALTH_HISTORY_LIMIT,
+    DEFAULT_HEALTH_RATCHET_WARN_PCT, DEFAULT_REQUIRED_APPROVALS, DEFAULT_SHIFT_LEFT_COOLDOWN_MS,
+    DEFAULT_SHIFT_LEFT_MIN_OCCURRENCES, DEFAULT_SHIFT_LEFT_WINDOW_MS, DEFAULT_STALE_TTL_SECS,
     DEFAULT_TMP_GRACE_SECS, DEFAULT_TMP_PREFIXES,
 };
+pub use executor::{build_executor, CommandExecutor, FlywheelExecutor, ImpromptuExecutor};
+pub use efficiency::{
+    evaluate_runtime_efficiency, render_efficiency_text, EfficiencyAuditOptions,
+    DEFAULT_EFFICIENCY_WINDOW_HOURS, DEFAULT_MIN_CALL_SAMPLES, DEFAULT_MIN_TASK_SAMPLES,
+    RUNTIME_EFFICIENCY_KIND, RUNTIME_EFFICIENCY_SUITE_ID,
+};
+pub use health::{
+    cron_matches_utc_minute, evaluate_ratchet, load_health_snapshots, parse_health_report_json,
+    query_health_status, run_blocking_health_gates, run_health_suites, suite_matches_paths,
+    validate_cron_expr, ActiveViolationState, FlywheelHealthSnapshot, HealthHistoryPoint,
+    HealthMetric, HealthReport, HealthRunReport, HealthRunReq, HealthSeverity, HealthStatus,
+    HealthStatusReport, HealthSuiteRunResult, HealthSuiteStatus, HealthViolation,
+    MetricDirection, SuiteExecOutcome, BLOCKING_HEALTH_GATE_TIMEOUT_SECS,
+    DEFAULT_HEALTH_CHECK_TIMEOUT_SECS, EVENT_TRACE_FLYWHEEL_HEALTH,
+    FLYWHEEL_HEALTH_SNAPSHOT_PREFIX, FLYWHEEL_HEALTH_SNAPSHOT_TAG, METHOD_FLYWHEEL_HEALTH_RUN,
+    METHOD_FLYWHEEL_HEALTH_STATUS, TOOL_FLYWHEEL_HEALTH_RUN, TOOL_FLYWHEEL_HEALTH_STATUS,
+};
 pub use landing_gate::{LandingGate, EVENT_TRACE_LANDING_BLOCKED, LANDING_GATE_NAME};
+pub use media::{
+    build_live_pipeline, spawn_media_poller_loop, MediaBudgetConfig, MediaConfig, MediaFeedConfig,
+    MediaFeedbackReq, MediaIngestReport, MediaIngestReq, MediaPipeline, MediaPollReport,
+    MediaPollReq, MediaPromoteReport, MediaPromoteReq, MediaSourceKind, MediaStatusReport,
+    RejectionReason, MEDIA_GROUP_NAME, METHOD_FLYWHEEL_MEDIA_FEEDBACK,
+    METHOD_FLYWHEEL_MEDIA_INGEST, METHOD_FLYWHEEL_MEDIA_POLL, METHOD_FLYWHEEL_MEDIA_PROMOTE,
+    METHOD_FLYWHEEL_MEDIA_STATUS, TOOL_FLYWHEEL_MEDIA_FEEDBACK, TOOL_FLYWHEEL_MEDIA_INGEST,
+    TOOL_FLYWHEEL_MEDIA_POLL, TOOL_FLYWHEEL_MEDIA_STATUS,
+};
+pub use merge_train::{
+    ActivePrepState, ActivePromoteBatch, CandidatePrepOutcome, HeadRebaseOutcome,
+    IntegrationPrepReceipt, IntegrationWorkspaceOps, MergeTrainCoordinator,
+    ShellIntegrationWorkspaceOps, StackCandidateOutcome, VerifyStackOutcome, EVENT_BATCH_ASSEMBLED,
+    EVENT_BATCH_PEELED, EVENT_BATCH_PROMOTED, EVENT_BATCH_SUBMITTED, EVENT_BATCH_VERIFIED,
+};
+pub use pipeline::{
+    build_configured_executors, FlywheelPipeline, FlywheelSyncReport, SyncSourcesReq,
+    METHOD_FLYWHEEL_SYNC_SOURCES,
+};
+pub use promote_train::{
+    check_touched_doc_hygiene, classify_batch_tier, classify_presubmit_scope,
+    compute_max_binary_cl, effective_min_binary_rev, extract_task_scopes, scopes_overlap,
+    BatchTier, CmdPromoteRunner, CmdSubmitRunner, DiffRangeResult, MergeTrainState,
+    PreSubmitCheckScope, PromoteCmdError, PromoteRunner, PromoteStepOutcome, PromoteTier,
+    PromoteTrain, PromoteTrainState, PromoterStagingLayout, SubmitOutcome, SubmitRunReport,
+    SubmitRunner, DEFAULT_PRESUBMIT_CHECK_TIMEOUT_SECS, EVENT_TASK_PROMOTED,
+    EVENT_TRACE_PROMOTE_TRAIN, PROMOTER_BIN_DIR_NAME, PROMOTER_DEPLOY_LOCK_FILENAME,
+    PROMOTER_STAGE_DIR_NAME, PROMOTER_UI_ASSETS_DIR_NAME, PROMOTER_VERIFIED_STAMP_FILENAME,
+    STATE_MERGE_TRAIN_KEY, STATE_PROMOTE_TRAIN_KEY,
+};
+pub use shift_left::{
+    query_shift_left_status, shift_left_now_ms, ShiftLeftEntry, ShiftLeftLedger,
+    ShiftLeftOccurrence, ShiftLeftProposal, ShiftLeftSignal, ShiftLeftSourceKind,
+    ShiftLeftStatusReport, ShiftLeftSubscriber, AUDIT_KEY_TAG_PREFIX, EVENT_REVIEW_DEFECT_RECORDED,
+    EVENT_REVIEW_FAST_TRACK_INVALIDATED, EVENT_REVIEW_SHIFT_LEFT,
+    EVENT_TRACE_FLYWHEEL_LANDING_BLOCKED, EVENT_TRACE_FLYWHEEL_PROMOTE_TRAIN,
+    EVENT_TRACE_FLYWHEEL_SHIFT_LEFT_PROPOSED, METHOD_FLYWHEEL_SHIFT_LEFT_STATUS,
+    SHIFT_LEFT_GROUP_NAME, SHIFT_LEFT_SOURCE_NAME, SHIFT_LEFT_STATE_NODE_ID, SHIFT_LEFT_STATE_TAG,
+};
+pub use source::{
+    build_source, prune_stale_store_channel_bindings, CommandSource, FlywheelSource, GithubSource,
+    StoreChannelSource, TAG_FLYWHEEL_SOURCE_REPLY,
+};
+pub use triage::{
+    author_matches_trusted, binding_node_id, build_triage_conflict_payload,
+    cl_revision_fingerprint, commit_binding_cas, handle_triage_rpc, is_human_principal,
+    issue_revision_fingerprint, load_all_bindings, load_binding_node, normalize_author,
+    pr_revision_fingerprint, serialize_triage_binding, verify_human_triage_caller, ExecutionHandle,
+    ExecutionPhase, ExecutionUpdate, FlywheelBinding, FlywheelTriage, LandedArtifact, SourceItem,
+    SourceItemKind, TriageAction, TriageAuditEntry, TriageReq, TriageResp, TriageRpcError,
+    TriageRpcInput, TriageRpcOutput, TriageState, EVENT_TRACE_FLYWHEEL_TRIAGE,
+    FLYWHEEL_BINDING_PREFIX, FLYWHEEL_BINDING_TAG, METHOD_FLYWHEEL_TRIAGE,
+};
+pub use triage_hot::build_triage_list_payload;
+pub use ui_overlay::{
+    ApplyOutcome, ConflictKind, ExpireReport, OverlayConflict, OverlayConflictItem, OverlayError,
+    OverlayPatch, OverlayPatchSummary, OverlayStatus, PatchSourceFile, ReconcileReport,
+    RecoveryReport, RevertOutcome, RollbackTarget, UiOverlayConfig, UiOverlayStack, YieldedPatch,
+    DEFAULT_OVERLAY_TTL, MAX_OVERLAY_SOURCE_LINES, MAX_OVERLAY_TTL,
+};
 
-use impromptu_core::config::try_load_config_section;
+use impromptu_core::config::try_load_config;
 use impromptu_core::plugin::{
-    CallbackDecl, CallbackMode, ConfigReloadParams, ConfigReloadResult, EmitMsg, EventParams,
-    HelloParams, PluginPeerSlot, StateView, ToolDecl, CORE_PLUGIN_RPC_VERSION,
+    resolve_named_plugin_group, CallbackDecl, CallbackMode, ConfigReloadParams, ConfigReloadResult,
+    EmitMsg, EventParams, HelloParams, HostContext, PluginPeerSlot, StateView, ToolDecl,
+    CORE_PLUGIN_RPC_VERSION,
 };
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::{lock_or_recover, BoxFut, Context, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::{
-    human_caller, resolve_shared_store_socket_path, Caller, RpcStoreOpener, Store, StoreOpener,
-    StoreTarget, EVENT_STORE_COMMIT_AFTER, EVENT_STORE_COMMIT_BEFORE, STORE_PRINCIPAL,
+    human_caller, resolve_shared_store_socket_path, Caller, RpcStoreOpener, Store, StoreEventKind,
+    StoreOpener, StoreTarget, EVENT_STORE_COMMIT_AFTER, EVENT_STORE_COMMIT_BEFORE, STORE_PRINCIPAL,
     STORE_SOCKET_ENV,
 };
 use impromptu_turn::plugin::{tool_decl_from_func, EventHandleResult, PluginBuilder};
@@ -78,7 +189,13 @@ impl Plugin for Flywheel {
         self.config.validate()?;
         let slot =
             StoreSlot::with_store(self.store.clone(), self.caller.clone(), self.config.clone());
+        let peer_slot = PluginPeerSlot::new();
+        let flags_slot = Arc::new(Mutex::new(GroupFlags::default()));
         ctx.tool(build_cleanup_tool(&slot));
+        ctx.tool(build_media_poll_tool(&slot, &peer_slot, &flags_slot));
+        ctx.tool(build_media_ingest_tool(&slot, &peer_slot, &flags_slot));
+        ctx.tool(build_media_status_tool(&slot, &peer_slot, &flags_slot));
+        ctx.tool(build_media_feedback_tool(&slot, &peer_slot, &flags_slot));
         Ok(())
     }
 }
@@ -89,6 +206,8 @@ struct GroupFlags {
     landing_gate_enabled: bool,
     cleanup_enabled: bool,
     channel_enabled: bool,
+    media_enabled: bool,
+    shift_left_enabled: bool,
     /// True when this plugin instance owns the store-scoped `flywheel_channel` group (as opposed
     /// to an agent-only host whose `group_configs` omits store groups).
     manages_channel: bool,
@@ -101,6 +220,8 @@ impl Default for GroupFlags {
             landing_gate_enabled: true,
             cleanup_enabled: true,
             channel_enabled: true,
+            media_enabled: true,
+            shift_left_enabled: true,
             manages_channel: true,
         }
     }
@@ -117,9 +238,12 @@ fn resolve_group_flags(
         landing_gate_enabled: groups.get(LANDING_GATE_NAME).is_some_and(|g| g.enabled),
         cleanup_enabled: groups.get(CLEANUP_GROUP_NAME).is_some_and(|g| g.enabled),
         channel_enabled: groups.get(CHANNEL_GROUP_NAME).is_some_and(|g| g.enabled),
+        media_enabled: groups.get(MEDIA_GROUP_NAME).is_some_and(|g| g.enabled),
+        shift_left_enabled: groups.get(SHIFT_LEFT_GROUP_NAME).is_some_and(|g| g.enabled),
         manages_channel: groups.contains_key(CHANNEL_GROUP_NAME)
             || groups.contains_key(LANDING_GATE_NAME)
-            || groups.contains_key(CLEANUP_GROUP_NAME),
+            || groups.contains_key(CLEANUP_GROUP_NAME)
+            || groups.contains_key(SHIFT_LEFT_GROUP_NAME),
     }
 }
 
@@ -131,6 +255,7 @@ fn is_privileged_caller(caller: &Caller) -> bool {
 struct PendingStoreSpec {
     preconfigured: bool,
     is_store_host: bool,
+    is_ui_host: bool,
     target: Option<StoreTarget>,
     cfg_path: Option<PathBuf>,
     config: FlywheelConfig,
@@ -140,8 +265,20 @@ struct PendingStoreSpec {
 #[derive(Clone, Default)]
 struct StoreSlot {
     inner: Arc<Mutex<(Option<Store>, PendingStoreSpec)>>,
+    secondary_stores: Arc<Mutex<BTreeMap<String, Store>>>,
     store_socket: Option<PathBuf>,
     env: BTreeMap<String, String>,
+}
+
+fn canonical_store_target_key(target: &StoreTarget) -> String {
+    match target {
+        StoreTarget::Memory => ":memory:".to_string(),
+        StoreTarget::Uri(u) => format!("uri:{}", u.trim()),
+        StoreTarget::Sqlite(p) => {
+            let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            format!("sqlite:{}", resolved.to_string_lossy())
+        }
+    }
 }
 
 impl StoreSlot {
@@ -152,12 +289,14 @@ impl StoreSlot {
                 PendingStoreSpec {
                     preconfigured: true,
                     is_store_host: false,
+                    is_ui_host: false,
                     target: None,
                     cfg_path: None,
                     config,
                     caller,
                 },
             ))),
+            secondary_stores: Arc::new(Mutex::new(BTreeMap::new())),
             store_socket: None,
             env: BTreeMap::new(),
         }
@@ -170,6 +309,7 @@ impl StoreSlot {
             .map(PathBuf::from);
         Self {
             inner: Arc::new(Mutex::new((None, PendingStoreSpec::default()))),
+            secondary_stores: Arc::new(Mutex::new(BTreeMap::new())),
             store_socket,
             env: env.clone(),
         }
@@ -189,6 +329,51 @@ impl StoreSlot {
 
     fn is_store_host(&self) -> bool {
         lock_or_recover(&self.inner).1.is_store_host
+    }
+
+    fn is_trusted_triage_host(&self) -> bool {
+        let g = lock_or_recover(&self.inner);
+        g.1.is_store_host || g.1.is_ui_host
+    }
+
+    fn open_store_for_triage(&self, store_path: Option<&str>) -> Result<Store, String> {
+        let Some(raw) = store_path.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.get_or_open();
+        };
+        let want_target = if raw.eq_ignore_ascii_case(":memory:") {
+            StoreTarget::Memory
+        } else {
+            StoreTarget::parse(raw)?
+        };
+        let (has_preconfigured, spec) = {
+            let g = lock_or_recover(&self.inner);
+            (g.0.is_some() && g.1.preconfigured, g.1.clone())
+        };
+        if matches!(want_target, StoreTarget::Memory) {
+            if spec.target == Some(StoreTarget::Memory)
+                || (has_preconfigured && spec.target.is_none())
+            {
+                return self.get_or_open();
+            }
+            return Err("in-memory store override is not permitted".into());
+        }
+        let want_key = canonical_store_target_key(&want_target);
+        if spec
+            .target
+            .as_ref()
+            .is_some_and(|t| canonical_store_target_key(t) == want_key)
+        {
+            return self.get_or_open();
+        }
+        if !spec.is_store_host && !spec.is_ui_host {
+            return Err("store_path override is only permitted for trusted store/UI hosts".into());
+        }
+        if let Some(cached) = lock_or_recover(&self.secondary_stores).get(&want_key).cloned() {
+            return Ok(cached);
+        }
+        let store = self.open_target_with_socket(&spec, &want_target, false, false)?;
+        let mut cache = lock_or_recover(&self.secondary_stores);
+        Ok(cache.entry(want_key).or_insert(store).clone())
     }
 
     fn existing_shared_socket(&self, target: &StoreTarget) -> Option<PathBuf> {
@@ -244,26 +429,32 @@ impl StoreSlot {
         params: &HelloParams,
         cfg: FlywheelConfig,
     ) -> Result<(), String> {
-        let principal_raw = params
+        let explicit_principal = params
             .host
             .principal
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .or_else(|| self.env_var("IMP_PRINCIPAL").map(|s| s.trim().to_string()))
-            .or_else(|| {
-                let id = params.agent_id.trim();
-                (!id.is_empty()).then(|| id.to_string())
-            });
-        // Store-scoped OOP hosts pass `principal = "store"`. External `store/commit` RPCs
-        // unconditionally reject `"store"` even for admin sessions, so use the canonical
+            .or_else(|| self.env_var("IMP_PRINCIPAL").map(|s| s.trim().to_string()));
+        let principal_raw = explicit_principal.clone().or_else(|| {
+            let id = params.agent_id.trim();
+            (!id.is_empty()).then(|| id.to_string())
+        });
+        // Store-scoped OOP hosts pass `principal = "store"`; UI's `PluginHost` passes
+        // `agent_id = "ui-plugin-host"` with either no overriding `principal` or the default
+        // `human:owner` principal (`PluginHostConfig::principal`). External `store/commit`
+        // RPCs unconditionally reject `"store"` even for admin sessions, so use the canonical
         // privileged `human_caller()` (matching `consolidate_main_channel` and UI channel sync;
-        // enforced server-side by the RPC session's admin/principal token, never escalating an
-        // `agent:*`-bound session).
+        // enforced server-side by the RPC session's admin/principal token and `ui`'s human auth
+        // gate, never escalating an `agent:*`-bound session).
         let is_store_host =
             principal_raw.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(STORE_PRINCIPAL));
-        let caller = if is_store_host {
+        let is_ui_host = params.agent_id.trim() == "ui-plugin-host"
+            && explicit_principal
+                .as_deref()
+                .is_none_or(|p| p.eq_ignore_ascii_case(impromptu_store::DEFAULT_HUMAN_PRINCIPAL));
+        let caller = if is_store_host || is_ui_host {
             human_caller()
         } else {
             match principal_raw.as_deref() {
@@ -286,6 +477,7 @@ impl StoreSlot {
             .or_else(|| self.env_var("IMP_CONFIG_PATH").map(PathBuf::from));
         let mut g = lock_or_recover(&self.inner);
         g.1.is_store_host = is_store_host;
+        g.1.is_ui_host = is_ui_host;
         g.1.target = target;
         g.1.cfg_path = cfg_path;
         g.1.config = cfg;
@@ -306,6 +498,42 @@ impl StoreSlot {
         self.get_or_open_inner(false)
     }
 
+    fn open_target_with_socket(
+        &self,
+        spec: &PendingStoreSpec,
+        target: &StoreTarget,
+        use_primary_socket: bool,
+        require_shared_socket_for_store_host: bool,
+    ) -> Result<Store, String> {
+        let mut opener = RpcStoreOpener::from_config_path(spec.cfg_path.as_deref())?;
+        if use_primary_socket {
+            if let Some(ref sock) = self.store_socket {
+                opener = opener.with_store_socket(sock.clone());
+            } else if spec.is_store_host {
+                match self.existing_shared_socket(target) {
+                    Some(sock) => opener = opener.with_store_socket(sock),
+                    None if require_shared_socket_for_store_host => {
+                        return Err(
+                            "flywheel: no active shared Store socket for store-host backfill"
+                                .to_string(),
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+        opener.open(target)
+    }
+
+    fn open_target(&self, raw: &str) -> Result<Store, String> {
+        let target = StoreTarget::parse(raw)?;
+        let spec = lock_or_recover(&self.inner).1.clone();
+        if spec.target.as_ref().is_some_and(|p| store_targets_match(p, &target)) {
+            return self.get_or_open();
+        }
+        self.open_target_with_socket(&spec, &target, true, false)
+            .map_err(|e| format!("flywheel store open '{raw}': {e}"))
+    }
     fn get_or_open_inner(&self, require_shared_socket_for_store_host: bool) -> Result<Store, String> {
         let spec = {
             let g = lock_or_recover(&self.inner);
@@ -316,63 +544,156 @@ impl StoreSlot {
         };
         let target = spec
             .target
-            .ok_or_else(|| "flywheel: no Store target configured".to_string())?;
-        let mut opener = RpcStoreOpener::from_config_path(spec.cfg_path.as_deref())?;
-        if let Some(ref sock) = self.store_socket {
-            opener = opener.with_store_socket(sock.clone());
-        } else if spec.is_store_host {
-            match self.existing_shared_socket(&target) {
-                Some(sock) => opener = opener.with_store_socket(sock),
-                None if require_shared_socket_for_store_host => {
-                    return Err("flywheel: no active shared Store socket for store-host backfill"
-                        .to_string());
-                }
-                None => {}
-            }
-        }
-        let store = opener.open(&target)?;
+            .as_ref()
+            .ok_or_else(|| "flywheel: no Store target configured".to_string())?
+            .clone();
+        let store = self.open_target_with_socket(
+            &spec,
+            &target,
+            true,
+            require_shared_socket_for_store_host,
+        )?;
         let mut g = lock_or_recover(&self.inner);
         g.0 = Some(store.clone());
         Ok(store)
     }
 }
 
+fn store_targets_match(a: &StoreTarget, b: &StoreTarget) -> bool {
+    match (a, b) {
+        (StoreTarget::Sqlite(pa), StoreTarget::Sqlite(pb)) => {
+            let ca = std::fs::canonicalize(pa).unwrap_or_else(|_| pa.clone());
+            let cb = std::fs::canonicalize(pb).unwrap_or_else(|_| pb.clone());
+            ca == cb
+        }
+        _ => a == b,
+    }
+}
+
 fn resolve_flywheel_config(
     cfg_path: Option<&std::path::Path>,
+    host: &HostContext,
     top_cfg: &Value,
     group_configs: &BTreeMap<String, impromptu_core::plugin::GroupConfigEntry>,
 ) -> Result<FlywheelConfig, String> {
     let mut layers: Vec<Value> = Vec::new();
+    let mut file_resolved_enabled = false;
     if let Some(path) = cfg_path.filter(|p| p.is_file()) {
-        let sec = try_load_config_section::<Value>(path, "flywheel")
-            .map_err(|e| format!("invalid [flywheel] config in '{}': {e}", path.display()))?;
-        if !sec.is_null() {
-            if !sec.is_object() {
-                return Err(format!(
-                    "invalid [flywheel] config in '{}': expected a table/object",
-                    path.display()
-                ));
+        let root = try_load_config::<Value>(path)
+            .map_err(|e| format!("invalid [plugins.flywheel] config in '{}': {e}", path.display()))?;
+        if let Some(root_obj) = root.as_object() {
+            let mut legacy_enabled = true;
+            if let Some(sec) = root_obj.get(PLUGIN_NAME).filter(|v| !v.is_null()) {
+                let sec_obj = sec.as_object().ok_or_else(|| {
+                    format!(
+                        "invalid [flywheel] config in '{}': expected a table/object",
+                        path.display()
+                    )
+                })?;
+                if let Some(en) = sec_obj.get("enabled") {
+                    legacy_enabled = en.as_bool().ok_or_else(|| {
+                        format!(
+                            "invalid [flywheel].enabled in '{}': expected boolean",
+                            path.display()
+                        )
+                    })?;
+                }
+                if !sec_obj.is_empty() {
+                    layers.push(sec.clone());
+                }
             }
-            layers.push(sec);
+            let is_store_scope = host.principal.as_deref() == Some(STORE_PRINCIPAL)
+                || (!group_configs.contains_key(PLUGIN_NAME)
+                    && [
+                        LANDING_GATE_NAME,
+                        CLEANUP_GROUP_NAME,
+                        CHANNEL_GROUP_NAME,
+                        SHIFT_LEFT_GROUP_NAME,
+                    ]
+                    .iter()
+                    .any(|g| group_configs.contains_key(*g)));
+            let scope = if is_store_scope { "store" } else { "agent" };
+            let store_alias = host
+                .store_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(':'));
+            let pf_entry = resolve_named_plugin_group(
+                Some(root_obj),
+                scope,
+                PLUGIN_NAME,
+                legacy_enabled,
+                host.role.as_deref(),
+                store_alias,
+            )
+            .map_err(|e| format!("invalid [plugins.flywheel] config in '{}': {e}", path.display()))?;
+            if !pf_entry.config.is_null() {
+                if !pf_entry.config.is_object() {
+                    return Err(format!(
+                        "invalid [plugins.flywheel] config in '{}': expected a table/object",
+                        path.display()
+                    ));
+                }
+                if !pf_entry.config.as_object().is_some_and(|m| m.is_empty()) {
+                    layers.push(pf_entry.config);
+                }
+            }
+            // Host `apply_host_config_and_groups` strips `PLUGIN_POLICY_KEYS` (including `enabled`)
+            // from `HelloParams.config` and `flywheel` group is agent-scoped, so apply the resolved
+            // `[plugins.flywheel]` / `[plugins].disabled` / scoped-overlay `enabled` bit explicitly
+            // for both Store and Agent hosts (overriding any legacy `[flywheel].enabled`).
+            layers.push(serde_json::json!({ "enabled": pf_entry.enabled }));
+            file_resolved_enabled = true;
+        } else if !root.is_null() {
+            return Err(format!(
+                "invalid config in '{}': expected a root table/object",
+                path.display()
+            ));
         }
     }
     if !top_cfg.is_null() {
         if !top_cfg.is_object() {
-            return Err("invalid [flywheel] plugin config: expected a table/object".to_string());
+            return Err("invalid [plugins.flywheel] config: expected a table/object".to_string());
         }
         if !top_cfg.as_object().is_some_and(|m| m.is_empty()) {
             layers.push(top_cfg.clone());
         }
     }
+    let mut explicit_group_enabled = top_cfg.get("enabled").is_some();
     for key in [PLUGIN_NAME, LANDING_GATE_NAME, CLEANUP_GROUP_NAME, CHANNEL_GROUP_NAME] {
         if let Some(entry) = group_configs.get(key) {
             if !entry.config.is_null() {
                 if !entry.config.is_object() {
                     return Err(format!("invalid [plugins.{key}] config: expected a table/object"));
                 }
+                if entry.config.get("enabled").is_some() {
+                    explicit_group_enabled = true;
+                }
                 if !entry.config.as_object().is_some_and(|m| m.is_empty()) {
                     layers.push(entry.config.clone());
                 }
+            }
+        }
+    }
+    if let Some(entry) = group_configs.get(PLUGIN_NAME) {
+        if !explicit_group_enabled && (!entry.enabled || !file_resolved_enabled) {
+            layers.push(serde_json::json!({ "enabled": entry.enabled }));
+        }
+    }
+    if let Some(entry) = group_configs.get(MEDIA_GROUP_NAME) {
+        if !entry.config.is_null() {
+            if !entry.config.is_object() {
+                return Err(format!(
+                    "invalid [plugins.{MEDIA_GROUP_NAME}] config: expected a table/object"
+                ));
+            }
+            if !entry.config.as_object().is_some_and(|m| m.is_empty()) {
+                let wrapped = if entry.config.get("media").is_some() {
+                    entry.config.clone()
+                } else {
+                    serde_json::json!({ "media": entry.config })
+                };
+                layers.push(wrapped);
             }
         }
     }
@@ -395,6 +716,210 @@ fn build_cleanup_tool(slot: &StoreSlot) -> Func {
                 Ok(Output {
                     value: serde_json::to_value(&report)
                         .map_err(|e| format!("encode cleanup report: {e}"))?,
+                    ..Output::default()
+                })
+            }
+        },
+    )
+}
+
+fn build_health_run_tool(slot: &StoreSlot) -> Func {
+    let slot_c = slot.clone();
+    Func::tool_typed_with_door(
+        TOOL_FLYWHEEL_HEALTH_RUN,
+        "Run configured [flywheel.health.suites] checks, enforce monotonic ratchets, persist snapshots, and emit new fingerprinted findings to human triage.",
+        DoorClass::TwoWay,
+        move |req: HealthRunReq, _inp: Input| {
+            let slot = slot_c.clone();
+            async move {
+                let store = slot.get_or_open()?;
+                let (cfg, caller) = slot.current_config_and_caller();
+                let report = run_health_suites(
+                    &store,
+                    &caller,
+                    &cfg,
+                    &req,
+                    impromptu_store::epoch_now_ms(),
+                )
+                .await?;
+                Ok(Output {
+                    value: serde_json::to_value(&report)
+                        .map_err(|e| format!("encode health run report: {e}"))?,
+                    ..Output::default()
+                })
+            }
+        },
+    )
+}
+
+fn build_health_status_tool(slot: &StoreSlot) -> Func {
+    let slot_c = slot.clone();
+    Func::tool_typed_with_door(
+        TOOL_FLYWHEEL_HEALTH_STATUS,
+        "Inspect configured [flywheel.health.suites], metric ratchets, historical trends, and open health triage findings.",
+        DoorClass::Read,
+        move |_req: Value, _inp: Input| {
+            let slot = slot_c.clone();
+            async move {
+                let store = slot.get_or_open()?;
+                let (cfg, _) = slot.current_config_and_caller();
+                let report = query_health_status(&store, &cfg, impromptu_store::epoch_now_ms())?;
+                Ok(Output {
+                    value: serde_json::to_value(&report)
+                        .map_err(|e| format!("encode health status report: {e}"))?,
+                    ..Output::default()
+                })
+            }
+        },
+    )
+}
+
+fn resolve_media_repo_root(cfg: &FlywheelConfig) -> Option<PathBuf> {
+    let brief_root = cfg.media.brief.repo_root.trim();
+    if !brief_root.is_empty() && brief_root != "." {
+        return Some(PathBuf::from(brief_root));
+    }
+    cfg.promotion
+        .workspace_root
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| cfg.workspace.root.as_deref().map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok())
+}
+
+fn build_media_poll_tool(
+    slot: &StoreSlot,
+    peer: &PluginPeerSlot,
+    flags: &Arc<Mutex<GroupFlags>>,
+) -> Func {
+    let slot_c = slot.clone();
+    let peer_c = peer.clone();
+    let flags_c = Arc::clone(flags);
+    Func::tool_typed_with_door(
+        TOOL_FLYWHEEL_MEDIA_POLL,
+        "Run one public-only media flywheel poll + distillation + GitHub issue filing pass across enabled feeds.",
+        DoorClass::TwoWay,
+        move |req: MediaPollReq, _inp: Input| {
+            let slot = slot_c.clone();
+            let peer = peer_c.clone();
+            let flags = Arc::clone(&flags_c);
+            async move {
+                if !lock_or_recover(&flags).media_enabled {
+                    return Err("flywheel.media group is disabled".to_string());
+                }
+                let store = slot.get_or_open()?;
+                let (cfg, caller) = slot.current_config_and_caller();
+                let repo_root = resolve_media_repo_root(&cfg);
+                let pipeline = build_live_pipeline(store, caller, cfg.media, repo_root, peer)?;
+                let report = pipeline.poll_once(&req, media::now_epoch_ms()).await?;
+                Ok(Output {
+                    value: serde_json::to_value(&report)
+                        .map_err(|e| format!("encode media poll report: {e}"))?,
+                    ..Output::default()
+                })
+            }
+        },
+    )
+}
+
+fn build_media_ingest_tool(
+    slot: &StoreSlot,
+    peer: &PluginPeerSlot,
+    flags: &Arc<Mutex<GroupFlags>>,
+) -> Func {
+    let slot_c = slot.clone();
+    let peer_c = peer.clone();
+    let flags_c = Arc::clone(flags);
+    Func::tool_typed_with_door(
+        TOOL_FLYWHEEL_MEDIA_INGEST,
+        "Manually ingest a single public URL (YouTube, blog, arXiv, GitHub release) into the media flywheel, bypassing pre-filter and backlog cap while preserving leak firewall and daily limits.",
+        DoorClass::OneWay,
+        move |req: MediaIngestReq, _inp: Input| {
+            let slot = slot_c.clone();
+            let peer = peer_c.clone();
+            let flags = Arc::clone(&flags_c);
+            async move {
+                if !lock_or_recover(&flags).media_enabled {
+                    return Err("flywheel.media group is disabled".to_string());
+                }
+                let store = slot.get_or_open()?;
+                let (cfg, caller) = slot.current_config_and_caller();
+                let repo_root = resolve_media_repo_root(&cfg);
+                let pipeline = build_live_pipeline(store, caller, cfg.media, repo_root, peer)?;
+                let report = pipeline.ingest_manual(&req, media::now_epoch_ms()).await?;
+                Ok(Output {
+                    value: serde_json::to_value(&report)
+                        .map_err(|e| format!("encode media ingest report: {e}"))?,
+                    ..Output::default()
+                })
+            }
+        },
+    )
+}
+
+fn build_media_status_tool(
+    slot: &StoreSlot,
+    peer: &PluginPeerSlot,
+    flags: &Arc<Mutex<GroupFlags>>,
+) -> Func {
+    let slot_c = slot.clone();
+    let peer_c = peer.clone();
+    let flags_c = Arc::clone(flags);
+    Func::tool_typed_with_door(
+        TOOL_FLYWHEEL_MEDIA_STATUS,
+        "Inspect media flywheel feed cursors, daily budgets, backlog count, precision calibration, and recent proposals.",
+        DoorClass::Read,
+        move |_req: serde_json::Map<String, Value>, _inp: Input| {
+            let slot = slot_c.clone();
+            let peer = peer_c.clone();
+            let flags = Arc::clone(&flags_c);
+            async move {
+                if !lock_or_recover(&flags).media_enabled {
+                    return Err("flywheel.media group is disabled".to_string());
+                }
+                let store = slot.get_or_open()?;
+                let (cfg, caller) = slot.current_config_and_caller();
+                let repo_root = resolve_media_repo_root(&cfg);
+                let pipeline = build_live_pipeline(store, caller, cfg.media, repo_root, peer)?;
+                let report = pipeline.status_report(media::now_epoch_ms())?;
+                Ok(Output {
+                    value: serde_json::to_value(&report)
+                        .map_err(|e| format!("encode media status report: {e}"))?,
+                    ..Output::default()
+                })
+            }
+        },
+    )
+}
+
+fn build_media_feedback_tool(
+    slot: &StoreSlot,
+    peer: &PluginPeerSlot,
+    flags: &Arc<Mutex<GroupFlags>>,
+) -> Func {
+    let slot_c = slot.clone();
+    let peer_c = peer.clone();
+    let flags_c = Arc::clone(flags);
+    Func::tool_typed_with_door(
+        TOOL_FLYWHEEL_MEDIA_FEEDBACK,
+        "Record manual triage outcome (accepted, landed, rejected with reason, or deferred) on a media_proposal to update per-feed precision calibration.",
+        DoorClass::TwoWay,
+        move |req: MediaFeedbackReq, _inp: Input| {
+            let slot = slot_c.clone();
+            let peer = peer_c.clone();
+            let flags = Arc::clone(&flags_c);
+            async move {
+                if !lock_or_recover(&flags).media_enabled {
+                    return Err("flywheel.media group is disabled".to_string());
+                }
+                let store = slot.get_or_open()?;
+                let (cfg, caller) = slot.current_config_and_caller();
+                let repo_root = resolve_media_repo_root(&cfg);
+                let pipeline = build_live_pipeline(store, caller, cfg.media, repo_root, peer)?;
+                let cal = pipeline.record_feedback(&req).await?;
+                Ok(Output {
+                    value: serde_json::to_value(&cal)
+                        .map_err(|e| format!("encode media calibration: {e}"))?,
                     ..Output::default()
                 })
             }
@@ -425,17 +950,310 @@ fn out_to_event_result(out: Output) -> EventHandleResult {
     EventHandleResult { state_patch: out.state_patch, emit, ..Default::default() }
 }
 
+/// Runs a background loop on a dedicated OS thread with its own `current_thread` Tokio runtime.
+///
+/// When `flywheel` runs in-process inside the Store daemon, its `Store` handle dials back into the
+/// same daemon via synchronous `RpcStoreBackend` calls. Blocking a host Tokio worker stalls a
+/// `current_thread` server or traps existing `RpcPeer` tasks in a multi-thread worker's
+/// non-stealable `lifo_slot`/`defer` queue until the RPC timeout expires. Dropping the returned
+/// future (on `JoinHandle::abort()` or host runtime shutdown) cancels `fut` at its next `.await`.
+pub(crate) fn run_on_isolated_runtime<F>(
+    name: &'static str,
+    fut: F,
+) -> impl std::future::Future<Output = ()> + Send + 'static
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let abort = tokio_util::sync::CancellationToken::new();
+    let abort_guard = abort.clone().drop_guard();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("[flywheel] {name} runtime init failed: {err}");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                tokio::select! {
+                    biased;
+                    () = abort.cancelled() => {}
+                    () = fut => {}
+                }
+            });
+            rt.shutdown_timeout(std::time::Duration::from_secs(1));
+            let _ = done_tx.send(());
+        });
+    if let Err(err) = spawned {
+        eprintln!("[flywheel] failed to spawn {name} thread: {err}");
+    }
+    async move {
+        let _abort_guard = abort_guard;
+        let _ = done_rx.await;
+    }
+}
+
+/// Returns `true` when a `store.commit.after` `StoreEvent` may affect `PromoteTrain` work.
+/// Fails open when `kind` or `payload.tags` is absent; `poll_interval_ms` remains the fallback.
+fn should_wake_promote_train(event: &Value) -> bool {
+    let Some(kind) = event.get("kind").and_then(Value::as_str).map(str::trim) else {
+        return true;
+    };
+    if kind.is_empty() || kind.starts_with("task.") {
+        return true;
+    }
+    if kind != StoreEventKind::NodePut.as_str()
+        && kind != StoreEventKind::NodeTagsAdded.as_str()
+        && kind != StoreEventKind::NodeTagsRemoved.as_str()
+    {
+        return false;
+    }
+    match event.get("payload").and_then(|p| p.get("tags")).and_then(Value::as_array) {
+        Some(tags) => tags
+            .iter()
+            .any(|t| t.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case(channel::TAG_TASK))),
+        None => true,
+    }
+}
+
+fn sync_promote_train_lifecycle(
+    train_slot: &Arc<Mutex<Option<(PromoteTrain, tokio_util::sync::DropGuard)>>>,
+    train_booting: &Arc<std::sync::atomic::AtomicBool>,
+    slot: &StoreSlot,
+    cfg_slot: &Arc<RwLock<FlywheelConfig>>,
+    flags: GroupFlags,
+) {
+    let (cfg, caller) = slot.current_config_and_caller();
+    let privileged = is_privileged_caller(&caller)
+        && flags.landing_gate_enabled
+        && (slot.is_store_host() || slot.is_preconfigured());
+    if !privileged || !cfg.has_promote_train_commands() {
+        drop(lock_or_recover(train_slot).take());
+        return;
+    }
+    {
+        let mut guard = lock_or_recover(train_slot);
+        if let Some((ref train, _)) = *guard {
+            train.notify_wake();
+            return;
+        }
+        if let Some(store) = slot.existing_store() {
+            let train = PromoteTrain::new(store, caller, Arc::clone(cfg_slot));
+            let stop = tokio_util::sync::CancellationToken::new();
+            train.clone().spawn_loop(stop.clone());
+            *guard = Some((train, stop.drop_guard()));
+            return;
+        }
+    }
+    if train_booting
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let slot_bg = slot.clone();
+            let cfg_bg = Arc::clone(cfg_slot);
+            let train_bg = Arc::clone(train_slot);
+            let booting_bg = Arc::clone(train_booting);
+            handle.spawn(async move {
+                struct ResetBool(Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for ResetBool {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _reset = ResetBool(booting_bg);
+                for attempt in 0..10 {
+                    if slot_bg.can_backfill_on_hello() {
+                        break;
+                    }
+                    if attempt == 9 {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                let opened = tokio::task::spawn_blocking(move || {
+                    let res = slot_bg.get_or_open_inner(true);
+                    (slot_bg, res)
+                })
+                .await;
+                if let Ok((slot_bg, Ok(store))) = opened {
+                    let (cfg_now, caller_now) = slot_bg.current_config_and_caller();
+                    if is_privileged_caller(&caller_now)
+                        && flags.landing_gate_enabled
+                        && (slot_bg.is_store_host() || slot_bg.is_preconfigured())
+                        && cfg_now.has_promote_train_commands()
+                    {
+                        let mut guard = lock_or_recover(&train_bg);
+                        if guard.is_none() {
+                            let train = PromoteTrain::new(store, caller_now, cfg_bg);
+                            let stop = tokio_util::sync::CancellationToken::new();
+                            train.clone().spawn_loop(stop.clone());
+                            *guard = Some((train, stop.drop_guard()));
+                        }
+                    }
+                }
+            });
+        } else {
+            train_booting.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+fn sync_source_pipeline_lifecycle(
+    pipeline_slot: &Arc<Mutex<Option<(FlywheelPipeline, tokio_util::sync::DropGuard)>>>,
+    pipeline_booting: &Arc<std::sync::atomic::AtomicBool>,
+    slot: &StoreSlot,
+    cfg_slot: &Arc<RwLock<FlywheelConfig>>,
+    flags: GroupFlags,
+) {
+    let (cfg, caller) = slot.current_config_and_caller();
+    let should_run = is_privileged_caller(&caller)
+        && flags.channel_enabled
+        && (slot.is_store_host() || slot.is_preconfigured())
+        && (cfg.has_source_pipeline_configs() || cfg.has_health_suites_configured());
+    if !should_run {
+        drop(lock_or_recover(pipeline_slot).take());
+        return;
+    }
+    if lock_or_recover(pipeline_slot).is_some() {
+        return;
+    }
+    if let Some(store) = slot.existing_store() {
+        let mut guard = lock_or_recover(pipeline_slot);
+        if guard.is_none() {
+            let pipe = FlywheelPipeline::new(store, caller, Arc::clone(cfg_slot));
+            let stop = tokio_util::sync::CancellationToken::new();
+            pipe.clone().spawn_loop(stop.clone());
+            *guard = Some((pipe, stop.drop_guard()));
+            return;
+        }
+    }
+    if pipeline_booting
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let slot_bg = slot.clone();
+            let cfg_bg = Arc::clone(cfg_slot);
+            let pipe_bg = Arc::clone(pipeline_slot);
+            let booting_bg = Arc::clone(pipeline_booting);
+            handle.spawn(async move {
+                struct ResetBool(Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for ResetBool {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _reset = ResetBool(booting_bg);
+                for attempt in 0..10 {
+                    if slot_bg.can_backfill_on_hello() {
+                        break;
+                    }
+                    if attempt == 9 {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                let opened = tokio::task::spawn_blocking(move || {
+                    let res = slot_bg.get_or_open_inner(true);
+                    (slot_bg, res)
+                })
+                .await;
+                if let Ok((slot_bg, Ok(store))) = opened {
+                    let (cfg_now, caller_now) = slot_bg.current_config_and_caller();
+                    if is_privileged_caller(&caller_now)
+                        && flags.channel_enabled
+                        && (slot_bg.is_store_host() || slot_bg.is_preconfigured())
+                        && (cfg_now.has_source_pipeline_configs()
+                            || cfg_now.has_health_suites_configured())
+                    {
+                        let mut guard = lock_or_recover(&pipe_bg);
+                        if guard.is_none() {
+                            let pipe = FlywheelPipeline::new(store, caller_now, cfg_bg);
+                            let stop = tokio_util::sync::CancellationToken::new();
+                            pipe.clone().spawn_loop(stop.clone());
+                            *guard = Some((pipe, stop.drop_guard()));
+                        }
+                    }
+                }
+            });
+        } else {
+            pipeline_booting.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+fn sync_media_poller_lifecycle(
+    poller_stop: &Arc<Mutex<Option<tokio_util::sync::DropGuard>>>,
+    slot: &StoreSlot,
+    peer: &PluginPeerSlot,
+    flags: GroupFlags,
+    restart_if_running: bool,
+) {
+    let (cfg, caller) = slot.current_config_and_caller();
+    let should_run = is_privileged_caller(&caller)
+        && cfg.enabled
+        && flags.media_enabled
+        && cfg.media.enabled
+        && !cfg.media.feeds.is_empty()
+        && (slot.is_store_host() || slot.is_preconfigured());
+
+    let mut guard = lock_or_recover(poller_stop);
+    if !should_run {
+        let _ = guard.take();
+        return;
+    }
+    if guard.is_some() {
+        if !restart_if_running {
+            return;
+        }
+        let _ = guard.take();
+    }
+    if let Some(store) = slot.existing_store() {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let repo_root = resolve_media_repo_root(&cfg);
+        spawn_media_poller_loop(store, caller, cfg.media, repo_root, peer.clone(), stop.clone());
+        *guard = Some(stop.drop_guard());
+    }
+}
+
 fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
     let peer_slot = PluginPeerSlot::new();
     let cfg_slot = Arc::new(RwLock::new(FlywheelConfig::default()));
     let flags_slot = Arc::new(Mutex::new(GroupFlags::default()));
-    let cfg_path_slot: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let cfg_path_slot: Arc<Mutex<(Option<PathBuf>, HostContext)>> =
+        Arc::new(Mutex::new((None, HostContext::default())));
+    let train_slot: Arc<Mutex<Option<(PromoteTrain, tokio_util::sync::DropGuard)>>> =
+        Arc::new(Mutex::new(None));
+    let train_booting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pipeline_slot: Arc<Mutex<Option<(FlywheelPipeline, tokio_util::sync::DropGuard)>>> =
+        Arc::new(Mutex::new(None));
+    let pipeline_booting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let media_poller_stop: Arc<Mutex<Option<tokio_util::sync::DropGuard>>> =
+        Arc::new(Mutex::new(None));
 
     let before_cb = CallbackDecl {
         pattern: EVENT_STORE_COMMIT_BEFORE.to_string(),
         mode: CallbackMode::Blocking,
         state: StateView::Full,
         include_state: true,
+        timeout_ms: Some(15_000),
         ..CallbackDecl::default()
     };
     let after_cb = CallbackDecl {
@@ -447,12 +1265,37 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
     };
     let reload_cbs = vec![before_cb.clone(), after_cb.clone()];
     let tool_func = build_cleanup_tool(&slot);
-    let reload_tools: Vec<ToolDecl> = vec![tool_decl_from_func(&tool_func, None)];
+    let health_run_tool = build_health_run_tool(&slot);
+    let health_status_tool = build_health_status_tool(&slot);
+    let media_poll_tool = build_media_poll_tool(&slot, &peer_slot, &flags_slot);
+    let media_ingest_tool = build_media_ingest_tool(&slot, &peer_slot, &flags_slot);
+    let media_status_tool = build_media_status_tool(&slot, &peer_slot, &flags_slot);
+    let media_feedback_tool = build_media_feedback_tool(&slot, &peer_slot, &flags_slot);
+    let reload_tools: Vec<ToolDecl> = vec![
+        tool_decl_from_func(&tool_func, None),
+        tool_decl_from_func(&health_run_tool, None),
+        tool_decl_from_func(&health_status_tool, None),
+        tool_decl_from_func(&media_poll_tool, None),
+        tool_decl_from_func(&media_ingest_tool, None),
+        tool_decl_from_func(&media_status_tool, None),
+        tool_decl_from_func(&media_feedback_tool, None),
+    ];
 
     let slot_hello = slot.clone();
     let slot_reload = slot.clone();
     let slot_rpc = slot.clone();
     let slot_sync_rpc = slot.clone();
+    let slot_triage_rpc = slot.clone();
+    let slot_sources_rpc = slot.clone();
+    let slot_hrun_rpc = slot.clone();
+    let slot_hstatus_rpc = slot.clone();
+    let slot_slstatus_rpc = slot.clone();
+    let slot_mpoll_rpc = slot.clone();
+    let slot_mingest_rpc = slot.clone();
+    let slot_mstatus_rpc = slot.clone();
+    let slot_mfeedback_rpc = slot.clone();
+    let slot_mpromote_rpc = slot.clone();
+    let slot_ev = slot.clone();
     let cfg_hello = Arc::clone(&cfg_slot);
     let cfg_reload = Arc::clone(&cfg_slot);
     let cfg_ev = Arc::clone(&cfg_slot);
@@ -460,56 +1303,170 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
     let flags_reload = Arc::clone(&flags_slot);
     let flags_ev = Arc::clone(&flags_slot);
     let flags_sync_rpc = Arc::clone(&flags_slot);
+    let flags_mpoll_rpc = Arc::clone(&flags_slot);
+    let flags_mingest_rpc = Arc::clone(&flags_slot);
+    let flags_mstatus_rpc = Arc::clone(&flags_slot);
+    let flags_mfeedback_rpc = Arc::clone(&flags_slot);
+    let flags_mpromote_rpc = Arc::clone(&flags_slot);
     let path_hello = Arc::clone(&cfg_path_slot);
     let path_reload = Arc::clone(&cfg_path_slot);
+    let train_hello = Arc::clone(&train_slot);
+    let train_reload = Arc::clone(&train_slot);
+    let train_ev = Arc::clone(&train_slot);
+    let booting_hello = Arc::clone(&train_booting);
+    let booting_reload = Arc::clone(&train_booting);
+    let booting_ev = Arc::clone(&train_booting);
+    let pipe_hello = Arc::clone(&pipeline_slot);
+    let pipe_reload = Arc::clone(&pipeline_slot);
+    let pipe_booting_hello = Arc::clone(&pipeline_booting);
+    let pipe_booting_reload = Arc::clone(&pipeline_booting);
+    let media_stop_hello = Arc::clone(&media_poller_stop);
+    let media_stop_reload = Arc::clone(&media_poller_stop);
+    let peer_hello = peer_slot.clone();
+    let peer_reload = peer_slot.clone();
     let peer_ev = peer_slot.clone();
+    let peer_mpoll_rpc = peer_slot.clone();
+    let peer_mingest_rpc = peer_slot.clone();
+    let peer_mstatus_rpc = peer_slot.clone();
+    let peer_mfeedback_rpc = peer_slot.clone();
+    let peer_mpromote_rpc = peer_slot.clone();
 
     PluginBuilder::new(PLUGIN_NAME)
         .version(PLUGIN_VERSION)
         .with_slot(peer_slot)
         .config::<FlywheelConfig>()
         .callbacks([before_cb, after_cb])
-        .tool_funcs([tool_func])
+        .tool_funcs([
+            tool_func,
+            health_run_tool,
+            health_status_tool,
+            media_poll_tool,
+            media_ingest_tool,
+            media_status_tool,
+            media_feedback_tool,
+        ])
         .on_hello(move |params, reply, _| {
             let flags = resolve_group_flags(&params.group_configs);
             *lock_or_recover(&flags_hello) = flags;
-            reply.events.retain(|cb| match cb.pattern.as_str() {
-                EVENT_STORE_COMMIT_BEFORE => flags.landing_gate_enabled,
-                EVENT_STORE_COMMIT_AFTER => flags.cleanup_enabled || flags.channel_enabled,
-                _ => true,
-            });
-            if !flags.agent_enabled {
-                reply.tools.clear();
-            }
             let cfg_path = params
                 .host
                 .config_path
                 .clone()
                 .or_else(|| slot_hello.env_var("IMP_CONFIG_PATH").map(PathBuf::from));
-            let cfg =
-                resolve_flywheel_config(cfg_path.as_deref(), &params.config, &params.group_configs)
-                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
-            *lock_or_recover(&path_hello) = cfg_path;
+            let cfg = resolve_flywheel_config(
+                cfg_path.as_deref(),
+                &params.host,
+                &params.config,
+                &params.group_configs,
+            )
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+            // `[[groups]] name = "flywheel"` owns the single canonical `plugins.flywheel.enabled`
+            // toggle, so omit `enabled` from dynamic `HelloReply.config_schema.properties`.
+            if let Some(props) = reply
+                .config_schema
+                .as_mut()
+                .and_then(|s| s.get_mut("properties"))
+                .and_then(Value::as_object_mut)
+            {
+                props.remove("enabled");
+            }
+            let has_train = cfg.has_promote_train_commands();
+            reply.events.retain(|cb| match cb.pattern.as_str() {
+                EVENT_STORE_COMMIT_BEFORE => flags.landing_gate_enabled,
+                EVENT_STORE_COMMIT_AFTER => {
+                    flags.cleanup_enabled
+                        || flags.channel_enabled
+                        || flags.shift_left_enabled
+                        || (has_train && flags.landing_gate_enabled)
+                }
+                _ => true,
+            });
+            if !flags.agent_enabled {
+                reply.tools.retain(|t| {
+                    flags.media_enabled && t.name.starts_with("flywheel_media_")
+                });
+            } else if !flags.media_enabled {
+                reply.tools.retain(|t| !t.name.starts_with("flywheel_media_"));
+            }
+            *lock_or_recover(&path_hello) = (cfg_path, params.host.clone());
             *cfg_hello.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
             if slot_hello.is_preconfigured() {
                 slot_hello.update_config(cfg);
+                sync_promote_train_lifecycle(
+                    &train_hello,
+                    &booting_hello,
+                    &slot_hello,
+                    &cfg_hello,
+                    flags,
+                );
+                sync_source_pipeline_lifecycle(
+                    &pipe_hello,
+                    &pipe_booting_hello,
+                    &slot_hello,
+                    &cfg_hello,
+                    flags,
+                );
+                sync_media_poller_lifecycle(
+                    &media_stop_hello,
+                    &slot_hello,
+                    &peer_hello,
+                    flags,
+                    false,
+                );
             } else {
                 let should_backfill = flags.channel_enabled && cfg.enabled;
+                let has_train_cmds = cfg.has_promote_train_commands();
+                let has_src_pipe =
+                    cfg.has_source_pipeline_configs() || cfg.has_health_suites_configured();
+                let should_media_poll = cfg.enabled
+                    && flags.media_enabled
+                    && cfg.media.enabled
+                    && !cfg.media.feeds.is_empty()
+                    && slot_hello.is_store_host();
                 slot_hello
                     .configure_from_hello(&params, cfg)
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
-                if should_backfill && slot_hello.can_backfill_on_hello() {
+                let should_train =
+                    has_train_cmds && flags.landing_gate_enabled && slot_hello.is_store_host();
+                let should_pipe =
+                    has_src_pipe && flags.channel_enabled && slot_hello.is_store_host();
+                if should_backfill || should_train || should_pipe || should_media_poll {
                     let slot_bg = slot_hello.clone();
                     let flags_bg = Arc::clone(&flags_hello);
+                    let cfg_bg = Arc::clone(&cfg_hello);
+                    let train_bg = Arc::clone(&train_hello);
+                    let booting_bg = Arc::clone(&booting_hello);
+                    let pipe_bg = Arc::clone(&pipe_hello);
+                    let pipe_booting_bg = Arc::clone(&pipe_booting_hello);
+                    let media_stop_bg = Arc::clone(&media_stop_hello);
+                    let peer_bg = peer_hello.clone();
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn(async move {
                             tokio::task::yield_now().await;
-                            let _ = tokio::task::spawn_blocking(move || {
-                                match slot_bg.get_or_open_inner(true) {
-                                    Ok(store) => {
-                                        let (mut cfg, caller) = slot_bg.current_config_and_caller();
-                                        cfg.enabled =
-                                            cfg.enabled && lock_or_recover(&flags_bg).channel_enabled;
+                            // Wait briefly for the shared Store Unix socket if the Store host is still
+                            // binding its listener during concurrent plugin startup.
+                            for attempt in 0..10 {
+                                if slot_bg.can_backfill_on_hello() {
+                                    break;
+                                }
+                                if attempt == 9 {
+                                    return;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            }
+                            let opened = tokio::task::spawn_blocking(move || {
+                                let res = slot_bg.get_or_open_inner(true);
+                                (slot_bg, res)
+                            })
+                            .await;
+                            if let Ok((slot_bg, Ok(store))) = opened {
+                                if should_backfill {
+                                    let slot_sync = slot_bg.clone();
+                                    let flags_sync = Arc::clone(&flags_bg);
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let (mut cfg, caller) = slot_sync.current_config_and_caller();
+                                        cfg.enabled = cfg.enabled
+                                            && lock_or_recover(&flags_sync).channel_enabled;
                                         if let Err(e) = sync_store_channel(
                                             &store,
                                             &caller,
@@ -520,15 +1477,34 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                                                 "[flywheel] startup channel sync failed: {e}"
                                             );
                                         }
-                                    }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "[flywheel] startup channel sync skipped: {e}"
-                                        );
-                                    }
+                                    })
+                                    .await;
                                 }
-                            })
-                            .await;
+                                let flags_now = *lock_or_recover(&flags_bg);
+                                sync_promote_train_lifecycle(
+                                    &train_bg,
+                                    &booting_bg,
+                                    &slot_bg,
+                                    &cfg_bg,
+                                    flags_now,
+                                );
+                                sync_source_pipeline_lifecycle(
+                                    &pipe_bg,
+                                    &pipe_booting_bg,
+                                    &slot_bg,
+                                    &cfg_bg,
+                                    flags_now,
+                                );
+                                sync_media_poller_lifecycle(
+                                    &media_stop_bg,
+                                    &slot_bg,
+                                    &peer_bg,
+                                    flags_now,
+                                    false,
+                                );
+                            } else if let Ok((_, Err(e))) = opened {
+                                eprintln!("[flywheel] startup store open skipped: {e}");
+                            }
                         });
                     }
                 }
@@ -540,6 +1516,12 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
             let cfg_reload = Arc::clone(&cfg_reload);
             let flags_reload = Arc::clone(&flags_reload);
             let path_reload = Arc::clone(&path_reload);
+            let train_reload = Arc::clone(&train_reload);
+            let booting_reload = Arc::clone(&booting_reload);
+            let pipe_reload = Arc::clone(&pipe_reload);
+            let pipe_booting_reload = Arc::clone(&pipe_booting_reload);
+            let media_stop_reload = Arc::clone(&media_stop_reload);
+            let peer_reload = peer_reload.clone();
             let reload_tools = reload_tools.clone();
             let reload_cbs = reload_cbs.clone();
             async move {
@@ -548,16 +1530,39 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                 } else {
                     resolve_group_flags(&params.group_configs)
                 };
-                let cfg_path = lock_or_recover(&path_reload).clone();
+                let (cfg_path, host) = lock_or_recover(&path_reload).clone();
                 let cfg = resolve_flywheel_config(
                     cfg_path.as_deref(),
+                    &host,
                     &params.config,
                     &params.group_configs,
                 )
                 .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let has_train = cfg.has_promote_train_commands();
                 *lock_or_recover(&flags_reload) = flags;
                 *cfg_reload.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
                 slot_reload.update_config(cfg.clone());
+                sync_promote_train_lifecycle(
+                    &train_reload,
+                    &booting_reload,
+                    &slot_reload,
+                    &cfg_reload,
+                    flags,
+                );
+                sync_source_pipeline_lifecycle(
+                    &pipe_reload,
+                    &pipe_booting_reload,
+                    &slot_reload,
+                    &cfg_reload,
+                    flags,
+                );
+                sync_media_poller_lifecycle(
+                    &media_stop_reload,
+                    &slot_reload,
+                    &peer_reload,
+                    flags,
+                    true,
+                );
 
                 if let Some(store) = slot_reload.existing_store() {
                     let (_, caller) = slot_reload.current_config_and_caller();
@@ -593,12 +1598,32 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                 if flags.channel_enabled {
                     active_groups.push(CHANNEL_GROUP_NAME.to_string());
                 }
-                let tools = if flags.agent_enabled { reload_tools } else { Vec::new() };
+                if flags.media_enabled {
+                    active_groups.push(MEDIA_GROUP_NAME.to_string());
+                }
+                if flags.shift_left_enabled {
+                    active_groups.push(SHIFT_LEFT_GROUP_NAME.to_string());
+                }
+                let tools: Vec<ToolDecl> = reload_tools
+                    .into_iter()
+                    .filter(|t| {
+                        if t.name.starts_with("flywheel_media_") {
+                            flags.media_enabled
+                        } else {
+                            flags.agent_enabled
+                        }
+                    })
+                    .collect();
                 let events = reload_cbs
                     .into_iter()
                     .filter(|cb| match cb.pattern.as_str() {
                         EVENT_STORE_COMMIT_BEFORE => flags.landing_gate_enabled,
-                        EVENT_STORE_COMMIT_AFTER => flags.cleanup_enabled || flags.channel_enabled,
+                        EVENT_STORE_COMMIT_AFTER => {
+                            flags.cleanup_enabled
+                                || flags.channel_enabled
+                                || flags.shift_left_enabled
+                                || has_train
+                        }
                         _ => true,
                     })
                     .collect();
@@ -606,8 +1631,11 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
             }
         })
         .on_event_handle(move |ev: EventParams| {
+            let slot_ev = slot_ev.clone();
             let cfg_ev = Arc::clone(&cfg_ev);
             let flags_ev = Arc::clone(&flags_ev);
+            let train_ev = Arc::clone(&train_ev);
+            let booting_ev = Arc::clone(&booting_ev);
             let peer_ev = peer_ev.clone();
             async move {
                 let flags = *lock_or_recover(&flags_ev);
@@ -627,7 +1655,34 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                             .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
                         Ok(out_to_event_result(out))
                     }
-                    EVENT_STORE_COMMIT_AFTER if flags.channel_enabled || flags.cleanup_enabled => {
+                    EVENT_STORE_COMMIT_AFTER
+                        if flags.channel_enabled
+                            || flags.cleanup_enabled
+                            || flags.shift_left_enabled
+                            || cfg.has_promote_train_commands() =>
+                    {
+                        if cfg.has_promote_train_commands() {
+                            let should_wake = should_wake_promote_train(&ev.payload);
+                            let running = {
+                                if let Some((ref train, _)) = *lock_or_recover(&train_ev) {
+                                    if should_wake {
+                                        train.notify_wake();
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if !running {
+                                sync_promote_train_lifecycle(
+                                    &train_ev,
+                                    &booting_ev,
+                                    &slot_ev,
+                                    &cfg_ev,
+                                    flags,
+                                );
+                            }
+                        }
                         let mut merged = Output::default();
                         if flags.channel_enabled {
                             let ch_out = ChannelPopulator::new(cfg.clone())
@@ -637,11 +1692,18 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                             merged.emit.extend(ch_out.emit);
                         }
                         if flags.cleanup_enabled {
-                            let cl_out = WorkspaceCleaner::new(cfg)
+                            let cl_out = WorkspaceCleaner::new(cfg.clone())
                                 .on_after(&ev.payload, &state_fn)
                                 .await
                                 .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
                             merged.emit.extend(cl_out.emit);
+                        }
+                        if flags.shift_left_enabled {
+                            let sl_out = ShiftLeftSubscriber::new(cfg)
+                                .on_after(&ev.payload, &state_fn, shift_left_now_ms())
+                                .await
+                                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                            merged.emit.extend(sl_out.emit);
                         }
                         Ok(out_to_event_result(merged))
                     }
@@ -681,6 +1743,378 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                 .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
             }
         })
+        .rpc_method(METHOD_FLYWHEEL_TRIAGE, move |input: TriageRpcInput| {
+            let slot = slot_triage_rpc.clone();
+            async move {
+                let store_path_opt = input.store_path.clone();
+                let (store, cfg, caller, is_trusted_host) = tokio::task::spawn_blocking(move || {
+                    let store = slot
+                        .open_store_for_triage(store_path_opt.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let (cfg, caller) = slot.current_config_and_caller();
+                    Ok::<_, RpcError>((store, cfg, caller, slot.is_trusted_triage_host()))
+                })
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))??;
+
+                let req = input.base;
+                let detailed = input.detailed;
+                let source_filter = input.source_filter;
+
+                if detailed && req.action == TriageAction::List {
+                    let store_b = store.clone();
+                    let cfg_b = cfg.clone();
+                    let status_b = req.status_filter.clone();
+                    let source_b = source_filter.clone();
+                    let payload = tokio::task::spawn_blocking(move || {
+                        build_triage_list_payload(
+                            &store_b,
+                            &cfg_b,
+                            status_b.as_deref(),
+                            source_b.as_deref(),
+                        )
+                        .map_err(|err| RpcError::new(RpcErrorCode::InvalidParams, err.to_string()))
+                    })
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))??;
+                    return Ok(TriageRpcOutput {
+                        base: TriageResp {
+                            ok: true,
+                            changed: false,
+                            binding: None,
+                            bindings: Vec::new(),
+                        },
+                        ui_payload: Some(payload),
+                    });
+                }
+
+                let store_for_triage = store.clone();
+                let cfg_for_triage = cfg.clone();
+                let caller_for_triage = caller.clone();
+                let req_for_triage = req.clone();
+                enum TriageCallOutcome {
+                    Resp(Box<TriageResp>),
+                    ConflictPayload(Value),
+                }
+                let outcome = tokio::task::spawn_blocking(move || {
+                    match handle_triage_rpc(
+                        &store_for_triage,
+                        &caller_for_triage,
+                        is_trusted_host,
+                        &cfg_for_triage,
+                        &req_for_triage,
+                    ) {
+                        Ok(resp) => Ok(TriageCallOutcome::Resp(Box::new(resp))),
+                        Err(TriageRpcError::Conflict(m)) if detailed => {
+                            let bid = req_for_triage.binding_id.as_deref().unwrap_or("");
+                            let payload = build_triage_conflict_payload(
+                                &store_for_triage,
+                                &cfg_for_triage,
+                                bid,
+                                req_for_triage.expected_revision.as_deref(),
+                                &m,
+                            );
+                            Ok(TriageCallOutcome::ConflictPayload(payload))
+                        }
+                        Err(err) => Err(match err {
+                            TriageRpcError::PermissionDenied(m) => {
+                                RpcError::new(RpcErrorCode::Forbidden, m)
+                            }
+                            TriageRpcError::Conflict(m) => {
+                                RpcError::new(RpcErrorCode::PreconditionFailed, m)
+                            }
+                            TriageRpcError::NotFound(m) => {
+                                RpcError::new(RpcErrorCode::NotFound, m)
+                            }
+                            TriageRpcError::InvalidParams(m) => {
+                                RpcError::new(RpcErrorCode::InvalidParams, m)
+                            }
+                            TriageRpcError::Internal(m) => {
+                                RpcError::new(RpcErrorCode::InternalError, m)
+                            }
+                        }),
+                    }
+                })
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))??;
+
+                let mut resp = match outcome {
+                    TriageCallOutcome::ConflictPayload(payload) => {
+                        return Ok(TriageRpcOutput {
+                            base: TriageResp {
+                                ok: false,
+                                changed: false,
+                                binding: None,
+                                bindings: Vec::new(),
+                            },
+                            ui_payload: Some(payload),
+                        });
+                    }
+                    TriageCallOutcome::Resp(r) => *r,
+                };
+
+                let exec_caller = if is_trusted_host {
+                    req.caller_principal
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|s| Caller::from_external(s).ok())
+                        .unwrap_or_else(|| caller.clone())
+                } else {
+                    caller.clone()
+                };
+                match req.action {
+                    TriageAction::Accept => {
+                        if let Some(ref binding) = resp.binding {
+                            let pipe = FlywheelPipeline::new(
+                                store.clone(),
+                                exec_caller.clone(),
+                                Arc::new(RwLock::new(cfg.clone())),
+                            );
+                            if let Some(dispatched) = pipe
+                                .dispatch_accepted_binding(&binding.binding_id)
+                                .await
+                                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?
+                            {
+                                resp.binding = Some(dispatched);
+                            }
+                        }
+                    }
+                    TriageAction::Reject => {
+                        if let Some(ref binding) = resp.binding {
+                            let pipe = FlywheelPipeline::new(
+                                store.clone(),
+                                exec_caller.clone(),
+                                Arc::new(RwLock::new(cfg.clone())),
+                            );
+                            if let Err(err) = pipe
+                                .cancel_rejected_binding(binding, req.reason.as_deref())
+                                .await
+                            {
+                                eprintln!(
+                                    "[flywheel] cancel_rejected_binding({}) failed: {err}",
+                                    binding.binding_id
+                                );
+                            }
+                        }
+                    }
+                    TriageAction::Defer | TriageAction::List => {}
+                }
+
+                let ui_payload = if detailed {
+                    let now_ms = impromptu_store::epoch_now_ms();
+                    resp.binding.as_ref().map(|b| {
+                        serde_json::json!({
+                            "ok": true,
+                            "changed": resp.changed,
+                            "binding_id": b.binding_id,
+                            "item": serialize_triage_binding(b, &cfg, now_ms),
+                        })
+                    })
+                } else {
+                    None
+                };
+
+                Ok(TriageRpcOutput {
+                    base: resp,
+                    ui_payload,
+                })
+            }
+        })
+        .rpc_method(METHOD_FLYWHEEL_SYNC_SOURCES, move |req: SyncSourcesReq| {
+            let slot = slot_sources_rpc.clone();
+            async move {
+                let store = slot
+                    .get_or_open()
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let (cfg, caller) = slot.current_config_and_caller();
+                if !is_privileged_caller(&caller) {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InvalidRequest,
+                        "permission denied: agent principals cannot invoke flywheel/sync_sources",
+                    ));
+                }
+                let pipe = FlywheelPipeline::new(store, caller, Arc::new(RwLock::new(cfg)));
+                pipe.sync_once(&req)
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+            }
+        })
+        .rpc_method(METHOD_FLYWHEEL_HEALTH_RUN, move |req: HealthRunReq| {
+            let slot = slot_hrun_rpc.clone();
+            async move {
+                let (cfg, caller) = slot.current_config_and_caller();
+                if !is_privileged_caller(&caller) {
+                    return Err(RpcError::new(
+                        RpcErrorCode::Forbidden,
+                        "permission denied: agent principals cannot invoke flywheel/health_run",
+                    ));
+                }
+                let store = match req
+                    .store_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => slot
+                        .open_target(raw)
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?,
+                    None => slot
+                        .get_or_open()
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?,
+                };
+                run_health_suites(
+                    &store,
+                    &caller,
+                    &cfg,
+                    &req,
+                    impromptu_store::epoch_now_ms(),
+                )
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+            }
+        })
+        .rpc_method(METHOD_FLYWHEEL_HEALTH_STATUS, move |_req: Value| {
+            let slot = slot_hstatus_rpc.clone();
+            async move {
+                let store = slot
+                    .get_or_open()
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let (cfg, _) = slot.current_config_and_caller();
+                query_health_status(&store, &cfg, impromptu_store::epoch_now_ms())
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+            }
+        })
+        .rpc_method(METHOD_FLYWHEEL_SHIFT_LEFT_STATUS, move |_req: Value| {
+            let slot = slot_slstatus_rpc.clone();
+            async move {
+                let store = slot
+                    .get_or_open()
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let (cfg, _) = slot.current_config_and_caller();
+                query_shift_left_status(&store, &cfg, shift_left_now_ms())
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+            }
+        })
+        .rpc_method(METHOD_FLYWHEEL_MEDIA_POLL, move |req: MediaPollReq| {
+            let slot = slot_mpoll_rpc.clone();
+            let peer = peer_mpoll_rpc.clone();
+            let flags = Arc::clone(&flags_mpoll_rpc);
+            async move {
+                if !lock_or_recover(&flags).media_enabled {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InvalidRequest,
+                        "flywheel.media group is disabled",
+                    ));
+                }
+                let store = slot
+                    .get_or_open()
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let (cfg, caller) = slot.current_config_and_caller();
+                let repo_root = resolve_media_repo_root(&cfg);
+                let pipeline = build_live_pipeline(store, caller, cfg.media, repo_root, peer)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                pipeline
+                    .poll_once(&req, media::now_epoch_ms())
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+            }
+        })
+        .rpc_method(METHOD_FLYWHEEL_MEDIA_INGEST, move |req: MediaIngestReq| {
+            let slot = slot_mingest_rpc.clone();
+            let peer = peer_mingest_rpc.clone();
+            let flags = Arc::clone(&flags_mingest_rpc);
+            async move {
+                if !lock_or_recover(&flags).media_enabled {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InvalidRequest,
+                        "flywheel.media group is disabled",
+                    ));
+                }
+                let store = slot
+                    .get_or_open()
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let (cfg, caller) = slot.current_config_and_caller();
+                let repo_root = resolve_media_repo_root(&cfg);
+                let pipeline = build_live_pipeline(store, caller, cfg.media, repo_root, peer)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                pipeline
+                    .ingest_manual(&req, media::now_epoch_ms())
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+            }
+        })
+        .rpc_method(METHOD_FLYWHEEL_MEDIA_STATUS, move |_req: Value| {
+            let slot = slot_mstatus_rpc.clone();
+            let peer = peer_mstatus_rpc.clone();
+            let flags = Arc::clone(&flags_mstatus_rpc);
+            async move {
+                if !lock_or_recover(&flags).media_enabled {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InvalidRequest,
+                        "flywheel.media group is disabled",
+                    ));
+                }
+                let store = slot
+                    .get_or_open()
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let (cfg, caller) = slot.current_config_and_caller();
+                let repo_root = resolve_media_repo_root(&cfg);
+                let pipeline = build_live_pipeline(store, caller, cfg.media, repo_root, peer)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                pipeline
+                    .status_report(media::now_epoch_ms())
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+            }
+        })
+        .rpc_method(METHOD_FLYWHEEL_MEDIA_FEEDBACK, move |req: MediaFeedbackReq| {
+            let slot = slot_mfeedback_rpc.clone();
+            let peer = peer_mfeedback_rpc.clone();
+            let flags = Arc::clone(&flags_mfeedback_rpc);
+            async move {
+                if !lock_or_recover(&flags).media_enabled {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InvalidRequest,
+                        "flywheel.media group is disabled",
+                    ));
+                }
+                let store = slot
+                    .get_or_open()
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let (cfg, caller) = slot.current_config_and_caller();
+                let repo_root = resolve_media_repo_root(&cfg);
+                let pipeline = build_live_pipeline(store, caller, cfg.media, repo_root, peer)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                pipeline
+                    .record_feedback(&req)
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+            }
+        })
+        .rpc_method(METHOD_FLYWHEEL_MEDIA_PROMOTE, move |req: MediaPromoteReq| {
+            let slot = slot_mpromote_rpc.clone();
+            let peer = peer_mpromote_rpc.clone();
+            let flags = Arc::clone(&flags_mpromote_rpc);
+            async move {
+                if !lock_or_recover(&flags).media_enabled {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InvalidRequest,
+                        "flywheel.media group is disabled",
+                    ));
+                }
+                let store = slot
+                    .get_or_open()
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let (cfg, caller) = slot.current_config_and_caller();
+                let repo_root = resolve_media_repo_root(&cfg);
+                let pipeline = build_live_pipeline(store, caller, cfg.media, repo_root, peer)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                pipeline
+                    .promote_proposal(&req, media::now_epoch_ms())
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+            }
+        })
 }
 
 /// Runs the `flywheel` OOP plugin over stdin/stdout JSON-RPC.
@@ -714,4 +2148,478 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     build_plugin_from_slot(StoreSlot::with_store(store, caller, config)).serve_io(r, w).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_store::{in_memory_store, Caller};
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn ui_plugin_host_triage_rpc_propagates_human_auth_and_blocks_agent_spoof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = in_memory_store();
+        let item = SourceItem {
+            source_name: "patch_queue".into(),
+            source_item_id: "p-1".into(),
+            dedup_key: "patch_queue:p-1".into(),
+            item_kind: SourceItemKind::ChangeList,
+            author: "alice".into(),
+            trusted_author: true,
+            title: "Patch 1".into(),
+            body: "Clean".into(),
+            url: None,
+            labels: vec![],
+            file_scopes: vec![],
+            revision_fingerprint: "rev-1".into(),
+            head_sha: None,
+            snapshot_id: Some("snap-1".into()),
+            priority: 1,
+            created_at_ms: 1_797_900_000_000,
+            updated_at_ms: 1_797_900_000_000,
+            metadata: json!({}),
+        };
+        let triage_state =
+            FlywheelTriage::evaluate_initial(&TriageMode::Manual, &item, item.created_at_ms);
+        let binding = FlywheelBinding::from_source_item(&item, triage_state, None, item.created_at_ms);
+        commit_binding_cas(&store, &Caller::new("flywheel"), &binding, None, None).unwrap();
+
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[plugins.flywheel]\nenabled = true\n[[plugins.flywheel.sources]]\nid = \"patch_queue\"\nkind = \"external\"\n",
+        )
+        .unwrap();
+
+        let call_triage = |agent_id: &str,
+                           host_principal: Option<&str>,
+                           caller_principal: Option<&str>,
+                           store_path: Option<&str>| {
+            let store = store.clone();
+            let binding_id = binding.binding_id.clone();
+            let agent_id = agent_id.to_string();
+            let host_principal = host_principal.map(str::to_string);
+            let caller_principal = caller_principal.map(str::to_string);
+            let store_path = store_path.map(str::to_string);
+            let cfg_str = cfg_path.to_string_lossy().into_owned();
+            async move {
+                let slot = StoreSlot::default();
+                lock_or_recover(&slot.inner).0 = Some(store);
+                let (cw, sr) = tokio::io::duplex(64 * 1024);
+                let (sw, cr) = tokio::io::duplex(64 * 1024);
+                let srv = tokio::spawn(build_plugin_from_slot(slot).serve_io(BufReader::new(sr), sw));
+                let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+                peer.call(
+                    "plugin/hello",
+                    json!({
+                        "rpc_version": CORE_PLUGIN_RPC_VERSION,
+                        "agent_id": agent_id,
+                        "host": { "config_path": cfg_str, "principal": host_principal },
+                        "config": {},
+                        "group_configs": {}
+                    }),
+                    Some(Duration::from_secs(5)),
+                    None,
+                )
+                .await
+                .unwrap();
+                let res = peer
+                    .call(
+                        METHOD_FLYWHEEL_TRIAGE,
+                        json!({
+                            "action": "accept",
+                            "binding_id": binding_id,
+                            "expected_revision": "rev-1",
+                            "caller_principal": caller_principal,
+                            "store_path": store_path,
+                            "detailed": true,
+                        }),
+                        Some(Duration::from_secs(5)),
+                        None,
+                    )
+                    .await;
+                drop(peer);
+                let _ = tokio::time::timeout(Duration::from_secs(5), srv).await;
+                res
+            }
+        };
+
+        // 1. Real agent OOP caller spoofing `agent_id = "ui-plugin-host"` + `caller_principal = "human:alice"` fails closed.
+        let e1 = call_triage("ui-plugin-host", Some("agent:worker1"), Some("human:alice"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(e1.error_code(), Some(RpcErrorCode::Forbidden));
+
+        // 2. Non-UI agent_id without principal fails closed even with `caller_principal = "human:alice"` or `store_path` override.
+        let e2 = call_triage("worker1", None, Some("human:alice"), None).await.unwrap_err();
+        assert_eq!(e2.error_code(), Some(RpcErrorCode::Forbidden));
+        let e2b = call_triage("worker1", None, Some("human:alice"), Some("/tmp/foreign.db"))
+            .await
+            .unwrap_err();
+        assert_eq!(e2b.error_code(), Some(RpcErrorCode::InvalidParams));
+
+        // 3. `ui-plugin-host` without `caller_principal` or with `agent:*` `caller_principal` fails closed
+        //    (both when `host.principal` is omitted and when set to `DEFAULT_HUMAN_PRINCIPAL`).
+        let e3 = call_triage("ui-plugin-host", None, None, None).await.unwrap_err();
+        assert_eq!(e3.error_code(), Some(RpcErrorCode::Forbidden));
+        let e3b = call_triage(
+            "ui-plugin-host",
+            Some(impromptu_store::DEFAULT_HUMAN_PRINCIPAL),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e3b.error_code(), Some(RpcErrorCode::Forbidden));
+        let e4 = call_triage("ui-plugin-host", None, Some("agent:worker1"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(e4.error_code(), Some(RpcErrorCode::Forbidden));
+
+        // 4. `ui-plugin-host` with `host.principal = DEFAULT_HUMAN_PRINCIPAL` and verified `human:alice`
+        //    succeeds and populates `ui_payload` (and `host.principal = None` stays compatible).
+        let ok = call_triage(
+            "ui-plugin-host",
+            Some(impromptu_store::DEFAULT_HUMAN_PRINCIPAL),
+            Some("human:alice"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(ok["ui_payload"]["item"]["triage_status"], json!("accepted"));
+        assert_eq!(ok["ui_payload"]["item"]["triaged_by"], json!("human:alice"));
+
+        let ok2 = call_triage("ui-plugin-host", None, Some("human:alice"), None).await.unwrap();
+        assert_eq!(ok2["ok"], json!(true));
+    }
+
+    #[test]
+    fn reaccept_before_dispatch_updates_executor_and_open_store_for_triage_caches_canonical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_file = tmp.path().join("primary.db");
+        let store = in_memory_store();
+        let caller = Caller::human("alice").unwrap();
+        let cfg: FlywheelConfig = serde_json::from_value(json!({
+            "enabled": true,
+            "executors": [{ "id": "ExternalRunner", "kind": "external" }],
+            "sources": [{ "id": "patch_queue", "kind": "external" }]
+        }))
+        .unwrap();
+        let item = SourceItem {
+            source_name: "patch_queue".into(),
+            source_item_id: "p-2".into(),
+            dedup_key: "patch_queue:p-2".into(),
+            item_kind: SourceItemKind::ChangeList,
+            author: "alice".into(),
+            trusted_author: true,
+            title: "Patch 2".into(),
+            body: "Body".into(),
+            url: None,
+            labels: vec![],
+            file_scopes: vec![],
+            revision_fingerprint: "rev-2".into(),
+            head_sha: None,
+            snapshot_id: Some("snap-2".into()),
+            priority: 1,
+            created_at_ms: 1_797_900_000_000,
+            updated_at_ms: 1_797_900_000_000,
+            metadata: json!({}),
+        };
+        let ts = FlywheelTriage::evaluate_initial(&TriageMode::Manual, &item, item.created_at_ms);
+        let binding = FlywheelBinding::from_source_item(&item, ts, None, item.created_at_ms);
+        commit_binding_cas(&store, &Caller::new("flywheel"), &binding, None, None).unwrap();
+
+        // 1. Accept with `impromptu`, then re-accept before dispatch with `externalrunner` -> changed=true & canonical `ExternalRunner`.
+        let r1 = handle_triage_rpc(
+            &store,
+            &caller,
+            false,
+            &cfg,
+            &TriageReq {
+                action: TriageAction::Accept,
+                binding_id: Some(binding.binding_id.clone()),
+                source_name: None,
+                source_item_id: None,
+                expected_revision: Some("rev-2".into()),
+                executor: Some("impromptu".into()),
+                reason: None,
+                until_ms: None,
+                status_filter: None,
+                caller_principal: None,
+            },
+        )
+        .unwrap();
+        assert!(r1.changed);
+        assert_eq!(r1.binding.as_ref().unwrap().executor_name.as_deref(), Some("impromptu"));
+
+        let r2 = handle_triage_rpc(
+            &store,
+            &caller,
+            false,
+            &cfg,
+            &TriageReq {
+                action: TriageAction::Accept,
+                binding_id: Some(binding.binding_id.clone()),
+                source_name: None,
+                source_item_id: None,
+                expected_revision: Some("rev-2".into()),
+                executor: Some("externalrunner".into()),
+                reason: None,
+                until_ms: None,
+                status_filter: None,
+                caller_principal: None,
+            },
+        )
+        .unwrap();
+        assert!(r2.changed, "changing executor on undispatched accepted binding must persist");
+        assert_eq!(r2.binding.as_ref().unwrap().executor_name.as_deref(), Some("ExternalRunner"));
+
+        // Re-accepting with same executor (`ExternalRunner`) returns changed=false.
+        let r3 = handle_triage_rpc(
+            &store,
+            &caller,
+            false,
+            &cfg,
+            &TriageReq {
+                action: TriageAction::Accept,
+                binding_id: Some(binding.binding_id.clone()),
+                source_name: None,
+                source_item_id: None,
+                expected_revision: Some("rev-2".into()),
+                executor: Some("ExternalRunner".into()),
+                reason: None,
+                until_ms: None,
+                status_filter: None,
+                caller_principal: None,
+            },
+        )
+        .unwrap();
+        assert!(!r3.changed);
+
+        // 2. `open_store_for_triage`: canonical primary match reuses cached store; `:memory:` override blocked on Sqlite host.
+        let slot = StoreSlot::default();
+        {
+            let mut g = lock_or_recover(&slot.inner);
+            g.0 = Some(store.clone());
+            g.1.is_ui_host = true;
+            g.1.target = Some(StoreTarget::Sqlite(db_file.clone()));
+        }
+        assert!(slot.open_store_for_triage(Some(&db_file.to_string_lossy())).is_ok());
+        let mem_err = slot.open_store_for_triage(Some(":memory:")).unwrap_err();
+        assert!(mem_err.contains("in-memory store override"), "unexpected: {mem_err}");
+    }
+
+    type ReadReq = (
+        impromptu_store::StoreRead,
+        std::sync::mpsc::SyncSender<Result<impromptu_store::StoreReadResult, String>>,
+    );
+
+    /// Models `RpcStoreBackend` dialing back into the host Store daemon's Tokio runtime: every
+    /// synchronous `read()` blocks until a task spawned on the host runtime replies.
+    struct HostServedBackend {
+        inner: Arc<impromptu_store::MemoryBackend>,
+        tx: tokio::sync::mpsc::UnboundedSender<ReadReq>,
+        threads: Arc<Mutex<std::collections::BTreeSet<String>>>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        timeouts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl impromptu_store::StoreBackend for HostServedBackend {
+        fn ensure_table(&self, schema: &impromptu_store::TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn commit(
+            &self,
+            pre: &[impromptu_store::Precondition],
+            ops: &[impromptu_store::CommitOp],
+        ) -> Result<impromptu_store::CommitResult, impromptu_store::CommitError> {
+            self.inner.commit(pre, ops)
+        }
+        fn read(
+            &self,
+            req: impromptu_store::StoreRead,
+        ) -> Result<impromptu_store::StoreReadResult, String> {
+            let name = std::thread::current().name().unwrap_or("<unnamed>").to_string();
+            lock_or_recover(&self.threads).insert(name);
+            let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+            self.tx.send((req, rtx)).map_err(|_| "host server closed".to_string())?;
+            match rrx.recv_timeout(Duration::from_secs(3)) {
+                Ok(res) => {
+                    self.reads.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    res
+                }
+                Err(e) => {
+                    self.timeouts.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Err(format!("host-served read stalled: {e}"))
+                }
+            }
+        }
+        fn subscribe(&self, handles: &[impromptu_store::Handle]) -> impromptu_store::StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> impromptu_store::StoreSubscription {
+            self.inner.subscribe_all()
+        }
+        fn is_remote_rpc(&self) -> bool {
+            true
+        }
+    }
+
+    async fn assert_loops_isolated_from_host_runtime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let inner = Arc::new(impromptu_store::MemoryBackend::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ReadReq>();
+        let srv_inner = Arc::clone(&inner);
+        let server = tokio::spawn(async move {
+            while let Some((req, reply)) = rx.recv().await {
+                let res = impromptu_store::StoreBackend::read(srv_inner.as_ref(), req);
+                let _ = reply.send(res);
+            }
+        });
+        let threads = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let timeouts = Arc::new(AtomicUsize::new(0));
+        let store = Store::from_backend(Arc::new(HostServedBackend {
+            inner,
+            tx,
+            threads: Arc::clone(&threads),
+            reads: Arc::clone(&reads),
+            timeouts: Arc::clone(&timeouts),
+        }));
+        let cfg = Arc::new(RwLock::new(FlywheelConfig {
+            enabled: true,
+            landing: LandingConfig {
+                submit_cmd: Some(vec!["true".into()]),
+                ..LandingConfig::default()
+            },
+            promotion: PromotionConfig {
+                poll_interval_ms: 50,
+                ..PromotionConfig::default()
+            },
+            sources: vec![FlywheelSourceConfig {
+                id: "fb".into(),
+                kind: Some("store_channel".into()),
+                channel: Some(FLYWHEEL_CHANNEL.into()),
+                enabled: true,
+                poll_interval_secs: 60,
+                ..FlywheelSourceConfig::default()
+            }],
+            ..FlywheelConfig::default()
+        }));
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let train = PromoteTrain::new(store.clone(), human_caller(), Arc::clone(&cfg));
+        let train_handle = train.clone().spawn_loop(stop.clone());
+        let pipe = FlywheelPipeline::new(store.clone(), human_caller(), Arc::clone(&cfg));
+        pipe.spawn_loop(stop.clone());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for i in 0..1000 {
+            train.notify_wake();
+            if i % 10 == 0 {
+                let st = store.clone();
+                let seq = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || st.head_seq()),
+                )
+                .await
+                .expect("head_seq must not stall")
+                .unwrap()
+                .unwrap();
+                assert_eq!(seq, 0);
+            }
+            let seen = lock_or_recover(&threads).clone();
+            if seen.contains("imp-fw-submit")
+                && seen.contains("imp-fw-promote")
+                && seen.contains("imp-fw-pipe")
+                && reads.load(Ordering::Acquire) >= 20
+                && i >= 30
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "loops did not run: {seen:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let seen = lock_or_recover(&threads).clone();
+        for expected in ["imp-fw-submit", "imp-fw-promote", "imp-fw-pipe"] {
+            assert!(seen.contains(expected), "missing isolated thread {expected} in {seen:?}");
+        }
+        assert_eq!(timeouts.load(Ordering::Acquire), 0, "host-served reads must never time out");
+
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(3), train_handle)
+            .await
+            .expect("PromoteTrain::spawn_loop must exit on stop.cancel()")
+            .unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn background_loops_do_not_deadlock_host_store_runtime() {
+        let ct = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        ct.block_on(assert_loops_isolated_from_host_runtime());
+        let mt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        mt.block_on(assert_loops_isolated_from_host_runtime());
+    }
+
+    #[tokio::test]
+    async fn isolated_runtime_aborts_when_host_task_is_aborted() {
+        struct SignalOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(run_on_isolated_runtime("imp-fw-test", async move {
+            let _guard = SignalOnDrop(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        tokio::time::timeout(Duration::from_secs(2), started_rx).await.unwrap().unwrap();
+        handle.abort();
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("aborting host task must cancel isolated runtime loop")
+            .unwrap();
+    }
+
+    #[test]
+    fn promote_train_wake_filter_skips_non_task_commits_and_fails_open() {
+        for ignored in [
+            json!({"kind": "table.put", "target": "plugins:fs", "payload": {}}),
+            json!({"kind": "plugin.status", "target": "fs", "payload": {}}),
+            json!({"kind": "quota.updated", "target": "q", "payload": {}}),
+            json!({"kind": "edge.put", "target": "e", "payload": {}}),
+            json!({"kind": "node.deleted", "target": "task-1", "payload": {}}),
+            json!({"kind": "node.put", "target": "tool:wait", "payload": {"tags": ["tool"]}}),
+            json!({"kind": "node.put", "target": "state:human:owner:flywheel.promote_train.state", "payload": {"tags": ["state", "flywheel"]}}),
+            json!({"kind": "node.tags_added", "target": "tool:wait", "payload": {"tags": ["tool", "builtin"]}}),
+            json!({"kind": "node.tags_removed", "target": "channel:main", "payload": {"tags": ["channel"]}}),
+        ] {
+            assert!(!should_wake_promote_train(&ignored), "should ignore {ignored}");
+        }
+        for woken in [
+            json!({"kind": "node.put", "target": "task-1", "payload": {"tags": ["task", "status:approved"]}}),
+            json!({"kind": "node.tags_added", "target": "task-1", "payload": {"tags": ["task", "status:approved"]}}),
+            json!({"kind": "node.tags_removed", "target": "task-1", "payload": {"tags": ["task"]}}),
+            json!({"kind": "node.put", "target": "task-1", "payload": {}}),
+            json!({"kind": "task.approved", "target": "task-1", "payload": {}}),
+            json!({}),
+        ] {
+            assert!(should_wake_promote_train(&woken), "should wake {woken}");
+        }
+    }
 }

@@ -478,7 +478,7 @@ fn skills_sync_and_legacy_migration_work_without_agents_table() {
 }
 
 #[tokio::test]
-async fn store_decision_nodes_project_into_oop_skills_and_enforce_tool_call_guards() {
+async fn oop_skills_does_not_read_store_decisions_and_enforces_plugin_state_guards() {
     use impromptu_core::plugin::{
         EventParams,
         HelloParams,
@@ -492,7 +492,9 @@ async fn store_decision_nodes_project_into_oop_skills_and_enforce_tool_call_guar
     };
     use impromptu_turn::plugin::EventHandleResult;
     use impromptu_core::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_skills::{read_shared_decisions, SharedDecisions, SkillsState};
+    use impromptu_skills::{
+        DynamicSkillPaths, SharedDecision, SharedDecisions, SkillsState,
+    };
     use impromptu_store::{RpcStoreOpener, StoreOpener, StoreTarget};
     use tempfile::TempDir;
     use tokio::io::BufReader;
@@ -503,6 +505,8 @@ async fn store_decision_nodes_project_into_oop_skills_and_enforce_tool_call_guar
         .open(&StoreTarget::Sqlite(db_path.clone()))
         .unwrap();
 
+    // Even when a Store `decision` node exists, `plugins/knowledge` is the sole Store reader
+    // and `plugins/skills` never mirrors Store `decision` nodes into `skills.decisions`.
     store
         .node_put(
             &Caller::new("owner"),
@@ -511,24 +515,13 @@ async fn store_decision_nodes_project_into_oop_skills_and_enforce_tool_call_guar
                 tags: vec!["decision".into()],
                 body: json!({
                     "title": "Store Path Guard",
-                    "description": "Restrict dangerous commands on store changes.",
+                    "description": "Owned by plugins/knowledge.",
                     "body": "Always run store tests before modifying plugins/store/.",
-                    "tags": ["role:worker", "path:plugins/store/**", "task:task-4658", "deny_tool:danger_store_tool"],
-                    "deny_arg_patterns": ["DROP TABLE"],
-                    "verifiers": ["cargo test -p impromptu_store"],
-                    "require_verifiers_for": ["publish_release"],
                 }),
                 expected_version: None,
             },
         )
         .unwrap();
-
-    let loaded = read_shared_decisions(&store).unwrap();
-    assert_eq!(loaded.decisions.len(), 1);
-    assert_eq!(loaded.decisions[0].roles, vec!["worker"]);
-    assert_eq!(loaded.decisions[0].paths, vec!["plugins/store/**"]);
-    assert_eq!(loaded.decisions[0].tasks, vec!["task-4658"]);
-    assert_eq!(loaded.decisions[0].deny_tools, vec!["danger_store_tool"]);
 
     let cfg = dir.path().join("impromptu.toml");
     std::fs::write(&cfg, "[skills]\n").unwrap();
@@ -579,9 +572,32 @@ async fn store_decision_nodes_project_into_oop_skills_and_enforce_tool_call_guar
     for (k, v) in start_res.patch.unwrap().plugin_state_patch {
         plugin_state.insert(k, v);
     }
-    assert!(plugin_state.contains_key(SharedDecisions::KEY));
+    assert!(plugin_state.contains_key(DynamicSkillPaths::KEY));
+    assert!(!plugin_state.contains_key(SharedDecisions::KEY));
 
-    // Without task-4658, task-scoped Store decision must NOT fire.
+    // Explicit `plugin_state["skills.decisions"]` still drives multi-axis guards.
+    plugin_state.insert(
+        SharedDecisions::KEY.into(),
+        serde_json::to_value(SharedDecisions {
+            decisions: vec![SharedDecision {
+                id: "store-guard".into(),
+                title: "Store Path Guard".into(),
+                description: "Restrict dangerous commands on store changes.".into(),
+                body: "Always run store tests before modifying plugins/store/.".into(),
+                roles: vec!["worker".into()],
+                paths: vec!["plugins/store/**".into()],
+                tasks: vec!["task-4658".into()],
+                deny_tools: vec!["danger_store_tool".into()],
+                deny_arg_patterns: vec!["DROP TABLE".into()],
+                verifiers: vec!["cargo test -p impromptu_store".into()],
+                require_verifiers_for: vec!["publish_release".into()],
+                ..Default::default()
+            }],
+        })
+        .unwrap(),
+    );
+
+    // Without task-4658, task-scoped decision must NOT fire.
     let t0: EventHandleResult = peer
         .call_typed(
             METHOD_EVENT_HANDLE,
@@ -603,7 +619,7 @@ async fn store_decision_nodes_project_into_oop_skills_and_enforce_tool_call_guar
         .unwrap()
         .append_messages
         .iter()
-        .any(|m| m.content.contains("decision-dec-store-guard")));
+        .any(|m| m.content.contains("decision-store-guard")));
 
     // With role=worker, path=plugins/store/src/lib.rs, and task-4658, all 3 gates match.
     let t1: EventHandleResult = peer
@@ -625,7 +641,7 @@ async fn store_decision_nodes_project_into_oop_skills_and_enforce_tool_call_guar
     assert!(p1
         .append_messages
         .iter()
-        .any(|m| m.content.contains("decision-dec-store-guard")));
+        .any(|m| m.content.contains("decision-store-guard")));
     for (k, v) in p1.plugin_state_patch {
         plugin_state.insert(k, v);
     }
@@ -633,7 +649,7 @@ async fn store_decision_nodes_project_into_oop_skills_and_enforce_tool_call_guar
     assert!(st
         .turn_usage
         .iter()
-        .any(|u| u.name == "decision-dec-store-guard" && u.origin == "decision"));
+        .any(|u| u.name == "decision-store-guard" && u.origin == "decision"));
 
     let blocked = peer
         .call_typed::<_, EventHandleResult>(
@@ -682,7 +698,7 @@ mod stalled_store_regression_tests {
     use impromptu_core::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
     use impromptu_skills::plugin::run_plugin_io_with_store_timeout;
     use impromptu_skills::{
-        SharedDecisions, EVENT_APP_START, EVENT_TOOL_CALL, EVENT_TOOL_DONE, EVENT_TURN_START,
+        DynamicSkillPaths, EVENT_APP_START, EVENT_TOOL_CALL, EVENT_TOOL_DONE, EVENT_TURN_START,
     };
     use impromptu_store::{
         build_store_registry, resolve_shared_store_socket_path, CommitError, CommitOp,
@@ -939,7 +955,7 @@ mod stalled_store_regression_tests {
         for (k, v) in start_res.patch.unwrap().plugin_state_patch {
             plugin_state.insert(k, v);
         }
-        assert!(plugin_state.contains_key(SharedDecisions::KEY));
+        assert!(plugin_state.contains_key(DynamicSkillPaths::KEY));
 
         // Healthy turn.start populates `skills` (`enforce_allowed = true`, `allowed_patterns = ["read_file"]`).
         let t0: EventHandleResult = peer
@@ -1474,5 +1490,253 @@ fn sync_skills_state_to_store_composes_mode_append_overlay_content() {
     assert!(
         content.find("BASE_STORE_BODY").unwrap() < content.find("ORG_STORE_DELTA").unwrap(),
         "content={content}"
+    );
+}
+
+#[test]
+fn legacy_skills_migration_preserves_non_legacy_nodes_with_bare_skills_tag() {
+    let store = impromptu_store::in_memory_store();
+    let owner = Caller::new("human:owner");
+    let lead = Caller::new("agent:lead");
+    let worker = Caller::new("agent:worker-skills");
+
+    let put = |caller: &Caller, id: &str, tags: &[&str], body: Value| {
+        store
+            .node_put(
+                caller,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                    body,
+                    expected_version: None,
+                },
+            )
+            .unwrap()
+    };
+
+    // Entity nodes, arbitrary user nodes, and non-conforming `skills:*` nodes must all survive
+    // migration completely untouched (and never produce spurious `agent_skills` rows).
+    put(
+        &lead,
+        "task-44",
+        &["task", "skills", "status:todo"],
+        json!({"title": "Initial", "status": "todo"}),
+    );
+    let task_v2 = put(
+        &lead,
+        "task-44",
+        &["task", "skills", "status:in_progress", "priority:1"],
+        json!({
+            "title": "Update skills docs",
+            "status": "in_progress",
+            "agent": "w-task-decoy",
+            "disabled": ["alpha"],
+        }),
+    );
+    assert_eq!(task_v2.version, 2);
+
+    let preserved = vec![
+        task_v2,
+        put(
+            &lead,
+            "goal-1",
+            &["goal", "skills", "status:active"],
+            json!({"title": "Skills reliability", "status": "active"}),
+        ),
+        put(
+            &owner,
+            "msg-1",
+            &["message", "skills", "channel:main"],
+            json!({"body": "Discussing skills", "channel": "main"}),
+        ),
+        put(
+            &lead,
+            "kn-000001",
+            &["knowledge", "artifact", "skills"],
+            json!({"title": "Skills runbook", "body": "Keep topic tags safe."}),
+        ),
+        put(
+            &owner,
+            "fb-1",
+            &["feedback", "skills"],
+            json!({"title": "Skills UI note", "status": "open"}),
+        ),
+        put(
+            &lead,
+            "rev-1",
+            &["review", "skills"],
+            json!({"task_id": "task-44", "verdict": "approve"}),
+        ),
+        put(
+            &worker,
+            "agent:worker-skills",
+            &["actor", "agent", "skills"],
+            json!({"role": "worker"}),
+        ),
+        put(
+            &owner,
+            "note-skills-only",
+            &["skills"],
+            json!({"agent": "w-note-decoy", "disabled": ["alpha"]}),
+        ),
+        put(
+            &owner,
+            "skills:tagged-task",
+            &["skills", "task"],
+            json!({"agent": "w-tagged-decoy", "disabled": ["alpha"]}),
+        ),
+        put(
+            &owner,
+            "skills:extra-tag",
+            &["custom"],
+            json!({"disabled": ["alpha"]}),
+        ),
+        put(
+            &owner,
+            "skills:extra-field",
+            &["skills"],
+            json!({"agent": "w-extra-decoy", "disabled": ["alpha"], "title": "not legacy"}),
+        ),
+        put(&owner, "skills:empty-body", &["skills"], json!({})),
+        put(&owner, "skills:agent-only", &[], json!({"agent": "w-only-decoy"})),
+        put(
+            &owner,
+            "skills:malformed-enabled",
+            &["skills"],
+            json!({"enabled": "alpha"}),
+        ),
+        put(
+            &owner,
+            "skills:malformed-disabled",
+            &["skills"],
+            json!({"disabled": null}),
+        ),
+        put(
+            &owner,
+            "skills:malformed-agent",
+            &["skills"],
+            json!({"agent": 42, "disabled": ["alpha"]}),
+        ),
+        put(
+            &owner,
+            "skills:",
+            &["skills"],
+            json!({"agent": "w-empty-id", "disabled": ["alpha"]}),
+        ),
+        put(&owner, "skills:array-body", &["skills"], json!(["alpha"])),
+    ];
+
+    // Genuine legacy `skills:<agent>` selection nodes (tagged `["skills"]` or untagged `[]`).
+    put(
+        &owner,
+        "skills:legacy-tagged",
+        &["skills"],
+        json!({"agent": "legacy-tagged", "enabled": null, "disabled": ["beta"]}),
+    );
+    put(
+        &owner,
+        "skills:legacy-untagged",
+        &[],
+        json!({"enabled": ["alpha"], "disabled": []}),
+    );
+    put(
+        &owner,
+        "skills:legacy-empty-sel",
+        &["skills"],
+        json!({"disabled": []}),
+    );
+    put(
+        &owner,
+        "skills:legacy-allowlist",
+        &[],
+        json!({"agent": "legacy-allowlist", "enabled": ["alpha"]}),
+    );
+
+    migrate_legacy_agent_skills(
+        &store,
+        |_| {
+            Ok(vec![LegacyAgentSkills {
+                agent: "legacy-allowlist".into(),
+                state: SkillsState {
+                    loaded_count: 2,
+                    invocable: vec!["alpha".into(), "beta".into()],
+                    available: ["alpha", "beta"]
+                        .into_iter()
+                        .map(|name| SkillEntry {
+                            name: name.into(),
+                            description: format!("{name} desc"),
+                            source: "inline".into(),
+                            path: None,
+                            enabled: true,
+                            model_invocable: true,
+                            user_invocable: false,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            }])
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
+    // Every non-legacy node must survive with identical version, tags, body, and owner.
+    for before in &preserved {
+        let after = store
+            .node_get(&before.id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("node '{}' was unexpectedly deleted", before.id));
+        assert_eq!(after.version, before.version, "version changed for {}", before.id);
+        assert_eq!(after.tags, before.tags, "tags changed for {}", before.id);
+        assert_eq!(after.body, before.body, "body changed for {}", before.id);
+        assert_eq!(after.owner, before.owner, "owner changed for {}", before.id);
+    }
+
+    // Genuine legacy nodes migrated and deleted.
+    for id in [
+        "skills:legacy-tagged",
+        "skills:legacy-untagged",
+        "skills:legacy-empty-sel",
+        "skills:legacy-allowlist",
+    ] {
+        assert!(store.node_get(id).unwrap().is_none(), "legacy node {id} should be deleted");
+    }
+    assert_eq!(
+        store.table_get::<AgentSkill>("legacy-tagged/beta").unwrap().unwrap().override_state.as_deref(),
+        Some("disabled")
+    );
+    assert_eq!(
+        store.table_get::<AgentSkill>("legacy-untagged/alpha").unwrap().unwrap().override_state.as_deref(),
+        Some("enabled")
+    );
+    assert_eq!(
+        store.table_get::<AgentSkill>("legacy-allowlist/alpha").unwrap().unwrap().override_state.as_deref(),
+        Some("enabled")
+    );
+    assert_eq!(
+        store.table_get::<AgentSkill>("legacy-allowlist/beta").unwrap().unwrap().override_state.as_deref(),
+        Some("disabled")
+    );
+
+    // No decoy or malformed node leaked into `agent_skills`.
+    let mut migrated_ids: Vec<String> =
+        store.table_list::<AgentSkill>().unwrap().into_iter().map(|r| r.id).collect();
+    migrated_ids.sort();
+    assert_eq!(
+        migrated_ids,
+        vec![
+            "legacy-allowlist/alpha",
+            "legacy-allowlist/beta",
+            "legacy-tagged/beta",
+            "legacy-untagged/alpha",
+        ]
+    );
+
+    // Re-running startup `ensure_skill_tables` is a strict no-op (idempotent).
+    let seq_after_first = store.events_since(0, Some(1000)).unwrap().last().map_or(0, |e| e.seq);
+    ensure_skill_tables(&store).unwrap();
+    assert!(
+        store.events_since(seq_after_first, Some(100)).unwrap().is_empty(),
+        "second migration pass must not emit writes or deletions"
     );
 }

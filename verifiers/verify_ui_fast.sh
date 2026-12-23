@@ -7,6 +7,7 @@
 #   3. verifiers/doctor.sh --ui-only --skip-build-fe --strict (bundle budgets, token/DAG/CEM/skill hygiene)
 #   4. Optional (--cdp): headless Chrome CDP smoke (zero Rust compile; exports warm IMP_BIN if present)
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 ROOT=""
 SKIP_BUILD=0

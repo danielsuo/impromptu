@@ -1,0 +1,222 @@
+#!/bin/sh
+# Out-of-process Impromptu plugin ({{NAME}}) speaking core::rpc v1 over stdio.
+set -eu
+
+PLUGIN_NAME='{{NAME}}'
+PLUGIN_VERSION='0.1.0'
+TOOL_NAME='{{TOOL_NAME}}'
+TOOLS_JSON='{{TOOLS_JSON}}'
+EVENTS_JSON='{{EVENTS_JSON}}'
+
+# Extracts envelope fields from one JSON-RPC 2.0 line using portable POSIX awk.
+# Outputs prefixed lines so command substitution preserves empty trailing fields:
+#   ok:<1|0>  id:<raw-json-or-empty>  ver:<raw-or-empty>  method:<str>
+#   tool:<str>  arg:<json-escaped-str>  bad_ver:<0|1>  bad_args:<0|1>
+parse_rpc_line() {
+  awk '
+    function skip_ws(    c) {
+      while (pos <= n) {
+        c = substr(s, pos, 1)
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") pos++
+        else break
+      }
+    }
+    function read_str(    start, c, out) {
+      if (substr(s, pos, 1) != "\"") { ok = 0; return "" }
+      pos++
+      start = pos
+      while (pos <= n) {
+        c = substr(s, pos, 1)
+        if (c == "\\") {
+          pos += 2
+          if (pos - 1 > n) { ok = 0; return "" }
+        } else if (c == "\"") {
+          out = substr(s, start, pos - start)
+          pos++
+          return out
+        } else {
+          pos++
+        }
+      }
+      ok = 0
+      return ""
+    }
+    function read_val(path,    c, start, raw, k) {
+      skip_ws()
+      if (pos > n) { ok = 0; return "" }
+      c = substr(s, pos, 1)
+      start = pos
+      if (c == "\"") {
+        raw = read_str()
+        if (!ok) return ""
+        if (path == "jsonrpc") ver = raw
+        else if (path == "method") method = raw
+        else if (path == "params.name") tool = raw
+        else if (path == "params.args.name") arg = raw
+        else if (path == "id") req_id = "\"" raw "\""
+        else if (path == "params.rpc_version") bad_ver = 1
+        else if (path == "params.args") bad_args = 1
+        return substr(s, start, pos - start)
+      }
+      if (c == "{") {
+        if (path == "params.args.name") bad_args = 1
+        if (path == "params.rpc_version") bad_ver = 1
+        pos++
+        skip_ws()
+        if (substr(s, pos, 1) == "}") { pos++; return "{}" }
+        while (ok && pos <= n) {
+          skip_ws()
+          k = read_str()
+          if (!ok) return ""
+          skip_ws()
+          if (substr(s, pos, 1) != ":") { ok = 0; return "" }
+          pos++
+          if (path == "params.args" && k != "name") bad_args = 1
+          if (path == "") read_val(k)
+          else read_val(path "." k)
+          if (!ok) return ""
+          skip_ws()
+          c = substr(s, pos, 1)
+          if (c == ",") { pos++; continue }
+          if (c == "}") { pos++; return "{}" }
+          ok = 0
+          return ""
+        }
+        ok = 0
+        return ""
+      }
+      if (c == "[") {
+        if (path == "params.args" || path == "params.args.name") bad_args = 1
+        if (path == "params.rpc_version") bad_ver = 1
+        pos++
+        skip_ws()
+        if (substr(s, pos, 1) == "]") { pos++; return "[]" }
+        while (ok && pos <= n) {
+          read_val(path "[]")
+          if (!ok) return ""
+          skip_ws()
+          c = substr(s, pos, 1)
+          if (c == ",") { pos++; continue }
+          if (c == "]") { pos++; return "[]" }
+          ok = 0
+          return ""
+        }
+        ok = 0
+        return ""
+      }
+      while (pos <= n) {
+        c = substr(s, pos, 1)
+        if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+        pos++
+      }
+      raw = substr(s, start, pos - start)
+      if (raw !~ /^(true|false|null|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?)$/) {
+        ok = 0
+        return ""
+      }
+      if (path == "id" && raw != "null" && raw != "true" && raw != "false") req_id = raw
+      else if (path == "params.rpc_version" && raw != "1" && raw != "null") bad_ver = 1
+      else if (path == "params.args" && raw != "null") bad_args = 1
+      else if (path == "params.args.name" && raw != "null") bad_args = 1
+      return raw
+    }
+    {
+      s = $0; n = length(s); pos = 1; ok = 1; bad_ver = 0; bad_args = 0
+      req_id = ""; ver = ""; method = ""; tool = ""; arg = ""
+      skip_ws()
+      if (substr(s, pos, 1) != "{") ok = 0
+      else { read_val(""); skip_ws(); if (pos <= n) ok = 0 }
+      printf "ok:%d\nid:%s\nver:%s\nmethod:%s\ntool:%s\narg:%s\nbad_ver:%d\nbad_args:%d\n", ok, req_id, ver, method, tool, arg, bad_ver, bad_args
+    }
+  '
+}
+
+reply_ok() {
+  if [ -n "$1" ]; then
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"
+  fi
+}
+
+reply_err() {
+  if [ -n "$1" ]; then
+    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":%s,"message":"%s"}}\n' "$1" "$2" "$3"
+  fi
+}
+
+while IFS= read -r line || [ -n "$line" ]; do
+  [ -z "$line" ] && continue
+  parsed=$(printf '%s\n' "$line" | parse_rpc_line)
+  ok=0; req_id=''; ver=''; method=''; tool_name=''; arg_name=''
+  bad_ver=0; bad_args=0
+  nl='
+'
+  old_ifs=$IFS
+  IFS=$nl
+  set -f
+  for entry in $parsed; do
+    case "$entry" in
+      ok:*) ok=${entry#ok:} ;;
+      id:*) req_id=${entry#id:} ;;
+      ver:*) ver=${entry#ver:} ;;
+      method:*) method=${entry#method:} ;;
+      tool:*) tool_name=${entry#tool:} ;;
+      arg:*) arg_name=${entry#arg:} ;;
+      bad_ver:*) bad_ver=${entry#bad_ver:} ;;
+      bad_args:*) bad_args=${entry#bad_args:} ;;
+    esac
+  done
+  set +f
+  IFS=$old_ifs
+
+  if [ "$ok" != "1" ]; then
+    reply_err "null" -32700 "parse error"
+    continue
+  fi
+  if [ -n "$ver" ] && [ "$ver" != "2.0" ]; then
+    reply_err "$req_id" -32600 "unsupported jsonrpc version"
+    continue
+  fi
+
+  case "$method" in
+    plugin/hello)
+      if [ "$bad_ver" = "1" ]; then
+        reply_err "$req_id" -32602 "unsupported rpc_version (expected 1)"
+      else
+        reply_ok "$req_id" "{\"rpc_version\":1,\"name\":\"${PLUGIN_NAME}\",\"version\":\"${PLUGIN_VERSION}\",\"tools\":${TOOLS_JSON},\"events\":${EVENTS_JSON}}"
+      fi
+      ;;
+    tools/list)
+      reply_ok "$req_id" "{\"tools\":${TOOLS_JSON}}"
+      ;;
+    tools/call)
+      if [ "$tool_name" != "$TOOL_NAME" ]; then
+        reply_err "$req_id" -32601 "unknown tool"
+      elif [ "$bad_args" = "1" ]; then
+        reply_err "$req_id" -32602 "invalid tool arguments"
+      else
+        who=$arg_name
+        [ -z "$who" ] && who='world'
+        reply_ok "$req_id" "{\"text\":\"Hello, ${who} (from ${PLUGIN_NAME})!\"}"
+      fi
+      ;;
+    event/handle)
+      reply_ok "$req_id" '{}'
+      ;;
+    event/observe)
+      reply_ok "$req_id" '{}'
+      ;;
+    config/reload)
+      reply_ok "$req_id" "{\"ok\":true,\"tools\":${TOOLS_JSON}}"
+      ;;
+    rpc/methods)
+      reply_ok "$req_id" '[]'
+      ;;
+    plugin/shutdown)
+      reply_ok "$req_id" '{"ok":true}'
+      break
+      ;;
+    *)
+      reply_err "$req_id" -32601 "unknown method"
+      ;;
+  esac
+done

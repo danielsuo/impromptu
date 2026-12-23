@@ -1,8 +1,8 @@
 //! Rolled-up declarative Settings catalog, 6-layer provenance, and comment-preserving sparse
-//! `GET/PATCH /api/settings` (+ `GET /api/settings/raw`) HTTP endpoints (`todo/WORKBENCH.md` §3).
+//! `GET/PATCH /api/settings` (+ `GET /api/settings/raw`) HTTP endpoints (`specs/workbench.md` §3).
 
 use crate::auth::{authority_host, is_http_untrusted, resolve_http_caller};
-use crate::config::validate_combined_config;
+use crate::config::validate_combined_config_at;
 use crate::server::{blocking, hdr, json_ok, AppState};
 use crate::settings::{
     BUILTIN_UI_THEME_IDS, DEFAULT_UI_COLOR_SCHEME, DEFAULT_UI_THEME_ID, UI_COLOR_SCHEME_VALUES,
@@ -12,10 +12,10 @@ use crate::shortcuts::{ShortcutsConfig, SHORTCUT_SCHEMA_KEYS};
 use crate::upgrade::{DevConfig, UpgradeConfig};
 use crate::{load_plugin_roots, ServerConfig, DEFAULT_STALE_AFTER_SECS, DEFAULT_STORE_POLL_MS};
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::Response;
-use impromptu_core::config::{default_config_path, is_bundle_default_config_path, is_loopback_host, match_role_entry, opt_trimmed, try_load_config};
+use impromptu_core::config::{default_config_path, is_bundle_default_config_path, opt_trimmed, try_load_config};
 use impromptu_core::redact::redact_secrets;
 use impromptu_services::settings::{
     build_config_provenance, build_settings_snapshot, insert_segments, split_setting_path,
@@ -159,7 +159,7 @@ pub(crate) fn resolve_settings_paths(cfg: &ServerConfig) -> SettingsTargetPaths 
     }
 }
 
-/// Builds the unified core + plugin declarative [`SettingsCatalog`] (`todo/WORKBENCH.md` §3.2).
+/// Builds the unified core + plugin declarative [`SettingsCatalog`] (`specs/workbench.md` §3.2).
 ///
 /// Core sections derive their defaults directly from the owning Rust structs (`UiConfig`,
 /// `ShortcutsConfig`, `UiFeedbackTomlConfig`, `PluginsConfig`, `UpgradeConfig`, `DevConfig`).
@@ -266,7 +266,7 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
                     "type": "boolean",
                     "default": false,
                     "title": "Allow remote connections",
-                    "description": "Permit binding non-loopback interfaces (requires auth_token unless allow_unauthenticated is true).",
+                    "description": "Permit binding non-loopback interfaces (requires auth_token or device_auth unless allow_unauthenticated is true).",
                     "x-reload": "restart",
                     "x-door": "one-way"
                 },
@@ -274,7 +274,7 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
                     "type": "boolean",
                     "default": false,
                     "title": "Allow unauthenticated remote access",
-                    "description": "Disable session token enforcement on remote binds (conflicts with auth_token).",
+                    "description": "Disable session token enforcement on remote binds (conflicts with auth_token and device_auth).",
                     "x-reload": "restart",
                     "x-door": "one-way",
                     "x-advanced": true
@@ -288,6 +288,71 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
                     "x-reload": "restart",
                     "x-door": "one-way",
                     "x-env": ["IMP_UI_TOKEN", "IMP_UI_AUTH_TOKEN"]
+                },
+                "device_auth": {
+                    "type": "boolean",
+                    "default": false,
+                    "title": "Enable device pairing & token auth",
+                    "description": "Enable persistent per-device pairing, rotating Bearer tokens, and session-cookie bridging backed by <auth_dir>/devices.db (requires persistent auth_dir outside every store.db parent tree; conflicts with allow_unauthenticated).",
+                    "x-reload": "restart",
+                    "x-door": "one-way",
+                    "x-advanced": true
+                },
+                "auth_dir": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "title": "Auth state directory",
+                    "description": "Dedicated 0700 directory outside every mounted store.db parent tree storing instance_id and device auth state (defaults to ${XDG_CONFIG_HOME:-~/.config}/impromptu/auth).",
+                    "x-reload": "restart",
+                    "x-door": "one-way",
+                    "x-advanced": true
+                },
+                "instance_name": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "maxLength": crate::settings::MAX_INSTANCE_NAME_CHARS,
+                    "title": "Instance display name",
+                    "description": "Optional label exposed as display_name in /.well-known/impromptu and /api/hello (null when unset).",
+                    "x-reload": "restart"
+                },
+                "base_path": {
+                    "type": "string",
+                    "default": "",
+                    "maxLength": crate::settings::MAX_BASE_PATH_BYTES,
+                    "title": "URL base path",
+                    "description": "Optional URL subpath prefix when mounted behind a reverse proxy (empty for root, e.g. /imp).",
+                    "x-reload": "restart",
+                    "x-door": "one-way",
+                    "x-advanced": true
+                },
+                "public_url": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "maxLength": crate::settings::MAX_PUBLIC_URL_BYTES,
+                    "title": "Public URL",
+                    "description": "Optional externally reachable http(s):// base URL for this instance.",
+                    "x-reload": "restart",
+                    "x-advanced": true
+                },
+                "trusted_proxies": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 },
+                    "default": [],
+                    "title": "Trusted proxy CIDRs",
+                    "description": "Immediate peer IPv4/IPv6 CIDR blocks trusted to supply X-Forwarded-* and proxy user headers.",
+                    "x-reload": "restart",
+                    "x-door": "one-way",
+                    "x-advanced": true
+                },
+                "cors_origins": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1, "maxLength": crate::settings::MAX_CORS_ORIGIN_BYTES },
+                    "default": [],
+                    "title": "Additional Bearer CORS origins",
+                    "description": "Explicit <scheme>://<host>[:<port>] origins allowed for strict Bearer-only CORS on /api/* and /.well-known/impromptu (in addition to capacitor://localhost and https://appassets.androidplatform.net; never sets Access-Control-Allow-Credentials).",
+                    "x-reload": "restart",
+                    "x-door": "one-way",
+                    "x-advanced": true
                 },
                 "hot_reload": {
                     "type": "boolean",
@@ -827,7 +892,8 @@ fn build_role_overlay_layer(
     active_role: Option<&str>,
     bundle_values: &Value,
     user_values: &Value,
-) -> SettingsLayerInput {
+    paths: &SettingsTargetPaths,
+) -> Result<SettingsLayerInput, SettingsPatchError> {
     let inferred_role = active_role
         .and_then(|s| opt_trimmed(Some(s)))
         .or_else(|| {
@@ -845,25 +911,87 @@ fn build_role_overlay_layer(
                 .and_then(|s| opt_trimmed(Some(s)))
         });
     let Some(role_name) = inferred_role else {
-        return SettingsLayerInput::empty(ProvenanceLayerKind::Role);
+        return Ok(SettingsLayerInput::empty(ProvenanceLayerKind::Role));
     };
 
-    let mut roles_map: BTreeMap<String, Value> = BTreeMap::new();
-    for src in [bundle_values, user_values] {
-        if let Some(obj) = src.get("roles").and_then(Value::as_object) {
-            for (k, v) in obj {
-                roles_map.insert(k.clone(), v.clone());
+    // Merge bundle defaults beneath user `[agents]` / legacy `[roles]`. A user entry in one
+    // section supersedes a bundle-default entry for the same ID in the other section, while
+    // same-ID `[roles.<id>]` + `[agents.<id>]` conflicts within the same file stay intact so
+    // `resolve_effective_agent_config` rejects them loudly.
+    let user_agent_ids: BTreeSet<String> = user_values
+        .get("agents")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let user_role_ids: BTreeSet<String> = user_values
+        .get("roles")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().map(|k| k.trim().to_ascii_lowercase()).collect())
+        .unwrap_or_default();
+    let mut merged = Map::new();
+    for (sec, user_other_ids) in [("agents", &user_role_ids), ("roles", &user_agent_ids)] {
+        let bundle_sec = bundle_values.get(sec).filter(|v| !v.is_null());
+        let user_sec = user_values.get(sec).filter(|v| !v.is_null());
+        if let Some(non_obj) = user_sec.or(bundle_sec).filter(|v| !v.is_object()) {
+            merged.insert(sec.to_string(), non_obj.clone());
+            continue;
+        }
+        let mut tbl = Map::new();
+        if let Some(b_obj) = bundle_sec.and_then(Value::as_object) {
+            for (k, v) in b_obj {
+                if !user_other_ids.contains(&k.trim().to_ascii_lowercase()) {
+                    tbl.insert(k.clone(), v.clone());
+                }
             }
         }
+        if let Some(u_obj) = user_sec.and_then(Value::as_object) {
+            for (k, v) in u_obj {
+                tbl.insert(k.clone(), v.clone());
+            }
+        }
+        if !tbl.is_empty() {
+            merged.insert(sec.to_string(), Value::Object(tbl));
+        }
     }
-    let Some(role_obj) = match_role_entry(&roles_map, Some(role_name.as_str()))
-        .and_then(Value::as_object)
+    if merged.is_empty() {
+        return Ok(SettingsLayerInput::empty(ProvenanceLayerKind::Role));
+    }
+    if let Some(stack) = user_values
+        .get("stack")
+        .filter(|v| !v.is_null())
+        .or_else(|| bundle_values.get("stack").filter(|v| !v.is_null()))
+    {
+        merged.insert("stack".to_string(), stack.clone());
+    }
+    let user_has_defs = user_values.get("agents").is_some_and(|v| !v.is_null())
+        || user_values.get("roles").is_some_and(|v| !v.is_null());
+    let resolve_path = if user_has_defs {
+        paths.user_path.as_deref().or(paths.bundle_path.as_deref())
+    } else {
+        paths.bundle_path.as_deref().or(paths.user_path.as_deref())
+    }
+    .unwrap_or_else(|| Path::new("config.toml"));
+    let Some((label, role_val)) = impromptu_swarm::resolve_effective_agent_config(
+        &Value::Object(merged),
+        resolve_path,
+        &role_name,
+    )
+    .map_err(|e| {
+        SettingsPatchError::single(SettingDiagnostic::new(
+            infer_diagnostic_path(&e),
+            SettingsErrorCode::SettingInvalid,
+            redact_secrets(&e),
+        ))
+    })?
     else {
-        return SettingsLayerInput::empty(ProvenanceLayerKind::Role);
+        return Ok(SettingsLayerInput::empty(ProvenanceLayerKind::Role));
+    };
+    let Some(role_obj) = role_val.as_object() else {
+        return Ok(SettingsLayerInput::empty(ProvenanceLayerKind::Role));
     };
 
     let mut root = Map::new();
-    // Map typed `RoleConfig` entries onto their canonical settings paths.
+    // Map typed agent/role config entries onto their canonical settings paths.
     let scalar_mappings: &[(&str, &[&str])] = &[
         ("model", &["models", "default"]),
         ("timeout_secs", &["plugins", "shell", "timeout_secs"]),
@@ -879,13 +1007,18 @@ fn build_role_overlay_layer(
     ];
     for &(role_key, target_segs) in scalar_mappings {
         if let Some(v) = role_obj.get(role_key).filter(|v| !v.is_null()) {
+            // Table-form `[agents.<id>.config.skills]` / `[roles.<id>.skills]` deep-merges below.
+            if role_key == "skills" && v.is_object() {
+                continue;
+            }
             let owned: Vec<String> = target_segs.iter().map(|s| (*s).to_string()).collect();
             insert_segments(&mut root, &owned, v.clone());
         }
     }
-    // Map `[roles.<role>.tool_policy]` onto its canonical `[plugins.tool_policy]` runtime path,
-    // and deep-merge nested section override tables (e.g. `[roles.worker.plugins.fs]`,
-    // `[roles.worker.ui]`) so scalar mappings like `timeout_secs` are never clobbered.
+    // Map `tool_policy` onto its canonical `[plugins.tool_policy]` runtime path, and deep-merge
+    // nested section override tables (e.g. `[agents.worker.config.plugins.fs]`,
+    // `[agents.worker.config.skills]`, `[agents.worker.config.ui]`) so scalar mappings like
+    // `timeout_secs` are never clobbered.
     for (k, v) in role_obj {
         if let Some(sub_obj) = v.as_object() {
             if k == "tool_policy" {
@@ -902,7 +1035,6 @@ fn build_role_overlay_layer(
                 k.as_str(),
                 "model"
                     | "timeout_secs"
-                    | "skills"
                     | "max_steps"
                     | "compaction_threshold_tokens"
                     | "compaction_model"
@@ -919,13 +1051,13 @@ fn build_role_overlay_layer(
         }
     }
     if root.is_empty() {
-        return SettingsLayerInput::empty(ProvenanceLayerKind::Role);
+        return Ok(SettingsLayerInput::empty(ProvenanceLayerKind::Role));
     }
-    SettingsLayerInput::new(ProvenanceLayerKind::Role, Value::Object(root))
-        .with_default_label(format!("[roles.{role_name}]"))
+    Ok(SettingsLayerInput::new(ProvenanceLayerKind::Role, Value::Object(root))
+        .with_default_label(format!("[{label}]")))
 }
 
-fn deep_merge_json_value(dst: &mut Value, src: Value) {
+pub(crate) fn deep_merge_json_value(dst: &mut Value, src: Value) {
     match (dst, src) {
         (Value::Object(d), Value::Object(s)) => {
             for (k, v) in s {
@@ -1024,9 +1156,13 @@ pub(crate) fn build_settings_provenance(
         SettingsLayerInput::new(ProvenanceLayerKind::User, user_values.clone())
             .with_default_label("config.toml");
 
-    // Layer 3: active `[roles.<role>]` overlay.
-    let layer_role =
-        build_role_overlay_layer(cfg.active_role.as_deref(), &bundle_values, user_values);
+    // Layer 3: active `[agents.<id>]` (or legacy `[roles.<role>]`) overlay.
+    let layer_role = build_role_overlay_layer(
+        cfg.active_role.as_deref(),
+        &bundle_values,
+        user_values,
+        paths,
+    )?;
 
     // Layer 4: live process environment variables (`x-env`) + explicit `cfg.env_overrides`.
     let proc_env = catalog.build_env_layer(|var| std::env::var(var).ok());
@@ -1231,7 +1367,15 @@ fn is_settings_request_tainted(state: &AppState, headers: &HeaderMap) -> bool {
     false
 }
 
-fn verify_mutation_csrf(cfg: &ServerConfig, headers: &HeaderMap) -> Result<(), SettingsPatchError> {
+fn verify_mutation_csrf(
+    cfg: &ServerConfig,
+    headers: &HeaderMap,
+    trusted_proxy: bool,
+    auth_ctx: Option<&crate::auth::AuthContext>,
+) -> Result<(), SettingsPatchError> {
+    if crate::auth::is_bearer_only_csrf_exempt(auth_ctx, headers) {
+        return Ok(());
+    }
     if hdr(headers, "sec-fetch-site")
         .map(str::trim)
         .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
@@ -1257,13 +1401,12 @@ fn verify_mutation_csrf(cfg: &ServerConfig, headers: &HeaderMap) -> Result<(), S
                 })
                 .and_then(|u| authority_host(u.authority()?.as_str()))
                 .is_some_and(|rh| {
-                    let matches_host = |raw: &str| {
-                        authority_host(raw).is_some_and(|h| rh.eq_ignore_ascii_case(&h))
-                    };
-                    let same_remote = hdr(headers, header::HOST.as_str()).is_some_and(matches_host)
-                        || hdr(headers, "x-forwarded-host")
-                            .is_some_and(|h| h.split(',').any(matches_host));
-                    is_loopback_host(&rh) || (cfg.allow_remote && same_remote)
+                    crate::auth::is_allowed_origin_host(
+                        &rh,
+                        headers,
+                        cfg.allow_remote,
+                        trusted_proxy,
+                    )
                 });
             if !ok {
                 return Err(SettingsPatchError::forbidden(
@@ -1307,8 +1450,11 @@ fn probe_user_config_syntax_error(cfg: &ServerConfig) -> Option<SettingsPatchErr
     parse_user_config_toml(&raw_file.raw).err()
 }
 
-fn validate_merged_settings(merged: &Value) -> Result<(), SettingDiagnostic> {
-    if let Err(msg) = validate_combined_config(merged) {
+fn validate_merged_settings(
+    merged: &Value,
+    config_path: Option<&Path>,
+) -> Result<(), SettingDiagnostic> {
+    if let Err(msg) = validate_combined_config_at(merged, config_path) {
         let inferred_path = infer_diagnostic_path(&msg);
         return Err(SettingDiagnostic::new(
             inferred_path,
@@ -1378,7 +1524,7 @@ struct RawSettingsResponse {
 }
 
 /// `GET /api/settings/raw` — returns the read-only comment-preserving user `config.toml` preview
-/// with every secret value replaced server-side by `"[REDACTED]"` (`todo/WORKBENCH.md` §3.4).
+/// with every secret value replaced server-side by `"[REDACTED]"` (`specs/workbench.md` §3.4).
 pub(crate) async fn handle_get_settings_raw(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1503,13 +1649,21 @@ fn normalize_logo_patch_ops(ops: &mut [SettingsPatchOp]) {
 /// `PATCH /api/settings` — atomically validates and applies 1..=64 `set`/`unset` operations to
 /// the sparse user `config.toml` via [`patch_user_config_toml`], enforcing CSRF, taint, RBAC,
 /// `baseHash` CAS, `env`/`cli`/pinned locks, secret opacity, reversible `pendingRestartKeys`, and
-/// live zero-restart `config/reload` propagation (`todo/WORKBENCH.md` §3.3).
+/// live zero-restart `config/reload` propagation (`specs/workbench.md` §3.3).
 pub(crate) async fn handle_patch_settings(
     State(s): State<AppState>,
+    trusted_proxy: Option<Extension<crate::auth::TrustedProxy>>,
+    auth_ctx: Option<Extension<crate::auth::AuthContext>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = verify_mutation_csrf(&s.cfg, &headers) {
+    let is_trusted_proxy = trusted_proxy.is_some_and(|Extension(tp)| tp.0);
+    if let Err(err) = verify_mutation_csrf(
+        &s.cfg,
+        &headers,
+        is_trusted_proxy,
+        auth_ctx.as_ref().map(|Extension(c)| c),
+    ) {
         return patch_error_response(err, None);
     }
     let caller = match resolve_http_caller(&headers) {
@@ -1580,6 +1734,8 @@ pub(crate) async fn handle_patch_settings(
     let host = Arc::clone(&s.plugin_host);
     let runtime = Arc::clone(&s.settings_state);
     let validate_only = req.validate_only;
+    let mut mounted_store_paths: Vec<PathBuf> = vec![s.active.borrow().store_path.clone()];
+    mounted_store_paths.extend(s.mounted.borrow().iter().map(|m| m.store_path.clone()));
 
     struct PatchWork {
         user_path: PathBuf,
@@ -1606,10 +1762,30 @@ pub(crate) async fn handle_patch_settings(
                     None,
                 )));
             };
+            let validate_with_stores = |merged: &Value| -> Result<(), SettingDiagnostic> {
+                validate_merged_settings(merged, Some(&user_path))?;
+                if let Some(raw_auth_dir) = crate::settings::effective_config_auth_dir(
+                    merged.get("ui"),
+                    cfg.auth_dir.as_deref(),
+                ) {
+                    crate::auth::validate_auth_dir_outside_stores(
+                        &raw_auth_dir,
+                        mounted_store_paths.iter().map(PathBuf::as_path),
+                    )
+                    .map_err(|msg| {
+                        SettingDiagnostic::new(
+                            "ui.auth_dir",
+                            SettingsErrorCode::SettingInvalid,
+                            redact_secrets(&msg),
+                        )
+                    })?;
+                }
+                Ok(())
+            };
             let opts = PatchOptions {
                 protected_paths: &ctx.paths.protected_paths,
                 allow_secret_writes,
-                validate_merged: Some(&validate_merged_settings),
+                validate_merged: Some(&validate_with_stores),
             };
             let client_op_id = req.client_op_id.clone().unwrap_or_default();
             let outcome = match patch_user_config_toml(

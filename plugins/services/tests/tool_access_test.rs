@@ -393,7 +393,9 @@ async fn request_tool_access_interactive_and_headless_inbox_flow_and_reversibili
 
     let inbox_nodes =
         store.node_query(NodeQuery { tags: vec!["inbox".into()], ..Default::default() }).unwrap();
-    assert!(inbox_nodes.iter().any(|n| n.id == inbox_id && n.body["status"] == "pending"));
+    assert!(inbox_nodes.iter().any(|n| n.id == inbox_id
+        && n.body["status"] == "pending"
+        && n.tags == vec!["attention:decision", "inbox", "status:pending"]));
 
     // Non-human caller cannot resolve inbox node.
     assert!(resolve_tool_access_inbox_node(
@@ -416,6 +418,14 @@ async fn request_tool_access_interactive_and_headless_inbox_flow_and_reversibili
         Some(600),
     )
     .unwrap();
+    let resolved_inbox = store.node_get(inbox_id).unwrap().unwrap();
+    assert_eq!(resolved_inbox.tags, vec!["inbox", "status:approved"]);
+    assert_eq!(resolved_inbox.body["status"], "approved");
+    assert!(store.events_since(0, None).unwrap().iter().any(|e| {
+        e.kind == "tool_access.resolved"
+            && e.target == inbox_id
+            && e.payload["status"] == json!("approved")
+    }));
     let w2_policy = ToolPolicy::default()
         .with_max_door(DoorClass::Read)
         .with_runtime_allow(store_runtime_allow(store.clone(), None, "worker2"));
@@ -1224,6 +1234,51 @@ async fn tool_authorizer_dry_run_never_invokes_confirm_one_way() {
         confirm_calls.load(Ordering::SeqCst),
         0,
         "confirm_one_way must never run during ToolAuthorizer::check_call_dry_run"
+    );
+}
+
+#[test]
+fn tool_access_filter_visible_preserves_tier3_exclusion_without_codemode() {
+    use impromptu_services::{ToolAccessPolicy, ToolAccessRuntime, ToolPolicy};
+    use impromptu_turn::ToolAuthorizer;
+    use std::collections::BTreeMap;
+
+    let specs = vec![
+        ToolProjectionSpec {
+            name: "read_file".into(),
+            description: "Read".into(),
+            schema: Some(json!({"type": "object"})),
+            plugin: Some("fs".into()),
+            capabilities: vec![],
+            door_floor: DoorClass::Read,
+            default_roles: vec![],
+            tier3_owner_only: false,
+        },
+        ToolProjectionSpec {
+            name: "agent_upsert".into(),
+            description: "Admin".into(),
+            schema: Some(json!({"type": "object"})),
+            plugin: Some("swarm".into()),
+            capabilities: vec![],
+            door_floor: DoorClass::OneWay,
+            default_roles: vec![],
+            tier3_owner_only: true,
+        },
+    ];
+    let runtime = ToolAccessRuntime::new("chat").with_role("chat").with_tool_specs(specs);
+    let access_policy = ToolAccessPolicy::new(ToolPolicy::default(), runtime);
+    let doors = BTreeMap::from([
+        ("read_file".to_string(), DoorClass::Read),
+        ("agent_upsert".to_string(), DoorClass::OneWay),
+    ]);
+    let state = impromptu_turn::TurnState::default();
+    let vis = access_policy
+        .filter_visible_tool_names(&state, &doors)
+        .expect("ToolAccessPolicy must return Some(visible) even when codemode is absent");
+    assert!(vis.contains(&"read_file".to_string()));
+    assert!(
+        !vis.contains(&"agent_upsert".to_string()),
+        "Tier-3 owner-only tool must stay hidden when codemode is absent: {vis:?}"
     );
 }
 

@@ -5,19 +5,12 @@ mod plugin_discovery_test;
 mod plugin_isolation_test;
 
 pub(crate) use common::{reply_calls, reply_text, s_ctx, tc, with_test_turn_driver};
-pub(crate) use impromptu_turn::plugin::*;
 pub(crate) use impromptu_core::child::{run_command_pgid, ChildProcessGroup, CommandRunOutcome};
 pub(crate) use impromptu_core::Event;
-pub(crate) use plugin_common::{
-    write_exec_script, write_fixture_file, write_plugin_cfg,
-};
+pub(crate) use impromptu_turn::plugin::*;
+pub(crate) use plugin_common::{write_exec_script, write_fixture_file, write_plugin_cfg};
 pub(crate) use serde_json::{json, Value};
-pub(crate) use std::{
-    collections::BTreeMap,
-    fs,
-    path::Path,
-    sync::Mutex,
-};
+pub(crate) use std::{collections::BTreeMap, fs, path::Path, sync::Mutex};
 pub(crate) use tempfile::TempDir;
 
 #[tokio::test] // allow_core_test
@@ -40,7 +33,8 @@ async fn process_wrap_pgid_lifecycle_cancellation_and_grandchild_reap() {
     c_gc.args(["-c", &format!("sleep 30 & echo $! > '{}'; wait", pid_file.display())]);
     let mut gc_group = ChildProcessGroup::spawn(c_gc, true).unwrap();
     for _ in 0..40 {
-        if pid_file.exists() && !fs::read_to_string(&pid_file).unwrap_or_default().trim().is_empty() {
+        if pid_file.exists() && !fs::read_to_string(&pid_file).unwrap_or_default().trim().is_empty()
+        {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -68,7 +62,8 @@ async fn process_wrap_pgid_lifecycle_cancellation_and_grandchild_reap() {
     });
     let mut c3 = std::process::Command::new("sleep");
     c3.arg("30");
-    let out3 = run_command_pgid(c3, None, std::time::Duration::from_secs(5), Some(&tok)).await.unwrap();
+    let out3 =
+        run_command_pgid(c3, None, std::time::Duration::from_secs(5), Some(&tok)).await.unwrap();
     assert!(matches!(out3, CommandRunOutcome::Cancelled));
 }
 
@@ -289,6 +284,122 @@ on_timeout = "fail_open"
     assert!(!lines.contains("secret-1mb-history"), "wildcard match must honor state=none: {lines}");
 }
 
+#[tokio::test] // allow_core_test
+async fn turn_start_fail_open_timeout_replays_lkg_system_prompt_without_messages() {
+    use crate::common::MockModel;
+    use impromptu_core::Context;
+    use impromptu_turn::Turn;
+    use std::sync::Arc;
+
+    let dir = TempDir::new().unwrap();
+    let pdir = dir.path().join("plugs/sysplug");
+    write_fixture_file(
+        &pdir.join("sysplug.sh"),
+        r####"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"plugin/hello"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"rpc_version":1,"name":"sysplug"}}\n' "$id"
+      ;;
+    *'"method":"event/handle"'*)
+      case "$line" in
+        *'MODE_SLOW'*)
+          # Intentionally drop the reply so the host hits the 150ms callback timeout cleanly
+          # without blocking subsequent turns on the single-threaded shell loop.
+          :
+          ;;
+        *'MODE_CLEAR'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"patch":{}}}\n' "$id"
+          ;;
+        *'MODE_V2'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"patch":{"append_system":"### Frozen V2"}}}\n' "$id"
+          ;;
+        *'MODE_BAD'*)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"boom"}}\n' "$id"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"patch":{"prepend_system":"PRE_V1","append_system":"### Frozen V1","append_messages":[{"role":"user","content":"EPHEMERAL_HINT"}]}}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *'"method":"plugin/shutdown"'*)
+      break
+      ;;
+  esac
+done
+"####,
+    );
+    write_fixture_file(
+        &pdir.join("plugin.toml"),
+        r#"
+name = "sysplug"
+cmd = ["/bin/sh", "sysplug.sh"]
+handshake = true
+
+[[callbacks]]
+pattern = "turn.start"
+mode = "blocking"
+state = "none"
+timeout_ms = 150
+on_timeout = "fail_open"
+"#,
+    );
+    let cfg = dir.path().join("config.toml");
+    write_plugin_cfg(&cfg, &pdir, Some(("sysplug", r#"allow = ["events.blocking"]"#)));
+
+    let mut oop = ExecPlugins::load_from_config(Some(&cfg)).unwrap();
+    oop.prepare().await.unwrap();
+
+    // Non-timeout errors remain fatal even when `on_timeout = "fail_open"`.
+    let proxy = oop.plugin_proxy("sysplug").unwrap();
+    assert!(proxy
+        .call_callback("turn.start", 0, json!({"user_input": "MODE_BAD"}), None, None)
+        .await
+        .is_err());
+    drop(proxy);
+
+    // End-to-end through `Turn` engine: turn 1 populates LKG, turn 2 times out and must keep
+    // `messages[0]` byte-identical (without replaying `EPHEMERAL_HINT`), turn 3 succeeds with
+    // the same block, turn 4 updates to V2, turn 5 clears via empty Ok patch, turn 6 times out
+    // after clear and must stay at base prompt.
+    let seen = Arc::new(Mutex::new(Vec::<Vec<impromptu_turn::Message>>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let mut ctx = Context::with_model(Arc::new(MockModel::dynamic(move |msgs| {
+        seen_cb.lock().unwrap().push(msgs.to_vec());
+        reply_text("ok")
+    })));
+    ctx.set_system_prompt("BASE_SYS");
+    Turn::default().register(&mut ctx);
+    oop.register(&mut ctx);
+    ctx.source(|s, _| async move {
+        for prompt in
+            ["MODE_OK_1", "MODE_SLOW_2", "MODE_OK_3", "MODE_V2_4", "MODE_CLEAR_5", "MODE_SLOW_6"]
+        {
+            s.push(Event::new("external", json!({"source": "cli", "text": prompt})));
+        }
+        s.push(Event::new("shutdown", Value::Null));
+    });
+    ctx.run().await.unwrap();
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 6, "expected 6 model calls, got {}", reqs.len());
+    let sys1 = &reqs[0][0].content;
+    assert!(sys1.contains("PRE_V1") && sys1.contains("BASE_SYS") && sys1.contains("### Frozen V1"));
+    assert_eq!(&reqs[1][0].content, sys1, "timeout must keep messages[0] byte-identical");
+    assert_eq!(&reqs[2][0].content, sys1, "recovery after timeout must stay byte-identical");
+    // Prior messages before the ephemeral trailing `now:` wire stamp stay strictly identical, and
+    // timeout replay must not re-inject `EPHEMERAL_HINT`.
+    let stable_len = reqs[0].len().saturating_sub(1);
+    assert_eq!(&reqs[1][..stable_len], &reqs[0][..stable_len]);
+    let hints_t2 = reqs[1].iter().filter(|m| m.content.contains("EPHEMERAL_HINT")).count();
+    assert_eq!(hints_t2, 1, "timeout replay must not re-inject append_messages");
+    // Turn 4 updates LKG; turn 5 clears it; turn 6 timeout stays cleared.
+    assert!(reqs[3][0].content.contains("### Frozen V2") && !reqs[3][0].content.contains("PRE_V1"));
+    assert_eq!(reqs[4][0].content, "BASE_SYS");
+    assert_eq!(reqs[5][0].content, "BASE_SYS");
+}
+
 #[test]
 fn state_view_variants_and_delta_cursor_increment_and_reset() {
     use impromptu_core::plugin::StateView;
@@ -302,10 +413,12 @@ fn state_view_variants_and_delta_cursor_increment_and_reset() {
     Arc::make_mut(&mut st.messages).push(Message::user("m1"));
 
     let pl = json!({"step": 2});
-    let p_none = build_callback_event_params("board_sim", StateView::None, "step.start", 3, &pl, &st, None);
+    let p_none =
+        build_callback_event_params("board_sim", StateView::None, "step.start", 3, &pl, &st, None);
     assert!(p_none.state.is_none() && p_none.state_meta.is_none());
 
-    let p_meta = build_callback_event_params("compaction", StateView::Meta, "step.start", 3, &pl, &st, None);
+    let p_meta =
+        build_callback_event_params("compaction", StateView::Meta, "step.start", 3, &pl, &st, None);
     let meta = p_meta.state_meta.as_ref().unwrap();
     assert_eq!(meta.message_count, 2);
     assert_eq!(meta.step, 2);
@@ -314,21 +427,38 @@ fn state_view_variants_and_delta_cursor_increment_and_reset() {
     assert!(meta_st.get("messages").is_none());
     assert!(meta_st["plugin_state"].get("board_sim.context").is_none());
 
-    let p_own = build_callback_event_params("board_sim", StateView::Own, "tool.call", 3, &pl, &st, None);
+    let p_own =
+        build_callback_event_params("board_sim", StateView::Own, "tool.call", 3, &pl, &st, None);
     let own_st = p_own.state.as_ref().unwrap();
     assert_eq!(own_st["plugin_state"]["board_sim.context"]["task"], "t1");
     assert!(own_st["plugin_state"].get("skills").is_none());
     assert!(own_st.get("messages").is_none());
 
     let cur = StateDeltaCursor::default();
-    let d1 = build_callback_event_params("board_sim", StateView::Delta, "turn.start", 3, &pl, &st, Some(&cur));
+    let d1 = build_callback_event_params(
+        "board_sim",
+        StateView::Delta,
+        "turn.start",
+        3,
+        &pl,
+        &st,
+        Some(&cur),
+    );
     let d1s = d1.state.unwrap();
     assert_eq!(d1s["__delta"]["reset"], true);
     assert_eq!(d1s["messages"].as_array().unwrap().len(), 2);
     assert_eq!(d1s["system_prompt"], "SYS");
 
     // Unchanged Arc -> 0 messages and no system_prompt resent.
-    let d2 = build_callback_event_params("board_sim", StateView::Delta, "step.start", 3, &pl, &st, Some(&cur));
+    let d2 = build_callback_event_params(
+        "board_sim",
+        StateView::Delta,
+        "step.start",
+        3,
+        &pl,
+        &st,
+        Some(&cur),
+    );
     let d2s = d2.state.unwrap();
     assert_eq!(d2s["__delta"]["reset"], false);
     assert!(d2s["messages"].as_array().unwrap().is_empty());
@@ -336,7 +466,15 @@ fn state_view_variants_and_delta_cursor_increment_and_reset() {
 
     // Append 1 message -> only m2 sent.
     Arc::make_mut(&mut st.messages).push(Message::user("m2"));
-    let d3 = build_callback_event_params("board_sim", StateView::Delta, "step.done", 3, &pl, &st, Some(&cur));
+    let d3 = build_callback_event_params(
+        "board_sim",
+        StateView::Delta,
+        "step.done",
+        3,
+        &pl,
+        &st,
+        Some(&cur),
+    );
     let d3s = d3.state.unwrap();
     assert_eq!(d3s["__delta"]["reset"], false);
     assert_eq!(d3s["__delta"]["from_index"], 2);
@@ -345,7 +483,15 @@ fn state_view_variants_and_delta_cursor_increment_and_reset() {
 
     // In-place Arc::make_mut mutation on msgs[0] (same ptr & len) -> must detect hash change and reset=true!
     Arc::make_mut(&mut st.messages)[0].content = "m0-edited-in-place".into();
-    let d3b = build_callback_event_params("board_sim", StateView::Delta, "step.start", 3, &pl, &st, Some(&cur));
+    let d3b = build_callback_event_params(
+        "board_sim",
+        StateView::Delta,
+        "step.start",
+        3,
+        &pl,
+        &st,
+        Some(&cur),
+    );
     let d3bs = d3b.state.unwrap();
     assert_eq!(d3bs["__delta"]["reset"], true);
     assert_eq!(d3bs["__delta"]["from_index"], 0);
@@ -354,13 +500,22 @@ fn state_view_variants_and_delta_cursor_increment_and_reset() {
 
     // Compaction shrink -> reset=true and new slice sent.
     st.messages = Arc::new(vec![Message::user("compacted")]);
-    let d4 = build_callback_event_params("board_sim", StateView::Delta, "step.start", 4, &pl, &st, Some(&cur));
+    let d4 = build_callback_event_params(
+        "board_sim",
+        StateView::Delta,
+        "step.start",
+        4,
+        &pl,
+        &st,
+        Some(&cur),
+    );
     let d4s = d4.state.unwrap();
     assert_eq!(d4s["__delta"]["reset"], true);
     assert_eq!(d4s["messages"].as_array().unwrap().len(), 1);
     assert_eq!(d4s["messages"][0]["content"], "compacted");
 
-    let p_full = build_callback_event_params("board_sim", StateView::Full, "step.start", 4, &pl, &st, None);
+    let p_full =
+        build_callback_event_params("board_sim", StateView::Full, "step.start", 4, &pl, &st, None);
     assert_eq!(p_full.state.unwrap()["messages"].as_array().unwrap().len(), 1);
 }
 
@@ -386,7 +541,10 @@ async fn oop_stream_observer_coalesces_16ms_newline_and_4kib_while_inproc_stays_
             for _ in 0..25 {
                 on_chunk(StreamChunk::Text("y".into()));
             }
-            Ok(ModelReply { text: format!("{}\n{}", "x".repeat(25), "y".repeat(25)), ..Default::default() })
+            Ok(ModelReply {
+                text: format!("{}\n{}", "x".repeat(25), "y".repeat(25)),
+                ..Default::default()
+            })
         }
     }
 
@@ -466,10 +624,8 @@ state = "none"
         "OOP stream observer must coalesce 51 small chunks into <= 2 batches, got {}",
         oop_lines.len()
     );
-    let combined: String = oop_lines
-        .iter()
-        .filter_map(|v| v["params"]["payload"]["text"].as_str())
-        .collect();
+    let combined: String =
+        oop_lines.iter().filter_map(|v| v["params"]["payload"]["text"].as_str()).collect();
     assert_eq!(combined, format!("{}\n{}", "x".repeat(25), "y".repeat(25)));
 }
 
@@ -543,7 +699,8 @@ fn callback_ipc_bytes_benchmark_100_steps_1mb_history() {
     for step in 0..100u64 {
         st.turns = step / 4 + 1;
         // Simulate 1 new ~1 KB message appended per step.
-        Arc::make_mut(&mut st.messages).push(Message::user(format!("step-{step}:{}", "z".repeat(1024))));
+        Arc::make_mut(&mut st.messages)
+            .push(Message::user(format!("step-{step}:{}", "z".repeat(1024))));
         let full_ep = build_callback_event_params(
             "board_sim",
             StateView::Full,
@@ -561,8 +718,14 @@ fn callback_ipc_bytes_benchmark_100_steps_1mb_history() {
             after_bytes += serde_json::to_vec(&opt_ep).unwrap().len();
         }
         // Plus 40 small stream chunks/step -> before: 40 frames * 2 observers, after: ~2 coalesced batches.
-        before_bytes += 40 * 2 * serde_json::to_vec(&json!({"kind": "model.chunk", "text": "tok"})).unwrap().len();
-        after_bytes += 2 * 2 * serde_json::to_vec(&json!({"kind": "model.chunk", "text": "tok".repeat(20)})).unwrap().len();
+        before_bytes += 40
+            * 2
+            * serde_json::to_vec(&json!({"kind": "model.chunk", "text": "tok"})).unwrap().len();
+        after_bytes += 2
+            * 2
+            * serde_json::to_vec(&json!({"kind": "model.chunk", "text": "tok".repeat(20)}))
+                .unwrap()
+                .len();
     }
 
     let reduction_pct = (1.0 - (after_bytes as f64 / before_bytes as f64)) * 100.0;
@@ -577,10 +740,14 @@ fn callback_ipc_bytes_benchmark_100_steps_1mb_history() {
 
 #[tokio::test] // allow_core_test
 async fn plugin_builder_oop_wire_and_metadata_parity() {
-    use impromptu_core::plugin::{CallbackDecl, CallbackMode, EventParams, HelloParams, HelloReply, StateView, ToolCallParams, ToolsListParams, ToolsListResult, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST};
-    use impromptu_turn::plugin::{EventHandleResult, PluginBuilder, ToolCallResult};
+    use impromptu_core::plugin::{
+        CallbackDecl, CallbackMode, EventParams, HelloParams, HelloReply, StateView,
+        ToolCallParams, ToolsListParams, ToolsListResult, CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+    };
     use impromptu_core::rpc::{RpcPeer, RpcRegistry};
     use impromptu_core::Output;
+    use impromptu_turn::plugin::{EventHandleResult, PluginBuilder, ToolCallResult};
     use impromptu_turn::{DoorClass, JsonSchema, StatePatch};
     use serde::Deserialize;
     use std::time::Duration;
@@ -647,9 +814,7 @@ async fn plugin_builder_oop_wire_and_metadata_parity() {
     let (agent_read, plugin_write) = tokio::io::duplex(16 * 1024);
     let (plugin_read, agent_write) = tokio::io::duplex(16 * 1024);
     let (emit_tx, mut emit_rx) = tokio::sync::mpsc::unbounded_channel();
-    let srv = tokio::spawn(async move {
-        make_builder().serve_io(plugin_read, plugin_write).await
-    });
+    let srv = tokio::spawn(async move { make_builder().serve_io(plugin_read, plugin_write).await });
     let mut reg = RpcRegistry::new();
     reg.register_notify("event/emit", move |m: Value| {
         let emit_tx = emit_tx.clone();
@@ -676,7 +841,12 @@ async fn plugin_builder_oop_wire_and_metadata_parity() {
         .unwrap();
     assert_eq!(hello.tools, meta.tools);
     let listed: ToolsListResult = peer
-        .call_typed(METHOD_TOOLS_LIST, &ToolsListParams::default(), Some(Duration::from_secs(2)), None)
+        .call_typed(
+            METHOD_TOOLS_LIST,
+            &ToolsListParams::default(),
+            Some(Duration::from_secs(2)),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(listed.tools, meta.tools);
@@ -707,49 +877,45 @@ async fn plugin_builder_oop_wire_and_metadata_parity() {
         .await
         .unwrap();
     assert!(ev_res.compact);
-    assert_eq!(
-        ev_res.patch.as_ref().unwrap().plugin_state_patch["dual_demo"]["seen"],
-        json!(1)
-    );
+    assert_eq!(ev_res.patch.as_ref().unwrap().plugin_state_patch["dual_demo"]["seen"], json!(1));
 
-    let emitted = tokio::time::timeout(Duration::from_secs(2), emit_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let emitted =
+        tokio::time::timeout(Duration::from_secs(2), emit_rx.recv()).await.unwrap().unwrap();
     assert_eq!(emitted["kind"], "external");
     assert_eq!(emitted["payload"]["text"], "go");
 
-    let _ = peer
-        .notify(impromptu_core::plugin::METHOD_PLUGIN_SHUTDOWN, json!({}))
-        .await;
+    let _ = peer.notify(impromptu_core::plugin::METHOD_PLUGIN_SHUTDOWN, json!({})).await;
     drop(peer);
     srv.await.unwrap().unwrap();
 }
 
 #[test] // allow_core_test
-fn build_info_json_formats_version_cl_and_sha() {
+fn build_info_json_formats_version_rev_and_sha() {
     let v = format_build_info_json(
         "impromptu_core",
         "0.1.0",
-        Some("cl/1039075480"),
+        Some("v0.1.0-42"),
         Some("abcdef1"),
         Some("/usr/local/bin/imp"),
     );
     assert_eq!(v["package"], "impromptu_core");
     assert_eq!(v["version"], "0.1.0");
-    assert_eq!(v["current_cl"], 1039075480);
+    assert_eq!(v["build_rev"], "v0.1.0-42");
     assert_eq!(v["git_sha"], "abcdef1");
     assert_eq!(v["exe_path"], "/usr/local/bin/imp");
 
-    let empty = format_build_info_json("impromptu_core", "0.1.0", Some("123"), Some("  "), None);
-    assert!(empty["current_cl"].is_null(), "short CL must be ignored");
+    let empty = format_build_info_json("impromptu_core", "0.1.0", Some("   "), Some("  "), None);
+    assert!(empty["build_rev"].is_null(), "blank rev must be ignored");
     assert!(empty["git_sha"].is_null());
 }
 
 #[cfg(unix)]
 #[tokio::test] // allow_core_test
 async fn plugin_host_config_watch_reloads_on_disk_changes() {
-    use impromptu_services::plugin_host::{DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHost, PluginHostConfig, PluginRuntimeStatus};
+    use impromptu_services::plugin_host::{
+        DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHost, PluginHostConfig,
+        PluginRuntimeStatus,
+    };
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
@@ -829,9 +995,12 @@ async fn plugin_host_config_watch_reloads_on_disk_changes() {
 
 #[tokio::test]
 async fn plugin_builder_method_specs_parity() {
-    use impromptu_core::plugin::{METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST};
-    use impromptu_turn::plugin::{validate_hello_methods, PluginBuilder};
+    use impromptu_core::plugin::{
+        METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL,
+        METHOD_TOOLS_LIST,
+    };
     use impromptu_core::{Func, Output};
+    use impromptu_turn::plugin::{validate_hello_methods, PluginBuilder};
 
     let builder = PluginBuilder::new("demo_specs")
         .version("0.1.0")
@@ -881,10 +1050,7 @@ async fn tool_ui_renderer_inheritance_cycle_guard_and_kernel_trace_stamping() {
     ]
     .into_iter()
     .collect();
-    assert_eq!(
-        resolve_tool_ui_renderer("shell_dry_run", None, |_| None).as_deref(),
-        Some("bash")
-    );
+    assert_eq!(resolve_tool_ui_renderer("shell_dry_run", None, |_| None).as_deref(), Some("bash"));
     assert_eq!(
         resolve_tool_ui_renderer("prod_bash", Some("safe_bash"), |k| links.get(k).copied())
             .as_deref(),
@@ -1023,12 +1189,17 @@ fn plugin_name_validation_reserves_local() {
 }
 
 mod moved_protocol_wire_tests {
-    use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
+    use impromptu_core::plugin::{
+        load_plugins_from_config, CallbackDecl, CallbackDelivery, CallbackMode, Capability,
+        EmitMsg, HelloReply, ModelDecl, PluginManifest, CORE_PLUGIN_RPC_VERSION,
+    };
     use impromptu_core::{Context, Func, Output, Plugin};
-    use impromptu_turn::{Message, ModelReply, StatePatch, StreamChunk};
-    use impromptu_core::plugin::{load_plugins_from_config, CallbackDecl, CallbackDelivery, CallbackMode, Capability, EmitMsg, HelloReply, ModelDecl, PluginManifest, CORE_PLUGIN_RPC_VERSION};
     use impromptu_services::plugin_host::{PluginHost, PluginHostConfig};
-    use impromptu_turn::plugin::{protocol_schema, EventHandleResult, ExecPlugins, ModelCompleteParams, ModelCompleteResult};
+    use impromptu_turn::plugin::{
+        protocol_schema, EventHandleResult, ExecPlugins, ModelCompleteParams, ModelCompleteResult,
+    };
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
+    use impromptu_turn::{Message, ModelReply, StatePatch, StreamChunk};
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
 
@@ -1039,7 +1210,9 @@ mod moved_protocol_wire_tests {
     #[tokio::test]
     async fn host_adapters_install_via_core_plugin_trait() {
         use impromptu_core::plugin::PluginSpec;
-        use impromptu_services::plugin_host::{DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginRuntimeStatus};
+        use impromptu_services::plugin_host::{
+            DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginRuntimeStatus,
+        };
         struct EmptyDesired;
         impl DesiredPluginSource for EmptyDesired {
             fn list_desired(&self) -> Result<Vec<DesiredPluginEntry>, String> {
@@ -1110,7 +1283,9 @@ mod moved_protocol_wire_tests {
     #[tokio::test]
     async fn plugin_host_install_drains_children_and_releases_lock_on_cancel_and_subagent_safe() {
         use impromptu_core::plugin::PluginSpec;
-        use impromptu_services::plugin_host::{DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginRunState, PluginRuntimeStatus};
+        use impromptu_services::plugin_host::{
+            DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginRunState, PluginRuntimeStatus,
+        };
         let dir = tempfile::TempDir::new().unwrap();
         let pdir = dir.path().join("slowstop");
         std::fs::create_dir_all(&pdir).unwrap();
@@ -1202,10 +1377,7 @@ done
         // Wait until plugin reaches Running and holds lock.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if host_probe
-                .status("slowstop")
-                .is_some_and(|s| s.state == PluginRunState::Running)
-            {
+            if host_probe.status("slowstop").is_some_and(|s| s.state == PluginRunState::Running) {
                 break;
             }
             assert!(tokio::time::Instant::now() < deadline, "slowstop never reached Running");
@@ -1217,10 +1389,7 @@ done
         sub_ctx.cancel.cancel();
         let _ = sub_ctx.run().await;
         assert!(host_probe.owns_lock());
-        assert_eq!(
-            host_probe.status("slowstop").map(|s| s.state),
-            Some(PluginRunState::Running)
-        );
+        assert_eq!(host_probe.status("slowstop").map(|s| s.state), Some(PluginRunState::Running));
 
         // Cancel parent Context (force=true 0ms source drain) — app.shutdown hook must still
         // run full >250ms graceful shutdown, publish Stopped, and release lock_path flock.
@@ -1244,7 +1413,10 @@ done
         let h2 = host2.spawn_loop(stop2.clone());
         let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while !host2.owns_lock() {
-            assert!(tokio::time::Instant::now() < deadline2, "host2 failed to acquire released lock");
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "host2 failed to acquire released lock"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         stop2.cancel();
@@ -1255,7 +1427,7 @@ done
     #[tokio::test]
     async fn oop_tools_list_honors_custom_tool_authorizer_extension() {
         use impromptu_core::EventQueue;
-        use impromptu_turn::{DoorClass, TurnState as State, ToolAuthorizer, ToolCall};
+        use impromptu_turn::{DoorClass, ToolAuthorizer, ToolCall, TurnState as State};
         use std::collections::BTreeMap;
         use std::future::Future;
         use std::pin::Pin;
@@ -1276,7 +1448,13 @@ done
                 _door: DoorClass,
             ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
                 let ok = matches!(call.name.as_str(), "alpha" | "probe_list");
-                Box::pin(async move { if ok { Ok(()) } else { Err("denied".into()) } })
+                Box::pin(async move {
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err("denied".into())
+                    }
+                })
             }
         }
 
@@ -1383,126 +1561,137 @@ done
             .await
             .unwrap();
         assert_eq!(res2.output.as_deref(), Ok("alpha,beta"));
-        let _ = ctx.dispatch_turn_event(impromptu_core::Event::new("app.shutdown", json!({})), 0, &q, &stop).await;
+        let _ = ctx
+            .dispatch_turn_event(
+                impromptu_core::Event::new("app.shutdown", json!({})),
+                0,
+                &q,
+                &stop,
+            )
+            .await;
     }
 
-#[test] // allow_core_test
-fn plugin_protocol_models_wire_and_reliable_callback_manifest_parity() {
-    assert_eq!(Capability::parse("models"), Ok(Capability::Models));
-    assert_eq!(Capability::Models.as_str(), "models");
+    #[test] // allow_core_test
+    fn plugin_protocol_models_wire_and_reliable_callback_manifest_parity() {
+        assert_eq!(Capability::parse("models"), Ok(Capability::Models));
+        assert_eq!(Capability::Models.as_str(), "models");
 
-    let manifest: PluginManifest = serde_json::from_value(json!({
-        "name": "acme-models",
-        "callbacks": [
-            {
-                "pattern": "turn.done",
-                "mode": "observe",
-                "delivery": "reliable",
-                "priority": -10
-            },
-            {
-                "pattern": "step.done",
-                "mode": "observe",
-                "non_lossy": true
-            },
-            {
-                "pattern": "model.chunk",
-                "mode": "observe"
-            }
-        ],
-        "models": [
-            {
-                "name": "acme",
-                "schemes": ["acme"],
-                "models": ["acme/gemini-2.5-pro"],
-                "timeout_ms": 60000
-            }
-        ]
-    }))
-    .unwrap();
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "name": "acme-models",
+            "callbacks": [
+                {
+                    "pattern": "turn.done",
+                    "mode": "observe",
+                    "delivery": "reliable",
+                    "priority": -10
+                },
+                {
+                    "pattern": "step.done",
+                    "mode": "observe",
+                    "non_lossy": true
+                },
+                {
+                    "pattern": "model.chunk",
+                    "mode": "observe"
+                }
+            ],
+            "models": [
+                {
+                    "name": "acme",
+                    "schemes": ["acme"],
+                    "models": ["acme/gemini-2.5-pro"],
+                    "timeout_ms": 60000
+                }
+            ]
+        }))
+        .unwrap();
 
-    assert_eq!(manifest.callbacks.len(), 3);
-    assert!(manifest.callbacks[0].non_lossy);
-    assert!(manifest.callbacks[0].is_non_lossy());
-    assert_eq!(manifest.callbacks[0].delivery, CallbackDelivery::Reliable);
-    assert_eq!(manifest.callbacks[0].priority, -10);
+        assert_eq!(manifest.callbacks.len(), 3);
+        assert!(manifest.callbacks[0].non_lossy);
+        assert!(manifest.callbacks[0].is_non_lossy());
+        assert_eq!(manifest.callbacks[0].delivery, CallbackDelivery::Reliable);
+        assert_eq!(manifest.callbacks[0].priority, -10);
 
-    assert!(manifest.callbacks[1].non_lossy);
-    assert_eq!(manifest.callbacks[1].delivery, CallbackDelivery::Reliable);
-    assert_eq!(manifest.callbacks[1].priority, 0);
+        assert!(manifest.callbacks[1].non_lossy);
+        assert_eq!(manifest.callbacks[1].delivery, CallbackDelivery::Reliable);
+        assert_eq!(manifest.callbacks[1].priority, 0);
 
-    assert!(!manifest.callbacks[2].non_lossy);
-    assert!(!manifest.callbacks[2].is_non_lossy());
-    assert_eq!(manifest.callbacks[2].delivery, CallbackDelivery::Default);
+        assert!(!manifest.callbacks[2].non_lossy);
+        assert!(!manifest.callbacks[2].is_non_lossy());
+        assert_eq!(manifest.callbacks[2].delivery, CallbackDelivery::Default);
 
-    // Invalid delivery variant must fail loudly.
-    assert!(serde_json::from_value::<CallbackDecl>(json!({
-        "pattern": "turn.done",
-        "delivery": "best_effort"
-    }))
-    .is_err());
+        // Invalid delivery variant must fail loudly.
+        assert!(serde_json::from_value::<CallbackDecl>(json!({
+            "pattern": "turn.done",
+            "delivery": "best_effort"
+        }))
+        .is_err());
 
-    assert_eq!(manifest.models.len(), 1);
-    assert_eq!(manifest.models[0].schemes, vec!["acme"]);
-    assert_eq!(manifest.models[0].timeout_ms, Some(60_000));
+        assert_eq!(manifest.models.len(), 1);
+        assert_eq!(manifest.models[0].schemes, vec!["acme"]);
+        assert_eq!(manifest.models[0].timeout_ms, Some(60_000));
 
-    // Round-trip core::rpc contract payloads: HelloReply.models, ModelCompleteParams,
-    // ModelCompleteResult, StreamChunk, and EventHandleResult.retry.
-    let reg = HelloReply {
-        rpc_version: CORE_PLUGIN_RPC_VERSION,
-        name: Some("acme".into()),
-        version: Some("0.1.0".into()),
-        events: manifest.callbacks.clone(),
-        models: manifest.models.clone(),
-        ..Default::default()
-    };
-    let reg_back: HelloReply = serde_json::from_str(&serde_json::to_string(&reg).unwrap()).unwrap();
-    assert_eq!(reg_back, reg);
-
-    // Backward-compatible HelloReply & EventHandleResult deserialization when optional fields are omitted.
-    let legacy_reg: HelloReply = serde_json::from_value(json!({"name": "legacy"})).unwrap();
-    assert!(legacy_reg.models.is_empty());
-    assert!(!legacy_reg.has_background_source);
-    assert!(legacy_reg.config_schema.is_none());
-
-    // Round-trip H2a HelloParams.{host, config} and HelloReply.{has_background_source, config_schema}.
-    use impromptu_core::plugin::{plugin_spec_from_manifest_toml, HelloParams, HostContext, PluginPolicyConfig};
-    use std::path::PathBuf;
-    let hp = HelloParams {
-        rpc_version: CORE_PLUGIN_RPC_VERSION,
-        agent_id: "lead".into(),
-        runtime_id: 7,
-        granted: vec!["tools".into()],
-        group_configs: Default::default(),
-        auth_token: None,
-        host: HostContext {
-            cwd: Some(PathBuf::from("/tmp/ws")),
-            store_target: Some("/tmp/store.db".into()),
-            principal: Some("lead".into()),
-            role: Some("lead".into()),
-            is_subagent: true,
-            spawn_depth: 2,
+        // Round-trip core::rpc contract payloads: HelloReply.models, ModelCompleteParams,
+        // ModelCompleteResult, StreamChunk, and EventHandleResult.retry.
+        let reg = HelloReply {
+            rpc_version: CORE_PLUGIN_RPC_VERSION,
+            name: Some("acme".into()),
+            version: Some("0.1.0".into()),
+            events: manifest.callbacks.clone(),
+            models: manifest.models.clone(),
             ..Default::default()
-        },
-        config: json!({ "timeout_secs": 45 }),
-    };
-    let hp_back: HelloParams = serde_json::from_str(&serde_json::to_string(&hp).unwrap()).unwrap();
-    assert_eq!(hp_back, hp);
+        };
+        let reg_back: HelloReply =
+            serde_json::from_str(&serde_json::to_string(&reg).unwrap()).unwrap();
+        assert_eq!(reg_back, reg);
 
-    let reg_h2a = HelloReply {
-        rpc_version: CORE_PLUGIN_RPC_VERSION,
-        name: Some("acme".into()),
-        has_background_source: true,
-        config_schema: Some(json!({ "section": "acme", "fields": [] })),
-        ..Default::default()
-    };
-    let reg_h2a_back: HelloReply =
-        serde_json::from_str(&serde_json::to_string(&reg_h2a).unwrap()).unwrap();
-    assert_eq!(reg_h2a_back, reg_h2a);
+        // Backward-compatible HelloReply & EventHandleResult deserialization when optional fields are omitted.
+        let legacy_reg: HelloReply = serde_json::from_value(json!({"name": "legacy"})).unwrap();
+        assert!(legacy_reg.models.is_empty());
+        assert!(!legacy_reg.has_background_source);
+        assert!(legacy_reg.config_schema.is_none());
 
-    // Single-source [capabilities] in plugin.toml: default-deny when grant_manifest=false,
-    // inherited cleanly when grant_manifest=true, and rejects unknown fields loudly.
-    let cap_toml = r#"
+        // Round-trip H2a HelloParams.{host, config} and HelloReply.{has_background_source, config_schema}.
+        use impromptu_core::plugin::{
+            plugin_spec_from_manifest_toml, HelloParams, HostContext, PluginPolicyConfig,
+        };
+        use std::path::PathBuf;
+        let hp = HelloParams {
+            rpc_version: CORE_PLUGIN_RPC_VERSION,
+            agent_id: "lead".into(),
+            runtime_id: 7,
+            granted: vec!["tools".into()],
+            group_configs: Default::default(),
+            auth_token: None,
+            host: HostContext {
+                cwd: Some(PathBuf::from("/tmp/ws")),
+                store_target: Some("/tmp/store.db".into()),
+                principal: Some("lead".into()),
+                role: Some("lead".into()),
+                is_subagent: true,
+                spawn_depth: 2,
+                ..Default::default()
+            },
+            config: json!({ "timeout_secs": 45 }),
+        };
+        let hp_back: HelloParams =
+            serde_json::from_str(&serde_json::to_string(&hp).unwrap()).unwrap();
+        assert_eq!(hp_back, hp);
+
+        let reg_h2a = HelloReply {
+            rpc_version: CORE_PLUGIN_RPC_VERSION,
+            name: Some("acme".into()),
+            has_background_source: true,
+            config_schema: Some(json!({ "section": "acme", "fields": [] })),
+            ..Default::default()
+        };
+        let reg_h2a_back: HelloReply =
+            serde_json::from_str(&serde_json::to_string(&reg_h2a).unwrap()).unwrap();
+        assert_eq!(reg_h2a_back, reg_h2a);
+
+        // Single-source [capabilities] in plugin.toml: default-deny when grant_manifest=false,
+        // inherited cleanly when grant_manifest=true, and rejects unknown fields loudly.
+        let cap_toml = r#"
 name = "cap_demo"
 cmd = ["sh", "-c", "true"]
 [capabilities]
@@ -1510,189 +1699,203 @@ allow = ["tools", "events.emit"]
 emit_allow = ["loop_breaker.escalate"]
 allow_in_subagent = true
 "#;
-    let root = PathBuf::from("/tmp");
-    let denied_spec = plugin_spec_from_manifest_toml(
-        "cap_demo",
-        cap_toml,
-        root.clone(),
-        &PluginPolicyConfig::default(),
-    )
-    .unwrap();
-    assert!(denied_spec.allowed.as_strings().is_empty());
-    assert!(denied_spec.emit_allow.is_empty());
-    assert!(!denied_spec.allow_in_subagent);
+        let root = PathBuf::from("/tmp");
+        let denied_spec = plugin_spec_from_manifest_toml(
+            "cap_demo",
+            cap_toml,
+            root.clone(),
+            &PluginPolicyConfig::default(),
+        )
+        .unwrap();
+        assert!(denied_spec.allowed.as_strings().is_empty());
+        assert!(denied_spec.emit_allow.is_empty());
+        assert!(!denied_spec.allow_in_subagent);
 
-    let granted_spec = plugin_spec_from_manifest_toml(
-        "cap_demo",
-        cap_toml,
-        root.clone(),
-        &PluginPolicyConfig { grant_manifest: true, ..Default::default() },
-    )
-    .unwrap();
-    assert!(granted_spec.allowed.allows(Capability::Tools));
-    assert!(granted_spec.allowed.allows(Capability::EventsEmit));
-    assert_eq!(granted_spec.emit_allow, vec!["loop_breaker.escalate"]);
-    assert!(granted_spec.allow_in_subagent);
+        let granted_spec = plugin_spec_from_manifest_toml(
+            "cap_demo",
+            cap_toml,
+            root.clone(),
+            &PluginPolicyConfig { grant_manifest: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(granted_spec.allowed.allows(Capability::Tools));
+        assert!(granted_spec.allowed.allows(Capability::EventsEmit));
+        assert_eq!(granted_spec.emit_allow, vec!["loop_breaker.escalate"]);
+        assert!(granted_spec.allow_in_subagent);
 
-    // Explicit narrowing in [plugins.<name>] must revoke allow_in_subagent & empty lists
-    // even when grant_manifest = true.
-    let narrowed_policy: PluginPolicyConfig = impromptu_core::config::parse_toml_str(
+        // Explicit narrowing in [plugins.<name>] must revoke allow_in_subagent & empty lists
+        // even when grant_manifest = true.
+        let narrowed_policy: PluginPolicyConfig = impromptu_core::config::parse_toml_str(
         "grant_manifest = true\nallow_in_subagent = false\nemit_allow = []\nallow = [\"tools\"]\n",
     )
     .unwrap();
-    let narrowed_spec =
-        plugin_spec_from_manifest_toml("cap_demo", cap_toml, root.clone(), &narrowed_policy)
-            .unwrap();
-    assert!(narrowed_spec.allowed.allows(Capability::Tools));
-    assert!(!narrowed_spec.allowed.allows(Capability::EventsEmit));
-    assert!(narrowed_spec.emit_allow.is_empty());
-    assert!(!narrowed_spec.allow_in_subagent);
+        let narrowed_spec =
+            plugin_spec_from_manifest_toml("cap_demo", cap_toml, root.clone(), &narrowed_policy)
+                .unwrap();
+        assert!(narrowed_spec.allowed.allows(Capability::Tools));
+        assert!(!narrowed_spec.allowed.allows(Capability::EventsEmit));
+        assert!(narrowed_spec.emit_allow.is_empty());
+        assert!(!narrowed_spec.allow_in_subagent);
 
-    assert!(plugin_spec_from_manifest_toml(
-        "bad",
-        "name = \"bad\"\ncmd = [\"true\"]\n[capabilities]\ntypo_key = true\n",
-        root,
-        &PluginPolicyConfig::default(),
-    )
-    .is_err());
+        assert!(plugin_spec_from_manifest_toml(
+            "bad",
+            "name = \"bad\"\ncmd = [\"true\"]\n[capabilities]\ntypo_key = true\n",
+            root,
+            &PluginPolicyConfig::default(),
+        )
+        .is_err());
 
-    // Embedded manifests parsed without an on-disk root directory (`PathBuf::new()`) skip
-    // filesystem-relative skill paths (including traversal attempts) and keep inline skills.
-    let embedded_skills = plugin_spec_from_manifest_toml(
+        // Embedded manifests parsed without an on-disk root directory (`PathBuf::new()`) skip
+        // filesystem-relative skill paths (including traversal attempts) and keep inline skills.
+        let embedded_skills = plugin_spec_from_manifest_toml(
         "embedded_sk",
         "name = \"embedded_sk\"\ncmd = [\"true\"]\nskills = [\n  \"skills/demo/SKILL.md\",\n  \"../escape/SKILL.md\",\n  { name = \"on_disk\", description = \"d\", path = \"skills/x.md\" },\n  { name = \"inline_ok\", description = \"ok\", body = \"hi\" },\n]\n",
         std::path::PathBuf::new(),
         &PluginPolicyConfig { grant_manifest: true, ..Default::default() },
     )
     .expect("embedded manifest with skills should parse without an on-disk root_dir");
-    assert!(embedded_skills.skill_paths.is_empty());
-    assert_eq!(embedded_skills.skills.len(), 1);
-    assert_eq!(embedded_skills.skills[0].name, "inline_ok");
-    let legacy_res: EventHandleResult = serde_json::from_value(json!({})).unwrap();
-    assert!(!legacy_res.retry);
+        assert!(embedded_skills.skill_paths.is_empty());
+        assert_eq!(embedded_skills.skills.len(), 1);
+        assert_eq!(embedded_skills.skills[0].name, "inline_ok");
+        let legacy_res: EventHandleResult = serde_json::from_value(json!({})).unwrap();
+        assert!(!legacy_res.retry);
 
-    let retry_res = EventHandleResult { retry: true, ..Default::default() };
-    assert_eq!(
-        serde_json::from_str::<EventHandleResult>(&serde_json::to_string(&retry_res).unwrap())
-            .unwrap(),
-        retry_res
-    );
+        let retry_res = EventHandleResult { retry: true, ..Default::default() };
+        assert_eq!(
+            serde_json::from_str::<EventHandleResult>(&serde_json::to_string(&retry_res).unwrap())
+                .unwrap(),
+            retry_res
+        );
 
-    let req = ModelCompleteParams {
-        model: "acme/gemini-2.5-pro".into(),
-        messages: vec![Message::user("hello")],
-        tool_specs: vec![spec_t("read_file")],
-        stream: true,
-    };
-    assert_eq!(
-        serde_json::from_str::<ModelCompleteParams>(&serde_json::to_string(&req).unwrap()).unwrap(),
-        req
-    );
+        let req = ModelCompleteParams {
+            model: "acme/gemini-2.5-pro".into(),
+            messages: vec![Message::user("hello")],
+            tool_specs: vec![spec_t("read_file")],
+            stream: true,
+            effort: Some(impromptu_turn::ReasoningEffort::Low),
+        };
+        assert_eq!(
+            serde_json::from_str::<ModelCompleteParams>(&serde_json::to_string(&req).unwrap())
+                .unwrap(),
+            req
+        );
 
-    let chunk = StreamChunk::Thought("plan".into());
-    assert_eq!(
-        serde_json::from_str::<StreamChunk>(&serde_json::to_string(&chunk).unwrap()).unwrap(),
-        chunk
-    );
+        let chunk = StreamChunk::Thought("plan".into());
+        assert_eq!(
+            serde_json::from_str::<StreamChunk>(&serde_json::to_string(&chunk).unwrap()).unwrap(),
+            chunk
+        );
 
-    let done = ModelCompleteResult {
-        reply: ModelReply { text: "hi".into(), ms: 12, ..Default::default() },
-    };
-    assert_eq!(
-        serde_json::from_str::<ModelCompleteResult>(&serde_json::to_string(&done).unwrap()).unwrap(),
-        done
-    );
+        let done = ModelCompleteResult {
+            reply: ModelReply { text: "hi".into(), ms: 12, ..Default::default() },
+        };
+        assert_eq!(
+            serde_json::from_str::<ModelCompleteResult>(&serde_json::to_string(&done).unwrap())
+                .unwrap(),
+            done
+        );
 
-    // Verify JSON Schema exports core::rpc contract methods, manifest models, and capabilities.
-    let schema = protocol_schema();
-    assert_eq!(schema["rpc_version"], CORE_PLUGIN_RPC_VERSION);
-    let caps = schema["capability"]["enum"].as_array().unwrap();
-    assert!(caps.iter().any(|v| v == "models"));
-    let manifest_props = schema["manifest"]["properties"].as_object().unwrap();
-    assert!(manifest_props.contains_key("models"));
-    let rpc_str = serde_json::to_string(&schema["rpc_methods"]).unwrap();
-    for tok in ["model/complete", "event/handle", "tools/call", "plugin_state_patch", "retry"] {
-        assert!(rpc_str.contains(tok), "missing schema token '{tok}'");
+        // Verify JSON Schema exports core::rpc contract methods, manifest models, and capabilities.
+        let schema = protocol_schema();
+        assert_eq!(schema["rpc_version"], CORE_PLUGIN_RPC_VERSION);
+        let caps = schema["capability"]["enum"].as_array().unwrap();
+        assert!(caps.iter().any(|v| v == "models"));
+        let manifest_props = schema["manifest"]["properties"].as_object().unwrap();
+        assert!(manifest_props.contains_key("models"));
+        let rpc_str = serde_json::to_string(&schema["rpc_methods"]).unwrap();
+        for tok in ["model/complete", "event/handle", "tools/call", "plugin_state_patch", "retry"] {
+            assert!(rpc_str.contains(tok), "missing schema token '{tok}'");
+        }
+        let _ = CallbackMode::Observe;
+        let _ = ModelDecl::default();
     }
-    let _ = CallbackMode::Observe;
-    let _ = ModelDecl::default();
-}
 
-#[tokio::test] // allow_core_test
-async fn state_patch_wire_and_context_apply_behaviors() {
-    // 1. Wire round-trip for EventHandleResult.patch and schema exposure.
-    let patch = StatePatch {
-        prepend_system: Some("PRE".into()),
-        append_system: Some("APP".into()),
-        allow_tools: Some(vec!["keep".into()]),
-        deny_tools: Some(vec!["drop".into()]),
-        replace_messages: Some(vec![Message::user("compacted")]),
-        plugin_state_patch: std::collections::BTreeMap::from([("p.k".into(), json!(42))]),
-        ..Default::default()
-    };
-    let wire_res = EventHandleResult {
-        patch: Some(patch.clone()),
-        ..Default::default()
-    };
-    let rt: EventHandleResult =
-        serde_json::from_str(&serde_json::to_string(&wire_res).unwrap()).unwrap();
-    assert_eq!(rt, wire_res);
+    #[tokio::test] // allow_core_test
+    async fn state_patch_wire_and_context_apply_behaviors() {
+        // 1. Wire round-trip for EventHandleResult.patch and schema exposure.
+        let patch = StatePatch {
+            prepend_system: Some("PRE".into()),
+            append_system: Some("APP".into()),
+            allow_tools: Some(vec!["keep".into()]),
+            deny_tools: Some(vec!["drop".into()]),
+            replace_messages: Some(vec![Message::user("compacted")]),
+            plugin_state_patch: std::collections::BTreeMap::from([("p.k".into(), json!(42))]),
+            ..Default::default()
+        };
+        let wire_res = EventHandleResult { patch: Some(patch.clone()), ..Default::default() };
+        let rt: EventHandleResult =
+            serde_json::from_str(&serde_json::to_string(&wire_res).unwrap()).unwrap();
+        assert_eq!(rt, wire_res);
 
-    // 2. State::apply_patch applies system_prompt, allow/deny_tools, plugin_state_patch, and
-    //    replace_messages directly.
-    let mut ctx = Context::default();
-    ctx.set_system_prompt("BASE");
-    ctx.tool(Func::tool(spec_t("keep"), |_| async { Ok(Output::text("ok")) }));
-    ctx.tool(Func::tool(spec_t("drop"), |_| async { Ok(Output::text("ok")) }));
-    ctx.tool(Func::tool(spec_t("other"), |_| async { Ok(Output::text("ok")) }));
-    let __ts: Vec<_> = ctx.funcs.iter().filter_map(|f| f.tool_schema().cloned()).collect();
-    let __sp = ctx.system_prompt();
-    ctx.update_turn_state(|s| { s.tool_specs = __ts; s.system_prompt = __sp; });
-    ctx.update_turn_state(|s| s.apply_patch(StatePatch {
-        prepend_system: Some("TOP".into()),
-        append_system: Some("BOT".into()),
-        allow_tools: Some(vec!["keep".into(), "drop".into()]),
-        deny_tools: Some(vec!["drop".into()]),
-        plugin_state_patch: std::collections::BTreeMap::from([("patcher.ready".into(), json!(true))]),
-        replace_messages: Some(vec![Message::user("trimmed")]),
-        ..Default::default()
-    }));
-    assert_eq!(ctx.turn_state().system_prompt, "TOP\nBASE\nBOT");
-    assert_eq!(ctx.plugin_state_get("patcher.ready").as_ref(), Some(&json!(true)));
-    let names: Vec<String> = ctx.turn_state().tool_specs.iter().filter_map(|v| v["name"].as_str().map(str::to_string)).collect();
-    assert_eq!(names, vec!["keep"]);
-    assert_eq!(*ctx.turn_state().messages, vec![Message::user("trimmed")]);
-}
+        // 2. State::apply_patch applies system_prompt, allow/deny_tools, plugin_state_patch, and
+        //    replace_messages directly.
+        let mut ctx = Context::default();
+        ctx.set_system_prompt("BASE");
+        ctx.tool(Func::tool(spec_t("keep"), |_| async { Ok(Output::text("ok")) }));
+        ctx.tool(Func::tool(spec_t("drop"), |_| async { Ok(Output::text("ok")) }));
+        ctx.tool(Func::tool(spec_t("other"), |_| async { Ok(Output::text("ok")) }));
+        let __ts: Vec<_> = ctx.funcs.iter().filter_map(|f| f.tool_schema().cloned()).collect();
+        let __sp = ctx.system_prompt();
+        ctx.update_turn_state(|s| {
+            s.tool_specs = __ts;
+            s.system_prompt = __sp;
+        });
+        ctx.update_turn_state(|s| {
+            s.apply_patch(StatePatch {
+                prepend_system: Some("TOP".into()),
+                append_system: Some("BOT".into()),
+                allow_tools: Some(vec!["keep".into(), "drop".into()]),
+                deny_tools: Some(vec!["drop".into()]),
+                plugin_state_patch: std::collections::BTreeMap::from([(
+                    "patcher.ready".into(),
+                    json!(true),
+                )]),
+                replace_messages: Some(vec![Message::user("trimmed")]),
+                ..Default::default()
+            })
+        });
+        assert_eq!(ctx.turn_state().system_prompt, "TOP\nBASE\nBOT");
+        assert_eq!(ctx.plugin_state_get("patcher.ready").as_ref(), Some(&json!(true)));
+        let names: Vec<String> = ctx
+            .turn_state()
+            .tool_specs
+            .iter()
+            .filter_map(|v| v["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(names, vec!["keep"]);
+        assert_eq!(*ctx.turn_state().messages, vec![Message::user("trimmed")]);
+    }
 
-#[tokio::test]
-async fn emit_msg_targets_wire_and_capability_gating() {
-    // 1. Wire compatibility: omitted targets defaults to empty; non-empty round-trips.
-    let legacy: EmitMsg = serde_json::from_value(json!({
-        "kind": "ping",
-        "payload": {"k": 1},
-        "priority": 2
-    }))
-    .unwrap();
-    assert!(legacy.targets.is_empty());
-    let encoded_legacy = serde_json::to_value(&legacy).unwrap();
-    assert!(encoded_legacy.get("targets").is_none());
+    #[tokio::test]
+    async fn emit_msg_targets_wire_and_capability_gating() {
+        // 1. Wire compatibility: omitted targets defaults to empty; non-empty round-trips.
+        let legacy: EmitMsg = serde_json::from_value(json!({
+            "kind": "ping",
+            "payload": {"k": 1},
+            "priority": 2
+        }))
+        .unwrap();
+        assert!(legacy.targets.is_empty());
+        let encoded_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(encoded_legacy.get("targets").is_none());
 
-    let targeted = EmitMsg {
-        kind: "ping".into(),
-        payload: json!({"k": 2}),
-        parts: Vec::new(),
-        priority: 0,
-        targets: vec!["http://peer/events".into()],
-    };
-    let round: EmitMsg = serde_json::from_value(serde_json::to_value(&targeted).unwrap()).unwrap();
-    assert_eq!(round.targets, vec!["http://peer/events".to_string()]);
+        let targeted = EmitMsg {
+            kind: "ping".into(),
+            payload: json!({"k": 2}),
+            parts: Vec::new(),
+            priority: 0,
+            targets: vec!["http://peer/events".into()],
+        };
+        let round: EmitMsg =
+            serde_json::from_value(serde_json::to_value(&targeted).unwrap()).unwrap();
+        assert_eq!(round.targets, vec!["http://peer/events".to_string()]);
 
-    // 2. Real OOP child subprocess emitting event/emit with `targets` via ExecPlugins -> EmitRouter.
-    let tmp = tempfile::tempdir().unwrap();
-    let pdir = tmp.path().join("oop_tgt");
-    std::fs::create_dir_all(&pdir).unwrap();
-    let script = pdir.join("oop_emit_targets.sh");
-    std::fs::write(
+        // 2. Real OOP child subprocess emitting event/emit with `targets` via ExecPlugins -> EmitRouter.
+        let tmp = tempfile::tempdir().unwrap();
+        let pdir = tmp.path().join("oop_tgt");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let script = pdir.join("oop_emit_targets.sh");
+        std::fs::write(
         &script,
         r#"#!/bin/sh
 while IFS= read -r line; do
@@ -1715,15 +1918,15 @@ done
 "#,
     )
     .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
-    }
-    let manifest = pdir.join("plugin.toml");
-    std::fs::write(
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        let manifest = pdir.join("plugin.toml");
+        std::fs::write(
         &manifest,
         format!(
             "name = \"oop_tgt\"\nversion = \"0.1.0\"\nrpc_version = 1\nhandshake = true\nhas_background_source = true\ncmd = [\"{}\"]\n\n[[callbacks]]\npattern = \"app.start\"\nmode = \"blocking\"\nstate = \"none\"\n\n[capabilities]\nallow = [\"events.blocking\", \"events.emit\"]\nemit_allow = [\"net.out\", \"shutdown\"]\n",
@@ -1731,8 +1934,8 @@ done
         ),
     )
     .unwrap();
-    let cfg = tmp.path().join("config.toml");
-    std::fs::write(
+        let cfg = tmp.path().join("config.toml");
+        std::fs::write(
         &cfg,
         format!(
             "[plugins]\npaths = [\"{}\"]\n\n[plugins.oop_tgt]\nallow = [\"events.blocking\", \"events.emit\"]\nemit_allow = [\"net.out\", \"shutdown\"]\n",
@@ -1741,36 +1944,37 @@ done
     )
     .unwrap();
 
-    let oop_routed = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
-    let oop_c = oop_routed.clone();
-    let specs = load_plugins_from_config(Some(&cfg)).unwrap();
-    let mut oop = ExecPlugins::from_specs(specs);
-    oop.prepare().await.unwrap();
+        let oop_routed = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let oop_c = oop_routed.clone();
+        let specs = load_plugins_from_config(Some(&cfg)).unwrap();
+        let mut oop = ExecPlugins::from_specs(specs);
+        oop.prepare().await.unwrap();
 
-    let mut oop_ctx = Context::default();
-    oop_ctx.on_emit("http", move |inp, _| {
-        let oop_c = oop_c.clone();
-        async move {
-            oop_c.lock().unwrap().push((inp.name, inp.event.payload));
-            Ok(Output::default())
-        }
-    });
-    oop.register(&mut oop_ctx);
-    oop_ctx.run().await.unwrap();
+        let mut oop_ctx = Context::default();
+        oop_ctx.on_emit("http", move |inp, _| {
+            let oop_c = oop_c.clone();
+            async move {
+                oop_c.lock().unwrap().push((inp.name, inp.event.payload));
+                Ok(Output::default())
+            }
+        });
+        oop.register(&mut oop_ctx);
+        oop_ctx.run().await.unwrap();
 
-    assert_eq!(
-        *oop_routed.lock().unwrap(),
-        vec![("http://oop/good".into(), json!({"from": "oop"}))]
-    );
-}
-
+        assert_eq!(
+            *oop_routed.lock().unwrap(),
+            vec![("http://oop/good".into(), json!({"from": "oop"}))]
+        );
+    }
 }
 
 #[tokio::test]
 async fn host_adapters_implement_core_plugin_trait() {
-    use impromptu_core::{Context, Event, Plugin};
     use impromptu_core::plugin::PluginSpec;
-    use impromptu_services::plugin_host::{DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHost, PluginHostConfig};
+    use impromptu_core::{Context, Event, Plugin};
+    use impromptu_services::plugin_host::{
+        DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHost, PluginHostConfig,
+    };
     use impromptu_turn::plugin::ExecPlugins;
     use serde_json::json;
     use std::sync::Arc;
@@ -1795,7 +1999,10 @@ async fn host_adapters_implement_core_plugin_trait() {
         }
     }
     let host = PluginHost::new(
-        PluginHostConfig { tick_interval: Duration::from_millis(50), ..PluginHostConfig::default() },
+        PluginHostConfig {
+            tick_interval: Duration::from_millis(50),
+            ..PluginHostConfig::default()
+        },
         Arc::new(EmptyDesired),
         Arc::new(NoopEmit),
         None,
@@ -1890,15 +2097,20 @@ done
     octx.plugin_state_insert("foreign.secret", json!("keep"));
     octx.install(&oop).unwrap();
 
-    let (q, stop) = (impromptu_core::EventQueue::default(), impromptu_core::CancellationToken::new());
+    let (q, stop) =
+        (impromptu_core::EventQueue::default(), impromptu_core::CancellationToken::new());
     // Foreign state_patch write is rejected and leaves state untouched (C0).
-    let err = octx.dispatch_turn_event(Event::new("kv.step", json!({"mode": "bad_patch"})), 1, &q, &stop).await;
+    let err = octx
+        .dispatch_turn_event(Event::new("kv.step", json!({"mode": "bad_patch"})), 1, &q, &stop)
+        .await;
     assert!(err.is_err(), "foreign state_patch must fail: {err:?}");
     assert_eq!(octx.plugin_state_get("oop_kv.seed"), Some(json!(41)));
     assert_eq!(octx.plugin_state_get("foreign.secret"), Some(json!("keep")));
 
     // Valid own-namespace state_patch commits upsert + None deletion atomically.
-    octx.dispatch_turn_event(Event::new("kv.step", json!({"mode": "ok"})), 2, &q, &stop).await.unwrap();
+    octx.dispatch_turn_event(Event::new("kv.step", json!({"mode": "ok"})), 2, &q, &stop)
+        .await
+        .unwrap();
     assert_eq!(octx.plugin_state_get("oop_kv.seed"), Some(json!(42)));
     assert_eq!(octx.plugin_state_get("oop_kv.obsolete"), None);
     assert_eq!(octx.plugin_state_get("oop_kv.checked_forbidden"), Some(json!(true)));
@@ -1907,11 +2119,11 @@ done
 
 #[tokio::test]
 async fn plugin_builder_stateful_tools_and_ownership_oop() {
+    use impromptu_core::plugin::{CallbackDecl, CallbackMode, EventParams};
+    use impromptu_core::rpc::{RpcError, RpcPeer, RpcRegistry};
     use impromptu_core::{Func, Output};
     use impromptu_turn::plugin::rpc::{StateGetParams, StateGetResult};
-    use impromptu_core::plugin::{CallbackDecl, CallbackMode, EventParams};
     use impromptu_turn::plugin::{EventHandleResult, PluginBuilder, ToolCallResult};
-    use impromptu_core::rpc::{RpcError, RpcPeer, RpcRegistry};
     use impromptu_turn::{StatePatch, TurnState};
     use std::time::Duration;
 
@@ -1932,15 +2144,11 @@ async fn plugin_builder_stateful_tools_and_ownership_oop() {
                     "foreign key read must error in OOP"
                 );
                 if inp.payload()["bad_write"].as_bool() == Some(true) {
-                    return Ok(Output::text("bad")
-                        .with_state_put("foreign.secret", json!("pwned")));
+                    return Ok(Output::text("bad").with_state_put("foreign.secret", json!("pwned")));
                 }
-                let n = st("kv_plug.count".into())
-                    .await
-                    .unwrap()
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
-                    + 1;
+                let n =
+                    st("kv_plug.count".into()).await.unwrap().and_then(|v| v.as_i64()).unwrap_or(0)
+                        + 1;
                 Ok(Output::text(format!("count={n}"))
                     .with_state_put("kv_plug.count", json!(n))
                     .with_state_delete("kv_plug.drop"))
@@ -1959,8 +2167,7 @@ async fn plugin_builder_stateful_tools_and_ownership_oop() {
                     let mut res = EventHandleResult::default();
                     match params.payload["mode"].as_str().unwrap_or("ok") {
                         "bad_state_patch" => {
-                            res.state_patch
-                                .insert("foreign.secret".into(), Some(json!("no")));
+                            res.state_patch.insert("foreign.secret".into(), Some(json!("no")));
                         }
                         "bad_directive_patch" => {
                             res.patch = Some(StatePatch {
@@ -1980,8 +2187,7 @@ async fn plugin_builder_stateful_tools_and_ownership_oop() {
                             let cur: Option<serde_json::Value> =
                                 slot.state_get("kv_plug.count").await?;
                             let n = cur.and_then(|v| v.as_i64()).unwrap_or(0);
-                            res.state_patch
-                                .insert("kv_plug.count".into(), Some(json!(n + 10)));
+                            res.state_patch.insert("kv_plug.count".into(), Some(json!(n + 10)));
                         }
                     }
                     Ok(res)
@@ -1994,16 +2200,16 @@ async fn plugin_builder_stateful_tools_and_ownership_oop() {
     let (host_side, plugin_side) = tokio::io::duplex(64 * 1024);
     let (pr, pw) = tokio::io::split(plugin_side);
     let (hr, hw) = tokio::io::split(host_side);
-    let oop_state = std::sync::Arc::new(std::sync::Mutex::new(
-        std::collections::BTreeMap::from([
-            ("kv_plug.count".to_string(), json!(4)),
-            ("kv_plug.drop".to_string(), json!("bye")),
-            ("foreign.secret".to_string(), json!("safe")),
-        ]),
-    ));
+    let oop_state = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::from([
+        ("kv_plug.count".to_string(), json!(4)),
+        ("kv_plug.drop".to_string(), json!("bye")),
+        ("foreign.secret".to_string(), json!("safe")),
+    ])));
     let oop_state_srv = std::sync::Arc::clone(&oop_state);
     let plugin_task =
-        tokio::spawn(async move { build_plugin().serve_io(tokio::io::BufReader::new(pr), pw).await });
+        tokio::spawn(
+            async move { build_plugin().serve_io(tokio::io::BufReader::new(pr), pw).await },
+        );
     let mut reg = RpcRegistry::new();
     reg.register_rpc(
         impromptu_turn::plugin::rpc::METHOD_STATE_GET,
@@ -2046,10 +2252,7 @@ async fn plugin_builder_stateful_tools_and_ownership_oop() {
     assert!(!res.state_patch.contains_key("foreign.secret"));
 
     let _ = peer
-        .notify(
-            impromptu_turn::plugin::rpc::METHOD_PLUGIN_SHUTDOWN,
-            json!({ "reason": "done" }),
-        )
+        .notify(impromptu_turn::plugin::rpc::METHOD_PLUGIN_SHUTDOWN, json!({ "reason": "done" }))
         .await;
     peer.close();
     drop(peer);
@@ -2058,7 +2261,9 @@ async fn plugin_builder_stateful_tools_and_ownership_oop() {
 
 #[test] // allow_core_test
 fn validate_manifest_tables_validates_sibling_file_names() {
-    use impromptu_core::plugin::{validate_manifest_tables, TableAccess, TableAccessDecl, TableColDecl, TableDecl, TableItem};
+    use impromptu_core::plugin::{
+        validate_manifest_tables, TableAccess, TableAccessDecl, TableColDecl, TableDecl, TableItem,
+    };
 
     let valid = validate_manifest_tables(
         "demo",
@@ -2071,7 +2276,11 @@ fn validate_manifest_tables_validates_sibling_file_names() {
             TableItem::Decl(TableDecl {
                 name: "demo_items".into(),
                 primary_key: "id".into(),
-                columns: vec![TableColDecl { name: "id".into(), ty: "text".into(), nullable: false }],
+                columns: vec![TableColDecl {
+                    name: "id".into(),
+                    ty: "text".into(),
+                    nullable: false,
+                }],
                 file: Some("demo.db".into()),
                 ..Default::default()
             }),
@@ -2215,7 +2424,10 @@ prefix = "??"
 #[tokio::test] // allow_core_test
 async fn oop_plugin_hello_projects_commands_and_objects() {
     use impromptu_core::plugin::PluginSpec;
-    use impromptu_services::plugin_host::{DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHost, PluginHostConfig, PluginRuntimeStatus};
+    use impromptu_services::plugin_host::{
+        DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHost, PluginHostConfig,
+        PluginRuntimeStatus,
+    };
     use std::path::PathBuf;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
@@ -2278,10 +2490,7 @@ done
     }
 
     let host = Arc::new(PluginHost::new(
-        PluginHostConfig {
-            cfg_path: Some(cfg_path),
-            ..PluginHostConfig::default()
-        },
+        PluginHostConfig { cfg_path: Some(cfg_path), ..PluginHostConfig::default() },
         Arc::new(OneDesired(pdir)),
         Arc::new(QuietHostSink),
         None,
@@ -2319,7 +2528,10 @@ done
 #[tokio::test] // allow_core_test
 async fn plugin_host_broadcast_event_validates_emits_preserves_inbox_and_passes_store_target() {
     use impromptu_core::plugin::PluginSpec;
-    use impromptu_services::plugin_host::{DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHost, PluginHostConfig, PluginRuntimeStatus};
+    use impromptu_services::plugin_host::{
+        DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHost, PluginHostConfig,
+        PluginRuntimeStatus,
+    };
     use std::path::PathBuf;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
@@ -2519,21 +2731,15 @@ done
     );
 
     // Trimmed `" models.refresh "` must NOT self-loop onto `emitter`.
-    let hits: Vec<String> = std::fs::read_to_string(&emitter_calls)
-        .unwrap()
-        .lines()
-        .map(str::to_string)
-        .collect();
+    let hits: Vec<String> =
+        std::fs::read_to_string(&emitter_calls).unwrap().lines().map(str::to_string).collect();
     assert_eq!(hits, vec!["hit"]);
 
     // Only validated untargeted (`relay.ok`, trimmed) and local-`self` (`relay.self_ok`) first-hop
     // direct emits reach `relay_sink`; `store.commit.apply`, `blocked.kind`, `relay.targeted`,
     // `unpriv.leaked`, `inbox.ping`, and 2nd-hop `relay.second_hop` must NOT be relayed.
-    let relayed: Vec<String> = std::fs::read_to_string(&relay_log)
-        .unwrap()
-        .lines()
-        .map(str::to_string)
-        .collect();
+    let relayed: Vec<String> =
+        std::fs::read_to_string(&relay_log).unwrap().lines().map(str::to_string).collect();
     assert_eq!(relayed, vec!["relay.ok", "relay.self_ok"]);
 
     // Out-of-band `host/emit` (`inbox.ping`) MUST reach `EmitSink` via `spawn_emit_drain_task`.
@@ -2558,7 +2764,10 @@ fn core_and_host_share_builtin_registry_and_validate_hello_methods() {
         lookup_builtin_plugin as core_lookup, register_builtin_plugin as core_register,
         BuiltinEntry as CoreBuiltinEntry,
     };
-    use impromptu_core::plugin::{lookup_builtin_plugin as host_lookup, register_builtin_plugin as host_register, BuiltinEntry as HostBuiltinEntry};
+    use impromptu_core::plugin::{
+        lookup_builtin_plugin as host_lookup, register_builtin_plugin as host_register,
+        BuiltinEntry as HostBuiltinEntry,
+    };
     use impromptu_turn::plugin::validate_hello_methods;
     use std::sync::Arc;
 
@@ -2602,4 +2811,88 @@ fn core_and_host_share_builtin_registry_and_validate_hello_methods() {
         factory: Arc::new(|_launch, _reader, _writer| Box::pin(async { Ok(()) })),
     });
     assert!(core_lookup("shared_host_to_core").is_some());
+}
+
+#[tokio::test]
+async fn turn_config_effort_and_trusted_ceiling_clamping() {
+    use impromptu_core::{CancellationToken, Context, Event, Output};
+    use impromptu_turn::{
+        ChunkSink, Message, Model, ModelReply, ReasoningEffort, TokenJob, Turn, TurnConfig,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureEffortModel(Mutex<Vec<Option<ReasoningEffort>>>);
+    #[async_trait::async_trait]
+    impl Model for CaptureEffortModel {
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[Value],
+            _on_chunk: ChunkSink<'_>,
+        ) -> Result<ModelReply, String> {
+            unreachable!("complete_with_effort should be called")
+        }
+        async fn complete_with_effort(
+            &self,
+            _messages: &[Message],
+            _tools: &[Value],
+            effort: Option<ReasoningEffort>,
+            _cancel: CancellationToken,
+            _on_chunk: ChunkSink<'_>,
+        ) -> Result<ModelReply, String> {
+            self.0.lock().unwrap().push(effort);
+            common::reply_text("ok")
+        }
+    }
+
+    // 1. TurnConfig parses valid effort and rejects invalid effort.
+    let cfg = TurnConfig::from_plugin_value(&json!({ "effort": "low" })).expect("valid TurnConfig");
+    assert_eq!(cfg.effort, Some(ReasoningEffort::Low));
+    let bad = TurnConfig::from_plugin_value(&json!({ "effort": "ultra" })).unwrap_err();
+    assert!(bad.contains("ultra") && bad.contains("low"), "expected effort error, got: {bad}");
+
+    // 2. Monotonic trusted ceiling clamping (`High` clamped to `Medium`; `Low` kept under `Medium`).
+    let trusted_med = BTreeMap::from([("effort".to_string(), json!("medium"))]);
+    let bounded_hi = TurnConfig { effort: Some(ReasoningEffort::High), ..Default::default() }
+        .with_trusted_bounds(&trusted_med)
+        .unwrap();
+    assert_eq!(bounded_hi.effort, Some(ReasoningEffort::Medium));
+    let bounded_lo = TurnConfig { effort: Some(ReasoningEffort::Low), ..Default::default() }
+        .with_trusted_bounds(&trusted_med)
+        .unwrap();
+    assert_eq!(bounded_lo.effort, Some(ReasoningEffort::Low));
+
+    // 3. Live Turn run forwards clamped `effort` to `Model::complete_with_effort` and stamps
+    //    `token_job` & `effort` onto `step.done` / `model.done`.
+    let model = Arc::new(CaptureEffortModel(Mutex::new(Vec::new())));
+    let seen_events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let mut ctx = Context::with_model(model.clone());
+    ctx.set_trusted("effort", json!("medium"));
+    ctx.set_trusted("token_job", json!(TokenJob::Scouting.as_str()));
+    let se = seen_events.clone();
+    ctx.on("probe", ["model.call", "model.done", "step.done"], move |inp, _| {
+        let se = se.clone();
+        async move {
+            se.lock().unwrap().push((inp.kind().to_string(), inp.payload().clone()));
+            Ok(Output::default())
+        }
+    });
+    ctx.install(&Turn::new(TurnConfig {
+        effort: Some(ReasoningEffort::High),
+        ..Default::default()
+    }))
+    .unwrap();
+    ctx.source(|s, _| async move {
+        s.push(Event::new("external", json!({ "source": "cli", "text": "go" })));
+        s.push(Event::new("shutdown", Value::Null));
+    });
+    ctx.run().await.unwrap();
+
+    assert_eq!(*model.0.lock().unwrap(), vec![Some(ReasoningEffort::Medium)]);
+    let evs = seen_events.lock().unwrap();
+    for kind in ["model.call", "model.done", "step.done"] {
+        let (_, pl) = evs.iter().find(|(k, _)| k == kind).expect(kind);
+        assert_eq!(pl["effort"], json!("medium"), "{kind}: {pl}");
+        assert_eq!(pl["token_job"], json!("scouting"), "{kind}: {pl}");
+    }
 }

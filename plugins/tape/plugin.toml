@@ -15,6 +15,7 @@ consumes = [
   "tool.done",
   "turn.done",
   "turn.error",
+  "compaction.done",
   "app.shutdown",
   "trace.*",
 ]
@@ -111,6 +112,13 @@ delivery = "reliable"
 priority = 2147483646
 
 [[callbacks]]
+pattern = "compaction.done"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
 pattern = "app.shutdown"
 mode = "blocking"
 state = "none"
@@ -120,7 +128,7 @@ priority = 2147483646
 
 [capabilities]
 allow = ["events.blocking", "events.async", "events.observe", "events.emit"]
-emit_allow = ["trace.idea_proposed"]
+emit_allow = ["trace.idea_proposed", "trace.skill_prune_audit"]
 allow_in_subagent = true
 
 [[groups]]
@@ -138,6 +146,7 @@ on = [
   "tool.call",
   "tool.done",
   "turn.done",
+  "compaction.done",
   "app.shutdown",
   "trace.*",
 ]
@@ -157,6 +166,7 @@ state_writes = ["lightbulb.signals"]
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.lightbulb"
 "x-title" = "Lightbulb"
 "x-description" = "Friction and repeated-pattern detector proposing improvement ideas."
 
@@ -166,3 +176,38 @@ repeat_call_threshold = { type = "integer", minimum = 1, default = 3, title = "R
 min_confidence = { type = "integer", minimum = 0, maximum = 100, default = 55, title = "Min confidence", description = "Minimum confidence score (0-100) required to emit an idea.", "x-reload" = "hot" }
 max_ideas_per_turn = { type = "integer", minimum = 0, default = 3, title = "Max ideas per turn", description = "Maximum improvement ideas emitted within a single turn.", "x-reload" = "hot" }
 scope = { type = ["string", "null"], minLength = 1, title = "Idea scope", description = "Optional scope tag attached to emitted ideas.", "x-reload" = "hot" }
+
+[[groups]]
+name = "skill_prune_audit"
+scope = "agent"
+kind = "policy"
+default_enabled = true
+on = [
+  "turn.done",
+  "trace.spare_quota_dispatch",
+  "trace.model_generation_changed",
+  "trace.skill_prune_audit_request",
+]
+emits = ["trace.skill_prune_audit"]
+state_reads = ["tape.skill_prune_audit"]
+state_writes = ["tape.skill_prune_audit"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.skill_prune_audit"
+"x-title" = "Skill Prune Audit"
+"x-description" = "Periodic and on-demand SKILL.md read-telemetry pruning audit compatible with SpareQuota and model-generation upgrades."
+
+[groups.config_schema.properties]
+interval_secs = { type = "integer", minimum = 0, default = 604800, title = "Audit interval (s)", description = "Minimum interval in seconds between periodic or spare-quota skill-pruning audits (default 7 days).", "x-reload" = "hot" }
+min_sessions = { type = "integer", minimum = 0, default = 10, title = "Min sessions", description = "Minimum non-empty recorded sessions required before flagging zero-read or low-read-through skills.", "x-reload" = "hot" }
+min_hints_for_low_read = { type = "integer", minimum = 1, default = 5, title = "Min hints for low read", description = "Minimum hint count required before flagging a skill as hinted-never-read or low-read-through.", "x-reload" = "hot" }
+low_read_through_pct = { type = "integer", minimum = 0, maximum = 100, default = 10, title = "Low read-through (%)", description = "Hint-to-read session percentage below which a frequently hinted skill is flagged for pruning or trigger tightening.", "x-reload" = "hot" }
+max_candidates = { type = "integer", minimum = 1, default = 25, title = "Max candidates", description = "Maximum pruning candidates emitted per audit report.", "x-reload" = "hot" }
+model_generation = { type = ["string", "null"], minLength = 1, title = "Model generation", description = "Active model-generation label; changing it triggers a re-ablation audit for older or unpinned skills.", "x-reload" = "hot" }
+repo_root = { type = ["string", "null"], minLength = 1, title = "Repository root", description = "Optional repository root whose SKILL.md roots are scanned when auditing.", "x-reload" = "hot", "x-advanced" = true }
+skill_roots = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Skill roots", description = "Additional registered SKILL.md root directories to audit.", "x-reload" = "hot", "x-advanced" = true }
+skills_manifests = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Skills manifests", description = "Optional skills.json manifest paths supplying registered skill roots.", "x-reload" = "hot", "x-advanced" = true }
+tape_dir = { type = ["string", "null"], minLength = 1, title = "Tape directory", description = "Optional directory of recorded JSONL tape files to scan alongside TraceDb.", "x-reload" = "hot", "x-advanced" = true }
+enqueue_backlog_task = { type = "boolean", default = false, title = "Enqueue spare-quota task", description = "When true, commit a CAS-deduplicated P3 spare-quota backlog task node for non-empty audit reports.", "x-reload" = "hot", "x-advanced" = true }

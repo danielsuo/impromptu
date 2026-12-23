@@ -3,20 +3,23 @@
 use crate::event_router::{load_net_config_from_path, wire_client, EventRouter};
 use crate::widgets::is_ui_enabled;
 use crate::{AgentCli, EngineCommand};
-use impromptu_core::{lock_or_recover, Context, Func, Output};
-use impromptu_core::config::{append_system_prompt, config_path, is_child_agent_process, match_role_entry, opt_trimmed, resolve_path, resolve_role_and_swarm_models, state_dir, try_load_config};
+use impromptu_core::config::{
+    append_system_prompt, config_path, is_child_agent_process, match_role_entry, opt_trimmed,
+    resolve_path, state_dir, try_load_config,
+};
 use impromptu_core::plugin::{LayoutDescriptor, ModelDecl, TableDecl, WidgetDescriptor};
+use impromptu_core::{lock_or_recover, Context, Func, Output};
 use impromptu_models::PluginModel;
-use impromptu_turn::ContextTurnExt;
 use impromptu_services::plugin_bridge::StorePluginBridge;
 use impromptu_services::services::AgentServices;
 use impromptu_store::StoreConfig;
 use impromptu_swarm::{
     agent_list, attach_error_escalation, depth_from_env, parent_from_env, register_agent_spec,
     strip_agent_prefix, touch_actor_heartbeat_online_if, wire_store_agent_lifecycle, ActorBridge,
-    ActorBridgeConfig, ErrorRelay, Spawn, SpawnConfig, SpawnLimits, StoreAgentSpec, StoreWireResult,
-    StoreWiringOpts, MAX_CHILDREN_PER_PARENT, MAX_SPAWN_DEPTH,
+    ActorBridgeConfig, ErrorRelay, Spawn, SpawnConfig, SpawnLimits, StoreAgentSpec,
+    StoreWireResult, StoreWiringOpts, MAX_CHILDREN_PER_PARENT, MAX_SPAWN_DEPTH,
 };
+use impromptu_turn::ContextTurnExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -30,7 +33,8 @@ You are a concise, thorough autonomous agent. Follow these operating habits:
 - Batch independent calls in parallel: issue independent `glob`, `grep`, and `read_file` calls together in a single turn instead of serial round trips.
 - Keep searches and commands bounded: always pass the narrowest target subdirectory in `path` for `glob` and `grep` (avoid `.` or broad top-level directories in large repositories), scope with `glob` and `limit`, and bound recursive scans or output in `run_shell_command`.
 - Prove every claim: cite only file paths, symbols, and command results you directly observed. After code or config changes, run the project's build/test/lint checks and report observed outcomes.
-- Complete read-only analysis and research: before finalizing an inspection, audit, or research answer, check off every requested item, field, symbol, edge case, and supporting citation/proof so nothing is omitted.";
+- Complete read-only analysis and research: before finalizing an inspection, audit, or research answer, check off every requested item, field, symbol, edge case, and supporting citation/proof so nothing is omitted.
+- Discover deferred tools on demand: secondary workspace, store/graph, task, cron, MCP, knowledge, feedback, and elevation tools are available via `tool_search` and executed via `tool_execute`.";
 
 #[derive(Default)]
 pub(crate) struct OopWireState {
@@ -45,10 +49,7 @@ pub(crate) struct OopWireState {
 fn read_prompt(sp: Option<&str>, path: Option<&str>) -> Result<Option<String>, String> {
     let f = path
         .and_then(resolve_path)
-        .map(|q| {
-            std::fs::read_to_string(&q)
-                .map_err(|e| format!("failed to read system_prompt_path '{}': {e}", q.display()))
-        })
+        .map(|q| impromptu_swarm::read_agent_prompt_file(&q))
         .transpose()?;
     let ps: Vec<_> =
         [sp, f.as_deref()].into_iter().flatten().map(str::trim).filter(|s| !s.is_empty()).collect();
@@ -61,6 +62,48 @@ fn role_map(root: &Value, p: &Path) -> Result<BTreeMap<String, Value>, String> {
         Some(v) => serde_json::from_value(v.clone())
             .map_err(|e| format!("invalid [roles] in {}: {e}", p.display())),
     }
+}
+
+fn resolve_active_agent(
+    catalog: &impromptu_swarm::AgentCatalog,
+    id: &impromptu_swarm::AgentTypeId,
+) -> Result<impromptu_swarm::ResolvedAgentType, String> {
+    let opts = impromptu_swarm::BundleResolveOptions::with_default_operator_overlay();
+    catalog.resolve_active_agent(id, &opts)
+}
+
+/// Thin wiring bridge resolving `RoleToolPolicyConfig` for the active `AgentTypeId` across
+/// `[agents.<id>]` bundles, overlays, active deployment narrowing, and legacy `[roles.*]`.
+pub(crate) fn load_effective_tool_policy(
+    cfg: Option<&Path>,
+    role: Option<&str>,
+) -> Result<Option<impromptu_services::RoleToolPolicyConfig>, String> {
+    let base = impromptu_services::load_role_tool_policy_from_path(cfg, role)?;
+    let Some(p) = impromptu_core::config::resolve_config_path(cfg).filter(|p| p.is_file()) else {
+        return Ok(base);
+    };
+    let root: Value = try_load_config(&p)?;
+    if root.get("agents").is_none_or(Value::is_null)
+        && root.get("deploy").is_none_or(Value::is_null)
+    {
+        return Ok(base);
+    }
+    let catalog = impromptu_swarm::AgentCatalog::from_config_root(&root, &p)?;
+    let Some(entry) = catalog.lookup_role(role) else {
+        return Ok(base);
+    };
+    if entry.is_legacy() || entry.config.runtime.as_imp().is_none() {
+        return Ok(base);
+    }
+    let resolved = resolve_active_agent(&catalog, &entry.id)?;
+    let Some(ref tp) = resolved.tool_policy else {
+        return Ok(base);
+    };
+    impromptu_services::parse_role_tool_policy_value(
+        tp,
+        &format!("[agents.{}].tool_policy in {}", entry.id, p.display()),
+    )
+    .map(Some)
 }
 
 pub fn wire_store_agent_context(
@@ -96,24 +139,62 @@ pub fn wire_store_agent_context(
                 .or_else(|| cfg_store.attachments.first())
                 .and_then(|a| opt_trimmed(a.role.as_deref()))
         });
-        let (role_m, swarm_m) = resolve_role_and_swarm_models(&root, p, eff_role.as_deref())?;
+        let (mut role_m, swarm_m) =
+            impromptu_swarm::resolve_agent_and_swarm_models(&root, p, eff_role.as_deref())?;
+        let catalog = impromptu_swarm::AgentCatalog::from_config_root(&root, p)?;
         let roles = role_map(&root, p)?;
         for c in roles.values() {
             let _ = read_prompt(c["system_prompt"].as_str(), c["system_prompt_path"].as_str())?;
         }
-        if let Some(rc) = match_role_entry(&roles, eff_role.as_deref()) {
-            if let Some(t) =
-                read_prompt(rc["system_prompt"].as_str(), rc["system_prompt_path"].as_str())?
-            {
-                let mut sp = ctx.system_prompt();
-                append_system_prompt(&mut sp, t);
-                ctx.set_system_prompt(sp);
-            }
-            if let Some(arr) = rc["watch_targets"].as_array() {
-                role_wt.extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
+        if let Some(entry) = catalog.lookup_role(eff_role.as_deref()) {
+            if entry.origin == impromptu_swarm::AgentEntryOrigin::LegacyRole {
+                if let Some(rc) = match_role_entry(&roles, eff_role.as_deref()) {
+                    if let Some(t) = read_prompt(
+                        rc["system_prompt"].as_str(),
+                        rc["system_prompt_path"].as_str(),
+                    )? {
+                        let mut sp = ctx.system_prompt();
+                        append_system_prompt(&mut sp, t);
+                        ctx.set_system_prompt(sp);
+                    }
+                    if let Some(arr) = rc["watch_targets"].as_array() {
+                        role_wt.extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
+                    }
+                }
+            } else if !entry.is_legacy() && entry.config.runtime.as_imp().is_some() {
+                let resolved = resolve_active_agent(&catalog, &entry.id)?;
+                if let Some(t) = resolved.system_prompt {
+                    let mut sp = ctx.system_prompt();
+                    append_system_prompt(&mut sp, t);
+                    ctx.set_system_prompt(sp);
+                }
+                if let Some(arr) = resolved.config.get("watch_targets").and_then(Value::as_array) {
+                    role_wt.extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
+                }
+                if let Some(m) = opt_trimmed(resolved.config.get("model").and_then(Value::as_str)) {
+                    role_m = Some(m);
+                }
             }
         }
         fb_m = role_m.or(swarm_m).or_else(|| opt_trimmed(root["models"]["default"].as_str()));
+
+        let bounds = impromptu_swarm::resolve_role_spawn_bounds(&root, p, eff_role.as_deref())?;
+        let existing_effort = impromptu_swarm::read_trusted_effort(&ctx.trusted())?;
+        if let Some(ef) = impromptu_swarm::clamp_opt_effort(bounds.effort, existing_effort) {
+            ctx.set_trusted("effort", json!(ef.as_str()));
+        }
+        if !ctx.trusted().contains_key("token_job") {
+            if let Some(tj) = bounds.token_job {
+                ctx.set_trusted("token_job", json!(tj.as_str()));
+            }
+        }
+        let existing_peers = impromptu_swarm::read_trusted_allowed_peers(&ctx.trusted())?;
+        if let Some(ref ap) = impromptu_swarm::intersect_opt_peers(
+            existing_peers.as_deref(),
+            bounds.allowed_peers.as_deref(),
+        ) {
+            ctx.set_trusted("allowed_peers", json!(ap));
+        }
     }
     let mut merged_wt = role_wt;
     merged_wt.extend(opts.watch_targets.iter().cloned());
@@ -133,9 +214,9 @@ pub fn wire_store_agent_context(
     let store_rbac = impromptu_services::Rbac::from_config_path(cfg_p.as_deref())?;
     for ws in &w.stores {
         if ws.store.hooks().is_some() {
-            ws.store.mutate_hook_context(|hctx| {
-                impromptu_core::Plugin::register(&store_rbac, hctx)
-            })?;
+            ws.store
+                .mutate_hook_context(|hctx| impromptu_core::Plugin::register(&store_rbac, hctx))?;
+            crate::builtins::register_builtin_store_schemas(&ws.store)?;
         }
         AgentServices::ensure_store_tables(&ws.store)?;
     }
@@ -454,30 +535,34 @@ pub(crate) fn attach_role_error_escalation(
     wire: &StoreWireResult,
     explicit_target: Option<&str>,
 ) -> Result<Option<ErrorRelay>, String> {
-    let cfg_target = match cfg_path {
-        Some(cp) => {
+    let cfg_target = match (cfg_path, wire.resolved_role.as_deref()) {
+        (Some(cp), Some(r)) => {
             let root: Value = try_load_config(cp)?;
-            let roles = role_map(&root, cp)?;
-            match_role_entry(&roles, wire.resolved_role.as_deref())
-                .and_then(|v| opt_trimmed(v["error_target"].as_str()))
+            impromptu_swarm::resolve_effective_agent_config(&root, cp, r)?
+                .and_then(|(_, v)| opt_trimmed(v["error_target"].as_str()))
         }
-        None => None,
+        _ => None,
     };
-    let lead_fallback = if wire.resolved_role.as_deref() != Some("lead") {
+    let sup_caps = impromptu_swarm::SupervisorConfig::resolve_for_role(
+        cfg_path,
+        wire.resolved_role.as_deref(),
+    )?;
+    let control_handle =
+        impromptu_swarm::SupervisorConfig::default_control_handle_from_path(cfg_path)?;
+    let fallback_handle = control_handle.strip_prefix("supervisor:").unwrap_or("role:lead");
+    let lead_fallback = if !sup_caps.is_supervisor() {
         wire.store.as_ref().and_then(|st| {
             let me = wire.effective_principal.as_deref().unwrap_or("");
-            agent_list(st, Some("role:lead"), None)
+            agent_list(st, Some(fallback_handle), None)
                 .ok()
                 .and_then(|agents| agents.into_iter().find(|a| a.id != me))
-                .map(|_| "role:lead".to_string())
+                .map(|_| fallback_handle.to_string())
         })
     } else {
         None
     };
-    let target = opt_trimmed(explicit_target)
-        .or(cfg_target)
-        .or_else(parent_from_env)
-        .or(lead_fallback);
+    let target =
+        opt_trimmed(explicit_target).or(cfg_target).or_else(parent_from_env).or(lead_fallback);
     Ok(attach_error_escalation(
         ctx,
         wire.store.as_ref(),
@@ -547,7 +632,8 @@ pub(crate) fn wire_agent_supervisor(
         return Ok(());
     };
     let o = &cli.opts;
-    let extra_stores = w.stores.iter().filter(|ws| !ws.primary).map(|ws| ws.store.clone()).collect();
+    let extra_stores =
+        w.stores.iter().filter(|ws| !ws.primary).map(|ws| ws.store.clone()).collect();
     let dp = |x: Option<&Path>| x.map(|q| q.display().to_string());
     let mut child_base_args = Vec::new();
     for (k, v) in [
@@ -580,7 +666,8 @@ pub(crate) fn wire_agent_supervisor(
                     | EngineCommand::Serve { .. }
             )
         );
-    let is_lead = w.resolved_role.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("lead"));
+    let supervisor =
+        impromptu_swarm::SupervisorConfig::resolve_for_role(cfg, w.resolved_role.as_deref())?;
     let base_default_scheme = if w.ephemeral && w.resolved_store_path.is_none() {
         impromptu_swarm::INPROC_SCHEME
     } else {
@@ -588,7 +675,8 @@ pub(crate) fn wire_agent_supervisor(
     };
     let mut spawn_cfg = SpawnConfig {
         self_principal: p.to_string(),
-        is_lead,
+        is_lead: supervisor.can_spawn,
+        supervisor: Some(supervisor.clone()),
         depth: depth_from_env(),
         default_scheme: base_default_scheme.into(),
         config_path: cfg.map(Path::to_path_buf),
@@ -611,10 +699,8 @@ pub(crate) fn wire_agent_supervisor(
     };
     let child_cfg_p = cfg.map(Path::to_path_buf);
     spawn_cfg.inproc_child_authorizer = Some(Arc::new(move |child_ctx, spec| {
-        let child_store = child_ctx
-            .extensions
-            .get::<impromptu_store::AttachedStore>()
-            .map(|a| a.store.clone());
+        let child_store =
+            child_ctx.extensions.get::<impromptu_store::AttachedStore>().map(|a| a.store.clone());
         let child_w = StoreWireResult {
             store: child_store,
             effective_principal: Some(spec.principal.clone()),
@@ -649,7 +735,11 @@ pub(crate) fn wire_agent_supervisor(
     impromptu_services::wait_race::register_wait_tool(ctx, cfg, Some(st), p)?;
     let control_auth = build_control_authorizer(cfg, st.clone())?;
     let mut td_cfg = impromptu_swarm::TaskDispatchConfig::from_config_path(cfg)?;
-    if is_lead && persistent && td_cfg.enabled && !td_cfg.auto_clear_circuit_on_upgrade {
+    if supervisor.dispatch_tasks
+        && persistent
+        && td_cfg.enabled
+        && !td_cfg.auto_clear_circuit_on_upgrade
+    {
         let explicitly_disabled = cfg
             .filter(|p| p.exists())
             .and_then(|p| impromptu_core::config::try_load_config::<serde_json::Value>(p).ok())
@@ -665,7 +755,8 @@ pub(crate) fn wire_agent_supervisor(
         }
     }
     let mut wd_cfg = impromptu_swarm::CapacityWatchdogConfig::from_config_path(cfg)?;
-    let wd_explicit = impromptu_swarm::CapacityWatchdogConfig::explicit_enabled_from_config_path(cfg)?;
+    let wd_explicit =
+        impromptu_swarm::CapacityWatchdogConfig::explicit_enabled_from_config_path(cfg)?;
     if td_cfg.enabled && wd_explicit != Some(false) {
         wd_cfg.enabled = true;
     }
@@ -682,10 +773,10 @@ pub(crate) fn wire_agent_supervisor(
         poll_control_events: persistent,
     })
     .with_control_authorizer(control_auth);
-    if is_lead && persistent && wd_cfg.enabled {
+    if supervisor.watchdog && persistent && wd_cfg.enabled {
         bridge = bridge.with_watchdog(wd_cfg);
     }
-    if is_lead && persistent && td_cfg.enabled {
+    if supervisor.dispatch_tasks && persistent && td_cfg.enabled {
         bridge = bridge.with_task_dispatcher(td_cfg);
     }
     ctx.install(&bridge)?;
@@ -723,19 +814,11 @@ pub(crate) fn build_control_authorizer(
         } else {
             format!("agent:{actor}")
         };
-        let initiating = if acting.starts_with("human:") {
-            acting.clone()
-        } else {
-            owner
-        };
+        let initiating = if acting.starts_with("human:") { acting.clone() } else { owner };
         let tctx =
             impromptu_services::TrustedContext::for_turn(acting, initiating, None, false, tenancy);
         impromptu_services::ScopedStoreGuard::new(&auth_st)
-            .check(
-                &tctx,
-                &impromptu_services::StoreOperation::ManageAgents,
-                auth_st.now_ms(),
-            )
+            .check(&tctx, &impromptu_services::StoreOperation::ManageAgents, auth_st.now_ms())
             .map(|d| d.is_allowed())
             .unwrap_or(false)
     }))
@@ -751,6 +834,6 @@ pub(crate) fn wire_net_client(
     if let Some(tok) = cli_bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
         net_cfg.outbound_bearer_token = Some(tok.to_string());
     }
-    wire_client(ctx, &net_cfg, event_router, true);
+    wire_client(ctx, &net_cfg, event_router);
     Ok(())
 }

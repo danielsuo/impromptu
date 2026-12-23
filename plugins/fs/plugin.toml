@@ -44,6 +44,7 @@ state_writes = ["fs.read_set"]
 [groups.config_schema]
 type = "object"
 additionalProperties = true
+"x-section" = "plugins.safe_fs"
 "x-title" = "Safe Filesystem"
 "x-description" = "Root jailing, credential-file protection, and read-before-edit policy."
 

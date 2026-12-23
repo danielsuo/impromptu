@@ -10,9 +10,10 @@
 use crate::actors::{canonical_actor_id, TAG_ACTOR, TAG_OFFLINE};
 use crate::attention_cap::EVENT_WAKE_DELIVER;
 use crate::edges::{
-    canonical_main_channel, clean_multiline, clean_single_line, de_null_vec,
-    next_free_numbered_seq, parse_actor, parse_channel_name, workflow_caller, MAIN_CHANNEL,
-    TAG_PREFIX_WL, TAG_TASK,
+    append_origin_edge_ops, apply_origin_plan_to_body, canonical_main_channel, clean_multiline,
+    clean_single_line, de_null_vec, next_free_numbered_seq, parse_actor, parse_channel_name,
+    plan_origin_mutation, workflow_caller, EDGE_KIND_DERIVED_FROM, MAIN_CHANNEL, TAG_PREFIX_WL,
+    TAG_TASK,
 };
 use crate::path_locks::EVENT_CRON_TICK;
 use crate::process::now_epoch_ms;
@@ -595,31 +596,47 @@ impl GoalSync {
                 }
                 let now_ms = self.trusted_now_ms();
                 let (tags, body) = build_auto_goal_node(&task, now_ms)?;
+                let origin_mid = body
+                    .get("origin_message_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(|s| s.strip_prefix("node:").unwrap_or(s).trim())
+                    .filter(|s| !s.is_empty() && validate_id("origin_message_id", s).is_ok())
+                    .map(str::to_string);
                 let dst = Handle::Node(gid.clone());
+                let mut ops = vec![
+                    CommitOp::PutNode {
+                        id: Some(gid.clone()),
+                        tags,
+                        owner: STORE_PRINCIPAL.into(),
+                        body,
+                    },
+                    CommitOp::PutEdge {
+                        actor: STORE_PRINCIPAL.into(),
+                        src: task.id.clone(),
+                        dst: dst.clone(),
+                        kind: Some(EDGE_KIND_STEP_OF.into()),
+                    },
+                ];
+                if let Some(mid) = origin_mid {
+                    ops.push(CommitOp::PutEdge {
+                        actor: STORE_PRINCIPAL.into(),
+                        src: gid.clone(),
+                        dst: Handle::Node(mid),
+                        kind: Some(EDGE_KIND_DERIVED_FROM.into()),
+                    });
+                }
                 let commit = StoreAfterCommit {
                     preconditions: vec![
-                        Precondition::NodeVersion { id: gid.clone(), expected: 0 },
+                        Precondition::NodeVersion { id: gid, expected: 0 },
                         Precondition::EdgeExists {
-                            src: task.id.clone(),
-                            dst: dst.clone(),
+                            src: task.id,
+                            dst,
                             kind: Some(EDGE_KIND_STEP_OF.into()),
                             exists: false,
                         },
                     ],
-                    ops: vec![
-                        CommitOp::PutNode {
-                            id: Some(gid),
-                            tags,
-                            owner: STORE_PRINCIPAL.into(),
-                            body,
-                        },
-                        CommitOp::PutEdge {
-                            actor: STORE_PRINCIPAL.into(),
-                            src: task.id,
-                            dst,
-                            kind: Some(EDGE_KIND_STEP_OF.into()),
-                        },
-                    ],
+                    ops,
                     on_ok_emit: Vec::new(),
                 };
                 Ok(base_out.with_emit(commit.into_event()))
@@ -1180,7 +1197,9 @@ impl RecipientDirectory {
         )
         .await?;
         actors.retain(|n| {
-            !n.deleted && has_tag(&n.tags, TAG_ACTOR) && !has_tag(&n.tags, TAG_OFFLINE)
+            !crate::role_fork::is_fork_node(n)
+                && crate::actor_bridge::watchdog::is_actor_node_wakeable(n)
+                && !has_tag(&n.tags, TAG_OFFLINE)
         });
         actors.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -1235,9 +1254,14 @@ impl RecipientDirectory {
             return Ok(cached);
         }
         let ok = match read_node(sf, actor_id).await? {
+            Some(n) if has_tag(&n.tags, TAG_ACTOR) => {
+                !crate::role_fork::is_fork_node(&n)
+                    && crate::actor_bridge::watchdog::is_actor_node_wakeable(&n)
+            }
             Some(n) => !n.deleted && !has_tag(&n.tags, TAG_OFFLINE),
-            // Unregistered explicit owner / `leads` actor is treated as deliverable (not offline).
-            None => true,
+            // Missing/reaped `pm-<id>` shepherds fall back to `lead` so stale-goal nudges are never
+            // dropped; other unregistered explicit owners / `leads` actors remain deliverable.
+            None => !crate::goal_pm::is_pm_instance_principal(actor_id),
         };
         self.deliverable_cache.insert(actor_id.to_string(), ok);
         Ok(ok)
@@ -1308,7 +1332,8 @@ pub struct GoalUpsertReq {
     /// Goal status (defaults to `active` on create; preserved on update).
     #[serde(default)]
     pub status: Option<GoalStatus>,
-    /// Optional owning `program_manager` or lead actor ID (pass `""` to clear on update).
+    /// Optional owning `pm-task-<id>`, `program_manager`, or lead actor ID (pass `"pm:new"` or
+    /// `"role:pm"` to assign a dedicated `agent:pm-task-<id>` shepherd, or `""` to clear).
     #[serde(default)]
     pub owner: Option<String>,
     /// Optional channel name (pass `""` to clear on update).
@@ -1325,12 +1350,29 @@ pub struct GoalUpsertReq {
     #[serde(default, deserialize_with = "de_null_vec")]
     #[schemars(with = "Option<Vec<String>>")]
     pub remove_steps: Vec<String>,
+    /// Optional originating message ID; atomically records `<goal> --derived_from--> node:<id>` and
+    /// derives `origin_thread_id` (sets primary origin only when absent on update).
+    #[serde(default)]
+    pub origin_message_id: Option<String>,
+    /// Optional follow-up message IDs to attach via `<goal> --derived_from--> node:<id>` without
+    /// overwriting primary `origin_message_id`.
+    #[serde(default, deserialize_with = "de_null_vec")]
+    #[schemars(with = "Option<Vec<String>>")]
+    pub add_origins: Vec<String>,
+    /// Optional message IDs whose `<goal> --derived_from--> node:<id>` edge should be removed.
+    #[serde(default, deserialize_with = "de_null_vec")]
+    #[schemars(with = "Option<Vec<String>>")]
+    pub remove_origins: Vec<String>,
     /// Optional CAS version precondition (`0` forces create-only; `> 0` requires `id`).
     #[serde(default)]
     pub expected_version: Option<u64>,
     /// When `true`, includes the goal's `StoreEvent` timeline in the returned outcome.
     #[serde(default)]
     pub include_timeline: bool,
+    /// Optional canonical wait targets replacing all `waiting:*` tags on the goal
+    /// (pass `[]` to clear; omitted preserves existing waits on update).
+    #[serde(default)]
+    pub waiting_on: Option<Vec<String>>,
     #[serde(default)]
     pub store: Option<String>,
 }
@@ -1344,6 +1386,12 @@ pub struct GoalOutcome {
     pub owner: Option<String>,
     pub channel: Option<String>,
     pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline: Option<Vec<StoreEvent>>,
 }
@@ -1387,6 +1435,7 @@ pub fn goal_upsert(
     let title_arg = req.title.as_deref().map(|t| validate_goal_title("title", t)).transpose()?;
     let summary_arg =
         req.summary.as_deref().map(|s| validate_goal_summary("summary", s)).transpose()?;
+    let mut allocate_pm_owner = false;
     let owner_arg = req
         .owner
         .as_deref()
@@ -1396,6 +1445,9 @@ pub fn goal_upsert(
                 Ok(None)
             } else if t == STORE_PRINCIPAL {
                 Err(CommitError::Validation("owner cannot be reserved 'store' principal".into()))
+            } else if crate::goal_pm::is_pm_owner_directive(t) {
+                allocate_pm_owner = true;
+                Ok(None)
             } else {
                 parse_actor("owner", t).map(Some)
             }
@@ -1408,6 +1460,37 @@ pub fn goal_upsert(
         Some(id) => store.node_get(id).map_err(CommitError::Backend)?.filter(|n| !n.deleted),
         None => None,
     };
+    let migrated = store
+        .node_get(crate::goal_sync_tasks::TASKS_MIGRATION_V1_NODE_ID)
+        .map_err(CommitError::Backend)?
+        .is_some_and(|n| !n.deleted);
+    let delegate_to_tasks = match existing.as_ref() {
+        Some(cur) => {
+            cur.has_tag(TAG_TASK)
+                && !cur.has_tag(TAG_GOAL)
+                && (migrated || cur.has_tag(crate::goal_sync_tasks::TAG_TASK_CONTAINER))
+        }
+        None => migrated,
+    };
+    if delegate_to_tasks {
+        return crate::goal_sync_tasks::goal_upsert_via_tasks(
+            store,
+            &actor,
+            crate::goal_sync_tasks::TasksGoalUpsert {
+                explicit_id,
+                existing: existing.as_ref(),
+                req: &req,
+                add_steps: &add_steps,
+                remove_steps: &remove_steps,
+                title: title_arg,
+                summary: summary_arg,
+                owner: owner_arg,
+                allocate_pm_owner,
+                channel: channel_arg,
+                tags: tags_arg,
+            },
+        );
+    }
     if let Some(ref cur) = existing {
         if !cur.has_tag(TAG_GOAL) {
             return Err(CommitError::Validation(format!(
@@ -1420,8 +1503,19 @@ pub fn goal_upsert(
     let now_ms = store.now_ms();
     let commit_caller = Caller::new(&actor);
     let created = existing.is_none();
+    let origin_plan = plan_origin_mutation(
+        store,
+        existing.as_ref().map(|n| n.id.as_str()).or(explicit_id.as_deref()),
+        existing.as_ref().and_then(|n| n.body.as_object()),
+        req.origin_message_id.as_deref(),
+        &req.add_origins,
+        &req.remove_origins,
+    )?;
+    if !origin_plan.to_add.is_empty() || !origin_plan.to_remove.is_empty() {
+        store.isolate_edge_kind(EDGE_KIND_DERIVED_FROM);
+    }
 
-    let (status, owner, channel, tags, body, node_owner) = match existing.as_ref() {
+    let (status, owner, channel, mut tags, body, node_owner) = match existing.as_ref() {
         Some(cur) => {
             let status = req.status.unwrap_or_else(|| effective_goal_status(&cur.tags, &cur.body));
             let title = match title_arg {
@@ -1435,15 +1529,20 @@ pub fn goal_upsert(
                     .map(str::to_string)
                     .unwrap_or_else(|| cur.id.clone()),
             };
-            let owner = match owner_arg {
-                Some(v) => v,
-                None => cur
-                    .body
-                    .get("owner")
-                    .and_then(Value::as_str)
-                    .and_then(|s| opt_trimmed(Some(s)))
-                    .filter(|s| s != STORE_PRINCIPAL)
-                    .map(|s| parse_actor("owner", &s).unwrap_or(s)),
+            let owner = if allocate_pm_owner {
+                // Preserve an already-assigned distinct `pm-<id>` shepherd idempotently.
+                crate::goal_pm::goal_declared_pm_owner(cur)
+            } else {
+                match owner_arg {
+                    Some(v) => v,
+                    None => cur
+                        .body
+                        .get("owner")
+                        .and_then(Value::as_str)
+                        .and_then(|s| opt_trimmed(Some(s)))
+                        .filter(|s| s != STORE_PRINCIPAL)
+                        .map(|s| parse_actor("owner", &s).unwrap_or(s)),
+                }
             };
             let channel = channel_arg.or_else(|| Some(MAIN_CHANNEL.to_string()));
             let topic_tags = match tags_arg {
@@ -1481,6 +1580,9 @@ pub fn goal_upsert(
                     obj.remove("channel");
                 }
             }
+            if origin_plan.changed {
+                apply_origin_plan_to_body(&mut obj, &origin_plan);
+            }
             (status, owner, channel, tags, Value::Object(obj), cur.owner.clone())
         }
         None => {
@@ -1511,17 +1613,93 @@ pub fn goal_upsert(
             if let Some(ref ch) = channel {
                 obj.insert("channel".into(), json!(ch));
             }
+            apply_origin_plan_to_body(&mut obj, &origin_plan);
             (status, owner, channel, tags, Value::Object(obj), actor.clone())
         }
     };
 
-    let build_ops = |gid: &str, cur_steps: &BTreeSet<String>| -> Vec<CommitOp> {
+    let explicit_waits = req
+        .waiting_on
+        .as_deref()
+        .map(crate::waiting::parse_waiting_tags)
+        .transpose()
+        .map_err(CommitError::Validation)?;
+    let cur_waits = existing
+        .as_ref()
+        .map(|n| crate::waiting::collect_waiting_tags(&n.tags))
+        .unwrap_or_default();
+    let is_terminal = crate::waiting::is_terminal_wait_status(status.as_str());
+    let (desired_waits, wait_resolve_reason) = if is_terminal {
+        (BTreeSet::new(), Some(crate::waiting::WAIT_REASON_CLOSED))
+    } else if let Some(explicit) = explicit_waits {
+        let reason = if explicit.is_empty() {
+            crate::waiting::WAIT_REASON_CLEARED
+        } else {
+            crate::waiting::WAIT_REASON_REPLACED
+        };
+        (explicit, Some(reason))
+    } else {
+        (cur_waits.clone(), None)
+    };
+    let wait_delta = crate::waiting::WaitTagDelta::from_sets(&cur_waits, &desired_waits)
+        .map_err(CommitError::Validation)?;
+    let wait_tag_sources = match existing.as_ref() {
+        Some(cur) if !wait_delta.removed.is_empty() => {
+            crate::waiting::load_waiting_tag_sources(store, &cur.id)
+        }
+        _ => std::collections::BTreeMap::new(),
+    };
+    if let Some(cur) = existing.as_ref() {
+        if req.waiting_on.is_some() && !is_terminal {
+            crate::waiting::authorize_waiting_mutation(
+                store,
+                &actor,
+                cur,
+                &wait_delta,
+                &wait_tag_sources,
+            )
+            .map_err(CommitError::PermissionDenied)?;
+        }
+    }
+    let wait_fallback_requester = owner
+        .clone()
+        .or_else(|| existing.as_ref().and_then(crate::waiting::node_wait_requester))
+        .or_else(|| Some(actor.clone()));
+    let needs_trailing_wait_add =
+        wait_delta.apply_to_put_node(&mut tags, "", &node_owner, &actor).is_some();
+    tags = normalize_tags(&tags).map_err(CommitError::Validation)?;
+    let prev_had_active_pm = crate::goal_pm::had_active_pm_owner(store, existing.as_ref());
+
+    let resolve_owner_for_id = |gid: &str| -> Result<Option<String>, CommitError> {
+        if allocate_pm_owner && owner.is_none() {
+            crate::goal_pm::allocate_pm_actor_id(store, gid).map(Some).map_err(CommitError::Backend)
+        } else {
+            Ok(owner.clone())
+        }
+    };
+    let build_ops = |gid: &str, cur_steps: &BTreeSet<String>, resolved_owner: Option<&str>| {
+        let mut node_body = body.clone();
+        if let Some(resolved_owner) = resolved_owner {
+            if let Some(obj) = node_body.as_object_mut() {
+                obj.insert("owner".into(), json!(resolved_owner));
+            }
+        }
+        if let Some(obj) = node_body.as_object_mut() {
+            crate::goal_pm::sync_pm_assigned_ms(obj, prev_had_active_pm, now_ms);
+        }
         let mut ops = vec![CommitOp::PutNode {
             id: Some(gid.to_string()),
             tags: tags.clone(),
             owner: node_owner.clone(),
-            body: body.clone(),
+            body: node_body,
         }];
+        if needs_trailing_wait_add {
+            ops.push(CommitOp::AddTags {
+                id: gid.to_string(),
+                tags: wait_delta.added.clone(),
+                actor: actor.clone(),
+            });
+        }
         let dst = Handle::Node(gid.to_string());
         for tid in &add_steps {
             if !cur_steps.contains(tid) {
@@ -1543,10 +1721,23 @@ pub fn goal_upsert(
                 });
             }
         }
+        append_origin_edge_ops(&mut ops, &actor, gid, &origin_plan);
+        if !wait_delta.is_empty() {
+            ops.extend(wait_delta.event_ops(&crate::waiting::WaitEventCtx {
+                node_id: gid,
+                actor: &actor,
+                resolved_by: None,
+                open_reason: None,
+                resolve_reason: wait_resolve_reason,
+                tag_sources: Some(&wait_tag_sources),
+                fallback_requester: wait_fallback_requester.as_deref(),
+                wake_via_lifecycle: false,
+            }));
+        }
         ops
     };
 
-    let (goal_id, res) = if let Some(id) = explicit_id {
+    let (goal_id, owner, res) = if let Some(id) = explicit_id {
         let cur_steps: BTreeSet<String> = if existing.is_some() {
             goal_steps(store, &id).map_err(CommitError::Backend)?.into_iter().collect()
         } else {
@@ -1554,7 +1745,8 @@ pub fn goal_upsert(
         };
         let expected = req.expected_version.unwrap_or_else(|| existing.as_ref().map_or(0, |n| n.version));
         let mut pre = vec![Precondition::NodeVersion { id: id.clone(), expected }];
-        let mut ops = build_ops(&id, &cur_steps);
+        let resolved_owner = resolve_owner_for_id(&id)?;
+        let mut ops = build_ops(&id, &cur_steps, resolved_owner.as_deref());
         // Clear a matching `body.goal_id == id` pin on detached tasks so their stored directive
         // stays consistent with the removed `step_of` edge and a later explicit re-pin succeeds.
         if existing.is_some() {
@@ -1594,7 +1786,26 @@ pub fn goal_upsert(
         }
         let res =
             store.commit_as(&commit_caller, &pre, &ops).map_err(map_goal_sync_commit_error)?;
-        (id, res)
+        (id, resolved_owner, res)
+    } else if allocate_pm_owner {
+        // Allocate a fresh `task-<N>` ID from `tasks:seq` so a newly spawned `pm-task-<N>`
+        // shepherd matches its own node ID and never reuses an unrelated task's number.
+        let empty_steps = BTreeSet::new();
+        let mut attempts = 0usize;
+        loop {
+            let (id, seq_pre, seq_op) =
+                crate::goal_sync_tasks::allocate_task_id_and_seq_op_in_store(store, &actor, now_ms)
+                    .map_err(CommitError::Backend)?;
+            let resolved_owner = resolve_owner_for_id(&id)?;
+            let pre = [Precondition::NodeVersion { id: id.clone(), expected: 0 }, seq_pre];
+            let mut ops = build_ops(&id, &empty_steps, resolved_owner.as_deref());
+            ops.push(seq_op);
+            match store.commit_as(&commit_caller, &pre, &ops) {
+                Ok(res) => break (id, resolved_owner, res),
+                Err(CommitError::PreconditionFailed(_)) if attempts < 64 => attempts += 1,
+                Err(err) => return Err(map_goal_sync_commit_error(err)),
+            }
+        }
     } else {
         let existing_goals = store
             .node_query(NodeQuery {
@@ -1611,9 +1822,9 @@ pub fn goal_upsert(
             let seq = next_free_numbered_seq(store, "goal-", floor)?;
             let id = format!("goal-{seq}");
             let pre = [Precondition::NodeVersion { id: id.clone(), expected: 0 }];
-            let ops = build_ops(&id, &empty_steps);
+            let ops = build_ops(&id, &empty_steps, owner.as_deref());
             match store.commit_as(&commit_caller, &pre, &ops) {
-                Ok(res) => break (id, res),
+                Ok(res) => break (id, owner.clone(), res),
                 Err(CommitError::PreconditionFailed(_)) if attempts < 64 => {
                     attempts += 1;
                     floor = seq.saturating_add(1);
@@ -1626,6 +1837,7 @@ pub fn goal_upsert(
     let goal = res
         .nodes
         .into_iter()
+        .rev()
         .find(|n| n.id == goal_id)
         .ok_or_else(|| CommitError::Backend("missing upserted goal node".into()))?;
     let steps = goal_steps(store, &goal_id).map_err(CommitError::Backend)?;
@@ -1634,16 +1846,29 @@ pub fn goal_upsert(
     } else {
         None
     };
-    Ok(GoalOutcome { goal, status, created, owner, channel, steps, timeline })
+    Ok(GoalOutcome {
+        goal,
+        status,
+        created,
+        owner,
+        channel,
+        steps,
+        origin_message_id: origin_plan.primary_message_id,
+        origin_thread_id: origin_plan.primary_thread_id,
+        origins: origin_plan.final_origins,
+        timeline,
+    })
 }
 
-/// Lists sorted task IDs currently attached to `goal_id` via `task --step_of--> node:<goal_id>`.
+/// Lists sorted task IDs currently attached to `goal_id` via `task --subtask_of/step_of--> node:<goal_id>`.
 pub fn goal_steps(store: &Store, goal_id: &str) -> Result<Vec<String>, String> {
     let gid = validate_id("goal_id", goal_id)?;
     let dst = Handle::Node(gid.to_string()).as_str();
     let mut out: BTreeSet<String> = BTreeSet::new();
-    for e in store.edge_list_kind(None, Some(&dst), Some(EDGE_KIND_STEP_OF))? {
-        out.insert(e.src);
+    for kind in [crate::goal_sync_tasks::EDGE_KIND_SUBTASK_OF, EDGE_KIND_STEP_OF] {
+        for e in store.edge_list_kind(None, Some(&dst), Some(kind))? {
+            out.insert(e.src);
+        }
     }
     Ok(out.into_iter().collect())
 }
@@ -1700,13 +1925,18 @@ fn is_goal_timeline_event(ev: &StoreEvent, goal_id: &str, goal_handle: &str) -> 
     if ev.target == goal_id {
         return true;
     }
+    if ev.kind == crate::goal_pm::EVENT_GOAL_PM_RECEIPT && ev.target == goal_handle {
+        return true;
+    }
     if ev.kind == StoreEventKind::EdgePut.as_str()
         || ev.kind == StoreEventKind::EdgeDeleted.as_str()
     {
         let matches_dst = ev.target == goal_handle
             || ev.payload.get("dst").and_then(Value::as_str) == Some(goal_handle);
-        let matches_kind =
-            ev.payload.get("kind").and_then(Value::as_str) == Some(EDGE_KIND_STEP_OF);
+        let matches_kind = matches!(
+            ev.payload.get("kind").and_then(Value::as_str),
+            Some(EDGE_KIND_STEP_OF) | Some(crate::goal_sync_tasks::EDGE_KIND_SUBTASK_OF)
+        );
         return matches_dst && matches_kind;
     }
     false
@@ -1975,42 +2205,51 @@ async fn resolve_task_origin(
     if origin.human && !collect_channels {
         return Ok(origin);
     }
-    let Some(mut tid) = body
-        .get("thread_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
+    let starts: Vec<String> = ["origin_message_id", "origin_thread_id", "thread_id"]
+        .into_iter()
+        .filter_map(|k| {
+            body.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(|s| s.strip_prefix("node:").unwrap_or(s).trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
+    if starts.is_empty() {
         return Ok(origin);
-    };
+    }
     // `reply_in_store` stores `thread_id` verbatim without flattening reply-to-reply chains, so
-    // walk the ancestor chain with a cycle guard up to `MAX_THREAD_WALK_HOPS`.
+    // walk each ancestor chain with a cycle guard up to `MAX_THREAD_WALK_HOPS`.
     let mut visited = BTreeSet::new();
-    for _ in 0..MAX_THREAD_WALK_HOPS {
-        if !visited.insert(tid.clone()) {
-            break;
+    for start in starts {
+        let mut tid = start;
+        for _ in 0..MAX_THREAD_WALK_HOPS {
+            if !visited.insert(tid.clone()) {
+                break;
+            }
+            let Some((t_owner, t_tags, t_body)) = lookup_node_meta(&tid, projected, sf).await?
+            else {
+                break;
+            };
+            if is_human_authored_fields(Some(&t_owner), &t_body) {
+                origin.human = true;
+            }
+            if collect_channels {
+                origin.thread_channels.extend(node_channels(&t_tags, &t_body));
+            } else if origin.human {
+                return Ok(origin);
+            }
+            let Some(parent) = t_body
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !visited.contains(*s))
+            else {
+                break;
+            };
+            tid = parent.to_string();
         }
-        let Some((t_owner, t_tags, t_body)) = lookup_node_meta(&tid, projected, sf).await? else {
-            break;
-        };
-        if is_human_authored_fields(Some(&t_owner), &t_body) {
-            origin.human = true;
-        }
-        if collect_channels {
-            origin.thread_channels.extend(node_channels(&t_tags, &t_body));
-        } else if origin.human {
-            break;
-        }
-        let Some(parent) = t_body
-            .get("thread_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !visited.contains(*s))
-        else {
-            break;
-        };
-        tid = parent.to_string();
     }
     Ok(origin)
 }
@@ -2147,6 +2386,17 @@ fn build_auto_goal_node(task: &Node, now_ms: i64) -> Result<(Vec<String>, Value)
     if let Some(ch) = channel {
         obj.insert("channel".into(), json!(ch));
     }
+    for key in ["origin_message_id", "origin_thread_id"] {
+        if let Some(val) = task
+            .body
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert(key.into(), json!(val));
+        }
+    }
     Ok((tags, Value::Object(obj)))
 }
 
@@ -2169,6 +2419,7 @@ fn is_managed_goal_tag(tag: &str) -> bool {
         || tag.starts_with(TAG_STATUS_PREFIX)
         || tag.starts_with(TAG_CHANNEL_PREFIX)
         || tag.starts_with(TAG_PREFIX_WL)
+        || crate::waiting::is_waiting_tag(tag)
 }
 
 fn sanitize_caller_goal_tags(raw: &[String]) -> Result<Vec<String>, CommitError> {

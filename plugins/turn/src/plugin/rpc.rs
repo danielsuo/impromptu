@@ -2,16 +2,16 @@
 //! `prompt`), `parse_agent_state`, and the combined contract `MethodSpec` catalog.
 
 use crate::{Message, ModelReply, Part, StatePatch, StepDecision, StreamChunk, TurnState};
-use impromptu_core::plugin::EmitMsg;
 pub use impromptu_core::plugin::lifecycle::{
-    ConfigReloadParams, ConfigReloadResult, EventParams, GroupConfigEntry, HelloParams,
-    HelloReply, HostContext, PingResult, ShutdownParams, StateGetParams, StateGetResult,
-    StateMeta, ToolCallParams, ToolsListParams, ToolsListResult,
+    ConfigReloadParams, ConfigReloadResult, EventParams, GroupConfigEntry, HelloParams, HelloReply,
+    HostContext, PingResult, ShutdownParams, StateGetParams, StateGetResult, StateMeta,
+    ToolCallParams, ToolsListParams, ToolsListResult,
 };
 pub use impromptu_core::plugin::peer::{
     emit_event_msg, parse_config_cli_arg, register_plugin_lifecycle, serve_plugin_io,
     serve_stdio_plugin, PluginPeerSlot,
 };
+use impromptu_core::plugin::EmitMsg;
 pub use impromptu_core::plugin::{
     validate_hello_surface_methods, validate_rpc_version, CORE_PLUGIN_RPC_VERSION,
     METHOD_AGENT_PING, METHOD_CONFIG_RELOAD, METHOD_EVENT_EMIT, METHOD_EVENT_HANDLE,
@@ -57,6 +57,8 @@ pub struct ModelCompleteParams {
     pub tool_specs: Vec<Value>,
     #[serde(default)]
     pub stream: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<crate::ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -238,7 +240,9 @@ pub fn parse_agent_state(
     let raw = state.ok_or_else(|| {
         RpcError::new(
             RpcErrorCode::InvalidParams,
-            format!("{plugin_name} '{kind}' callback requires include_state = true (missing state)"),
+            format!(
+                "{plugin_name} '{kind}' callback requires include_state = true (missing state)"
+            ),
         )
     })?;
     serde_json::from_value::<TurnState>(raw).map_err(|e| {

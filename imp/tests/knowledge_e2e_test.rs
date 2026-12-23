@@ -223,17 +223,22 @@ fi"#,
     let reqs1 = parse_jsonl(&fs::read(&req1_log).unwrap());
     assert_eq!(reqs1.len(), 6, "expected 6 model requests in turn 1, got {}", reqs1.len());
 
-    // Verify all 4 knowledge tool schemas were exposed to the model.
+    // Verify codemode surfaces are exposed while secondary knowledge tools are deferred
+    // (yet still authorized and executed across the turn).
     let tool_names: Vec<&str> = reqs1[0]["tools"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    for expected in
-        ["knowledge_create", "knowledge_update", "knowledge_read", "knowledge_search"]
+    assert!(tool_names.contains(&"tool_search"), "missing tool_search in {tool_names:?}");
+    assert!(tool_names.contains(&"tool_execute"), "missing tool_execute in {tool_names:?}");
+    for deferred in ["knowledge_create", "knowledge_update", "knowledge_read", "knowledge_search"]
     {
-        assert!(tool_names.contains(&expected), "missing {expected} in {tool_names:?}");
+        assert!(
+            !tool_names.contains(&deferred),
+            "secondary tool {deferred} should be deferred when codemode is active: {tool_names:?}"
+        );
     }
 
     // Verify tool results recorded across the 5 tool calls in the final request payload.

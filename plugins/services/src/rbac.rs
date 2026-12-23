@@ -725,7 +725,7 @@ impl RbacConfig {
         elev: &crate::elevations::ElevationsConfig,
     ) -> Result<(), String> {
         let valid = elev.clone().validate()?;
-        if valid.enabled {
+        if valid.enabled && valid.self_serve != Some(false) {
             self.elevation_lead_roles = valid.lead_roles;
             self.elevation_self_serve_groups = valid.self_serve_groups;
         } else {
@@ -1227,7 +1227,11 @@ impl Rbac {
                 let kind_lc = kind.trim().to_ascii_lowercase();
                 if matches!(
                     kind_lc.as_str(),
-                    "elevation.approved" | "elevation.expired" | "elevation.policy_updated"
+                    "elevation.approved"
+                        | "elevation.expired"
+                        | "elevation.policy_updated"
+                        | "policy.auto_mode"
+                        | "model.judge.completed"
                 ) {
                     return Err(rbac_deny(&format!(
                         "caller '{caller}' cannot emit '{kind}' (owner-only)"
@@ -1274,6 +1278,9 @@ impl Rbac {
                     "elevations" => {
                         check_elevation_table_put(&self.config, ctx, pk, values).await
                     }
+                    "policy_audit" => Err(rbac_deny(&format!(
+                        "caller '{caller}' cannot modify policy_audit table (system-only)"
+                    ))),
                     _ => Ok(()),
                 }
             }
@@ -1285,6 +1292,9 @@ impl Rbac {
                     ))),
                     "elevations" => Err(rbac_deny(&format!(
                         "caller '{caller}' cannot patch or delete elevations rows (owner-only)"
+                    ))),
+                    "policy_audit" => Err(rbac_deny(&format!(
+                        "caller '{caller}' cannot patch or delete policy_audit rows (append-only)"
                     ))),
                     "channel_acls" => {
                         if elevs_grant_group(active_elevs, "channels_admin", None) {

@@ -2,7 +2,7 @@
 
 use super::super::AgentCli;
 use impromptu_core::Context;
-use impromptu_core::config::{default_config_path, match_role_entry, opt_trimmed, state_dir, try_load_config};
+use impromptu_core::config::{default_config_path, opt_trimmed, state_dir, try_load_config};
 use impromptu_core::plugin::{is_store_backend_plugin, Capability, PluginSpec, ToolDecl};
 use impromptu_turn::plugin::ExecPlugins;
 use impromptu_core::rpc::MethodSpec;
@@ -20,9 +20,8 @@ use impromptu_store::{
     store_methods, RpcStoreOpener, Store, StoreConfig, StoreOpener, StoreRouter, StoreTarget,
     STORE_SOCKET_ENV,
 };
-use impromptu_swarm::register_agent_tools;
+use impromptu_swarm::{register_agent_tools, resolve_effective_agent_config};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Config keys that only take effect on process/plugin restart rather than hot reload.
@@ -95,25 +94,33 @@ fn collect_cli_layer(cli: &AgentCli) -> Value {
     Value::Object(root)
 }
 
-fn role_config_layer(cli: &AgentCli, cfg_json: &Value, target: &Path) -> Option<ConfigLayerInput> {
-    let roles_obj = cfg_json.get("roles").and_then(Value::as_object)?;
-    let roles_map: BTreeMap<String, Value> =
-        roles_obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let active_role = cli
+fn role_config_layer(
+    cli: &AgentCli,
+    cfg_json: &Value,
+    target: &Path,
+) -> Result<Option<ConfigLayerInput>, String> {
+    let Some(active_role) = cli
         .role
         .as_deref()
         .and_then(|s| opt_trimmed(Some(s)))
         .or_else(|| cfg_json["store"]["role"].as_str().and_then(|s| opt_trimmed(Some(s))))
-        .or_else(|| cli.opts.principal.as_deref().and_then(|s| opt_trimmed(Some(s))))?;
-    let role_val = match_role_entry(&roles_map, Some(active_role.as_str())).cloned()?;
-    role_val.is_object().then(|| ConfigLayerInput {
+        .or_else(|| cli.opts.principal.as_deref().and_then(|s| opt_trimmed(Some(s))))
+    else {
+        return Ok(None);
+    };
+    let Some((label, role_val)) =
+        resolve_effective_agent_config(cfg_json, target, &active_role)?
+    else {
+        return Ok(None);
+    };
+    Ok(role_val.is_object().then(|| ConfigLayerInput {
         id: format!("role:{active_role}"),
         kind: "role".into(),
-        label: format!("[roles.{active_role}]"),
+        label: format!("[{label}]"),
         path: Some(target.display().to_string()),
         loaded: true,
         values: role_val,
-    })
+    }))
 }
 
 pub(super) fn build_cli_config_inspection(
@@ -170,7 +177,7 @@ pub(super) fn build_cli_config_inspection(
         },
     ];
 
-    if let Some(role_layer) = role_config_layer(cli, &cfg_json, &target) {
+    if let Some(role_layer) = role_config_layer(cli, &cfg_json, &target)? {
         layers.push(role_layer);
     }
 

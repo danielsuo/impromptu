@@ -7,10 +7,13 @@ mod api_blobs;
 mod api_config;
 mod api_feed;
 mod api_feedback;
+mod api_flywheel_health_hot;
+mod api_flywheel_hot;
 mod api_friction;
 mod api_inbox;
 mod api_inspect;
 mod api_observatory;
+mod api_observatory_usage;
 mod api_onboarding;
 mod api_ops;
 mod api_presence;
@@ -18,11 +21,15 @@ mod api_reactions;
 pub mod api_settings;
 mod api_skills;
 mod api_tags;
+mod api_tasks;
 mod api_threads;
 pub mod api_ui_drive;
 pub mod asset_pack;
 mod auth;
 pub mod config;
+pub mod device_auth;
+mod flywheel_index;
+mod flywheel_rpc;
 pub mod frame;
 mod hot_reload;
 pub mod logo;
@@ -40,7 +47,6 @@ pub mod surface_verify;
 pub mod trace_rpc;
 pub mod ui_construct;
 pub mod upgrade;
-pub mod usage_backfill;
 
 pub use asset_pack::{
     register_embedded_ui_assets, EmbeddedPluginAssetPack, EmbeddedUiAssetBundle,
@@ -49,7 +55,12 @@ pub use asset_pack::{
 pub use hot_reload::resolve_frontend_dir;
 pub use impromptu_core::plugin::plugin_roots_from_config as load_plugin_roots;
 pub use services::*;
-pub use settings::{resolve_ui_auth_token, ui_config_hot_reload};
+pub use auth::validate_auth_dir_outside_stores;
+pub use settings::{
+    default_auth_dir, normalize_base_path, resolve_ui_auth_token, ui_config_hot_reload,
+    validate_cors_origin, validate_instance_name, validate_public_url, IpCidr,
+    BUILTIN_MOBILE_CORS_ORIGINS,
+};
 pub use shortcuts::{load_ui_shortcuts, validate_shortcuts, ShortcutsConfig};
 pub use ui_construct::{
     apply_ui_construct, apply_ui_construct_with_ui_dir, register_ui_construct_tool,
@@ -403,6 +414,27 @@ pub struct ServerConfig {
     pub allow_restart: bool,
     pub construction_mode: bool,
     pub auth_token: Option<String>,
+    /// Enable persistent per-device pairing, rotating Bearer tokens, and `imp_ui_session` cookie
+    /// bridging backed by `<auth_dir>/devices.db` (always requires a persistent `0700` `auth_dir`
+    /// outside every mounted `store.db` parent tree; conflicts with `allow_unauthenticated`).
+    pub device_auth: bool,
+    /// Dedicated `0700` directory outside every mounted `store.db` parent tree holding
+    /// `instance_id` and `devices.db`. Defaults to
+    /// `${XDG_CONFIG_HOME:-~/.config}/impromptu/auth` when `None`.
+    pub auth_dir: Option<PathBuf>,
+    /// Optional human-readable instance label surfaced as `display_name` in discovery (`null` when
+    /// unset so hostnames are never leaked).
+    pub instance_name: Option<String>,
+    /// Normalized URL subpath prefix (`""` for root, or `"/imp"` with no trailing slash).
+    pub base_path: String,
+    /// Optional canonical externally reachable `http(s)://` base URL.
+    pub public_url: Option<String>,
+    /// Immediate peer IPv4/IPv6 CIDR blocks trusted to supply `X-Forwarded-*` and proxy user
+    /// headers (default empty: ignore/strip all forwarded headers).
+    pub trusted_proxies: Vec<IpCidr>,
+    /// Additional explicit `<scheme>://<host>[:<port>]` origins permitted for strict Bearer-only
+    /// CORS on `/api/*` and `/.well-known/impromptu` (alongside [`BUILTIN_MOBILE_CORS_ORIGINS`]).
+    pub cors_origins: Vec<String>,
     pub config_path: Option<PathBuf>,
     pub plugin_roots: Vec<PathBuf>,
     pub builtin_plugin_roots: Vec<PathBuf>,
@@ -444,6 +476,13 @@ impl ServerConfig {
             allow_restart: true,
             construction_mode: true,
             auth_token: None,
+            device_auth: false,
+            auth_dir: None,
+            instance_name: None,
+            base_path: String::new(),
+            public_url: None,
+            trusted_proxies: Vec::new(),
+            cors_origins: Vec::new(),
             config_path: None,
             plugin_roots: Vec::new(),
             builtin_plugin_roots: Vec::new(),
@@ -846,6 +885,33 @@ fn apply_ui_toml_to_server_config(
     }
     if cfg.auth_token.is_none() {
         cfg.auth_token = resolve_ui_auth_token(None, cfg_p)?;
+    }
+    if !cfg.device_auth && c.device_auth == Some(true) {
+        cfg.device_auth = true;
+    }
+    if cfg.auth_dir.is_none() {
+        if let Some(ref raw_dir) = c.auth_dir {
+            let resolved = raw_dir
+                .to_str()
+                .and_then(resolve_path)
+                .unwrap_or_else(|| raw_dir.clone());
+            cfg.auth_dir = Some(resolved);
+        }
+    }
+    if cfg.instance_name.is_none() {
+        cfg.instance_name = c.instance_name.clone();
+    }
+    if cfg.base_path.is_empty() && !c.base_path.is_empty() {
+        cfg.base_path = c.base_path.clone();
+    }
+    if cfg.public_url.is_none() {
+        cfg.public_url = c.public_url.clone();
+    }
+    if cfg.trusted_proxies.is_empty() && !c.trusted_proxies.is_empty() {
+        cfg.trusted_proxies = c.trusted_proxies.clone();
+    }
+    if cfg.cors_origins.is_empty() && !c.cors_origins.is_empty() {
+        cfg.cors_origins = c.cors_origins.clone();
     }
     Ok(())
 }
@@ -1548,18 +1614,30 @@ pub(crate) fn resolve_ui_preferred_default_model(cfg: &ServerConfig) -> Result<O
         }))
 }
 
+pub(crate) fn load_ui_models_from_store(
+    cfg: &ServerConfig,
+    store: &Store,
+    now_ms: i64,
+) -> Result<UiModelCatalog, String> {
+    let rows = list_active_models(store, now_ms)?;
+    if rows.is_empty() {
+        return Ok(UiModelCatalog::default());
+    }
+    let preferred = resolve_ui_preferred_default_model(cfg)?.unwrap_or_default();
+    let default_model = pick_default_model(&rows, &preferred, now_ms);
+    let models = rows.iter().map(|r| model_to_ui_json(r, now_ms)).collect();
+    Ok(UiModelCatalog { models, default_model })
+}
+
 pub(crate) fn load_ui_models(
     cfg: &ServerConfig,
     store: &Store,
     store_path: &Path,
     now_ms: i64,
 ) -> Result<UiModelCatalog, String> {
-    let rows = list_active_models(store, now_ms)?;
-    if !rows.is_empty() {
-        let preferred = resolve_ui_preferred_default_model(cfg)?.unwrap_or_default();
-        let default_model = pick_default_model(&rows, &preferred, now_ms);
-        let models = rows.iter().map(|r| model_to_ui_json(r, now_ms)).collect();
-        return Ok(UiModelCatalog { models, default_model });
+    let cat = load_ui_models_from_store(cfg, store, now_ms)?;
+    if !cat.models.is_empty() {
+        return Ok(cat);
     }
     match &cfg.model_catalog {
         Some(hook) => (hook.0)(store_path, now_ms),
@@ -1706,7 +1784,7 @@ pub(crate) fn collect_ui_state_json_with_context(
         "feedback": &cat.feedback,
         "models": &obs.slim_models,
         "default_model": &obs.default_model,
-        "quota_buckets": &obs.quota_buckets,
+        "quota_buckets": &obs.slim_quota_buckets,
         "switch_plan": api_observatory::build_switch_plan(&agents, &obs.models, &obs.bucket_rows, now_ms),
         "usage_summary": &obs.usage_summary,
         "slot_rollups": &obs.slim_slot_rollups,
@@ -1999,7 +2077,8 @@ mod tests {
         let scope = "ui-hmac-scope";
         let lead_tok = mint_store_auth_token(&secret, Some(scope), "agent:lead").unwrap();
         let opener: Arc<dyn StoreServerOpener> = Arc::new(SharedBackingOpener(backing.clone()));
-        let mut auth = StoreServerAuth::with_secret(secret, Some(scope.into()));
+        let mut auth =
+            StoreServerAuth::with_secret(secret, Some(scope.into())).with_primary_target(":inproc:");
         if let Some(hooks) = backing.hooks() {
             auth = auth.with_preinstalled_hooks(Arc::clone(hooks));
         }

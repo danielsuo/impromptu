@@ -12,9 +12,10 @@ use impromptu_store::{in_memory_store, Caller, CommitOp, Handle, NodePutReq, Sto
 use impromptu_swarm::{EDGE_KIND_DEPENDS_ON};
 use std::sync::Arc;
 use impromptu_swarm::{
-    Swarm, EDGE_APPROVES, EVENT_TASK_APPROVED, EVENT_TASK_UNBLOCKED, STATUS_BLOCKED, STATUS_DONE,
-    STATUS_TODO, SWARM_NAME,
+    Swarm, EDGE_APPROVES, EVENT_TASK_APPROVED, EVENT_TASK_UNBLOCKED, STATUS_DONE, STATUS_TODO,
+    SWARM_NAME,
 };
+const STATUS_BLOCKED: &str = "status:blocked";
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -104,6 +105,7 @@ async fn oop_binary_enforces_vetoes_and_applies_follow_up_transitions_over_jsonr
     .unwrap();
 
     let st = in_memory_store();
+    st.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
     let loaded = st
         .hooks()
         .expect("local SQLite Store has authoritative StoreHooks")
@@ -140,10 +142,18 @@ async fn oop_binary_enforces_vetoes_and_applies_follow_up_transitions_over_jsonr
     let cyc = st
         .edge_put_kind(&lead, "t-pre", &Handle::Node("t-pre".into()), EDGE_KIND_DEPENDS_ON)
         .unwrap_err();
-    assert!(cyc.to_ascii_lowercase().contains("cycle"), "expected OOP cycle veto: {cyc}");
+    assert!(cyc.to_ascii_lowercase().contains("self-loop") || cyc.to_ascii_lowercase().contains("cycle"), "expected TaskDag self-loop/cycle veto: {cyc}");
 
-    st.edge_put_kind(&lead, "t-next", &Handle::Node("t-pre".into()), EDGE_KIND_DEPENDS_ON)
-        .unwrap();
+    impromptu_tasks::link_task_in_store(
+        &st,
+        &lead,
+        impromptu_tasks::TaskLinkReq {
+            task_id: "t-next".into(),
+            add_depends_on: vec!["t-pre".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
 
     // 2. ReviewGate self-approve veto + quorum auto-transition to `status:approved`.
     let self_app = st
@@ -496,13 +506,13 @@ async fn oop_swarm_multi_group_toggles_individual_policy_groups_and_reloads_live
     let raw = include_str!("../plugin.toml");
     let (spec, _) = parse_plugin_manifest_str("swarm", std::path::Path::new("."), raw, None)
         .expect("parse swarm plugin.toml [[groups]]");
-    assert_eq!(spec.groups.len(), 13);
+    assert_eq!(spec.groups.len(), 11);
     assert_eq!(
         spec.groups
             .iter()
             .filter(|g| g.effective_scope(spec.scope.as_deref()) == "store")
             .count(),
-        10
+        8
     );
     assert_eq!(
         spec.groups
@@ -512,8 +522,8 @@ async fn oop_swarm_multi_group_toggles_individual_policy_groups_and_reloads_live
         3
     );
 
-    // Boot OOP `impromptu-swarm` store plugin with `review_gate` disabled via `group_configs`
-    // while `task_dag` stays enabled, then hot-enable `review_gate` via `config/reload`.
+    // Boot OOP `impromptu-swarm` store plugin with `review_gate` disabled via `group_configs`,
+    // then hot-enable `review_gate` via `config/reload`.
     let (host_io, plugin_io) = tokio::io::duplex(64 * 1024);
     let (pr, pw) = tokio::io::split(plugin_io);
     let srv = tokio::spawn(async move {
@@ -629,12 +639,12 @@ async fn oop_swarm_serves_relocated_domain_tools_and_armed_rpc_isolates_non_admi
     use impromptu_swarm::{fork_conversation, ForkReq, SWARM_DOMAIN_TOOL_NAMES};
     use std::time::Duration;
 
-    // 1. Disjointness: zero overlap between Store's 15 substrate tools and Swarm's 15 domain tools.
+    // 1. Disjointness: zero overlap between Store's 15 substrate tools and Swarm's 16 domain tools.
     let mut store_ctx = Context::new();
     StoreRouter::new(Store::noop(), Caller::new("agent")).register(&mut store_ctx);
     let store_tools: Vec<String> = store_ctx.funcs.into_iter().map(|f| f.name).collect();
     assert_eq!(store_tools.len(), 15);
-    assert_eq!(SWARM_DOMAIN_TOOL_NAMES.len(), 15);
+    assert_eq!(SWARM_DOMAIN_TOOL_NAMES.len(), 13);
     for t in SWARM_DOMAIN_TOOL_NAMES {
         assert!(!store_tools.iter().any(|s| s == t), "domain tool '{t}' leaked into StoreRouter");
     }
@@ -890,7 +900,8 @@ async fn oop_swarm_serves_relocated_domain_tools_and_armed_rpc_isolates_non_admi
     let opener: Arc<dyn impromptu_store::StoreServerOpener> =
         Arc::new(SharedStoreOpener::new(MemoryStoreServerOpener));
     let secret = generate_store_secret().unwrap();
-    let auth = StoreServerAuth::with_secret(secret, Some("test-scope".into()));
+    let auth = StoreServerAuth::with_secret(secret, Some("test-scope".into()))
+        .with_primary_target(":memory:");
     let admin_tok = mint_store_auth_token(&secret, Some("test-scope"), "human:alice").unwrap();
     let w1_tok = mint_store_auth_token(&secret, Some("test-scope"), "agent:w1").unwrap();
 
@@ -984,6 +995,7 @@ async fn oop_swarm_store_pre_isolates_forked_from_before_any_admin_commit() {
     let opener: Arc<dyn impromptu_store::StoreServerOpener> =
         Arc::new(SharedStoreOpener::new(MemoryStoreServerOpener));
     let auth = StoreServerAuth::with_secret(secret, Some("pre-iso".into()))
+        .with_primary_target(":memory:")
         .with_plugin_roots(vec![plugin_dir]);
 
     // Seed parent with non-admin `human:owner` (zero admin commits anywhere!) and watch `node:root-conv`.
@@ -1009,8 +1021,13 @@ async fn oop_swarm_store_pre_isolates_forked_from_before_any_admin_commit() {
         .unwrap();
     assert_eq!(
         admin_store.isolated_edge_kinds(),
-        vec!["claims".to_string(), "forked_from".to_string()],
-        "StoreOpenResult must propagate OOP store plugin isolated_edge_kinds (claims + forked_from) before any commit"
+        vec![
+            "awaits".to_string(),
+            "claims".to_string(),
+            "derived_from".to_string(),
+            "forked_from".to_string(),
+        ],
+        "StoreOpenResult must propagate OOP store plugin isolated_edge_kinds (awaits + claims + derived_from + forked_from) before any commit"
     );
     let mut parent_sub = admin_store.subscribe(&[Handle::Node("root-conv".into())]).unwrap();
     // Drain any buffered initial notification from seeding `root-conv` (seq 1).
@@ -1124,9 +1141,13 @@ async fn oop_swarm_tools_honor_host_context_env_target_and_auth_token_principal(
     // `IMP_STORE_TARGET` routing are verified to hit distinct authoritative backends.
     #[derive(Default)]
     struct KeyedMemOpener {
+        default_target: Option<String>,
         backends: Mutex<HashMap<String, Arc<dyn StoreBackend>>>,
     }
     impl KeyedMemOpener {
+        fn with_default(target: impl Into<String>) -> Self {
+            Self { default_target: Some(target.into()), backends: Mutex::new(HashMap::new()) }
+        }
         fn backend_for(&self, key: &str) -> Arc<dyn StoreBackend> {
             let mut g = self.backends.lock().unwrap();
             g.entry(key.to_string())
@@ -1149,12 +1170,30 @@ async fn oop_swarm_tools_honor_host_context_env_target_and_auth_token_principal(
                 shared_hooks: None,
             })
         }
+
+        fn default_store(
+            &self,
+        ) -> Result<Option<(String, impromptu_store::rpc_server::OpenedStore)>, impromptu_core::rpc::RpcError>
+        {
+            let Some(ref target) = self.default_target else {
+                return Ok(None);
+            };
+            Ok(Some((
+                "default".into(),
+                impromptu_store::rpc_server::OpenedStore {
+                    backend: self.backend_for(target),
+                    backend_name: "memory".into(),
+                    path: Some(target.clone()),
+                    shared_hooks: None,
+                },
+            )))
+        }
     }
 
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("armed.db");
     let sock_path = impromptu_store::resolve_shared_store_socket_path(&db_path);
-    let armed_opener = Arc::new(KeyedMemOpener::default());
+    let armed_opener = Arc::new(KeyedMemOpener::with_default(db_path.to_string_lossy()));
 
     // Start a real armed UDS store server on `sock_path` (auto-mints `0600 <sock>.token`) + shared
     // `config.toml` with `principal = "human:owner"` (no `IMP_CONFIG` env — only `host.config_path`).
@@ -1184,10 +1223,10 @@ async fn oop_swarm_tools_honor_host_context_env_target_and_auth_token_principal(
     )
     .unwrap();
 
-    let call_tool = |envs: Vec<(&'static str, String)>,
-                     host: HostContext,
-                     tool: &'static str,
-                     args: Value| {
+    let call_tool_result = |envs: Vec<(&'static str, String)>,
+                            host: HostContext,
+                            tool: &'static str,
+                            args: Value| {
         let bin = swarm_bin();
         async move {
             let mut cmd = Command::new(&bin);
@@ -1224,8 +1263,8 @@ async fn oop_swarm_tools_honor_host_context_env_target_and_auth_token_principal(
             )
             .await
             .unwrap();
-            let res: ToolCallResult = serde_json::from_value(
-                peer.call(
+            let call_res = peer
+                .call(
                     METHOD_TOOLS_CALL,
                     serde_json::to_value(ToolCallParams {
                         name: tool.into(),
@@ -1237,13 +1276,18 @@ async fn oop_swarm_tools_honor_host_context_env_target_and_auth_token_principal(
                     None,
                 )
                 .await
-                .unwrap(),
-            )
-            .unwrap();
+                .map(|val| serde_json::from_value::<ToolCallResult>(val).unwrap().text.unwrap_or_default());
             let _ = peer.call(METHOD_PLUGIN_SHUTDOWN, json!({}), to, None).await;
             let _ = child.kill().await;
-            res.text.unwrap_or_default()
+            call_res
         }
+    };
+    let call_tool = |envs: Vec<(&'static str, String)>,
+                     host: HostContext,
+                     tool: &'static str,
+                     args: Value| {
+        let fut = call_tool_result(envs, host, tool, args);
+        async move { fut.await.unwrap() }
     };
 
     // 1. Spawned worker with `IMP_STORE_AUTH_TOKEN=agent:w1.<hmac>` + shared `config.toml` whose
@@ -1275,24 +1319,45 @@ async fn oop_swarm_tools_honor_host_context_env_target_and_auth_token_principal(
         ),
     )
     .unwrap();
+    let admin_tok: String = secret.iter().map(|b| format!("{b:02x}")).collect();
     let override_db = tmp.path().join("host_override.db");
-    let reply2_out = call_tool(
+    // Non-admin `agent:w1` CANNOT pivot an armed UDS server to an unrelated `override_db`,
+    // whereas an admin caller CAN route `host.store_target` to `override_db`.
+    let pivot_err = call_tool_result(
         vec![
             (STORE_AUTH_TOKEN_ENV, w1_tok.clone()),
             (impromptu_store::STORE_SOCKET_ENV, sock_path.to_string_lossy().into_owned()),
         ],
         HostContext {
-            config_path: Some(wrong_path_cfg),
+            config_path: Some(wrong_path_cfg.clone()),
             store_target: Some(override_db.to_string_lossy().into_owned()),
             ..Default::default()
         },
         "store_reply",
-        json!({ "body": "second from w1" }),
+        json!({ "body": "blocked pivot" }),
+    )
+    .await
+    .expect_err("non-admin agent:w1 must not pivot armed store server via host.store_target");
+    assert!(pivot_err.message.contains("permission denied"), "got {pivot_err:?}");
+    assert!(!armed_opener.has_target(&override_db.to_string_lossy()));
+
+    let reply2_out = call_tool(
+        vec![
+            (STORE_AUTH_TOKEN_ENV, admin_tok.clone()),
+            (impromptu_store::STORE_SOCKET_ENV, sock_path.to_string_lossy().into_owned()),
+        ],
+        HostContext {
+            config_path: Some(wrong_path_cfg.clone()),
+            store_target: Some(override_db.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        "store_reply",
+        json!({ "body": "second from admin" }),
     )
     .await;
     assert!(
         armed_opener.has_target(&override_db.to_string_lossy()),
-        "host.store_target must route to override_db over the armed UDS server"
+        "admin host.store_target must route to override_db over the armed UDS server"
     );
     let reply2b_out = call_tool(
         vec![
@@ -1300,7 +1365,7 @@ async fn oop_swarm_tools_honor_host_context_env_target_and_auth_token_principal(
             (impromptu_store::STORE_SOCKET_ENV, sock_path.to_string_lossy().into_owned()),
         ],
         HostContext {
-            config_path: Some(cfg_path.clone()),
+            config_path: Some(wrong_path_cfg),
             store_target: Some(db_path.to_string_lossy().into_owned()),
             ..Default::default()
         },
@@ -1358,20 +1423,35 @@ async fn oop_swarm_tools_honor_host_context_env_target_and_auth_token_principal(
         ),
     )
     .unwrap();
-    let env_armed_out = call_tool(
+    let env_pivot_err = call_tool_result(
         vec![
             (STORE_AUTH_TOKEN_ENV, mint_store_auth_token(&secret, None, "agent:w1").unwrap()),
             (impromptu_store::STORE_SOCKET_ENV, sock_path.to_string_lossy().into_owned()),
             ("IMP_STORE_TARGET", env_db.to_string_lossy().into_owned()),
         ],
+        HostContext { config_path: Some(wrong_path_cfg2.clone()), ..Default::default() },
+        "store_reply",
+        json!({ "body": "blocked env pivot" }),
+    )
+    .await
+    .expect_err("non-admin agent:w1 must not pivot armed store server via IMP_STORE_TARGET");
+    assert!(env_pivot_err.message.contains("permission denied"), "got {env_pivot_err:?}");
+    assert!(!armed_opener.has_target(&env_db.to_string_lossy()));
+
+    let env_armed_out = call_tool(
+        vec![
+            (STORE_AUTH_TOKEN_ENV, admin_tok),
+            (impromptu_store::STORE_SOCKET_ENV, sock_path.to_string_lossy().into_owned()),
+            ("IMP_STORE_TARGET", env_db.to_string_lossy().into_owned()),
+        ],
         HostContext { config_path: Some(wrong_path_cfg2), ..Default::default() },
         "store_reply",
-        json!({ "body": "w1 via IMP_STORE_TARGET" }),
+        json!({ "body": "admin via IMP_STORE_TARGET" }),
     )
     .await;
     assert_eq!(
         serde_json::from_str::<Value>(&env_armed_out).unwrap()["message"]["owner"],
-        "agent:w1"
+        "human:owner"
     );
     assert!(armed_opener.has_target(&env_db.to_string_lossy()));
     assert!(!armed_opener.has_target(&tmp.path().join("unused2.db").to_string_lossy()));

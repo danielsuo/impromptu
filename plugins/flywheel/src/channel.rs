@@ -3,13 +3,13 @@
 
 use crate::cleanup::{read_edges_state, read_node_state, read_nodes_state, CleanupReport};
 use crate::config::FlywheelConfig;
-use crate::landing_gate::has_tag;
+use crate::landing_gate::{has_tag, is_task_or_legacy_goal};
 use crate::PLUGIN_NAME;
 use impromptu_core::{Context, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::backend::{epoch_now_ms, is_store_principal, normalize_tags, OMITTED_ACTOR};
 use impromptu_store::{
-    Caller, CommitError, CommitOp, Edge, Handle, Node, Precondition, Store, StoreAfterCommit,
-    EVENT_STORE_COMMIT_AFTER, STORE_PRINCIPAL,
+    Caller, CommitError, CommitOp, Edge, Handle, Node, NodeQuery, Precondition, Store,
+    StoreAfterCommit, EVENT_STORE_COMMIT_AFTER, STORE_PRINCIPAL,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -29,12 +29,13 @@ pub const TAG_FLYWHEEL_TASK_ROOT: &str = "flywheel_task_root";
 pub const METHOD_FLYWHEEL_CHANNEL_SYNC: &str = "flywheel/channel_sync";
 
 const TAG_CHANNEL: &str = "channel";
-const TAG_TASK: &str = "task";
+pub(crate) const TAG_TASK: &str = "task";
+const TAG_GOAL: &str = "goal";
 const TAG_MESSAGE: &str = "message";
 const TAG_POST: &str = "post";
 const TAG_CHANNEL_PREFIX: &str = "channel:";
-const EDGE_REPLY_TO: &str = "reply_to";
-const EDGE_ABOUT: &str = "about";
+pub(crate) const EDGE_REPLY_TO: &str = "reply_to";
+pub(crate) const EDGE_ABOUT: &str = "about";
 const FLYWHEEL_ACTOR: &str = "agent:flywheel";
 const MAX_REPLY_BFS: usize = 2_000;
 const PAGE_LIMIT: usize = 500;
@@ -210,7 +211,7 @@ fn is_chat_message(node: &Node) -> bool {
 }
 
 fn is_live_task(node: &Node) -> bool {
-    !node.deleted && has_tag(&node.tags, TAG_TASK)
+    !node.deleted && is_task_or_legacy_goal(&node.tags)
 }
 
 fn message_text(node: &Node) -> &str {
@@ -525,6 +526,9 @@ fn build_task_channel_commit(
     if set_thread_id && obj.get("thread_id").and_then(Value::as_str) != Some(root_id) {
         patch.insert("thread_id".into(), json!(root_id));
     }
+    if obj.get("activity_thread_id").and_then(Value::as_str) != Some(root_id) {
+        patch.insert("activity_thread_id".into(), json!(root_id));
+    }
     if set_flywheel_thread_id
         && obj.get("flywheel_thread_id").and_then(Value::as_str) != Some(root_id)
     {
@@ -647,6 +651,8 @@ fn plan_task_root<'a>(
     task: &'a Node,
     thread_node: Option<&'a Node>,
 ) -> (String, bool, bool, Option<String>, Option<&'a Node>) {
+    let existing_activity = body_str(&task.body, "activity_thread_id")
+        .or_else(|| body_str(&task.body, "flywheel_thread_id"));
     let raw_tid = body_str(&task.body, "thread_id").map(strip_node_prefix);
     if let Some(tid) = raw_tid.filter(|t| !t.is_empty() && *t != task.id) {
         if let Some(tnode) = thread_node.filter(|n| !n.deleted) {
@@ -655,18 +661,18 @@ fn plan_task_root<'a>(
             }
             // Attached to a human/direct chat thread on `main`: never hijack that root into
             // `imp::flywheel`; give the task its own dedicated `imp::flywheel` thread root.
-            let root_id = body_str(&task.body, "flywheel_thread_id")
+            let root_id = existing_activity
                 .map(str::to_string)
                 .unwrap_or_else(|| task_root_message_id(&task.id));
             return (root_id, false, true, Some(tid.to_string()), None);
         }
         // Dangling `thread_id`: synthesize a deterministic root without losing the task.
-        let root_id = body_str(&task.body, "flywheel_thread_id")
+        let root_id = existing_activity
             .map(str::to_string)
             .unwrap_or_else(|| task_root_message_id(&task.id));
         return (root_id, false, true, None, None);
     }
-    let root_id = body_str(&task.body, "flywheel_thread_id")
+    let root_id = existing_activity
         .map(str::to_string)
         .unwrap_or_else(|| task_root_message_id(&task.id));
     (root_id, true, false, None, None)
@@ -741,7 +747,10 @@ pub(crate) async fn resolve_existing_task_root_state(
     task: &Node,
     sf: &StateFn,
 ) -> Result<Option<String>, String> {
-    if let Some(fw_tid) = body_str(&task.body, "flywheel_thread_id").map(strip_node_prefix) {
+    if let Some(fw_tid) = body_str(&task.body, "activity_thread_id")
+        .or_else(|| body_str(&task.body, "flywheel_thread_id"))
+        .map(strip_node_prefix)
+    {
         if read_node_state(sf, fw_tid).await?.is_some_and(|n| is_chat_message(&n)) {
             return Ok(Some(fw_tid.to_string()));
         }
@@ -800,18 +809,24 @@ impl ChannelPopulator {
             // Backfill pre-existing unrouted tasks when the channel is first projected or
             // re-enabled (idempotent: `ensure_channel_node_commit` is a no-op once live).
             if node.body.get("enabled").and_then(Value::as_bool) == Some(true) {
-                let pending = read_nodes_state(
-                    sf,
-                    &format!("nodes?tag=task&exclude_tag={FLYWHEEL_CHANNEL_TAG}&limit=500"),
-                )
-                .await?;
-                for task in pending {
-                    if is_live_task(&task) {
-                        self.collect_task_commits(&task, sf, now_ms, &mut commits).await?;
+                let mut seen_pending: BTreeSet<String> = BTreeSet::new();
+                for tag in [TAG_TASK, TAG_GOAL] {
+                    let pending = read_nodes_state(
+                        sf,
+                        &format!("nodes?tag={tag}&exclude_tag={FLYWHEEL_CHANNEL_TAG}&limit=500"),
+                    )
+                    .await?;
+                    for task in pending {
+                        if seen_pending.insert(task.id.clone())
+                            && is_live_task(&task)
+                            && self.config.is_task_in_scope(&task.tags, &task.body)
+                        {
+                            self.collect_task_commits(&task, sf, now_ms, &mut commits).await?;
+                        }
                     }
                 }
             }
-        } else if is_live_task(&node) {
+        } else if is_live_task(&node) && self.config.is_task_in_scope(&node.tags, &node.body) {
             self.collect_task_commits(&node, sf, now_ms, &mut commits).await?;
         } else if is_chat_message(&node) {
             self.collect_message_commits(&node, sf, now_ms, &mut commits).await?;
@@ -971,7 +986,7 @@ impl ChannelPopulator {
             let Some(pnode) = read_node_state(sf, pid).await? else {
                 continue;
             };
-            if is_live_task(&pnode) {
+            if is_live_task(&pnode) && self.config.is_task_in_scope(&pnode.tags, &pnode.body) {
                 belongs = true;
                 if linked_task.is_none() {
                     linked_task = Some(pnode);
@@ -986,7 +1001,7 @@ impl ChannelPopulator {
                 let Some(anode) = read_node_state(sf, aid).await? else {
                     continue;
                 };
-                if is_live_task(&anode) {
+                if is_live_task(&anode) && self.config.is_task_in_scope(&anode.tags, &anode.body) {
                     belongs = true;
                     linked_task = Some(anode);
                     break;
@@ -1084,7 +1099,28 @@ impl Plugin for ChannelPopulator {
     }
 }
 
-fn collect_all_nodes_by_tag(
+/// Loads every live node carrying `tag`, avoiding `StoreRead::Nodes`'s default 100-row cap and
+/// falling back to cursor-paginated [`collect_all_nodes_by_tag`] when the 500-row cap is reached.
+pub(crate) fn query_all_nodes_by_tag(store: &Store, tag: &str) -> Result<Vec<Node>, String> {
+    let batch = store.node_query(NodeQuery {
+        tags: vec![tag.to_string()],
+        limit: Some(PAGE_LIMIT),
+        ..Default::default()
+    })?;
+    if batch.len() < PAGE_LIMIT {
+        return Ok(batch.into_iter().filter(|n| !n.deleted).collect());
+    }
+    let mut all = BTreeMap::new();
+    for node in batch {
+        if !node.deleted {
+            all.insert(node.id.clone(), node);
+        }
+    }
+    collect_all_nodes_by_tag(store, tag, &mut all)?;
+    Ok(all.into_values().collect())
+}
+
+pub(crate) fn collect_all_nodes_by_tag(
     store: &Store,
     tag: &str,
     out: &mut BTreeMap<String, Node>,
@@ -1166,6 +1202,8 @@ pub fn sync_store_channel(
     let now_ms = store.now_ms();
     let mut tasks: BTreeMap<String, Node> = BTreeMap::new();
     collect_all_nodes_by_tag(store, TAG_TASK, &mut tasks)?;
+    collect_all_nodes_by_tag(store, TAG_GOAL, &mut tasks)?;
+    tasks.retain(|_, t| config.is_task_in_scope(&t.tags, &t.body));
 
     let mut messages: BTreeMap<String, Node> = BTreeMap::new();
     collect_all_nodes_by_tag(store, TAG_MESSAGE, &mut messages)?;

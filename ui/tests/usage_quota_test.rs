@@ -9,13 +9,16 @@ use impromptu_models::{
     QuotaBucket,
 };
 use impromptu_store::{Caller, Store};
-use impromptu_telemetry::{append_usage_batch, ensure_usage_tables, UsageRecord};
+use impromptu_telemetry::{
+    ensure_usage_events_tables, ingest_usage, CallOutcome, ModelTargetRef, ObservationProvenance,
+    SourceKind, TokenUsage, UsageEvent,
+};
 use impromptu_ui::ServerConfig;
 use serde_json::json;
 
 fn seed_slot_pool_detail_store(store: &Store, now_ms: i64) {
     ensure_model_tables(store).unwrap();
-    ensure_usage_tables(store).unwrap();
+    ensure_usage_events_tables(store).unwrap();
     let caller = Caller::new("slot-pool-cdp-seed");
 
     let slot_specs = [
@@ -343,21 +346,42 @@ fn seed_slot_pool_detail_store(store: &Store, now_ms: i64) {
         .unwrap();
 
         for b_idx in 0..8i64 {
-            usage_recs.push(UsageRecord {
+            let e429 = if b_idx <= 1 { *errs429 } else { 0 };
+            usage_recs.push(UsageEvent {
+                event_id: format!("slot-seed-{slot_id}-{b_idx}"),
+                dedup_key: None,
                 ts_ms: now_ms - (b_idx + 1) * 3_600_000 + 60_000,
-                agent_id: agent_id.clone(),
-                model: (*model_id).into(),
-                provider: "primary".into(),
-                endpoint: (*endpoint).into(),
-                bucket_key: format!("primary:{endpoint}:{slot_id}"),
-                requests: 12,
-                tokens_in: 85_000,
-                tokens_cached: 50_000,
-                tokens_out: 3_400,
-                tokens_thought: 1_200,
-                errors_429: if b_idx <= 1 { *errs429 as i64 } else { 0 },
-                latency_ms: Some(base_lat + ((b_idx % 4) * 45)),
-                ..Default::default()
+                provenance: ObservationProvenance {
+                    source_kind: SourceKind::LiveTurn,
+                    source_id: "live".into(),
+                    precedence: SourceKind::LiveTurn.default_precedence(),
+                    host: "local".into(),
+                    agent_id: agent_id.clone(),
+                    ..Default::default()
+                },
+                target: ModelTargetRef {
+                    provider: "primary".into(),
+                    endpoint: (*endpoint).into(),
+                    bucket_key: format!("primary:{endpoint}:{slot_id}"),
+                    model: (*model_id).into(),
+                    ..Default::default()
+                },
+                tokens: Some(TokenUsage {
+                    input_uncached: Some(35_000),
+                    cache_read: Some(50_000),
+                    output_visible: Some(3_400),
+                    output_thought: Some(1_200),
+                    ..Default::default()
+                }),
+                cost: None,
+                outcome: CallOutcome {
+                    http_attempts: 12,
+                    completed_turns: 12u64.saturating_sub(e429 as u64),
+                    errors_429: e429 as u64,
+                    requests_429_tracked: 1,
+                    latency_ms: Some((base_lat + ((b_idx % 4) * 45)) as u64),
+                    ..Default::default()
+                },
             });
         }
     }
@@ -381,7 +405,7 @@ fn seed_slot_pool_detail_store(store: &Store, now_ms: i64) {
     .unwrap();
     upsert_models_for_provider(store, &caller, "primary", &primary_models, now_ms).unwrap();
     upsert_models_for_provider(store, &caller, "beta", &[m_non_slot], now_ms).unwrap();
-    append_usage_batch(store, &caller, &usage_recs).unwrap();
+    ingest_usage(store, &caller, &usage_recs).unwrap();
 }
 
 #[tokio::test]
@@ -396,8 +420,10 @@ async fn quota_history_and_models_force_refresh_bypasses_cache_test() {
     )
     .await;
 
-    // Warm /api/models and /api/quota/history caches
-    let m1 = u.req("GET", "/api/models", None, 200).await;
+    // Warm /api/quota/summary and /api/usage/series caches
+    let qs1 = u.req("GET", "/api/quota/summary?window=24h", None, 200).await;
+    assert!(qs1["quota_buckets"].is_array());
+    let m1 = u.req("GET", "/api/usage/series?window=24h", None, 200).await;
     let m1_slots: Vec<&serde_json::Value> = m1["slot_rollups"]
         .as_array()
         .unwrap()
@@ -418,7 +444,7 @@ async fn quota_history_and_models_force_refresh_bypasses_cache_test() {
         "slot_rollups must include monitoring source_links"
     );
 
-    let h1 = u.req("GET", "/api/quota/history?window=24h", None, 200).await;
+    let h1 = u.req("GET", "/api/usage/series?window=24h", None, 200).await;
     let h1_slots: Vec<&serde_json::Value> = h1["slot_rollups"]
         .as_array()
         .unwrap()
@@ -436,7 +462,7 @@ async fn quota_history_and_models_force_refresh_bypasses_cache_test() {
             .as_array()
             .unwrap()
             .is_empty(),
-        "quota/history slot_rollups must retain source_links even when observatory cache is warm"
+        "usage/series slot_rollups must retain source_links even when observatory cache is warm"
     );
 
     // POST /api/models/refresh must emit `models.refresh` event with `force: true`
@@ -455,9 +481,9 @@ async fn quota_history_and_models_force_refresh_bypasses_cache_test() {
         "expected models.refresh event with force=true, got {evs:?}"
     );
 
-    // GET /api/quota/history?force=true and /api/models?force=true succeed cleanly
+    // GET /api/usage/series?force=true and /api/quota/summary?force=true succeed cleanly
     let h2 = u
-        .req("GET", "/api/quota/history?window=24h&force=true", None, 200)
+        .req("GET", "/api/usage/series?window=24h&force=true", None, 200)
         .await;
     assert_eq!(h2["ok"], true);
     assert_eq!(
@@ -470,15 +496,8 @@ async fn quota_history_and_models_force_refresh_bypasses_cache_test() {
         4
     );
 
-    let m2 = u.req("GET", "/api/models?force=true", None, 200).await;
-    assert_eq!(
-        m2["slot_rollups"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|r| r["slot_id"].as_str().map(|s| s.starts_with("pool-slot")).unwrap_or(false))
-            .count(),
-        4
-    );
+    let qs2 = u.req("GET", "/api/quota/summary?window=24h&force=true", None, 200).await;
+    assert_eq!(qs2["ok"], true);
+    assert!(qs2["quota_buckets"].is_array());
 }
 

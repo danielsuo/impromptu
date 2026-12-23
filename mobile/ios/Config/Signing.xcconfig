@@ -1,0 +1,26 @@
+// Canonical OSS signing and identifier defaults for Impromptu iOS.
+// Override locally in an untracked Config/Local.xcconfig (never commit team IDs or secrets),
+// or pass overrides via environment variables to scripts/archive_testflight.sh.
+
+IMP_BUNDLE_IDENTIFIER = is.suo.impromptu
+IMP_APP_GROUP_IDENTIFIER = group.is.suo.impromptu
+IMP_KEYCHAIN_SERVICE = $(IMP_BUNDLE_IDENTIFIER).pairing.v1
+IMP_DISPLAY_NAME = Impromptu
+
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+
+IPHONEOS_DEPLOYMENT_TARGET = 17.5
+TARGETED_DEVICE_FAMILY = 1,2
+
+// Leave empty in version control; set in Config/Local.xcconfig or CI env for device/TestFlight.
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_IDENTITY = Apple Development
+
+// Simulator builds succeed with zero signing secrets or provisioning profiles.
+CODE_SIGNING_ALLOWED[sdk=iphonesimulator*] = NO
+CODE_SIGNING_REQUIRED[sdk=iphonesimulator*] = NO
+CODE_SIGN_IDENTITY[sdk=iphonesimulator*] =
+
+#include? "Local.xcconfig"

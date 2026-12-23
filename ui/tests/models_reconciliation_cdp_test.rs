@@ -10,7 +10,10 @@ use impromptu_models::{
     upsert_quota_bucket, QuotaBucket, QuotaSample,
 };
 use impromptu_store::{Caller, Store};
-use impromptu_telemetry::{append_usage_batch, ensure_usage_tables, UsageRecord};
+use impromptu_telemetry::{
+    ensure_usage_events_tables, ingest_usage, CallOutcome, ModelTargetRef, ObservationProvenance,
+    SourceKind, TokenUsage, UsageEvent,
+};
 use impromptu_ui::ServerConfig;
 use serde_json::json;
 use std::path::Path;
@@ -30,7 +33,7 @@ fn with_workbench_models_assets(cfg: ServerConfig) -> ServerConfig {
 
 fn seed_reconciliation_store(store: &Store, _db: &Path, now_ms: i64) {
     ensure_model_tables(store).unwrap();
-    ensure_usage_tables(store).unwrap();
+    ensure_usage_events_tables(store).unwrap();
     let caller = Caller::new("wave-5d-cdp");
 
     upsert_agent(
@@ -165,33 +168,55 @@ fn seed_reconciliation_store(store: &Store, _db: &Path, now_ms: i64) {
     // - t-3h: 6 reqs (`agent_beta`) -> 6h = 12
     // - t-48h: 10 reqs (`agent_alpha`) -> all = 22 (`agent_alpha` = 14, `agent_beta` = 8)
     let mut traces = Vec::new();
+    let mut seq = 0u64;
     for (dt_ms, agent, count, errs_429) in [
-        (5 * 60_000i64, "agent_alpha", 2usize, 1i64),
+        (5 * 60_000i64, "agent_alpha", 2usize, 1u64),
         (30 * 60_000, "agent_alpha", 2, 0),
         (30 * 60_000, "agent_beta", 2, 0),
         (3 * 3_600_000, "agent_beta", 6, 0),
         (48 * 3_600_000, "agent_alpha", 10, 0),
     ] {
         for i in 0..count {
-            traces.push(UsageRecord {
+            seq += 1;
+            let e429 = if i == 0 { errs_429 } else { 0 };
+            traces.push(UsageEvent {
+                event_id: format!("cdp-reconcile-{seq}"),
+                dedup_key: None,
                 ts_ms: now_ms - dt_ms + (i as i64 * 15),
-                agent_id: agent.into(),
-                provider: "primary".into(),
-                endpoint: "primary:prod".into(),
-                bucket_key: "primary:prod:pool-a".into(),
-                model: "slot1-pro-high".into(),
-                requests: 1,
-                errors_429: if i == 0 { errs_429 } else { 0 },
-                tokens_in: 1000,
-                tokens_cached: 400,
-                tokens_out: 200,
-                tokens_thought: 100,
-                source: "live".into(),
-                ..Default::default()
+                provenance: ObservationProvenance {
+                    source_kind: SourceKind::LiveTurn,
+                    source_id: "live".into(),
+                    precedence: SourceKind::LiveTurn.default_precedence(),
+                    host: "local".into(),
+                    agent_id: agent.into(),
+                    ..Default::default()
+                },
+                target: ModelTargetRef {
+                    provider: "primary".into(),
+                    endpoint: "primary:prod".into(),
+                    bucket_key: "primary:prod:pool-a".into(),
+                    model: "slot1-pro-high".into(),
+                    ..Default::default()
+                },
+                tokens: Some(TokenUsage {
+                    input_uncached: Some(600),
+                    cache_read: Some(400),
+                    output_visible: Some(200),
+                    output_thought: Some(100),
+                    ..Default::default()
+                }),
+                cost: None,
+                outcome: CallOutcome {
+                    http_attempts: 1,
+                    completed_turns: u64::from(e429 == 0),
+                    errors_429: e429,
+                    requests_429_tracked: 1,
+                    ..Default::default()
+                },
             });
         }
     }
-    append_usage_batch(store, &caller, &traces).unwrap();
+    ingest_usage(store, &caller, &traces).unwrap();
 
     // Models:
     // - Slot 1 has 2 non-zero variants (`slot1-pro-high` trace-backed + `slot1-pro-medium` collector-only)
@@ -392,7 +417,7 @@ async fn models_reconciliation_workbench_quota_cdp() {
     )
     .await;
 
-    let api_models = u.req("GET", "/api/models", None, 200).await;
+    let api_models = u.req("GET", "/api/usage/series?window=24h", None, 200).await;
     assert_eq!(
         api_models["mine_usage_summary"]["w1h"]["requests"].as_u64(),
         Some(71)
@@ -404,7 +429,7 @@ async fn models_reconciliation_workbench_quota_cdp() {
     let api_ep_scoped = u
         .req(
             "GET",
-            "/api/quota/history?window=24h&endpoint=secondary:edge",
+            "/api/usage/series?window=24h&endpoint=secondary:edge",
             None,
             200,
         )
@@ -430,7 +455,7 @@ async fn models_reconciliation_workbench_quota_cdp() {
     let api_15m = u
         .req(
             "GET",
-            "/api/quota/history?window=15m&model=slot1-pro-high",
+            "/api/usage/series?window=15m&model=slot1-pro-high",
             None,
             200,
         )
@@ -967,6 +992,7 @@ fn write_quota_refresh_snapshot(
                         )
                         .unwrap(),
                         output_tps: impromptu_models::GuardrailDim::compute(200.0, 20_000.0, 500.0, share_limit).unwrap(),
+                        ..Default::default()
                     },
                     ..Default::default()
                 },
@@ -1030,7 +1056,7 @@ async fn quota_live_sse_streaming_and_interactive_refresh_e2e_cdp() {
     let db = tmp.path().join("store.db");
     let store = impromptu_store::open_store_target(&db.display().to_string(), None).unwrap();
     ensure_model_tables(&store).unwrap();
-    ensure_usage_tables(&store).unwrap();
+    ensure_usage_events_tables(&store).unwrap();
 
     let epoch_ms = || -> i64 {
         std::time::SystemTime::now()

@@ -460,14 +460,25 @@ pub(crate) fn discover_attachment_sources(
 ) -> Result<Vec<AttachmentSourceDescriptor>, String> {
     let records =
         seed_and_list_plugins_with_builtins(store, cfg_path, plugin_roots, builtin_roots)?;
+    let disabled_plugins = disabled_plugin_names_from_records(&records, cfg_path)?;
+    discover_attachment_sources_from_records(&records, &disabled_plugins, cfg_path, embedded_packs)
+}
+
+/// Same as [`discover_attachment_sources`], reusing already-seeded plugin records and their
+/// computed `disabled_plugins` set so shell and `/api/mvp/plugins` requests avoid re-seeding.
+pub(crate) fn discover_attachment_sources_from_records(
+    records: &[impromptu_store::VersionedRow<PluginRecord>],
+    disabled_plugins: &BTreeSet<String>,
+    cfg_path: Option<&Path>,
+    embedded_packs: &[EmbeddedPluginAssetPack],
+) -> Result<Vec<AttachmentSourceDescriptor>, String> {
     let root_obj = load_plugin_config_root(cfg_path)?;
     let cfg_disabled_groups = collect_disabled_group_names(root_obj.as_ref(), "agent");
-    let disabled_plugins = disabled_plugin_names_from_records(&records, cfg_path)?;
 
     let mut seen_plugins = BTreeSet::new();
     let mut sources = Vec::new();
 
-    for row in &records {
+    for row in records {
         let rec = &row.record;
         let name = rec.name.as_str();
         if !is_valid_plugin_ident(name) || !seen_plugins.insert(name.to_string()) {

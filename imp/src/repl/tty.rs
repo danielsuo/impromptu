@@ -212,7 +212,7 @@ pub(super) fn print_repl_help() {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(
         out,
-        "REPL commands: /vi | /emacs | /edit [seed] (or Ctrl-G / Ctrl-X Ctrl-E / vi v) | /term [cmd] | /undo | /context | /compact [focus] | /btw <q> | exit | quit"
+        "REPL commands: /vi | /emacs | /edit [seed] (or Ctrl-G / Ctrl-X Ctrl-E / vi v) | /term [cmd] | /undo | /context | /compact [focus] | exit | quit"
     );
 }
 

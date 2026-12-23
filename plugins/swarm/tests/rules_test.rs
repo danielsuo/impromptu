@@ -8,19 +8,21 @@ use impromptu_store::{in_memory_store, verify_store_auth_token, Caller, CommitOp
 use impromptu_swarm::{actor_get, actor_upsert, ActorUpsertReq, EDGE_KIND_BLOCKS, EDGE_KIND_DEPENDS_ON};
 use impromptu_swarm::{
     idea_fingerprint, patterns_overlap, ActorBridge, ActorBridgeConfig, ActorLiveness,
-    AgentSpawnArgs, AttentionCap, PathLocks, PoolCaps, ReviewGate, Spawn, SpawnConfig, PROC_SCHEME,
-    Swarm, TaskDag, WakeRouter, EDGE_APPROVES, EDGE_ASSIGNED_TO, EDGE_REQUESTS_CHANGES,
+    AgentSpawnArgs, AttentionCap, PathLocks, ReviewGate, Spawn, SpawnConfig, PROC_SCHEME,
+    Swarm, WakeRouter, EDGE_APPROVES, EDGE_ASSIGNED_TO, EDGE_REQUESTS_CHANGES,
     EDGE_REVIEW_BY, EDGE_SUBSCRIBES, EDGE_WORKING_ON, ENV_STORE_ADMIN_TOKEN, EVENT_CRON_TICK,
     EVENT_REVIEW_CHANGES_REQUESTED, EVENT_TASK_APPROVED, EVENT_TASK_UNBLOCKED,
     EVENT_TRACE_ACTOR_OFFLINE, EVENT_TRACE_LOCK_EXPIRED, EVENT_TRACE_LOCK_RELEASED,
-    EVENT_TRACE_POOL_CAP_REACHED, EVENT_TRACE_WAKE_COALESCED, EVENT_WAKE_DELIVER,
-    EVENT_WAKE_DISPATCH, STATUS_BLOCKED, STATUS_DONE, STATUS_IN_PROGRESS, STATUS_TODO,
+    EVENT_TRACE_WAKE_COALESCED, EVENT_WAKE_DELIVER,
+    EVENT_WAKE_DISPATCH, STATUS_DONE, STATUS_TODO,
     SWARM_STORE_GROUPS,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::path::Path;
 use std::time::Duration;
+const STATUS_BLOCKED: &str = "status:blocked";
+const STATUS_IN_PROGRESS: &str = "status:in_progress";
 
 fn hooked_store() -> Store {
     in_memory_store()
@@ -121,7 +123,7 @@ async fn actor_liveness_expires_stale_agents_releases_work_and_never_expires_hum
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_dag_vetoes_cycles_and_incomplete_prereqs_and_auto_unblocks_diamond() {
     let st = hooked_store();
-    st.install_hook_plugin(&TaskDag::default()).unwrap();
+    st.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
     let lead = agent("lead");
 
     for id in ["t-a", "t-b", "t-c", "t-join"] {
@@ -134,11 +136,10 @@ async fn task_dag_vetoes_cycles_and_incomplete_prereqs_and_auto_unblocks_diamond
         st.edge_put_kind(&lead, "t-a", &Handle::Node("t-a".into()), EDGE_KIND_DEPENDS_ON).is_err(),
         "self-dependency must be vetoed"
     );
-    st.edge_put_kind(&lead, "t-b", &Handle::Node("t-a".into()), EDGE_KIND_DEPENDS_ON).unwrap();
-    st.edge_put_kind(&lead, "t-c", &Handle::Node("t-b".into()), EDGE_KIND_DEPENDS_ON).unwrap();
-    let cyc = st
-        .edge_put_kind(&lead, "t-a", &Handle::Node("t-c".into()), EDGE_KIND_DEPENDS_ON)
-        .unwrap_err();
+    let link_dep = |task_id: &str, dep: &str| impromptu_tasks::link_task_in_store(&st, &lead, impromptu_tasks::TaskLinkReq { task_id: task_id.into(), add_depends_on: vec![dep.into()], ..Default::default() });
+    link_dep("t-b", "t-a").unwrap();
+    link_dep("t-c", "t-b").unwrap();
+    let cyc = link_dep("t-a", "t-c").unwrap_err();
     assert!(cyc.to_ascii_lowercase().contains("cycle"), "{cyc}");
     let cyc_blocks = st
         .edge_put_kind(&lead, "t-c", &Handle::Node("t-a".into()), EDGE_KIND_BLOCKS)
@@ -161,8 +162,8 @@ async fn task_dag_vetoes_cycles_and_incomplete_prereqs_and_auto_unblocks_diamond
 
     // 3. Diamond `t-join` depends on both `t-b` and `t-c`; completing only `t-a` and `t-b`
     //    must keep `t-join` blocked until `t-c` also hits `status:done`.
-    st.edge_put_kind(&lead, "t-join", &Handle::Node("t-b".into()), EDGE_KIND_DEPENDS_ON).unwrap();
-    st.edge_put_kind(&lead, "t-join", &Handle::Node("t-c".into()), EDGE_KIND_DEPENDS_ON).unwrap();
+    link_dep("t-join", "t-b").unwrap();
+    link_dep("t-join", "t-c").unwrap();
 
     let mark_done = |id: &str, cur: &str| {
         st.commit_as(
@@ -441,13 +442,31 @@ async fn review_gate_vetoes_owner_and_implementer_self_approve_and_drives_quorum
 async fn pool_caps_and_actor_bridge_veto_spawn_before_launch_and_mint_scoped_hmac() {
     let dir = tempfile::tempdir().unwrap();
     let st = in_memory_store();
-    let mut caps = BTreeMap::new();
-    caps.insert("pool:gpu".into(), 1);
-    st.install_hook_plugin(&PoolCaps {
-        enabled: true,
-        caps,
-        count_actors: true,
-        count_tasks: true,
+    let st_cap = st.clone();
+    st.mutate_hook_context(|ctx| {
+        ctx.func(impromptu_core::Func::on("test.gpu_cap", ["store.commit.before"], move |inp: impromptu_core::Input, _| {
+            let st_cap = st_cap.clone();
+            async move {
+                let ops: Vec<CommitOp> = serde_json::from_value(inp.event.payload["ops"].clone()).unwrap();
+                for op in &ops {
+                    if let CommitOp::PutNode { id: Some(id), tags, .. } = op {
+                        if tags.iter().any(|t| t == "pool:gpu") && !tags.iter().any(|t| t == "offline") {
+                            let nodes = st_cap
+                                .node_query(impromptu_store::NodeQuery {
+                                    tags: vec!["pool:gpu".into()],
+                                    ..Default::default()
+                                })
+                                .unwrap_or_default();
+                            if nodes.iter().any(|n| !n.deleted && n.id != *id && !n.has_tag("offline")) {
+                                return Err("pool:gpu cap exceeded".into());
+                            }
+                        }
+                    }
+                }
+                Ok(impromptu_core::Output::default())
+            }
+        }));
+        Ok(())
     })
     .unwrap();
 
@@ -546,7 +565,6 @@ async fn pool_caps_and_actor_bridge_veto_spawn_before_launch_and_mint_scoped_hma
         !marker_dir.join("gpu2.ran").exists(),
         "gpu2 binary must NEVER execute when pre-commit is vetoed"
     );
-    let _ = EVENT_TRACE_POOL_CAP_REACHED;
 
     // 3. Stopping `gpu1` releases the `pool:gpu` slot so `gpu2` can now launch!
     handle
@@ -756,7 +774,7 @@ async fn wake_router_and_attention_cap_symmetric_delivery_coalescing_and_idea_de
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn swarm_bundle_atomic_disable_and_strict_config_and_zero_banned_names() {
-    assert_eq!(SWARM_STORE_GROUPS.len(), 10);
+    assert_eq!(SWARM_STORE_GROUPS.len(), 8);
     assert!(
         Swarm::from_config_value(&json!({"unknown_group": {}})).is_err(),
         "Swarm must reject unknown config fields"
@@ -765,7 +783,7 @@ async fn swarm_bundle_atomic_disable_and_strict_config_and_zero_banned_names() {
     // Disabling `task_dag` atomically skips only `TaskDag` while keeping `ReviewGate` active.
     let st = hooked_store();
     let swarm = Swarm {
-        disabled: vec!["task_dag".into()],
+        disabled: vec!["path_locks".into()],
         ..Swarm::default()
     };
     assert_eq!(swarm.name(), "swarm");
@@ -1045,7 +1063,10 @@ async fn r1_p0_supervisor_control_events_reject_unprivileged_workers_at_both_lay
 #[test]
 fn r1_p1_multi_status_tags_and_padded_ids_cannot_bypass_review_gate_or_task_dag() {
     let st = hooked_store();
-    st.install_hook_plugin(&Swarm::default()).unwrap();
+    st.install_hook_plugin(&Swarm {
+        ..Swarm::default()
+    })
+    .unwrap();
     let w1 = Caller::new("agent:w1");
 
     // 1. AddTags(["status:done"]) onto ["status:todo", "task"] without RemoveTags(["status:todo"]).
@@ -1086,6 +1107,7 @@ fn r1_p1_multi_status_tags_and_padded_ids_cannot_bypass_review_gate_or_task_dag(
         );
     }
 
+    st.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
     // 3. TaskDag: blocker unfinished -> jumping to in_progress, in_review, approved, or multi-status is vetoed.
     put_node(&st, &w1, "task:prereq", &["task", "status:todo"], json!({})).unwrap();
     put_node(&st, &w1, "task:dep", &["task", "status:blocked"], json!({})).unwrap();
@@ -1141,47 +1163,19 @@ fn r1_p1_anonymous_put_node_vetoed_by_pool_and_idea_caps_and_state_keys_injectiv
             sanitize_state_segment(b),
             "sanitize_state_segment must not collide '{a}' and '{b}'"
         );
-        assert_ne!(PoolCaps::state_key(a), PoolCaps::state_key(b));
         assert_ne!(AttentionCap::pending_key(a), AttentionCap::pending_key(b));
         assert_ne!(AttentionCap::ideas_key(a), AttentionCap::ideas_key(b));
     }
 
-    // 2. PoolCaps rejects `PutNode { id: None }` and preserves independent caps for
-    //    `pool:a.1` vs `pool:a_1`.
     let st = hooked_store();
     st.install_hook_plugin(&Swarm {
-        pool_caps: PoolCaps::with_caps([
-            ("task+status:in_progress", 1),
-            ("task+status:in_progress+pool:a.1", 1),
-            ("task+status:in_progress+pool:a_1", 1),
-        ]),
         attention_cap: AttentionCap { max_open_ideas_per_scope: 1, ..AttentionCap::default() },
         ..Swarm::default()
     })
     .unwrap();
     let lead = Caller::new("human:lead");
-    assert!(
-        st.commit_as(
-            &lead,
-            &[],
-            &[CommitOp::PutNode {
-                id: None,
-                tags: vec!["task".into(), "status:in_progress".into()],
-                owner: lead.principal.clone(),
-                body: json!({"title": "anon task"}),
-            }],
-        )
-        .is_err(),
-        "PoolCaps must reject anonymous PutNode (id: None) rather than tracking __anon_put_0"
-    );
-    // Explicit node still claims the full cap=1 slot and releases it cleanly.
-    put_node(&st, &lead, "task:p1", &["task", "status:in_progress", "pool:a.1"], json!({})).unwrap();
-    put_node(&st, &lead, "task:p1", &["task", "status:done", "pool:a.1"], json!({"required_approvals": 0}))
-        .unwrap();
-    // Non-colliding `pool:a_1` and `pool:a.1` work independently.
-    put_node(&st, &lead, "task:p2", &["task", "status:in_progress", "pool:a_1"], json!({})).unwrap();
 
-    // 3. AttentionCap open-idea tracking rejects anonymous PutNode (id: None).
+    // 2. AttentionCap open-idea tracking rejects anonymous PutNode (id: None).
     assert!(
         st.commit_as(
             &lead,
@@ -1296,7 +1290,7 @@ fn r1_p1_path_locks_tag_delete_rewrite_normalization_dir_glob_and_linear_globsta
 
 #[test]
 fn r1_p1_after_hook_state_patch_uses_node_version_cas_against_concurrent_before_write() {
-    use impromptu_core::{Func, Output, Plugin};
+    use impromptu_core::{Output, Plugin};
     use impromptu_store::{StoreAfterCommit, EVENT_STORE_COMMIT_AFTER, EVENT_STORE_COMMIT_BEFORE};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
@@ -1311,7 +1305,7 @@ fn r1_p1_after_hook_state_patch_uses_node_version_cas_against_concurrent_before_
             "cas_race"
         }
         fn register(&self, ctx: &mut impromptu_core::Context) -> Result<(), String> {
-            ctx.func(Func::on(
+            ctx.func(impromptu_core::Func::on(
                 "before_writer",
                 [EVENT_STORE_COMMIT_BEFORE],
                 |inp, state| async move {
@@ -1322,7 +1316,7 @@ fn r1_p1_after_hook_state_patch_uses_node_version_cas_against_concurrent_before_
                         matches!(o, CommitOp::PutNode { id: Some(id), .. } if id == "trigger:before")
                     });
                     if !is_bump {
-                        return Ok(Output::default());
+                        return Ok(impromptu_core::Output::default());
                     }
                     let sf = state.unwrap();
                     let mut items: Vec<String> = sf("swarm.race".into())
@@ -1335,7 +1329,7 @@ fn r1_p1_after_hook_state_patch_uses_node_version_cas_against_concurrent_before_
             ));
             let b1 = Arc::clone(&self.entered_after);
             let runs = Arc::clone(&self.after_runs);
-            ctx.func(Func::on(
+            ctx.func(impromptu_core::Func::on(
                 "after_sweeper",
                 [EVENT_STORE_COMMIT_AFTER],
                 move |inp, state| {
@@ -1343,7 +1337,7 @@ fn r1_p1_after_hook_state_patch_uses_node_version_cas_against_concurrent_before_
                     let runs = Arc::clone(&runs);
                     async move {
                         if inp.event.payload["target"].as_str() != Some("trigger:after") {
-                            return Ok(Output::default());
+                            return Ok(impromptu_core::Output::default());
                         }
                         let sf = state.unwrap();
                         let mut items: Vec<String> = sf("swarm.race".into())
@@ -1430,10 +1424,14 @@ fn r1_p1_after_hook_state_patch_uses_node_version_cas_against_concurrent_before_
 #[test]
 fn live_agent_and_store_contract_graph_and_atomic_group_toggles() {
     use impromptu_services::{ContractGraph, EntityScope};
-    use impromptu_swarm::SpawnLimits;
+    use impromptu_swarm::{GoalSync, SpawnLimits};
 
     let st = hooked_store();
-    st.install_hook_plugin(&Swarm::default()).expect("install Swarm on Store");
+    st.install_hook_plugin(&Swarm {
+        goal_sync: GoalSync::default(),
+        ..Swarm::default()
+    })
+    .expect("install Swarm on Store");
 
     // 1. Live Store ContractGraph covers store + protected_writes + all 7 Swarm Store rules
     //    with 0 errors and 0 warnings.
@@ -1452,6 +1450,8 @@ fn live_agent_and_store_contract_graph_and_atomic_group_toggles() {
         store_cg.group(EntityScope::Store, "store").unwrap().pinned,
         "authoritative store group must be pinned"
     );
+    st.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
+    let store_cg = ContractGraph::from_context(st.hooks_context_snapshot().unwrap().as_ref(), EntityScope::Store);
     assert!(
         store_cg.group(EntityScope::Store, "protected_writes").is_some(),
         "protected_writes must appear in live Store contract graph"
@@ -1460,6 +1460,18 @@ fn live_agent_and_store_contract_graph_and_atomic_group_toggles() {
         store_cg.check().is_clean(),
         "live Store ContractGraph must have 0 errors and 0 warnings: {:#?}",
         store_cg.check().findings
+    );
+
+    let mut domain_ctx = Context::new();
+    impromptu_swarm::register_swarm_domain_tools(
+        &mut domain_ctx,
+        &impromptu_store::StoreRouter::new(st.clone(), agent("cos")),
+    );
+    let domain_cg = ContractGraph::from_context(&domain_ctx, EntityScope::Agent).check();
+    assert!(
+        domain_cg.is_clean(),
+        "swarm domain tools ContractGraph must be clean: {:#?}",
+        domain_cg.findings
     );
 
     // 2. Combined live Agent (`Spawn` + `SpawnLimits` + `ActorBridge` + `Store`) + Store graph
@@ -1529,12 +1541,12 @@ fn live_agent_and_store_contract_graph_and_atomic_group_toggles() {
         .expect("simulate wake_router disable");
     assert_eq!(
         impact.connected_group,
-        vec!["wake_router", "attention_cap", "review_gate", "task_dag"]
+        vec!["wake_router", "attention_cap", "review_gate"]
     );
     let toggled = st
         .set_plugin_groups_enabled(&impact.connected_group, false)
         .expect("atomic connected_group disable");
-    assert_eq!(toggled, 4);
+    assert_eq!(toggled, 3);
 
     let after_off = ContractGraph::from_context(
         st.hooks_context_snapshot().unwrap().as_ref(),
@@ -1568,7 +1580,7 @@ fn live_agent_and_store_contract_graph_and_atomic_group_toggles() {
     let reenabled = st
         .set_plugin_groups_enabled(&impact.connected_group, true)
         .expect("atomic connected_group enable");
-    assert_eq!(reenabled, 4);
+    assert_eq!(reenabled, 3);
     assert!(ContractGraph::from_context(
         st.hooks_context_snapshot().unwrap().as_ref(),
         EntityScope::Store,
@@ -1667,6 +1679,7 @@ async fn spare_quota_drains_backlog_near_reset_yields_to_p0_and_marks_and_dedups
         ..Swarm::default()
     })
     .unwrap();
+    st.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
     assert!(impromptu_services::ContractGraph::from_context(
         st.hooks_context_snapshot().unwrap().as_ref(),
         impromptu_services::EntityScope::Store,
@@ -1863,7 +1876,10 @@ async fn whitespace_padded_edges_and_disabled_actor_liveness_cannot_bypass_swarm
     use impromptu_store::CommitError;
     // 1. TaskDag vetoes whitespace-padded `kind`, `src`, `dst`, and non-node dependency targets.
     let st = hooked_store();
-    st.install_hook_plugin(&Swarm::default()).unwrap();
+    st.install_hook_plugin(&Swarm {
+        ..Swarm::default()
+    })
+    .unwrap();
     let w1 = agent("w1");
     let w2 = agent("w2");
     for id in ["a", "b"] {
@@ -1899,7 +1915,10 @@ async fn whitespace_padded_edges_and_disabled_actor_liveness_cannot_bypass_swarm
         ),
     ] {
         let err = st.commit_async_as(&w1, &[], &[op]).await.unwrap_err();
-        assert!(matches!(err, CommitError::Vetoed { .. }), "{label}: {err:?}");
+        assert!(
+            matches!(err, CommitError::Validation(_) | CommitError::Vetoed { .. }),
+            "{label}: {err:?}"
+        );
     }
     st.edge_put_kind(&w1, "a", &Handle::Node("b".into()), "depends_on").unwrap();
     let cyc = st
@@ -1949,6 +1968,10 @@ async fn whitespace_padded_edges_and_disabled_actor_liveness_cannot_bypass_swarm
         assert!(
             s.isolated_edge_kinds().contains(&"claims".to_string()),
             "{mode}: Swarm install must isolate claims"
+        );
+        assert!(
+            s.isolated_edge_kinds().contains(&"derived_from".to_string()),
+            "{mode}: Swarm install must isolate derived_from"
         );
         put_node(
             &s,
@@ -2192,7 +2215,6 @@ async fn actor_bridge_uri_endpoints_inproc_shared_and_rpc_detached_https_and_eph
         InprocStateMode, StoreWiringOpts,
     };
     use impromptu_turn::Turn;
-    use std::sync::{Arc, Mutex};
 
     // 1. E1 on `actor_upsert`: rejects malformed/relative/empty endpoint URIs and stores plain
     // URI strings (no `ActorEndpoint` wrapper objects).
@@ -2302,7 +2324,7 @@ async fn actor_bridge_uri_endpoints_inproc_shared_and_rpc_detached_https_and_eph
         let hd = Arc::clone(&hd);
         async move {
             hd.lock().unwrap().push((inp.name, inp.event.kind));
-            Ok(Output::default())
+            Ok(impromptu_core::Output::default())
         }
     });
     let ud = Arc::clone(&ui_deliveries);
@@ -2310,7 +2332,7 @@ async fn actor_bridge_uri_endpoints_inproc_shared_and_rpc_detached_https_and_eph
         let ud = Arc::clone(&ud);
         async move {
             ud.lock().unwrap().push((inp.name, inp.event.kind));
-            Ok(Output::default())
+            Ok(impromptu_core::Output::default())
         }
     });
 
@@ -2583,7 +2605,7 @@ fn review_gate_config_defaults_schema_and_fail_closed_validation() {
     // Backwards-compatible defaults when unconfigured.
     let def = ReviewGate::default();
     assert!(def.enabled);
-    assert_eq!(def.default_required_approvals, 0);
+    assert_eq!(def.default_required_approvals, 1);
     assert!(def.block_self_approve);
     assert_eq!(def.mode, ReviewMode::None);
     assert!(def.reviewers.is_empty());
@@ -2683,23 +2705,10 @@ fn review_gate_default_required_approvals_backcompat_and_quorum_strip_guard() {
     let rev1 = agent("rev1");
     let rev2 = agent("rev2");
 
-    // 1. Unconfigured (`default_required_approvals = 0`) preserves backwards compatibility.
-    let st0 = hooked_store();
-    st0.install_hook_plugin(&Swarm::from_config_value(&json!({})).unwrap()).unwrap();
-    put_node(&st0, &lead, "t-compat", &["task", STATUS_TODO], json!({"title": "free"})).unwrap();
-    flip_status(&st0, &lead, "t-compat", STATUS_TODO, "status:approved").unwrap();
-    flip_status(&st0, &lead, "t-compat", "status:approved", STATUS_DONE).unwrap();
-
-    // 2. Configured `default_required_approvals = 1` gates tasks omitting `required_approvals`
-    //    and blocks non-human same-batch downgrade to `required_approvals: 0`.
+    // 1. Unconfigured default fails closed with `default_required_approvals = 1` (gating tasks
+    //    that omit `required_approvals` and blocking non-human same-batch downgrade to `0`).
     let st1 = hooked_store();
-    st1.install_hook_plugin(
-        &Swarm::from_config_value(&json!({
-            "review_gate": { "default_required_approvals": 1 }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    st1.install_hook_plugin(&Swarm::from_config_value(&json!({})).unwrap()).unwrap();
     put_node(&st1, &lead, "t-one", &["task", "status:in_review"], json!({"title": "gated"}))
         .unwrap();
     for target in ["status:approved", STATUS_DONE] {
@@ -2719,6 +2728,19 @@ fn review_gate_default_required_approvals_backcompat_and_quorum_strip_guard() {
     put_node(&st1, &lead, "t-zero", &["task", STATUS_TODO], json!({"required_approvals": 0}))
         .unwrap();
     flip_status(&st1, &lead, "t-zero", STATUS_TODO, STATUS_DONE).unwrap();
+
+    // 2. Explicit opt-out (`default_required_approvals = 0`) permits unreviewed completion.
+    let st0 = hooked_store();
+    st0.install_hook_plugin(
+        &Swarm::from_config_value(&json!({
+            "review_gate": { "default_required_approvals": 0 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    put_node(&st0, &lead, "t-compat", &["task", STATUS_TODO], json!({"title": "free"})).unwrap();
+    flip_status(&st0, &lead, "t-compat", STATUS_TODO, "status:approved").unwrap();
+    flip_status(&st0, &lead, "t-compat", "status:approved", STATUS_DONE).unwrap();
 
     // 3. Configured `default_required_approvals = 2` is not downgraded by a single `review_by`
     //    edge, and same-batch `review_by` deletion cannot strip quorum for non-human callers.
@@ -2954,7 +2976,7 @@ fn review_gate_fixed_and_round_robin_exclude_owner_creator_and_implementer() {
     st_fix
         .edge_put_kind(&agent("r3"), "agent:r3", &Handle::Node("f-all-excl".into()), EDGE_WORKING_ON)
         .unwrap();
-    flip_status(&st_fix, &agent("r1"), "f-all-excl", STATUS_IN_PROGRESS, "status:in_review")
+    flip_status(&st_fix, &agent("r1"), "f-all-excl", "status:in_progress", "status:in_review")
         .unwrap();
     assert!(task_reviewers(&st_fix, "f-all-excl").is_empty());
     assert!(
@@ -3053,7 +3075,7 @@ fn review_gate_fixed_and_round_robin_exclude_owner_creator_and_implementer() {
 
     // Re-entering `status:in_review` preserves `rr1`'s reviewer and leaves cursor unchanged.
     flip_status(&st_rr, &w1, "rr1", "status:in_review", STATUS_IN_PROGRESS).unwrap();
-    flip_status(&st_rr, &w1, "rr1", STATUS_IN_PROGRESS, "status:in_review").unwrap();
+    flip_status(&st_rr, &w1, "rr1", "status:in_progress", "status:in_review").unwrap();
     assert_eq!(task_reviewers(&st_rr, "rr1"), vec!["agent:r1"]);
     assert_eq!(read_cursor(), Some(0));
 
@@ -3070,9 +3092,13 @@ fn review_gate_fixed_and_round_robin_exclude_owner_creator_and_implementer() {
 
 #[test]
 fn review_gate_changes_block_reentry_preserves_and_notifies_and_anti_spoof() {
-    use impromptu_swarm::edges::{
-        task_create, task_review, task_update, ReviewVerdict, TaskCreateReq, TaskReviewReq,
-        TaskStatus, TaskUpdateReq,
+    use impromptu_tasks::{review_task_in_store as task_review, ReviewVerdict, TaskReviewReq};
+    use impromptu_tasks::{TaskCreateReq, TaskStatus, TaskUpdateReq};
+    let task_create = |st: &Store, c: &Caller, r: TaskCreateReq| {
+        impromptu_tasks::create_task_in_store(st, c, r)
+    };
+    let task_update = |st: &Store, c: &Caller, r: TaskUpdateReq| {
+        impromptu_tasks::update_task_in_store(st, c, &impromptu_tasks::TasksConfig::default(), r)
     };
 
     let st = hooked_store();
@@ -3204,6 +3230,7 @@ fn review_gate_changes_block_reentry_preserves_and_notifies_and_anti_spoof() {
             verdict: ReviewVerdict::Changes,
             comment: Some("fix edge case".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -3288,6 +3315,7 @@ fn review_gate_changes_block_reentry_preserves_and_notifies_and_anti_spoof() {
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -3300,13 +3328,14 @@ fn review_gate_changes_block_reentry_preserves_and_notifies_and_anti_spoof() {
             verdict: ReviewVerdict::Changes,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
     assert!(st.node_get(&tid2).unwrap().unwrap().has_tag(STATUS_IN_PROGRESS));
 
     let seq2 = st.events_since(0, Some(500)).unwrap().last().map_or(0, |e| e.seq);
-    flip_status(&st, &w1, &tid2, STATUS_IN_PROGRESS, "status:in_review").unwrap();
+    flip_status(&st, &w1, &tid2, "status:in_progress", "status:in_review").unwrap();
     assert_eq!(task_reviewers(&st, &tid2), vec!["agent:rev1", "agent:rev2"]);
     let mut wakes2 = review_requested_wakes(&st, seq2, &tid2);
     wakes2.sort();
@@ -3320,6 +3349,7 @@ fn review_gate_changes_block_reentry_preserves_and_notifies_and_anti_spoof() {
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -3328,9 +3358,13 @@ fn review_gate_changes_block_reentry_preserves_and_notifies_and_anti_spoof() {
 
 #[test]
 fn review_gate_disabled_leaves_task_workflow_tools_operational() {
-    use impromptu_swarm::edges::{
-        task_create, task_review, task_update, ReviewVerdict, TaskCreateReq, TaskReviewReq,
-        TaskStatus, TaskUpdateReq,
+    use impromptu_tasks::{review_task_in_store as task_review, ReviewVerdict, TaskReviewReq};
+    use impromptu_tasks::{TaskCreateReq, TaskStatus, TaskUpdateReq};
+    let task_create = |st: &Store, c: &Caller, r: TaskCreateReq| {
+        impromptu_tasks::create_task_in_store(st, c, r)
+    };
+    let task_update = |st: &Store, c: &Caller, r: TaskUpdateReq| {
+        impromptu_tasks::update_task_in_store(st, c, &impromptu_tasks::TasksConfig::default(), r)
     };
 
     for cfg in [
@@ -3383,15 +3417,29 @@ fn review_gate_disabled_leaves_task_workflow_tools_operational() {
         .unwrap();
         assert!(task_reviewers(&st, &tid).is_empty(), "disabled review_gate must not auto-assign");
 
-        // `task_review` still records review nodes/edges without ReviewGate vetoing self-approve.
-        task_review(
+        // `task_review` enforces author self-approval separation structurally, and records
+        // 1/2 peer review cleanly while ReviewGate is disabled.
+        assert!(task_review(
             &st,
             &w1,
             TaskReviewReq {
                 task_id: tid.clone(),
                 verdict: ReviewVerdict::Approve,
+                comment: Some("self".into()),
+                store: None,
+                defect_class: None,
+            },
+        )
+        .is_err());
+        task_review(
+            &st,
+            &Caller::new("agent:rev1"),
+            TaskReviewReq {
+                task_id: tid.clone(),
+                verdict: ReviewVerdict::Approve,
                 comment: Some("ok".into()),
                 store: None,
+                defect_class: None,
             },
         )
         .unwrap();
@@ -3418,7 +3466,6 @@ async fn actor_bridge_relay_wake_deliver_mid_turn_preview_dedup_and_urgent_preem
     };
     use impromptu_turn::Turn;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
 
     let st = hooked_store();
     st.install_hook_plugin(&Swarm::default()).unwrap();
@@ -3481,7 +3528,7 @@ async fn actor_bridge_relay_wake_deliver_mid_turn_preview_dedup_and_urgent_preem
                 ds.lock().unwrap().push(s.to_string());
                 tdn.notify_one();
             }
-            Ok(Output::default())
+            Ok(impromptu_core::Output::default())
         }
     });
 
@@ -3682,7 +3729,7 @@ async fn actor_bridge_in_progress_card_briefing_resume_and_single_nudge_with_bac
         &st,
         &owner,
         "task:ip-parked",
-        &["task", STATUS_IN_PROGRESS, "parked"],
+        &["task", "parked"],
         json!({"title": "Parked card"}),
     )
     .unwrap();
@@ -3929,7 +3976,6 @@ async fn actor_bridge_relay_preserves_intervening_events_and_skips_proc_reemit()
     };
     use impromptu_turn::Turn;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
 
     let tmp = tempfile::tempdir().unwrap();
     // Use an unhooked Store so `WakeRouter` after-hooks don't insert extra `wake.deliver` rows
@@ -3974,7 +4020,7 @@ async fn actor_bridge_relay_preserves_intervening_events_and_skips_proc_reemit()
         let hd = Arc::clone(&hd);
         async move {
             hd.lock().unwrap().push((inp.name, inp.event.kind));
-            Ok(Output::default())
+            Ok(impromptu_core::Output::default())
         }
     });
 
@@ -4286,7 +4332,6 @@ async fn spawn_real_services_role_policy_hook_enforces_allow_deny_and_max_door()
     use impromptu_core::Func;
     use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt, ToolCall};
     use impromptu_services::{ContextPolicyExt, ToolPolicy};
-    use std::sync::{Arc, Mutex};
 
     let tmp = tempfile::tempdir().unwrap();
     let cfg_path = tmp.path().join("config.toml");
@@ -4338,7 +4383,7 @@ max_door = "read"
     let h = spawn.handle();
     parent.install(&spawn).unwrap();
 
-    parent.func(Func::on("inspect", ["agent.message"], move |inp, _| {
+    parent.func(impromptu_core::Func::on("inspect", ["agent.message"], move |inp, _| {
         let rep_c = Arc::clone(&rep_c);
         async move {
             let mut c = inp.ctx.as_ref().expect("ctx").as_ref().clone();
@@ -4413,20 +4458,11 @@ async fn project_batch_nodes_preserves_new_node_tags_and_body_across_patch_node_
     use impromptu_store::Precondition;
 
     let sw = in_memory_store();
-    let mut caps = BTreeMap::new();
-    caps.insert("pool:gpu".into(), 1);
-    sw.install_hook_plugin(&PoolCaps {
-        enabled: true,
-        caps,
-        count_actors: true,
-        count_tasks: true,
-    })
-    .unwrap();
+    sw.install_hook_plugin(&ReviewGate::default()).unwrap();
     let owner = human("owner");
-    put_node(&sw, &owner, "task:t1", &["task", STATUS_IN_PROGRESS, "pool:gpu"], json!({})).unwrap();
 
     // 1. [PutNode, PatchNode] on a brand-new node preserves tags/owner/merged body in
-    //    `project_batch_nodes` — PoolCaps MUST veto instead of seeing wiped `tags: []`.
+    //    `project_batch_nodes` — ReviewGate MUST veto unapproved `status:approved`.
     let bypass_attempt = sw
         .commit_async_as(
             &owner,
@@ -4434,7 +4470,7 @@ async fn project_batch_nodes_preserves_new_node_tags_and_body_across_patch_node_
             &[
                 CommitOp::PutNode {
                     id: Some("task:t2".into()),
-                    tags: vec!["task".into(), STATUS_IN_PROGRESS.into(), "pool:gpu".into()],
+                    tags: vec!["task".into(), "status:approved".into()],
                     owner: owner.principal.clone(),
                     body: json!({ "title": "second", "drop_me": true }),
                 },
@@ -4448,7 +4484,7 @@ async fn project_batch_nodes_preserves_new_node_tags_and_body_across_patch_node_
         .await;
     assert!(
         bypass_attempt.is_err(),
-        "PoolCaps must not be bypassed by trailing PatchNode on newly created node"
+        "ReviewGate must not be bypassed by trailing PatchNode on newly created node"
     );
 
     // Within cap, `[PutNode, PatchNode]` commits cleanly with preserved tags and merged body.
@@ -4529,4 +4565,1172 @@ async fn project_batch_nodes_preserves_new_node_tags_and_body_across_patch_node_
     assert_eq!(final_node.body, json!({ "fresh": true }));
 }
 
+#[tokio::test]
+async fn spare_quota_dreaming_consolidates_when_idle_respects_headroom_p0_cooldown_and_watermark() {
+    use impromptu_knowledge::{KB_CANDIDATE_TAG, KB_INDEX_MAX_BYTES, KB_INDEX_NODE_ID};
+    use impromptu_store::{store_table, Caller, Store, StoreRecord};
+    use impromptu_swarm::{
+        SpareQuota, EVENT_CRON_TICK, EVENT_TRACE_SPARE_QUOTA_DREAM, STATE_SPARE_QUOTA_DREAM,
+    };
 
+    let dream_events = |st: &Store| -> Vec<impromptu_store::StoreEvent> {
+        st.events_since(0, None)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EVENT_TRACE_SPARE_QUOTA_DREAM)
+            .collect()
+    };
+
+    store_table! {
+        pub struct DreamTestQuotaBucket {
+            table: "quota_buckets",
+            pk: bucket_key,
+            versioned: true,
+            columns: {
+                bucket_key: Text,
+                provider: Text,
+                surface: Text,
+                rollup_group: Option<Text>,
+                bucket_id: Text,
+                no_limit: Bool,
+                remaining_fraction: Option<Real>,
+                reset_time_ms: Option<Int>,
+                meta: Json,
+                updated_ms: Int,
+            },
+        }
+    }
+
+    let sc = Caller::store();
+    let st = hooked_store();
+    let ts = st
+        .open_sibling("telemetry.db")
+        .unwrap()
+        .expect("in-memory store must resolve sibling telemetry.db");
+    ts.ensure_table(&DreamTestQuotaBucket::SCHEMA).unwrap();
+    st.install_hook_plugin(&Swarm {
+        spare_quota: SpareQuota {
+            reset_horizon_ms: 30 * 60 * 1_000,
+            min_remaining_pct: 25,
+            dream_enabled: true,
+            dream_cooldown_ms: 60 * 60 * 1_000, // 1h cooldown
+            ..SpareQuota::default()
+        },
+        ..Swarm::default()
+    })
+    .unwrap();
+
+    let t0: i64 = 50_000_000;
+    // Start with healthy spare headroom near reset.
+    ts.table_put(
+        &sc,
+        &DreamTestQuotaBucket {
+            bucket_key: "gemini/flash".into(),
+            provider: "gemini".into(),
+            surface: "gemini".into(),
+            rollup_group: Some("gemini/flash".into()),
+            bucket_id: "gemini/flash".into(),
+            no_limit: false,
+            remaining_fraction: Some(0.60),
+            reset_time_ms: Some(t0 + 10 * 60 * 1_000),
+            meta: json!({ "models": ["flash"] }),
+            updated_ms: 1_000_000,
+        },
+        None,
+        true,
+    )
+    .unwrap();
+
+    // Seed:
+    // - 1 open idea (`sess-idea-1`) -> held as `kb:candidate`
+    // - 2 resolved review defects (`task-d1`, `task-d2`) sharing same fingerprint -> promoted to `kb:lessons`!
+    // - 1 dismissed idea (`dismissed_rule`) -> suppresses matching observation!
+    let w1 = agent("w1");
+    let rev = agent("rev");
+    let lead = agent("lead");
+    put_node(
+        &st,
+        &w1,
+        "idea:single",
+        &["idea", "status:open"],
+        json!({
+            "fingerprint": "single_session_hint",
+            "title": "Check foo before bar",
+            "summary": "Observed in one session",
+            "scope": "sess-idea-1",
+            "kind": "foo"
+        }),
+    )
+    .unwrap();
+    put_node(
+        &st,
+        &lead,
+        "idea:dismissed",
+        &["idea", "status:dismissed"],
+        json!({
+            "fingerprint": "noisy_dismissed_hint",
+            "title": "Noisy dismissed hint",
+            "summary": "Owner rejected",
+        }),
+    )
+    .unwrap();
+    put_node(
+        &st,
+        &w1,
+        "tape:obs-dismissed",
+        &["tape", "dream_observation"],
+        json!({
+            "kind": "tape_friction",
+            "session_id": "sess-x",
+            "fingerprint": "noisy_dismissed_hint",
+            "title": "Noisy dismissed hint",
+            "summary": "Should stay suppressed",
+        }),
+    )
+    .unwrap();
+
+    for (tid, rid, sess_note) in [
+        ("task:d1", "rev:d1", "done1"),
+        ("task:d2", "rev:d2", "done2"),
+    ] {
+        put_node(
+            &st,
+            &lead,
+            tid,
+            &["task", "status:done"],
+            json!({ "title": "Fix clippy warning", "priority": 2, "note": sess_note, "required_approvals": 0 }),
+        )
+        .unwrap();
+        put_node(
+            &st,
+            &rev,
+            rid,
+            &["review", "changes", "defect:clippy_needless_clone"],
+            json!({
+                "task_id": tid,
+                "defect_class": "clippy_needless_clone",
+                "comment": "Pass slice instead of cloning"
+            }),
+        )
+        .unwrap();
+    }
+
+    // 1. P0 task queued -> spare-quota dreaming MUST yield (zero writes, no watermark).
+    put_node(
+        &st,
+        &lead,
+        "task:urgent-p0",
+        &["task", "status:todo"],
+        json!({ "title": "Urgent prod outage", "priority": 0 }),
+    )
+    .unwrap();
+    st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t0 })))
+        .await
+        .unwrap();
+    assert!(
+        st.node_get(&format!("state:store:{STATE_SPARE_QUOTA_DREAM}"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(dream_events(&st).is_empty());
+
+    // Mark P0 task done (after reviewer approval) so queue has no P0/P1 work -> dreaming runs!
+    st.edge_put_kind(&rev, "agent:rev", &Handle::Node("task:urgent-p0".into()), EDGE_APPROVES)
+        .unwrap();
+    st.commit_as(
+        &lead,
+        &[],
+        &[
+            CommitOp::RemoveTags {
+                id: "task:urgent-p0".into(),
+                tags: vec!["status:todo".into()],
+                actor: lead.principal.clone(),
+            },
+            CommitOp::AddTags {
+                id: "task:urgent-p0".into(),
+                tags: vec!["status:done".into()],
+                actor: lead.principal.clone(),
+            },
+        ],
+    )
+    .unwrap();
+    st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t0 + 1_000 })))
+        .await
+        .unwrap();
+
+    let dream_evs = dream_events(&st);
+    assert_eq!(dream_evs.len(), 1, "expected exactly 1 dream trace event: {dream_evs:?}");
+    assert_eq!(dream_evs[0].payload["candidates_created"], json!(1));
+    assert_eq!(dream_evs[0].payload["lessons_promoted"], json!(1));
+    assert!(dream_evs[0].payload["index_bytes"].as_u64().unwrap() <= KB_INDEX_MAX_BYTES as u64);
+
+    let idx_node = st.node_get(KB_INDEX_NODE_ID).unwrap().expect("kn-kb-index");
+    let idx_body = idx_node
+        .body
+        .get("body")
+        .and_then(Value::as_str)
+        .or_else(|| idx_node.body.get("summary").and_then(Value::as_str))
+        .unwrap_or("");
+    let idx_rev = st
+        .node_get(&format!("{KB_INDEX_NODE_ID}:v1"))
+        .unwrap()
+        .expect("kn-kb-index:v1");
+    let rev_body = idx_rev.body.get("body").and_then(Value::as_str).unwrap_or(idx_body);
+    assert!(rev_body.len() <= KB_INDEX_MAX_BYTES);
+    assert!(rev_body.contains("clippy_needless_clone"), "idx: {rev_body}");
+    assert!(!rev_body.contains("Check foo before bar"), "idx: {rev_body}");
+    assert!(!rev_body.contains("Noisy dismissed hint"), "idx: {rev_body}");
+
+    let cand_id = impromptu_knowledge::dream_lesson_node_id("single_session_hint");
+    let cand_node = st.node_get(&cand_id).unwrap().unwrap();
+    assert!(cand_node.tags.contains(&KB_CANDIDATE_TAG.to_string()));
+    assert!(!cand_node.tags.contains(&"kb:lessons".to_string()));
+
+    // 2. Cooldown + watermark idempotency: another tick with no new obs emits zero extra dream runs.
+    let t_after_cooldown = t0 + 2 * 60 * 60 * 1_000;
+    ts.table_put(
+        &sc,
+        &DreamTestQuotaBucket {
+            bucket_key: "gemini/flash".into(),
+            provider: "gemini".into(),
+            surface: "gemini".into(),
+            rollup_group: Some("gemini/flash".into()),
+            bucket_id: "gemini/flash".into(),
+            no_limit: false,
+            remaining_fraction: Some(0.60),
+            reset_time_ms: Some(t_after_cooldown + 10 * 60 * 1_000),
+            meta: json!({ "models": ["flash"] }),
+            updated_ms: 1_000_001,
+        },
+        None,
+        true,
+    )
+    .unwrap();
+    st.dispatch_store_event(Event::new(
+        EVENT_CRON_TICK,
+        json!({ "now_ms": t_after_cooldown }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        dream_events(&st).len(),
+        1,
+        "unchanged inputs must not re-dream after cooldown"
+    );
+
+    // 3. New observation arrives inside cooldown -> skipped until cooldown elapses; once cooldown
+    // elapses, promotes `single_session_hint` to `kb:lessons`!
+    put_node(
+        &st,
+        &w1,
+        "idea:second",
+        &["idea", "status:open"],
+        json!({
+            "fingerprint": "single_session_hint",
+            "title": "Check foo before bar",
+            "summary": "Confirmed in second session",
+            "scope": "sess-idea-2",
+        }),
+    )
+    .unwrap();
+    st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t0 + 10_000 })))
+        .await
+        .unwrap();
+    assert_eq!(
+        dream_events(&st).len(),
+        1,
+        "inside cooldown must skip"
+    );
+
+    st.dispatch_store_event(Event::new(
+        EVENT_CRON_TICK,
+        json!({ "now_ms": t_after_cooldown + 10_000 }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(dream_events(&st).len(), 2);
+    let promoted_node = st.node_get(&cand_id).unwrap().unwrap();
+    assert!(promoted_node.tags.contains(&"kb:lessons".to_string()));
+    assert!(!promoted_node.tags.contains(&KB_CANDIDATE_TAG.to_string()));
+}
+
+#[tokio::test]
+async fn r1_p1_spare_quota_dream_atomic_watermark_and_dismissal_not_truncated() {
+    use impromptu_knowledge::{dream_lesson_node_id, KB_INDEX_NODE_ID};
+    use impromptu_store::{
+        store_table, Caller, CommitError, StoreAfterCommit, StoreRecord, EVENT_STORE_COMMIT_APPLY,
+        STORE_PRINCIPAL,
+    };
+    use impromptu_swarm::{
+        SpareQuota, EVENT_CRON_TICK, EVENT_TRACE_SPARE_QUOTA_DISPATCH, STATE_SPARE_QUOTA_DREAM,
+    };
+
+    store_table! {
+        pub struct R1DreamQuotaBucket {
+            table: "quota_buckets",
+            pk: bucket_key,
+            versioned: true,
+            columns: {
+                bucket_key: Text,
+                provider: Text,
+                surface: Text,
+                rollup_group: Option<Text>,
+                bucket_id: Text,
+                no_limit: Bool,
+                remaining_fraction: Option<Real>,
+                reset_time_ms: Option<Int>,
+                meta: Json,
+                updated_ms: Int,
+            },
+        }
+    }
+
+    let sc = Caller::store();
+    let st = hooked_store();
+    let ts = st.open_sibling("telemetry.db").unwrap().unwrap();
+    ts.ensure_table(&R1DreamQuotaBucket::SCHEMA).unwrap();
+
+    let sq = SpareQuota {
+        reset_horizon_ms: 30 * 60 * 1_000,
+        min_remaining_pct: 25,
+        dream_enabled: true,
+        dream_cooldown_ms: 60 * 60 * 1_000,
+        dream_max_observations: 2,
+        ..SpareQuota::default()
+    };
+    let swarm = Swarm { spare_quota: sq.clone(), ..Swarm::default() };
+    st.install_hook_plugin(&swarm).unwrap();
+
+    let t0: i64 = 90_000_000;
+    ts.table_put(
+        &sc,
+        &R1DreamQuotaBucket {
+            bucket_key: "gemini/flash".into(),
+            provider: "gemini".into(),
+            surface: "gemini".into(),
+            rollup_group: Some("gemini/flash".into()),
+            bucket_id: "gemini/flash".into(),
+            no_limit: false,
+            remaining_fraction: Some(0.75),
+            reset_time_ms: Some(t0 + 10 * 60 * 1_000),
+            meta: json!({ "models": ["flash"] }),
+            updated_ms: 1_000_000,
+        },
+        None,
+        true,
+    )
+    .unwrap();
+
+    let lead = agent("lead");
+    let w1 = agent("w1");
+    // Idle backlog worker + P2 todo task -> `on_tick` plans BOTH backlog wake AND Dreaming!
+    put_node(
+        &st,
+        &sc,
+        "agent:w1",
+        &["actor", "agent", "role:worker", "rust"],
+        json!({}),
+    )
+    .unwrap();
+    put_node(
+        &st,
+        &lead,
+        "task:backlog-1",
+        &["task", "status:todo", "spare-quota"],
+        json!({ "title": "Backlog item", "priority": 3 }),
+    )
+    .unwrap();
+
+    // 3 `a_*` open ideas (> `dream_max_observations = 2`) plus a `z_dismissed` dismissal &
+    // observation (`z_*` sorts AFTER `a_*`, so truncation must NOT drop `DismissedProposal`).
+    for i in 1..=3 {
+        put_node(
+            &st,
+            &w1,
+            &format!("idea:a{i}"),
+            &["idea", "status:open"],
+            json!({
+                "fingerprint": format!("a_cand_{i}"),
+                "title": format!("A candidate {i}"),
+                "summary": "Summary",
+                "scope": format!("s{i}"),
+            }),
+        )
+        .unwrap();
+    }
+    put_node(
+        &st,
+        &lead,
+        "idea:z_dismiss",
+        &["idea", "status:dismissed"],
+        json!({
+            "fingerprint": "z_dismissed_rule",
+            "title": "Z dismissed rule",
+            "summary": "Owner dismissed",
+        }),
+    )
+    .unwrap();
+    put_node(
+        &st,
+        &w1,
+        "tape:z_obs",
+        &["tape", "dream_observation"],
+        json!({
+            "session_id": "s1",
+            "fingerprint": "z_dismissed_rule",
+            "title": "Z dismissed rule",
+            "summary": "Must stay suppressed despite max_observations=2",
+        }),
+    )
+    .unwrap();
+
+    // 1. Direct `on_tick` output inspection: Dream emits its own separate `StoreAfterCommit`
+    //    containing `state:store:swarm.spare_quota.dream` + `NodeVersion` precondition, and does
+    //    NOT mutate `STATE_SPARE_QUOTA_DREAM` via `Output.state_puts`.
+    let out = sq
+        .on_tick(&json!({ "now_ms": t0 }), &st.scoped_state_fn(STORE_PRINCIPAL))
+        .await
+        .unwrap();
+    assert!(
+        !out.state_patch.iter().any(|(k, _)| k == STATE_SPARE_QUOTA_DREAM),
+        "Dream watermark must be committed atomically inside StoreAfterCommit, not state_patch"
+    );
+    assert_eq!(out.emit.len(), 2, "expected separate backlog & dream StoreAfterCommit emits");
+
+    // 2. Simulate concurrent `kn-kb-index` CAS edit between planning and commit:
+    //    the backlog StoreAfterCommit STILL commits its `EVENT_TRACE_SPARE_QUOTA_DISPATCH`,
+    //    while the Dream StoreAfterCommit aborts with PreconditionFailed and leaves
+    //    `state:store:swarm.spare_quota.dream` unset!
+    put_node(
+        &st,
+        &lead,
+        KB_INDEX_NODE_ID,
+        &["artifact", "kind:doc", "scope:board", "kb:index"],
+        json!({ "title": "Concurrent KB index", "summary": "Concurrent edit", "artifact_version": 1 }),
+    )
+    .unwrap();
+    assert_eq!(out.emit[0].kind, EVENT_STORE_COMMIT_APPLY);
+    assert_eq!(out.emit[1].kind, EVENT_STORE_COMMIT_APPLY);
+    let backlog_req: StoreAfterCommit = serde_json::from_value(out.emit[0].payload.clone()).unwrap();
+    let dream_req: StoreAfterCommit = serde_json::from_value(out.emit[1].payload.clone()).unwrap();
+    st.commit_as(&Caller::store(), &backlog_req.preconditions, &backlog_req.ops)
+        .expect("backlog dispatch commit must succeed independently of Dream CAS");
+    let dream_res = st.commit_as(&Caller::store(), &dream_req.preconditions, &dream_req.ops);
+    assert!(
+        matches!(dream_res, Err(CommitError::PreconditionFailed(_))),
+        "concurrent kn-kb-index edit must CAS-abort Dream StoreAfterCommit: {dream_res:?}"
+    );
+    assert!(
+        st.events_since(0, None)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == EVENT_TRACE_SPARE_QUOTA_DISPATCH),
+        "backlog dispatch must survive Dream CAS conflict"
+    );
+    assert!(
+        st.node_get(&format!("state:store:{STATE_SPARE_QUOTA_DREAM}"))
+            .unwrap()
+            .is_none(),
+        "CAS-aborted Dream commit must not advance watermark"
+    );
+
+    // 3. Re-running `cron.tick` retries Dream cleanly (since watermark stayed unset), commits
+    //    the atomic watermark, and suppresses `z_dismissed_rule` despite `dream_max_observations=2`!
+    st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t0 + 1_000 })))
+        .await
+        .unwrap();
+    assert!(
+        st.node_get(&format!("state:store:{STATE_SPARE_QUOTA_DREAM}"))
+            .unwrap()
+            .is_some(),
+        "Dream watermark must persist once atomic StoreAfterCommit succeeds"
+    );
+    let z_id = dream_lesson_node_id("z_dismissed_rule");
+    let z_node = st.node_get(&z_id).unwrap().expect("z_dismissed tombstone");
+    assert!(z_node.tags.contains(&"kb:superseded".to_string()));
+    assert!(!z_node.tags.contains(&"kb:lessons".to_string()));
+}
+
+#[test]
+fn quota_scale_config_monotonicity_hysteresis_cooldown_and_solo_preset() {
+    use impromptu_core::config::parse_toml_str;
+    use impromptu_swarm::{
+        evaluate_bucket_scale, BucketScaleInput, EffectiveQuotaCap, QuotaAdmissionClass,
+        QuotaHeadroomSignal, QuotaScaleConfig, QuotaScalePhase, ScaleHold, SpareQuota,
+        SpawnLimits, TaskDispatchConfig, FULL_SCALE_BPS,
+    };
+
+    // Default `scale_down` is omitted on serialization for rollback safety.
+    let def_json = serde_json::to_value(SpareQuota::default()).unwrap();
+    assert!(def_json.get("scale_down").is_none());
+    assert!(def_json.get("config_path").is_none());
+
+    // Strict validation of monotonicity and bounds.
+    for bad in [
+        json!({ "min_remaining_pct": 20, "scale_down": { "start_pct": 25 } }),
+        json!({ "scale_down": { "start_pct": 0 } }),
+        json!({ "scale_down": { "start_pct": 101 } }),
+        json!({ "scale_down": { "start_pct": 10, "floor_pct": 10 } }),
+        json!({ "scale_down": { "start_pct": 10, "floor_pct": 12 } }),
+        json!({ "scale_down": { "hysteresis_pct": 101 } }),
+        json!({ "scale_down": { "cooldown_ms": -1 } }),
+        json!({ "scale_down": { "min_concurrent": 0 } }),
+        json!({ "scale_down": { "steps": 0 } }),
+        json!({ "scale_down": { "steps": 21 } }),
+        json!({ "scale_down": { "model_aliases": { "": ["m1"] } } }),
+        json!({ "scale_down": { "model_aliases": { "auto": [] } } }),
+        json!({ "scale_down": { "model_aliases": { "auto": [" "] } } }),
+        json!({ "scale_down": { "unknown": true } }),
+    ] {
+        assert!(SpareQuota::from_config_value(&bad).is_err(), "must reject {bad}");
+    }
+    // Disabling `scale_down` allows lowering `min_remaining_pct` below default `start_pct`.
+    assert!(SpareQuota::from_config_value(&json!({
+        "min_remaining_pct": 10,
+        "scale_down": { "enabled": false }
+    }))
+    .is_ok());
+
+    let cfg = QuotaScaleConfig::default(); // start=25, floor=5, hyst=3, cooldown=60s, min=1, steps=5
+    let mk_in = |bps: u16, now_ms: i64, hs: Option<&str>, cleared: Option<i64>| BucketScaleInput {
+        bucket_key: "pool:alpha",
+        provider: "prov",
+        surface: "prov:prod",
+        bucket_id: "alpha",
+        rollup_group: Some("prov"),
+        models: vec!["prov/alpha".into()],
+        now_ms,
+        headroom: Some(QuotaHeadroomSignal {
+            fraction: f64::from(bps) / f64::from(FULL_SCALE_BPS),
+            bps,
+            source: "remaining_fraction".into(),
+        }),
+        hard_stop_reason: hs.map(str::to_string),
+        cleared_at_ms: cleared,
+    };
+
+    // Exhaustive monotonicity across 0..=10_000 bps for steps and effective caps.
+    let mut prev_step = 0u8;
+    let mut prev_cap_12 = 0usize;
+    let mut prev_cap_2 = 0usize;
+    for bps in 0..=FULL_SCALE_BPS {
+        let step = cfg.step_for_headroom_bps(bps);
+        assert!(step >= prev_step, "non-monotonic step at {bps}: {step} < {prev_step}");
+        prev_step = step;
+        let (entry, _) = evaluate_bucket_scale(&cfg, None, mk_in(bps, 1_000, None, None));
+        let bg12 = EffectiveQuotaCap::from_entry(12, entry.as_ref(), QuotaAdmissionClass::Background);
+        let p0_12 =
+            EffectiveQuotaCap::from_entry(12, entry.as_ref(), QuotaAdmissionClass::PriorityZero);
+        let int12 =
+            EffectiveQuotaCap::from_entry(12, entry.as_ref(), QuotaAdmissionClass::Interactive);
+        let bg2 = EffectiveQuotaCap::from_entry(2, entry.as_ref(), QuotaAdmissionClass::Background);
+        let bg1 = EffectiveQuotaCap::from_entry(1, entry.as_ref(), QuotaAdmissionClass::Background);
+        let bg0 = EffectiveQuotaCap::from_entry(0, entry.as_ref(), QuotaAdmissionClass::Background);
+        assert!(bg12.effective_cap >= prev_cap_12);
+        assert!(bg2.effective_cap >= prev_cap_2);
+        assert!(bg12.effective_cap >= 1 && bg12.effective_cap <= p0_12.effective_cap);
+        assert!(p0_12.effective_cap <= int12.effective_cap && int12.effective_cap == 12);
+        assert_eq!(bg1.effective_cap, 1);
+        assert_eq!(bg0.effective_cap, 0);
+        prev_cap_12 = bg12.effective_cap;
+        prev_cap_2 = bg2.effective_cap;
+    }
+
+    // Smooth multi-step scale-down (immediate even inside cooldown window).
+    let mut cur = None;
+    let mut observed = Vec::new();
+    for (bps, now_ms) in [
+        (2_500, 1_000),
+        (2_499, 1_500),
+        (1_999, 2_000),
+        (1_499, 2_500),
+        (999, 3_000),
+        (500, 3_500),
+        (100, 4_000),
+    ] {
+        let (next, tr) = evaluate_bucket_scale(&cfg, cur.as_ref(), mk_in(bps, now_ms, None, None));
+        let cap12 = EffectiveQuotaCap::from_entry(12, next.as_ref(), QuotaAdmissionClass::Background)
+            .effective_cap;
+        observed.push((cap12, tr.is_some()));
+        cur = next;
+    }
+    assert_eq!(
+        observed,
+        vec![
+            (12, false),
+            (9, true),
+            (7, true),
+            (5, true),
+            (3, true),
+            (1, true),
+            (1, false),
+        ]
+    );
+
+    // Hysteresis prevents oscillation at the 25% boundary (24% <-> 25% <-> 27.99%).
+    let (mut e, tr) = evaluate_bucket_scale(&cfg, None, mk_in(2_400, 10_000, None, None));
+    assert_eq!(tr.unwrap().step, 4);
+    for (bps, now_ms, want_hold) in [
+        (2_500, 80_000, Some(ScaleHold::Hysteresis)),
+        (2_799, 90_000, Some(ScaleHold::Hysteresis)),
+        (2_400, 100_000, None),
+        (2_600, 110_000, Some(ScaleHold::Hysteresis)),
+    ] {
+        let (next, tr) = evaluate_bucket_scale(&cfg, e.as_ref(), mk_in(bps, now_ms, None, None));
+        assert!(tr.is_none(), "boundary jitter at {bps} must not emit transition");
+        let entry = next.as_ref().expect("stays scaled down");
+        assert_eq!(entry.step, 4);
+        assert_eq!(entry.hold, want_hold);
+        e = next;
+    }
+
+    // Cooldown blocks upward recovery even above start_pct + hysteresis_pct, then releases at 60s.
+    let (e_down, _) = evaluate_bucket_scale(&cfg, None, mk_in(2_400, 10_000, None, None));
+    let (e_cd, tr_cd) =
+        evaluate_bucket_scale(&cfg, e_down.as_ref(), mk_in(3_000, 69_999, None, None));
+    assert!(tr_cd.is_none());
+    assert_eq!(e_cd.as_ref().unwrap().hold, Some(ScaleHold::Cooldown));
+    // Further drop during cooldown still applies immediately.
+    let (e_drop, tr_drop) =
+        evaluate_bucket_scale(&cfg, e_cd.as_ref(), mk_in(1_200, 69_999, None, None));
+    assert_eq!(tr_drop.unwrap().step, 2);
+    // Partial recovery respects hysteresis (20% - 3% = 17% -> step 3, held vs raw step 4).
+    let (e_part, tr_part) =
+        evaluate_bucket_scale(&cfg, e_drop.as_ref(), mk_in(2_000, 130_000, None, None));
+    assert_eq!(tr_part.unwrap().step, 3);
+    assert_eq!(e_part.as_ref().unwrap().hold, Some(ScaleHold::Hysteresis));
+    // Full recovery at exactly 28% once cooldown elapses.
+    let (e_full, tr_full) =
+        evaluate_bucket_scale(&cfg, e_part.as_ref(), mk_in(2_800, 190_000, None, None));
+    assert!(e_full.is_none());
+    assert_eq!(tr_full.unwrap().phase, QuotaScalePhase::Full);
+
+    // 100% headroom always recovers even when start_pct + hysteresis_pct > 100.
+    let high_cfg = QuotaScaleConfig {
+        start_pct: 98,
+        floor_pct: 10,
+        hysteresis_pct: 10,
+        cooldown_ms: 0,
+        ..QuotaScaleConfig::default()
+    };
+    let (e_hi, _) = evaluate_bucket_scale(&high_cfg, None, mk_in(9_000, 1_000, None, None));
+    assert!(e_hi.is_some());
+    let (e_hi_ok, _) = evaluate_bucket_scale(&high_cfg, e_hi.as_ref(), mk_in(10_000, 1_001, None, None));
+    assert!(e_hi_ok.is_none());
+
+    // HardStop drops background & P0 to 0 (interactive keeps cap), holds on cooldown, and releases
+    // immediately on a newer explicit `quota.cleared.*` watermark.
+    let (e_hs, tr_hs) = evaluate_bucket_scale(
+        &cfg,
+        e_down.as_ref(),
+        mk_in(0, 20_000, Some("remaining_fraction exhausted"), None),
+    );
+    assert_eq!(tr_hs.unwrap().phase, QuotaScalePhase::HardStop);
+    assert_eq!(
+        EffectiveQuotaCap::from_entry(6, e_hs.as_ref(), QuotaAdmissionClass::Background)
+            .effective_cap,
+        0
+    );
+    assert_eq!(
+        EffectiveQuotaCap::from_entry(6, e_hs.as_ref(), QuotaAdmissionClass::PriorityZero)
+            .effective_cap,
+        0
+    );
+    assert_eq!(
+        EffectiveQuotaCap::from_entry(6, e_hs.as_ref(), QuotaAdmissionClass::Interactive)
+            .effective_cap,
+        6
+    );
+    let (e_hs_hold, tr_hs_hold) =
+        evaluate_bucket_scale(&cfg, e_hs.as_ref(), mk_in(5_000, 25_000, None, Some(20_000)));
+    assert!(tr_hs_hold.is_none());
+    assert_eq!(e_hs_hold.as_ref().unwrap().phase, QuotaScalePhase::HardStop);
+    assert_eq!(e_hs_hold.as_ref().unwrap().hold, Some(ScaleHold::Cooldown));
+    let (e_hs_clr, tr_hs_clr) =
+        evaluate_bucket_scale(&cfg, e_hs_hold.as_ref(), mk_in(5_000, 25_000, None, Some(20_001)));
+    assert!(e_hs_clr.is_none());
+    assert_eq!(tr_hs_clr.unwrap().phase, QuotaScalePhase::Full);
+
+    // Checked-in `specs/user-docs.md` solo 1-2-worker preset parses strictly across all OSS schemas.
+    let doc = include_str!("../../../specs/user-docs.md");
+    let marker = "```toml\n# solo-tight-budget.toml\n";
+    let start = doc.find(marker).expect("solo-tight-budget.toml block") + "```toml\n".len();
+    let end = doc[start..].find("\n```").expect("closing fence") + start;
+    let preset_toml = &doc[start..end];
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("solo.toml");
+    std::fs::write(&cfg_path, preset_toml).unwrap();
+
+    let root: Value = parse_toml_str(preset_toml).unwrap();
+    let td = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    assert!(td.enabled);
+    assert!(!td.quota_scale_disabled);
+    assert_eq!(td.max_concurrent_tasks, 2);
+    let pools = td.resolved_pools();
+    assert_eq!(pools["worker"].max_concurrent, 2);
+    assert_eq!(pools["reviewer"].max_concurrent, 1);
+    let sl = SpawnLimits::from_config_value(&root["spawn_limits"]).unwrap();
+    assert_eq!(sl.max_children, 6);
+    let rg: ReviewGate = serde_json::from_value(root["plugins"]["review_gate"].clone()).unwrap();
+    assert!(rg.enabled && rg.block_self_approve);
+    assert_eq!(rg.default_required_approvals, 1);
+    let sq = SpareQuota::from_config_value(&root["plugins"]["spare_quota"]).unwrap();
+    assert_eq!(sq.min_remaining_pct, 40);
+    assert_eq!(sq.scale_down.start_pct, 40);
+    assert_eq!(sq.scale_down.floor_pct, 10);
+    assert_eq!(sq.scale_down.hysteresis_pct, 5);
+    assert_eq!(sq.scale_down.cooldown_ms, 120_000);
+    assert_eq!(sq.scale_down.min_concurrent, 1);
+    assert_eq!(sq.scale_down.steps, 4);
+
+    // Solo preset scales 2 -> 1 below 40%, holds at 44%, and recovers to 2 at 45% after 120s.
+    let (s_down, _) = evaluate_bucket_scale(&sq.scale_down, None, mk_in(3_500, 1_000, None, None));
+    assert_eq!(
+        EffectiveQuotaCap::from_entry(2, s_down.as_ref(), QuotaAdmissionClass::Background)
+            .effective_cap,
+        1
+    );
+    assert_eq!(
+        EffectiveQuotaCap::from_entry(2, s_down.as_ref(), QuotaAdmissionClass::PriorityZero)
+            .effective_cap,
+        2
+    );
+    let (s_hold, _) =
+        evaluate_bucket_scale(&sq.scale_down, s_down.as_ref(), mk_in(4_400, 200_000, None, None));
+    assert_eq!(s_hold.as_ref().unwrap().hold, Some(ScaleHold::Hysteresis));
+    let (s_rec, _) =
+        evaluate_bucket_scale(&sq.scale_down, s_hold.as_ref(), mk_in(4_500, 200_000, None, None));
+    assert!(s_rec.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spare_quota_scale_down_integrates_pool_caps_dispatch_snapshot_priority_and_recovery() {
+    use impromptu_core::plugin::HostContext;
+    use impromptu_store::{store_table, Caller, NodeQuery, StoreRecord};
+    use impromptu_swarm::{
+        load_quota_scale_state, plan_dispatch_cycle, read_role_pools_snapshot, DispatchLedger,
+        LockIndex, QuotaAdmissionClass, QuotaScalePhase, QuotaScaleQuery, ScaleHold, SpareQuota,
+        TaskDispatchConfig, EVENT_TRACE_QUOTA_SCALE_CHANGED, EVENT_TRACE_SPARE_QUOTA_DISPATCH,
+        STATE_SPARE_QUOTA_SCALE_NODE_ID,
+    };
+    use std::collections::HashSet;
+
+    store_table! {
+        pub struct ScaleBucketRow {
+            table: "quota_buckets",
+            pk: bucket_key,
+            versioned: true,
+            columns: {
+                bucket_key: Text,
+                provider: Text,
+                surface: Text,
+                rollup_group: Option<Text>,
+                bucket_id: Text,
+                no_limit: Bool,
+                remaining_fraction: Option<Real>,
+                reset_time_ms: Option<Int>,
+                meta: Json,
+                updated_ms: Int,
+            },
+        }
+    }
+    store_table! {
+        pub struct ScaleModelRow {
+            table: "models",
+            pk: id,
+            versioned: true,
+            columns: {
+                id: Text,
+                provider: Text,
+                bucket_id: Option<Text>,
+                meta: Json,
+            },
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[models]
+default = "alpha-high"
+
+[[models.virtual]]
+id = "virtual/pair"
+candidates = ["alpha-high", "beta-high"]
+
+[swarm.task_dispatch]
+enabled = true
+max_concurrent_tasks = 4
+default_worker_model = "alpha-high"
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+scope = "task"
+binding = "task_claim"
+max_concurrent = 4
+model = "alpha-high"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+scope = "task"
+binding = "task_review"
+max_concurrent = 4
+model = "beta-high"
+"#,
+    )
+    .unwrap();
+    let td_cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+
+    let st = hooked_store();
+    let ts = st.open_sibling("telemetry.db").unwrap().unwrap();
+    ts.ensure_table(&ScaleBucketRow::SCHEMA).unwrap();
+    st.ensure_table(&ScaleModelRow::SCHEMA).unwrap();
+    let sc = Caller::store();
+    let owner = human("owner");
+
+    // Link `alpha-high` -> `slot:alpha` and `beta-high` -> `prov:prod:beta` via `table:models`.
+    st.table_put(
+        &sc,
+        &ScaleModelRow {
+            id: "alpha-high".into(),
+            provider: "prov".into(),
+            bucket_id: Some("internal".into()),
+            meta: json!({ "bucket_key": "prov:internal", "slot_id": "alpha" }),
+        },
+        None,
+        true,
+    )
+    .unwrap();
+    st.table_put(
+        &sc,
+        &ScaleModelRow {
+            id: "beta-high".into(),
+            provider: "prov".into(),
+            bucket_id: Some("beta".into()),
+            meta: json!({ "bucket_key": "prov:prod:beta" }),
+        },
+        None,
+        true,
+    )
+    .unwrap();
+
+    let host = HostContext { config_path: Some(cfg_path.clone()), ..Default::default() };
+    let swarm = Swarm::from_config_and_host(
+        &json!({
+            "review_gate": {
+                "enabled": true,
+                "default_required_approvals": 1
+            }
+        }),
+        &host,
+    )
+    .unwrap();
+    st.install_hook_plugin(&swarm).unwrap();
+
+    let put_bucket = |key: &str,
+                      surface: &str,
+                      bid: &str,
+                      rem: Option<f64>,
+                      reset_ms: Option<i64>,
+                      meta: Value,
+                      updated_ms: i64| {
+        ts.table_put(
+            &sc,
+            &ScaleBucketRow {
+                bucket_key: key.into(),
+                provider: "prov".into(),
+                surface: surface.into(),
+                rollup_group: Some("prov".into()),
+                bucket_id: bid.into(),
+                no_limit: false,
+                remaining_fraction: rem,
+                reset_time_ms: reset_ms,
+                meta,
+                updated_ms,
+            },
+            None,
+            true,
+        )
+        .unwrap();
+    };
+    let events_of = |since: u64, kind: &str| -> Vec<impromptu_store::StoreEvent> {
+        st.events_since(since, None).unwrap().into_iter().filter(|e| e.kind == kind).collect()
+    };
+
+    let t0 = 100_000_000i64;
+    let soon_reset = t0 + 10 * 60 * 1_000;
+
+    // 1. Healthy tick -> zero state writes and zero `trace.quota_scale_changed`.
+    put_bucket("slot:alpha", "prov:prod", "alpha", Some(0.60), Some(soon_reset), json!({}), t0);
+    put_bucket("prov:prod:beta", "prov:prod", "beta", Some(0.80), Some(soon_reset), json!({}), t0);
+    let h0 = st.head_seq().unwrap();
+    st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t0 }))).await.unwrap();
+    assert!(st.node_get(STATE_SPARE_QUOTA_SCALE_NODE_ID).unwrap().is_none());
+    assert_eq!(st.head_seq().unwrap(), h0, "healthy idle tick must not write to Store");
+
+    // 2. Admit 2 active background workers on `alpha-high` before scale-down, plus a backlog task
+    //    and a P0 task for later admission checks.
+    put_node(
+        &st,
+        &owner,
+        "agent:w1",
+        &["actor", "agent", "role:worker", "model:alpha-high"],
+        json!({ "beat": 1 }),
+    )
+    .unwrap();
+    put_node(
+        &st,
+        &owner,
+        "agent:w2",
+        &["actor", "agent", "role:worker", "model:alpha-high"],
+        json!({ "beat": 1 }),
+    )
+    .unwrap();
+    put_node(
+        &st,
+        &sc,
+        "task:backlog",
+        &["task", STATUS_TODO, "spare-quota", "model:alpha"],
+        json!({ "title": "Backlog", "priority": 3, "file_scopes": ["backlog/**"] }),
+    )
+    .unwrap();
+    put_node(
+        &st,
+        &sc,
+        "task:p0",
+        &["task", STATUS_TODO, "priority:0"],
+        json!({ "title": "Urgent P0", "priority": 0, "file_scopes": ["p0/**"] }),
+    )
+    .unwrap();
+    put_node(
+        &st,
+        &sc,
+        "task:p2-a",
+        &["task", STATUS_TODO],
+        json!({ "title": "Normal A", "priority": 2, "created_ms": 1, "file_scopes": ["p2/**"] }),
+    )
+    .unwrap();
+    put_node(
+        &st,
+        &sc,
+        "task:interactive",
+        &["task", STATUS_TODO, "interactive"],
+        json!({
+            "title": "Human turn",
+            "priority": 2,
+            "created_ms": 99,
+            "file_scopes": ["interactive/**"]
+        }),
+    )
+    .unwrap();
+
+    // 3. Exhaust an unrelated staging bucket (`prov:staging:beta`) and tighten `slot:alpha` via
+    //    fresh `metrics5m` (96% used -> 4% headroom, step 0 -> floor 1) while `remaining_fraction`
+    //    is still 0.60!
+    let t1 = t0 + 1_000;
+    put_bucket(
+        "prov:staging:beta",
+        "prov:staging",
+        "beta",
+        Some(0.0),
+        Some(soon_reset),
+        json!({ "models": ["beta-high"] }),
+        t1,
+    );
+    put_bucket(
+        "slot:alpha",
+        "prov:prod",
+        "alpha",
+        Some(0.60),
+        Some(soon_reset),
+        json!({
+            "metrics5m": [{ "id": "qps", "usage": 96.0, "level": 100.0, "tsMs": t1 }]
+        }),
+        t1,
+    );
+    let h1 = st.head_seq().unwrap();
+    st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t1 }))).await.unwrap();
+    let scale = load_quota_scale_state(&st).unwrap().expect("scale state published");
+    assert_eq!(scale.buckets["slot:alpha"].phase, QuotaScalePhase::ScaledDown);
+    assert_eq!(scale.buckets["slot:alpha"].step, 0);
+    assert_eq!(scale.buckets["slot:alpha"].signal, "metrics5m.qps");
+    // Unrelated staging bucket matches `prov:staging/beta-high` but NOT `prov:prod/beta-high`.
+    assert_eq!(
+        scale.resolve_model_entry("prov:staging/beta-high").unwrap().phase,
+        QuotaScalePhase::HardStop
+    );
+    assert!(scale.resolve_model_entry("prov:prod/beta-high").is_none());
+
+    // Transition trace carries `effective_pool_caps` and `reason`.
+    let scale_evs = events_of(h1, EVENT_TRACE_QUOTA_SCALE_CHANGED);
+    let alpha_ev = scale_evs
+        .iter()
+        .find(|e| e.payload["bucket_key"] == "slot:alpha")
+        .expect("slot:alpha transition trace");
+    assert_eq!(alpha_ev.payload["phase"], json!("scaled_down"));
+    assert_eq!(alpha_ev.payload["effective_pool_caps"]["worker"]["configured_cap"], json!(4));
+    assert_eq!(alpha_ev.payload["effective_pool_caps"]["worker"]["effective_cap"], json!(1));
+    assert_eq!(alpha_ev.payload["effective_pool_caps"]["worker"]["p0_cap"], json!(2));
+    assert!(alpha_ev.payload["reason"].as_str().unwrap().contains("metrics5m.qps"));
+
+    // Remove the staging bucket's bare `beta-high` overlap so `beta-high` is strictly healthy and
+    // verify `[[models.virtual]]` failover alias `virtual/pair` stays Full while `beta-high` is Full.
+    put_bucket("prov:staging:beta", "prov:staging", "beta", Some(0.90), Some(soon_reset), json!({}), t1 + 61_000);
+    let t2 = t1 + 61_000;
+    put_bucket(
+        "slot:alpha",
+        "prov:prod",
+        "alpha",
+        Some(0.60),
+        Some(soon_reset),
+        json!({ "metrics5m": [{ "id": "qps", "usage": 97.0, "level": 100.0, "tsMs": t2 }] }),
+        t2,
+    );
+    st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t2 }))).await.unwrap();
+    let scale2 = load_quota_scale_state(&st).unwrap().unwrap();
+    assert!(!scale2.buckets.contains_key("prov:staging:beta"));
+    assert!(scale2.resolve_model_entry("virtual/pair").is_none());
+    // Same-step repeat tick produces zero state-node version bump and zero transition event.
+    let v_before = st.node_get(STATE_SPARE_QUOTA_SCALE_NODE_ID).unwrap().unwrap().version;
+    let h2 = st.head_seq().unwrap();
+    st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t2 + 1_000 }))).await.unwrap();
+    assert_eq!(st.node_get(STATE_SPARE_QUOTA_SCALE_NODE_ID).unwrap().unwrap().version, v_before);
+    assert!(events_of(h2, EVENT_TRACE_QUOTA_SCALE_CHANGED).is_empty());
+
+    // Tighten `beta-high` to 22% (step 4, 8000 bps) -> `virtual/pair` picks healthier `beta-high`.
+    put_bucket("prov:prod:beta", "prov:prod", "beta", Some(0.22), Some(soon_reset), json!({}), t2 + 2_000);
+    st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t2 + 2_000 }))).await.unwrap();
+    let scale_pair = load_quota_scale_state(&st).unwrap().unwrap();
+    assert_eq!(
+        scale_pair
+            .effective_cap(4, &QuotaScaleQuery::for_model(Some("virtual/pair")), QuotaAdmissionClass::Background)
+            .bucket_key
+            .as_deref(),
+        Some("prov:prod:beta")
+    );
+
+    // 4. In-flight actors (`w1`, `w2`) are NOT interrupted (heartbeat succeeds even at 2 > cap 1).
+    put_node(
+        &st,
+        &owner,
+        "agent:w1",
+        &["actor", "agent", "role:worker", "model:alpha-high"],
+        json!({ "beat": 2 }),
+    )
+    .unwrap();
+    // Verification gate (`ReviewGate`) is NOT lowered under scale-down.
+    put_node(
+        &st,
+        &agent("w1"),
+        "task:rev",
+        &["task", "status:in_review", "model:alpha-high"],
+        json!({ "title": "Needs review", "required_approvals": 1 }),
+    )
+    .unwrap();
+    assert!(st
+        .edge_put_kind(&agent("w1"), "agent:w1", &Handle::Node("task:rev".into()), EDGE_APPROVES)
+        .is_err());
+
+    // 5. `plan_dispatch_cycle` orders interactive -> P0 -> background, caps at 2 (interactive + P0),
+    //    defers `task:p2-a` and `task:backlog`, and exposes `quota_scale_caps`.
+    //    First close `task:rev` (after verifying `ReviewGate` above) so `active_in_flight == 0`.
+    put_node(
+        &st,
+        &sc,
+        "task:rev",
+        &["task", STATUS_DONE, "model:alpha-high"],
+        json!({ "title": "Needs review", "required_approvals": 1 }),
+    )
+    .unwrap();
+    let all_nodes = st.node_query(NodeQuery::default()).unwrap();
+    let plan = plan_dispatch_cycle(
+        t2 + 2_000,
+        &td_cfg,
+        &all_nodes,
+        &LockIndex::default(),
+        &[],
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    assert_eq!(plan.active_in_flight, 0);
+    let dispatched_ids: Vec<&str> = plan.dispatches.iter().map(|d| d.task_id.as_str()).collect();
+    assert_eq!(dispatched_ids, vec!["task:interactive", "task:p0"]);
+    assert!(plan.deferred_wip_cap.contains(&"task:p2-a".to_string()));
+    assert!(plan.deferred_wip_cap.contains(&"task:backlog".to_string()));
+    assert_eq!(plan.quota_scale_caps["worker"].effective_cap, 1);
+    assert_eq!(plan.quota_scale_caps["worker"].configured_cap, 4);
+
+    // `read_role_pools_snapshot` surfaces effective cap, P0 cap, phase, and reason.
+    let snap = read_role_pools_snapshot(&st, Some(&cfg_path), &[], Some("lead"), 120, t2 + 2_000)
+        .unwrap();
+    let w_snap = &snap.pools["worker"];
+    assert_eq!(w_snap.max_concurrent, 4);
+    assert_eq!(w_snap.effective_max_concurrent, Some(1));
+    assert_eq!(w_snap.p0_max_concurrent, Some(2));
+    assert_eq!(w_snap.quota_scale_phase, Some(QuotaScalePhase::ScaledDown));
+    assert!(w_snap.quota_scale_reason.as_deref().unwrap().contains("slot:alpha"));
+
+    // 6. Complete `task:p0` and raise `slot:alpha` to 26% (above `min_remaining_pct = 25%` but
+    //    inside 28% hysteresis) -> `SpareQuota` MUST NOT drain backlog while held in ScaledDown.
+    put_node(&st, &sc, "task:p0", &["task", STATUS_DONE], json!({ "priority": 0 })).unwrap();
+    let t3 = t2 + 70_000;
+    put_bucket("slot:alpha", "prov:prod", "alpha", Some(0.26), Some(soon_reset), json!({}), t3);
+    put_bucket("prov:prod:beta", "prov:prod", "beta", Some(0.80), Some(soon_reset), json!({}), t3);
+    let h3 = st.head_seq().unwrap();
+    st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t3 }))).await.unwrap();
+    let scale3 = load_quota_scale_state(&st).unwrap().unwrap();
+    assert_eq!(scale3.buckets["slot:alpha"].phase, QuotaScalePhase::ScaledDown);
+    assert_eq!(scale3.buckets["slot:alpha"].hold, Some(ScaleHold::Hysteresis));
+    assert!(events_of(h3, EVENT_TRACE_SPARE_QUOTA_DISPATCH).is_empty());
+
+    // 7. Raise `slot:alpha` to 30% after cooldown -> deletes state node, emits `full`, restores
+    //    `PoolCaps` (4th actor admitted), and resumes `SpareQuota` backlog draining.
+    let t4 = t3 + 61_000;
+    put_bucket("slot:alpha", "prov:prod", "alpha", Some(0.30), Some(soon_reset), json!({}), t4);
+    let h4 = st.head_seq().unwrap();
+    st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t4 }))).await.unwrap();
+    assert!(load_quota_scale_state(&st).unwrap().is_none());
+    assert!(events_of(h4, EVENT_TRACE_QUOTA_SCALE_CHANGED)
+        .iter()
+        .any(|e| e.payload["bucket_key"] == "slot:alpha" && e.payload["phase"] == "full"));
+    assert_eq!(events_of(h4, EVENT_TRACE_SPARE_QUOTA_DISPATCH).len(), 1);
+    put_node(
+        &st,
+        &owner,
+        "agent:w4",
+        &["actor", "agent", "role:worker", "model:alpha-high"],
+        json!({}),
+    )
+    .unwrap();
+
+    // 8. Disabling `spare_quota.scale_down` bypasses stale scale state in `PoolCaps` and clears it.
+    let st_off = hooked_store();
+    put_node(&st_off, &sc, STATE_SPARE_QUOTA_SCALE_NODE_ID, &["state"], json!(scale3)).unwrap();
+    st_off
+        .install_hook_plugin(&Swarm {
+            spare_quota: SpareQuota::from_config_value(&json!({
+                "max_dispatch_per_tick": 0,
+                "scale_down": { "enabled": false }
+            }))
+            .unwrap(),
+            ..Swarm::default()
+        })
+        .unwrap();
+    for i in 0..4 {
+        put_node(
+            &st_off,
+            &owner,
+            &format!("agent:off-{i}"),
+            &["actor", "agent", "role:worker", "model:alpha-high"],
+            json!({}),
+        )
+        .unwrap();
+    }
+    st_off
+        .dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t4 })))
+        .await
+        .unwrap();
+    assert!(load_quota_scale_state(&st_off).unwrap().is_none());
+}

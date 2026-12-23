@@ -60,7 +60,7 @@ Widget Archetype             | Reference Guide                                  
 ---------------------------- | ---------------------------------------------------------------- | --------------
 **Data & Rollup Tables**     | [`references/tables.md`](references/tables.md)                   | `Σ(variants) == rollup`, canonical `Mine 1h` / `All 1h` labels, explicit units (`reqs`, `tok`, `/m`), `tabular-nums`, `— (shared pool)` / `— (no telemetry)` honesty, sort-by-visible-column, active row highlight + `[data-mobs-out-of-filter]` reset cue
 **Time-Series & SVG Charts** | [`references/charts-and-svg.md`](references/charts-and-svg.md)   | `splitDropThreshold` + null-gap multi-segment curves, singleton & latest dot markers, fixed Y denominators (`%`), `ResizeObserver` + `rAF` hysteresis guard, empty/zero-height baseline guards, `<=100` groups / `<300ms` caps
-**Forms, Selects & Trees**   | [`references/forms-and-trees.md`](references/forms-and-trees.md) | Theme-matched `<select>` (`imp-field-select`, `--select-chev`, `@supports` `color-scheme` split), native HTML controls, recursive collapsible trees with `searchExpandOverrides`, `preserveDom` SSE guard, zero overlapping floating pills
+**Forms, Selects & Trees**   | [`references/forms-and-trees.md`](references/forms-and-trees.md) | Theme-matched `<imp-select>` (`@imp/components/select`, zero raw `<select>`), native HTML controls, recursive collapsible trees with `searchExpandOverrides`, `preserveDom` SSE guard, zero overlapping floating pills
 **Split Detail Panes**       | [`references/detail-panes.md`](references/detail-panes.md)       | Split oversized monoliths into synchronized panes (`Overview & Config`, `Usage`, `Actions/Switch`), canonical `COMPANION_PREFS` + popup tab fallback, single-source data reads, progressive disclosure (`<details>`)
 
 --------------------------------------------------------------------------------
@@ -102,22 +102,28 @@ Widget Archetype             | Reference Guide                                  
     when an `@imp/components` primitive exists (see full contract table in
     `ui/components/README.md` and `create-layout/SKILL.md`):
     -   **Message / activity feeds**: `<imp-feed>` (`ui/components/feed.ts`),
-        `<imp-message>` (`ui/components/message.ts`), `<imp-markdown>`
+        `<imp-message>` (`ui/components/message.ts`,
+        `ui/components/message_helpers.ts`), `<imp-markdown>`
         (`ui/components/markdown.ts`), `<imp-code-block>`
-        (`ui/components/code_block.ts`), `<imp-list>` (`list.ts`), `<imp-row>`
+        (`ui/components/code_block.ts`), lazy `<imp-diff-view>`
+        (`ui/components/diff_view.ts`, `diff_view.css`), `<imp-list>`
+        (`list.ts`), `<imp-row>`
         (`row.ts`).
-    -   **Composers & inputs**: `<imp-omnibox>` (`omnibox.ts`, `omnibox_helpers.ts`, `omnibox_markdown.ts`), `<imp-composer>`
+    -   **Composers & inputs**: `<imp-omnibox>` (`omnibox.ts`,
+        `omnibox_helpers.ts`, `omnibox_markdown.ts`, `omnibox_search.ts`),
+        `<imp-composer>`
         (`composer.ts`), v2.0 Light-DOM forms on `element.ts` (`button.ts`,
         `input.ts`, `textarea.ts`, `checkbox.ts`, `switch.ts`, `field.ts`,
-        `form.ts`), `<imp-tabs>` (`tabs.ts`), `<imp-toolbar>` (`toolbar.ts`),
+        `filter_box.ts`, `form.ts`), `<imp-tabs>` (`tabs.ts`), `<imp-toolbar>`
+        (`toolbar.ts`),
         `<imp-frame>` (`frame.ts`, `frame.css`), `<imp-canvas-annotator>`
         (`canvas_annotator.ts`, `canvas_annotator.css`).
     -   **Layout & workspace shell**: `<imp-shell>` (`shell.ts`),
         `<imp-split>` (`split.ts`), `<imp-pane>` (`pane.ts`),
         `<imp-stack>` (`stack.ts`), `<imp-grid>` (`grid.ts`),
-        `<imp-scroll>` (`scroll.ts`), `<imp-toolbar>` (`toolbar.ts`),
-        `<imp-statusbar>` (`statusbar.ts`), `<imp-section>` (`section.ts`),
-        `<imp-nav-stack>` (`nav_stack.ts`).
+        `<imp-scroll>` (`scroll.ts`, `scroll_helpers.ts`), `<imp-toolbar>`
+        (`toolbar.ts`), `<imp-statusbar>` (`statusbar.ts`), `<imp-section>`
+        (`section.ts`), `<imp-nav-stack>` (`nav_stack.ts`).
     -   **Tables & charts**: `<imp-table>` (`table.ts`),
         `<imp-plot>` (`plot.ts` + `ui/core/plot_math.ts`),
         `<imp-sparkline>` (`sparkline.ts`), `<imp-kpi>` (`kpi.ts`).

@@ -1,6 +1,6 @@
 // Generic role-pool wire parsers, detail projection, and roster row helpers for swarm.agents.
 
-import type { NodeRecord } from '@imp/core/state.js';
+import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
 import type { AvatarStatus, ImpAvatar } from '@imp/components/avatar.js';
 import type { BadgeTone, ImpBadge } from '@imp/components/badge.js';
 import type { ImpButton } from '@imp/components/button.js';
@@ -11,11 +11,15 @@ import type {
   AgentActivityItem,
   AgentDetailModel,
   AgentDetailStatusLabel,
+  AgentNavTarget,
   AgentWorkItem,
 } from './agent_detail.js';
 import {
+  type AgentActiveThread,
   type AgentState,
   type ClassifiedAgent,
+  EDGE_DERIVED_FROM,
+  type GraphMessage,
   ROLE_POOL_KEY_PREFIX,
   type RolePoolBinding,
   type RolePoolLifecycle,
@@ -26,9 +30,20 @@ import {
   type RoleRunReceiptSummary,
   countActivePoolInstances,
   formatAgentRowTag,
+  isGenericHumanHandle,
+  normalizeUserHandle,
   projectRolePoolRow,
   shortMessageId,
 } from './graph.js';
+import {
+  type AgentLinkOptions,
+  type ProfileResolveContext,
+  agentProfileHref,
+  bindButtonRole,
+  formatAgentHandle,
+  setMentionText,
+  stripAgentPrincipal,
+} from './tokens.js';
 
 /** Response payload returned by `POST /api/roles/pools/{role}/model`. */
 export interface RolePoolMutationPayload {
@@ -131,6 +146,7 @@ export function parseRolePool(raw: unknown): RolePoolSnapshot | null {
     sandbox: asStr(raw['sandbox']),
     workspaceMode: asStr(raw['workspace_mode']) || 'none',
     readOnly: raw['read_only'] === true,
+    ...(raw['stopped'] === true ? { stopped: true } : {}),
     paused: raw['paused'] === true,
     pauseReason: asStr(raw['pause_reason']),
     latestRun,
@@ -160,6 +176,7 @@ export function parseRolePools(raw: unknown): RolePoolsSnapshot {
     pauseReason: asStr(obj['pause_reason']),
     pausedAtMs: asFiniteNum(obj['paused_at_ms']),
     pausedByExternalOverride: obj['paused_by_external_override'] === true,
+    ...(obj['canary_circuit_open'] === true ? { canaryCircuitOpen: true } : {}),
     configWritable: obj['config_writable'] === true,
     configWritableReason: asStr(obj['config_writable_reason']),
   };
@@ -239,7 +256,8 @@ export function projectRolePoolDetail(
       : (w.activeMessageId ? { focusId: w.activeMessageId } : null),
   }));
   const activity: AgentActivityItem[] = [];
-  if (pool.paused) {
+  const stopped = pool.stopped === true;
+  if (pool.paused && !stopped) {
     activity.push({
       key: 'pool-circuit',
       kind: 'live',
@@ -262,7 +280,7 @@ export function projectRolePoolDetail(
       kind: 'completed-task',
       title: lr.scopeTitle || lr.scopeId,
       subtitle: [
-        lr.principal ? `@${lr.principal}` : '',
+        lr.principal ? formatAgentHandle(lr.principal) : '',
         lr.round > 1 ? `round ${lr.round}` : (lr.attempt > 1 ? `attempt ${lr.attempt}` : ''),
         lr.resumed ? 'resumed' : '',
         traceId ? `trace ${traceId}` : '',
@@ -311,14 +329,16 @@ export function projectRolePoolDetail(
     cwd: specLine,
     cwdCompact: specLine,
     lastSeenMs: row.lastActiveMs,
-    attentionText: pool.paused ? `Dispatch paused — ${row.attentionReason}` : '',
+    attentionText: pool.paused && !stopped ? `Dispatch paused — ${row.attentionReason}` : '',
     attentionTone: 'warning',
     workingOn,
-    workingEmptyText: pool.paused
-      ? `Dispatch paused — ${activeCount}/${max} ephemeral ${row.role} slots active.`
-      : (activeCount > 0
-        ? `Working — ${activeCount}/${max} ephemeral ${row.role} slots active.`
-        : `Idle — 0/${max} ephemeral ${row.role} slots active. ${idleHint}`),
+    workingEmptyText: stopped
+      ? `Stopped — ${activeCount}/${max} ephemeral ${row.role} slots active.`
+      : (pool.paused
+        ? `Dispatch paused — ${activeCount}/${max} ephemeral ${row.role} slots active.`
+        : (activeCount > 0
+          ? `Working — ${activeCount}/${max} ephemeral ${row.role} slots active.`
+          : `Idle — 0/${max} ephemeral ${row.role} slots active. ${idleHint}`)),
     activity,
   };
 }
@@ -420,7 +440,11 @@ export function indexAgentTasks(
     };
     byId.set(n.id, task);
     if (status === 'in_progress' || status === 'blocked') {
-      const actors = [normActor(b['dispatched_worker']), normActor(b['owner'])].filter(Boolean);
+      const actors = [
+        normActor(b['dispatched_worker']),
+        ...asStrList(b['dispatched_workers']).map(normActor),
+        normActor(b['owner']),
+      ].filter(Boolean);
       if (actors.length > 0) activeAssignees.push({ task, actors });
     }
   }
@@ -487,7 +511,11 @@ export interface AgentWorkLine {
 }
 
 /** Computes line 2's single-line work summary, falling back to `Idle` when the agent has no active work. */
-export function formatAgentWorkLine(row: ClassifiedAgent, taskWork?: AgentTaskWork | null): AgentWorkLine {
+export function formatAgentWorkLine(
+  row: ClassifiedAgent,
+  taskWork?: AgentTaskWork | null,
+  activeThread?: AgentActiveThread | null,
+): AgentWorkLine {
   const withTrace = (base: string): string => (
     row.poolTraceId && !base.includes(row.poolTraceId) ? `${base} (trace_id: ${row.poolTraceId})` : base
   );
@@ -515,24 +543,28 @@ export function formatAgentWorkLine(row: ClassifiedAgent, taskWork?: AgentTaskWo
       };
     }
     const tip = [row.stateLabel, row.activitySummary].filter(Boolean).join(' · ') || 'Idle';
-    return { text: 'Idle', title: withTrace(tip), idle: true, hasLink: false, attention: false };
+    const text = row.activeForm || (row.state === 'offline' ? row.stateLabel : 'Idle');
+    return { text, title: withTrace(tip), idle: text === 'Idle', hasLink: false, attention: false };
   }
 
   const active = row.state === 'working' || row.attention;
   const matchedTask = taskWork && row.workingOn && row.workingOn === taskWork.taskId ? taskWork.label : '';
+  const loadedThread = activeThread?.loaded ? activeThread.text : '';
   const explicitWork = row.state === 'offline'
     ? ''
-    : (row.activeForm || matchedTask || row.workingOn || (active ? (taskWork?.label ?? '') : ''));
-  const work = explicitWork || (row.state === 'working' ? row.activitySummary : '');
+    : (row.activeForm || matchedTask || loadedThread || row.workingOn || (active ? (taskWork?.label ?? '') : ''));
+  const work = explicitWork || (row.state === 'working' ? (activeThread?.text || row.activitySummary) : '');
   const reason = row.attention ? row.attentionReason : '';
   const threadTag = row.state === 'working' && row.activeThreadId ? `#${shortMessageId(row.activeThreadId)}` : '';
   const text = reason && work && !work.includes(reason)
     ? `${reason} · ${work}`
     : (reason || work || threadTag);
   if (!text) {
-    return { text: 'Idle', title: 'Idle', idle: true, hasLink: false, attention: false };
+    const t = row.state === 'offline' && row.stateLabel && row.stateLabel !== 'Offline'
+      ? (row.activitySummary || row.stateLabel) : '';
+    return { text: t || 'Idle', title: t || 'Idle', idle: !t, hasLink: false, attention: false };
   }
-  const hasLink = Boolean((row.activeThreadId || row.activeMessageId) && (active || Boolean(explicitWork)));
+  const hasLink = Boolean((activeThread || row.activeThreadId || row.activeMessageId) && (active || Boolean(explicitWork)));
   return { text, title: text, idle: false, hasLink, attention: Boolean(reason) };
 }
 
@@ -546,7 +578,7 @@ export interface AgentRowHandle {
   readonly modelEl: HTMLDivElement;
   readonly workEl: HTMLDivElement;
   readonly workTextEl: HTMLSpanElement;
-  readonly workLinkEl: HTMLButtonElement;
+  readonly workLinkEl: HTMLElement;
   readonly menuBtn: ImpButton;
   sig: string;
   modelSig: string;
@@ -559,9 +591,13 @@ export interface AgentRowPatchOptions {
   readonly interactive: boolean;
   readonly catalogKey: string;
   readonly taskWork: AgentTaskWork | null;
+  readonly activeThread?: AgentActiveThread | null;
   readonly signal: AbortSignal;
   readonly buildModelControls: (row: ClassifiedAgent) => readonly HTMLElement[];
   readonly onDeferredModelSync: () => void;
+  readonly onOpenAgent?: (handle: string) => void;
+  readonly onOpenHuman?: (handle: string) => void;
+  readonly getProfileContext?: () => ProfileResolveContext | undefined;
 }
 
 /** Creates the reusable 3-column, 2-line `<imp-row>` skeleton (avatar | attrs + work | `⋯` menu). */
@@ -604,15 +640,11 @@ export function createAgentRow(
   workEl.className = 'swarm-agent-work';
   const workTextEl = doc.createElement('span');
   workTextEl.className = 'swarm-agent-work-text';
-  const workLinkEl = doc.createElement('button');
-  workLinkEl.type = 'button';
+  const workLinkEl = doc.createElement('span');
   workLinkEl.className = 'swarm-agent-link swarm-agent-activity-link';
   workLinkEl.dataset['action'] = 'jump-agent-chat';
-  workLinkEl.addEventListener('click', (ev) => { ev.stopPropagation(); onJumpChat(); }, { signal });
+  bindButtonRole(workLinkEl, onJumpChat, true, signal);
   workLinkEl.addEventListener('dblclick', (ev) => { ev.stopPropagation(); }, { signal });
-  workLinkEl.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter' || ev.key === ' ') ev.stopPropagation();
-  }, { signal });
   workEl.appendChild(workTextEl);
 
   main.append(attrs, workEl);
@@ -637,7 +669,7 @@ export function patchAgentRow(
 ): void {
   const typeInfo = formatAgentType(row);
   const statusInfo = formatAgentStatusAria(row);
-  const work = formatAgentWorkLine(row, opts.taskWork);
+  const work = formatAgentWorkLine(row, opts.taskWork, opts.activeThread);
   const avStatus = opts.avatarStatus[row.state];
   const modelSig = [
     opts.interactive ? '1' : '0',
@@ -670,8 +702,18 @@ export function patchAgentRow(
   if (avatar.src !== row.avatar) avatar.src = row.avatar;
   if (avatar.status !== avStatus) avatar.status = avStatus;
 
+  const agentLinkOpts: AgentLinkOptions = { onOpenAgent: opts.onOpenAgent, signal: opts.signal, forceAgent: true };
+  const workLinkOpts: AgentLinkOptions = opts;
+
   const idText = `@${row.id}`;
-  if (idEl.textContent !== idText) idEl.textContent = idText;
+  setMentionText(idEl, idText, row.isPool && opts.onOpenAgent
+    ? { onOpenAgent: () => opts.onOpenAgent!(row.nodeId), signal: opts.signal, forceAgent: true }
+    : agentLinkOpts);
+  if (row.isPool) {
+    const idAnchor = idEl.firstElementChild;
+    const poolHref = agentProfileHref(row.nodeId);
+    if (idAnchor && idAnchor.getAttribute('href') !== poolHref) idAnchor.setAttribute('href', poolHref);
+  }
   idEl.title = idText;
 
   if (typeInfo) {
@@ -679,12 +721,12 @@ export function patchAgentRow(
     const nextTone = rk.includes('lead') ? 'accent' : (rk.includes('review') ? 'info' : 'neutral');
     typeEl.hidden = false;
     if (typeEl.tone !== nextTone) typeEl.tone = nextTone;
-    if (typeEl.textContent !== typeInfo.label) typeEl.textContent = typeInfo.label;
+    setMentionText(typeEl, typeInfo.label, agentLinkOpts);
     typeEl.title = typeInfo.title;
   } else {
     typeEl.hidden = true;
     if (typeEl.tone !== 'neutral') typeEl.tone = 'neutral';
-    typeEl.textContent = '';
+    setMentionText(typeEl, '');
     typeEl.removeAttribute('title');
   }
 
@@ -745,11 +787,363 @@ export function patchAgentRow(
   const useLink = opts.interactive && work.hasLink;
   const activeWorkEl = useLink ? workLinkEl : workTextEl;
   const inactiveWorkEl = useLink ? workTextEl : workLinkEl;
-  if (activeWorkEl.textContent !== work.text) activeWorkEl.textContent = work.text;
+  setMentionText(activeWorkEl, work.text, workLinkOpts);
   activeWorkEl.title = work.title;
   workLinkEl.dataset['agentId'] = row.id;
   if (row.poolTraceId) activeWorkEl.dataset['traceId'] = row.poolTraceId;
   else delete activeWorkEl.dataset['traceId'];
   delete inactiveWorkEl.dataset['traceId'];
   if (activeWorkEl.parentElement !== workEl) workEl.replaceChildren(activeWorkEl);
+}
+
+/** Parsed metadata for a prefix-forked or task-scoped ephemeral agent handle. */
+export interface EphemeralAgentHint {
+  readonly role: string;
+  readonly forkOf?: string;
+  readonly taskId?: string;
+}
+
+const FORK_HANDLE_RE = /^([a-z][a-z0-9_-]{0,47})-f-([a-z0-9][a-z0-9._-]{1,63})$/i;
+const EPHEMERAL_TASK_HANDLE_RE = /^(worker|reviewer|pm)-(task-[a-z0-9]+)(?:-(?:a|r)\d+)*$/i;
+const SCOPED_HANDLE_RE = /^([a-z][a-z0-9_-]{0,47}?)-(?:task|goal|run|job|thread|msg|branch)-[a-z0-9][a-z0-9._-]{0,63}$/i;
+const UUID_OR_HEX_HANDLE_RE = /^([a-z][a-z0-9_-]{0,47}?)-(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?=[0-9a-f]*\d)[0-9a-f]{6,32})(?:-a\d+)?$/i;
+const ROLE_INSTANCE_HANDLE_RE = /^(pm|program_manager|worker|reviewer|lead)-(?:[0-9a-f]{6,}|[a-z0-9._-]*\d[a-z0-9._-]*)$/i;
+
+/** Recognizes prefix-fork, task-scoped, and UUID/hex-suffixed ephemeral agent handles (null for plain names). */
+export function parseEphemeralAgentHint(rawKey: string): EphemeralAgentHint | null {
+  const id = stripAgentPrincipal(rawKey);
+  if (!id || id.includes(':') || /\s/.test(id)) return null;
+  const fm = FORK_HANDLE_RE.exec(id);
+  if (fm?.[1]) return { role: fm[1].toLowerCase(), forkOf: fm[1] };
+  const tm = EPHEMERAL_TASK_HANDLE_RE.exec(id);
+  if (tm?.[1] && tm[2]) return { role: tm[1].toLowerCase(), taskId: tm[2].toLowerCase() };
+  const sm = SCOPED_HANDLE_RE.exec(id) ?? UUID_OR_HEX_HANDLE_RE.exec(id) ?? ROLE_INSTANCE_HANDLE_RE.exec(id);
+  return sm?.[1] ? { role: sm[1].toLowerCase() } : null;
+}
+
+const DISPATCHED_WORKER_KEYS = ['dispatched_worker', 'dispatched_workers', 'dispatched_agent', 'dispatched_pm'] as const;
+const DISPATCHED_REVIEWER_KEYS = ['dispatched_reviewer', 'dispatched_reviewers'] as const;
+
+function hasDispatched(
+  body: Readonly<Record<string, unknown>>,
+  keys: readonly string[],
+  key: string,
+  norm: (s: string) => string,
+): boolean {
+  return keys.some((f) => norm(asStr(body[f])) === key || asStrList(body[f]).some((v) => norm(v) === key));
+}
+
+/** Checks whether a task body records `key` as a dispatched worker/agent/PM or reviewer. */
+export function matchDispatchedTask(
+  body: Readonly<Record<string, unknown>>,
+  key: string,
+  norm: (s: string) => string,
+): 'worker' | 'reviewer' | null {
+  if (!key) return null;
+  if (hasDispatched(body, DISPATCHED_WORKER_KEYS, key, norm)) return 'worker';
+  if (hasDispatched(body, DISPATCHED_REVIEWER_KEYS, key, norm)) return 'reviewer';
+  return null;
+}
+
+/** Keeps native tooltips on `<imp-row>` title/subtitle spans and linkifies `@` mentions after row sync. */
+export function syncRowPartMentions(
+  rowEl: HTMLElement,
+  title: string,
+  subtitle: string,
+  opts: AgentLinkOptions,
+  sig: AbortSignal,
+  isCurrent: () => boolean,
+): void {
+  const apply = (): void => {
+    for (const [part, text] of [['title', title], ['subtitle', subtitle]] as const) {
+      const span = rowEl.querySelector<HTMLElement>(`[data-part="${part}"]`);
+      if (!span) continue;
+      if (span.title !== text) span.title = text;
+      if (text.includes('@')) setMentionText(span, text, opts);
+    }
+  };
+  apply();
+  if ((title.includes('@') || subtitle.includes('@')) && typeof queueMicrotask === 'function') {
+    queueMicrotask(() => { if (!sig.aborted && isCurrent()) apply(); });
+  }
+}
+
+/** Store snapshot and sync flags passed into `projectHumanDetail`. */
+export interface ProjectHumanDetailInput {
+  readonly requested: string;
+  readonly actorNodes: readonly NodeRecord[];
+  readonly messageNodes?: readonly NodeRecord[];
+  readonly messagesById: ReadonlyMap<string, GraphMessage>;
+  readonly workNodes: readonly NodeRecord[];
+  readonly edges: readonly EdgeRecord[];
+  readonly loading: boolean;
+  readonly offline: boolean;
+  readonly selfId?: string;
+  readonly maxActivity?: number;
+  readonly cleanPreview: (raw: string, max?: number) => string;
+}
+
+const HUMAN_WORK_META: Readonly<Record<string, { readonly rank: number; readonly label: string; readonly tone: BadgeTone }>> = {
+  waiting_on_human: { rank: 0, label: 'Needs input', tone: 'warn' },
+  blocked: { rank: 1, label: 'Blocked', tone: 'warn' },
+  in_review: { rank: 2, label: 'In review', tone: 'info' },
+  in_progress: { rank: 3, label: 'In progress', tone: 'ok' },
+  active: { rank: 4, label: 'Goal', tone: 'accent' },
+  approved: { rank: 5, label: 'Approved', tone: 'accent' },
+  todo: { rank: 6, label: 'To do', tone: 'neutral' },
+};
+
+const stripNodeRef = (raw: unknown): string => asStr(raw).replace(/^node:/i, '').trim();
+const tagValue = (tags: readonly string[], prefix: string): string =>
+  tags.find((t) => t.startsWith(prefix))?.slice(prefix.length).trim() ?? '';
+const parseTs = (v: unknown): number | null => {
+  const n = asFiniteNum(v);
+  if (n !== null && n > 0) return n;
+  const s = asStr(v);
+  if (!s) return null;
+  const p = Date.parse(s);
+  return Number.isFinite(p) && p > 0 ? p : null;
+};
+
+/** Projects a URL-addressable human profile (`/?view=agents&human=<id>`) onto `AgentDetailModel`. */
+export function projectHumanDetail(input: ProjectHumanDetailInput): AgentDetailModel {
+  const trimmed = input.requested.trim().replace(/^@+/, '').trim();
+  const hasHumanPrefix = /^human:/i.test(trimmed);
+  const badPrefix = /^(?:agent|system|store|role|node):/i.test(trimmed);
+  const parsed = badPrefix ? '' : normalizeUserHandle(trimmed);
+  const rawHandle = parsed || (hasHumanPrefix && !trimmed.slice(6).trim() ? 'owner' : '');
+  const invalid = !rawHandle || (!hasHumanPrefix && /^(?:system|store|unknown)$/i.test(rawHandle));
+  const viewerClean = normalizeUserHandle(input.selfId ?? '');
+  const explicitViewer = viewerClean && !isGenericHumanHandle(viewerClean) ? viewerClean : '';
+  const reqGeneric = !invalid && isGenericHumanHandle(rawHandle);
+  const id = invalid ? (trimmed.replace(/^human:/i, '').trim() || '') : (reqGeneric ? (explicitViewer || rawHandle) : rawHandle);
+  const isSelf = !invalid && (explicitViewer ? id === explicitViewer : reqGeneric);
+  const key = `human:${id || trimmed.toLowerCase()}`;
+  const base = (kind: 'loading' | 'offline' | 'not-found'): AgentDetailModel => ({
+    kind,
+    key,
+    id,
+    state: 'idle',
+    statusLabel: 'Idle',
+    statusText: 'Human',
+    statusTone: 'accent',
+    avatarStatus: 'idle',
+    avatar: '',
+    retired: false,
+    historicalOnly: false,
+    isHuman: true,
+    isSelf,
+    role: id ? `human:${id}` : '',
+    model: '',
+    host: '',
+    workspace: '',
+    cwd: '',
+    cwdCompact: '',
+    lastSeenMs: null,
+    attentionText: '',
+    attentionTone: 'warning',
+    workingOn: [],
+    workingEmptyText: 'No linked active tasks or goals.',
+    activity: [],
+  });
+  if (invalid) return base('not-found');
+
+  const matchesHandle = (h: string): boolean =>
+    Boolean(h) && (h === id || h === rawHandle || (isSelf && isGenericHumanHandle(h)));
+  const matchesHumanRef = (raw: unknown): boolean => {
+    const s = asStr(raw).replace(/^@+/, '').trim();
+    if (!s || /^(?:agent|system|store|role|node):/i.test(s)) return false;
+    if (!/^human:/i.test(s) && !isGenericHumanHandle(s)) return false;
+    return matchesHandle(normalizeUserHandle(s) || 'owner');
+  };
+
+  let displayName = '';
+  let avatar = '';
+  let actorRole = '';
+  let actorSeenMs: number | null = null;
+  let hasActor = false;
+  const aliases = new Set<string>();
+  const addAlias = (h: string): void => {
+    if (h && h !== id && aliases.size < 3) aliases.add(`human:${h}`);
+  };
+  if (rawHandle !== id) addAlias(rawHandle);
+
+  for (const n of input.actorNodes) {
+    if (n.deleted || n.tags.includes('message')) continue;
+    if (!n.tags.includes('human') && !/^human:/i.test(n.id)) continue;
+    const ah = normalizeUserHandle(n.id) || 'owner';
+    if (!matchesHandle(ah)) continue;
+    hasActor = true;
+    addAlias(ah);
+    const b = n.body;
+    const meta = isObj(b['meta']) ? b['meta'] : null;
+    displayName ||= asStr(b['display_name'] ?? b['displayName'] ?? b['name'] ?? meta?.['name']);
+    avatar ||= asStr(b['avatar'] ?? meta?.['avatar']);
+    actorRole ||= asStr(b['role'] ?? meta?.['role']) || tagValue(n.tags, 'role:');
+    const seen = parseTs(b['heartbeat_ms'] ?? meta?.['heartbeat_ms'] ?? b['last_seen_ms']) ?? (n.updated_at > 0 ? n.updated_at : null);
+    if (seen !== null && (actorSeenMs === null || seen > actorSeenMs)) actorSeenMs = seen;
+  }
+
+  const rawById = new Map<string, NodeRecord>();
+  if (input.messageNodes) {
+    for (const n of input.messageNodes) {
+      if (!n.deleted) rawById.set(n.id, n);
+    }
+  }
+
+  const authoredMsgIds = new Set<string>();
+  const authoredRootIds = new Set<string>();
+  const history: AgentActivityItem[] = [];
+  const collectMsg = (msg: GraphMessage): void => {
+    authoredMsgIds.add(msg.id);
+    if (!msg.rootId) authoredRootIds.add(msg.id);
+    if (!avatar && msg.avatar) avatar = msg.avatar;
+    const rn = rawById.get(msg.id);
+    if (rn) {
+      for (const cand of [asStr(rn.body['author']), rn.owner]) {
+        if (!/^human:/i.test(cand)) continue;
+        const ah = normalizeUserHandle(cand);
+        if (!isGenericHumanHandle(ah) || isSelf || reqGeneric) addAlias(ah);
+      }
+    }
+    if (msg.isAudit) return;
+    const ch = msg.channel && msg.channel !== 'main' ? msg.channel : '';
+    const chPatch = { channel: ch };
+    const target: AgentNavTarget = msg.rootId
+      ? { threadId: msg.rootId, focusId: msg.id, ...chPatch }
+      : (msg.replyCount > 0 ? { threadId: msg.id, focusId: msg.id, ...chPatch } : { focusId: msg.id, ...chPatch });
+    const note = msg.rootId
+      ? `Reply in #${shortMessageId(msg.rootId)}`
+      : (msg.replyCount > 0 ? `${msg.replyCount} ${msg.replyCount === 1 ? 'reply' : 'replies'}` : '');
+    history.push({
+      key: `msg:${msg.id}`,
+      kind: 'message',
+      title: input.cleanPreview(msg.body, 140) || (msg.attachments.length > 0 ? 'Shared attachment' : 'Message'),
+      subtitle: [ch, note].filter(Boolean).join(' · '),
+      badgeLabel: '',
+      badgeTone: 'neutral',
+      badgeDot: false,
+      icon: 'message-circle',
+      timestampMs: msg.createdAt > 0 ? msg.createdAt : null,
+      target,
+    });
+  };
+
+  for (const msg of input.messagesById.values()) {
+    if (msg.authorKind !== 'human') continue;
+    if (matchesHandle(normalizeUserHandle(msg.author))) collectMsg(msg);
+  }
+  // When viewing a generic `human:owner` link without a configured viewer handle, include messages owned by it.
+  if (authoredMsgIds.size === 0 && reqGeneric && !explicitViewer && rawById.size > 0) {
+    for (const msg of input.messagesById.values()) {
+      if (msg.authorKind !== 'human') continue;
+      const rn = rawById.get(msg.id);
+      if (rn && /^human:/i.test(rn.owner) && normalizeUserHandle(rn.owner) === rawHandle) collectMsg(msg);
+    }
+  }
+  history.sort((a, b) => ((b.timestampMs ?? 0) - (a.timestampMs ?? 0)) || a.key.localeCompare(b.key));
+
+  const linkedWorkIds = new Set<string>();
+  for (const e of input.edges) {
+    if (e.kind === EDGE_DERIVED_FROM && authoredMsgIds.has(stripNodeRef(e.dst))) {
+      linkedWorkIds.add(stripNodeRef(e.src));
+    } else if (e.kind === 'assigned_to' || e.kind === 'working_on' || e.kind === 'review_by') {
+      if (matchesHumanRef(e.src)) linkedWorkIds.add(stripNodeRef(e.dst));
+      if (matchesHumanRef(e.dst)) linkedWorkIds.add(stripNodeRef(e.src));
+    }
+  }
+
+  const taskThreads = new Map<string, AgentNavTarget>();
+  for (const n of input.workNodes) {
+    if (n.deleted || !n.tags.includes('task') || n.tags.includes('message')) continue;
+    const tid = stripNodeRef(n.body['thread_id'] ?? n.body['threadId']);
+    if (!tid) continue;
+    const ch = asStr(n.body['channel']) || tagValue(n.tags, 'channel:');
+    taskThreads.set(n.id, ch ? { threadId: tid, channel: ch === 'main' ? '' : ch } : { threadId: tid });
+  }
+
+  const seenWork = new Set<string>();
+  const workingOn: AgentWorkItem[] = [];
+  for (const n of input.workNodes) {
+    if (n.deleted || seenWork.has(n.id) || n.tags.includes('message') || n.tags.includes('superseded')) continue;
+    const isTask = n.tags.includes('task');
+    const isGoal = !isTask && n.tags.includes('goal');
+    if (!isTask && !isGoal) continue;
+    seenWork.add(n.id);
+    const b = n.body;
+    if (asStr(b['superseded_by'])) continue;
+    const rawSt = (asStr(b['status']) || tagValue(n.tags, 'status:') || (isGoal ? 'active' : 'todo')).toLowerCase();
+    const status = rawSt === 'needs_decision' ? 'blocked' : rawSt;
+    const valid = isGoal
+      ? (status === 'active' || status === 'waiting_on_human')
+      : (status !== 'active' && status !== 'waiting_on_human' && Object.prototype.hasOwnProperty.call(HUMAN_WORK_META, status));
+    if (!valid) continue;
+    const originMsg = stripNodeRef(b['origin_message_id'] ?? b['originMessageId']);
+    const originThread = stripNodeRef(b['origin_thread_id'] ?? b['originThreadId']);
+    const linked = linkedWorkIds.has(n.id)
+      || (Boolean(originMsg) && authoredMsgIds.has(originMsg))
+      || (Boolean(originThread) && authoredRootIds.has(originThread))
+      || matchesHumanRef(b['owner'])
+      || matchesHumanRef(b['created_by'])
+      || matchesHumanRef(n.owner)
+      || asStrList(b['reviewers']).some(matchesHumanRef);
+    if (!linked) continue;
+    const wm = HUMAN_WORK_META[status]!;
+    const tid = stripNodeRef(b['thread_id'] ?? b['threadId']);
+    const ch = asStr(b['channel']) || tagValue(n.tags, 'channel:');
+    const chPatch = ch ? { channel: ch === 'main' ? '' : ch } : {};
+    const originTask = stripNodeRef(b['origin_task_id'] ?? b['originTaskId']);
+    const target: AgentNavTarget | null = tid
+      ? { threadId: tid, ...chPatch }
+      : (originThread
+        ? { threadId: originThread, ...(originMsg ? { focusId: originMsg } : {}) }
+        : (originMsg
+          ? { focusId: originMsg }
+          : (isGoal ? (taskThreads.get(originTask) ?? null) : { threadId: n.id, ...chPatch })));
+    const detail = input.cleanPreview(
+      asStr(b['active_form'] ?? b['activeForm'] ?? b['blocked_reason'] ?? b['parked_reason'] ?? b['summary']),
+      120,
+    );
+    const updatedAt = parseTs(b['updated_at_ms'] ?? b['active_form_at_ms'] ?? b['updated_at']) ?? n.updated_at;
+    workingOn.push({
+      key: `${isGoal ? 'goal' : 'task'}:${n.id}`,
+      kind: isGoal ? 'goal' : 'task',
+      taskId: n.id,
+      title: input.cleanPreview(asStr(b['title'] ?? b['summary']) || n.id, 140),
+      subtitle: [n.id, detail].filter(Boolean).join(' · '),
+      status,
+      badgeLabel: wm.label,
+      badgeTone: wm.tone,
+      icon: status === 'blocked' || status === 'waiting_on_human' ? 'alert-triangle' : (isGoal ? 'link' : 'check-circle'),
+      updatedAt,
+      target,
+    });
+  }
+  workingOn.sort((a, b) =>
+    ((HUMAN_WORK_META[a.status]?.rank ?? 9) - (HUMAN_WORK_META[b.status]?.rank ?? 9))
+    || (b.updatedAt - a.updatedAt)
+    || a.key.localeCompare(b.key));
+
+  if (!isSelf && !hasActor && authoredMsgIds.size === 0 && workingOn.length === 0) {
+    if (input.offline) return base('offline');
+    if (input.loading) return base('loading');
+  }
+
+  const maxItems = Math.max(1, input.maxActivity ?? 20);
+  const latestMsgMs = history[0]?.timestampMs ?? null;
+  const lastSeenMs = actorSeenMs !== null && latestMsgMs !== null
+    ? Math.max(actorSeenMs, latestMsgMs)
+    : (latestMsgMs ?? actorSeenMs);
+  const cleanName = displayName && displayName.toLowerCase() !== id.toLowerCase() ? displayName : '';
+  const aliasList = Array.from(aliases);
+  return {
+    ...base('not-found'),
+    kind: 'ready',
+    avatar,
+    role: [cleanName, `human:${id}`].filter(Boolean).join(' · '),
+    host: [actorRole, aliasList.length > 0 ? `alias ${aliasList.join(', ')}` : ''].filter(Boolean).join(' · '),
+    lastSeenMs,
+    workingOn: workingOn.slice(0, maxItems),
+    activity: history.slice(0, maxItems),
+  };
 }

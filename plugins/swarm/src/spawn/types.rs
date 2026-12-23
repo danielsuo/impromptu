@@ -82,8 +82,12 @@ pub trait RemoteTransport: Send + Sync {
     /// Lowercase RFC 3986 URI schemes handled by this transport (e.g. `&["ssh"]`).
     fn schemes(&self) -> &[&str];
     async fn spawn(&self, parent: &str, spec: &ChildSpec) -> Result<RemoteHandle, String>;
-    async fn send(&self, principal: &str, handle: &RemoteHandle, event: Event)
-        -> Result<(), String>;
+    async fn send(
+        &self,
+        principal: &str,
+        handle: &RemoteHandle,
+        event: Event,
+    ) -> Result<(), String>;
     async fn stop(
         &self,
         principal: &str,
@@ -111,6 +115,17 @@ pub struct ChildSpec {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Optional per-spawn reasoning effort ceiling (`low`, `medium`, `high`), clamped
+    /// monotonically against role and parent ceilings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<impromptu_turn::ReasoningEffort>,
+    /// Optional per-spawn telemetry job classification (`scouting`, `coding`, `review`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_job: Option<impromptu_turn::TokenJob>,
+    /// Optional fail-closed peer communication ACL (`Some([])` denies all peer messaging,
+    /// `Some(["lead", "role:reviewer"])` permits only matching principals/roles, `None` inherits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_peers: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,6 +217,16 @@ pub trait SpawnExtension: Send + Sync {
     fn validate_role(&self, _role: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Resolves and validates `role` inside `caller_role`'s lexical agent-type scope, returning the
+    /// canonical role / `AgentTypeId` string (e.g. `"workflow-auditor"` -> `"cos/workflow-auditor"`).
+    fn resolve_role_in_scope(
+        &self,
+        _caller_role: Option<&str>,
+        role: &str,
+    ) -> Result<String, String> {
+        self.validate_role(role)?;
+        Ok(role.to_string())
+    }
     async fn before_spawn(
         &self,
         _parent: &str,
@@ -244,6 +269,17 @@ pub trait SpawnExtension: Send + Sync {
     ) -> Result<bool, String> {
         Ok(false)
     }
+    /// Terminates an identity-verified detached local `proc://` child (e.g. a pool worker,
+    /// reviewer, or prefix fork surviving a prior supervisor restart) that is not in the current
+    /// `SpawnHandle`'s active map. Returns `Ok(Some(pid))` when a matching process was signaled.
+    async fn terminate_detached_child(
+        &self,
+        _parent: &str,
+        _principal: &str,
+        _grace: Duration,
+    ) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
     async fn before_external_register(
         &self,
         _parent: &str,
@@ -262,8 +298,17 @@ pub trait SpawnExtension: Send + Sync {
     ) -> Result<bool, String> {
         Ok(false)
     }
-    fn reload_candidates(&self, _parent: &str) -> Result<Vec<(String, Option<String>, bool)>, String> {
+    fn reload_candidates(
+        &self,
+        _parent: &str,
+    ) -> Result<Vec<(String, Option<String>, bool)>, String> {
         Ok(Vec::new())
+    }
+    fn lookup_actor_role(&self, _principal: &str) -> Option<String> {
+        None
+    }
+    fn lookup_actor_roles(&self, principal: &str) -> Vec<String> {
+        self.lookup_actor_role(principal).into_iter().collect()
     }
 }
 
@@ -286,6 +331,15 @@ pub struct AgentSpawnArgs {
     pub role: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional per-spawn reasoning effort (`"low"`, `"medium"`, or `"high"`).
+    #[serde(default)]
+    pub effort: Option<impromptu_turn::ReasoningEffort>,
+    /// Optional per-spawn token job label (`"scouting"`, `"coding"`, `"review"`, etc.).
+    #[serde(default)]
+    pub token_job: Option<impromptu_turn::TokenJob>,
+    /// Optional fail-closed peer communication ACL (`[]` denies all peer messaging; `"*"` allows all).
+    #[serde(default)]
+    pub allowed_peers: Option<Vec<String>>,
     #[serde(default)]
     pub system_prompt: Option<String>,
     #[serde(default)]
@@ -327,6 +381,15 @@ pub struct AgentStartArgs {
     pub role: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional per-spawn reasoning effort (`"low"`, `"medium"`, or `"high"`).
+    #[serde(default)]
+    pub effort: Option<impromptu_turn::ReasoningEffort>,
+    /// Optional per-spawn token job label (`"scouting"`, `"coding"`, `"review"`, etc.).
+    #[serde(default)]
+    pub token_job: Option<impromptu_turn::TokenJob>,
+    /// Optional fail-closed peer communication ACL (`[]` denies all peer messaging; `"*"` allows all).
+    #[serde(default)]
+    pub allowed_peers: Option<Vec<String>>,
     #[serde(default)]
     pub system_prompt: Option<String>,
     #[serde(default)]
@@ -489,6 +552,8 @@ pub struct SpawnFileConfig {
     pub stop_grace_ms: u64,
     #[serde(default = "default_reload_drain_secs")]
     pub reload_drain_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_peers: Option<Vec<String>>,
 }
 
 impl Default for SpawnFileConfig {
@@ -501,6 +566,7 @@ impl Default for SpawnFileConfig {
             escalation: EscalationAction::NotifyParent,
             stop_grace_ms: DEFAULT_STOP_GRACE_MS,
             reload_drain_timeout_secs: DEFAULT_RELOAD_DRAIN_TIMEOUT_SECS,
+            allowed_peers: None,
         }
     }
 }
@@ -510,11 +576,488 @@ impl SpawnFileConfig {
         if val.is_null() {
             return Ok(Self::default());
         }
-        let mut parsed: Self =
-            serde_json::from_value(val.clone()).map_err(|e| format!("invalid spawn config: {e}"))?;
+        let mut parsed: Self = serde_json::from_value(val.clone())
+            .map_err(|e| format!("invalid spawn config: {e}"))?;
         parsed.default_scheme = validate_default_scheme(&parsed.default_scheme)
             .map_err(|e| format!("invalid spawn config: {e}"))?;
+        parsed.allowed_peers =
+            normalize_opt_allowed_peers(parsed.allowed_peers, "spawn.allowed_peers")?;
         Ok(parsed)
+    }
+}
+
+/// Validates and canonicalizes a list of peer ACL entries (`"*"`, `"role:<id>"`, or `<principal>`).
+pub fn normalize_allowed_peers_list(list: &[String], label: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(list.len());
+    for (idx, raw) in list.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!(
+                "invalid {label}[{idx}] '{raw}': expected '*', 'role:<id>', or non-empty principal"
+            ));
+        }
+        let canonical = if trimmed == "*" {
+            "*".to_string()
+        } else if let Some(rest) =
+            trimmed.get(..5).filter(|p| p.eq_ignore_ascii_case("role:")).map(|_| &trimmed[5..])
+        {
+            let clean = rest.trim();
+            if clean.is_empty() {
+                return Err(format!(
+                    "invalid {label}[{idx}] '{raw}': role name after 'role:' must not be empty"
+                ));
+            }
+            format!("role:{}", clean.to_ascii_lowercase())
+        } else {
+            let bare = trimmed
+                .strip_prefix("agent://")
+                .or_else(|| trimmed.strip_prefix("agent:"))
+                .unwrap_or(trimmed);
+            crate::process::validate_child_id(bare)
+                .map_err(|e| format!("invalid {label}[{idx}] '{raw}': {e}"))?
+        };
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    Ok(out)
+}
+
+pub fn normalize_opt_allowed_peers(
+    peers: Option<Vec<String>>,
+    label: &str,
+) -> Result<Option<Vec<String>>, String> {
+    peers.map(|list| normalize_allowed_peers_list(&list, label)).transpose()
+}
+
+pub fn clamp_opt_effort(
+    requested: Option<impromptu_turn::ReasoningEffort>,
+    ceiling: Option<impromptu_turn::ReasoningEffort>,
+) -> Option<impromptu_turn::ReasoningEffort> {
+    match (requested, ceiling) {
+        (Some(r), Some(c)) => Some(r.min(c)),
+        (Some(r), None) => Some(r),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+/// Monotonic intersection of two optional `allowed_peers` ACLs (`None` means unrestricted;
+/// `Some([])` means deny all).
+pub fn intersect_opt_peers(
+    ceiling: Option<&[String]>,
+    requested: Option<&[String]>,
+) -> Option<Vec<String>> {
+    match (ceiling, requested) {
+        (None, None) => None,
+        (Some(c), None) => Some(c.to_vec()),
+        (None, Some(r)) => Some(r.to_vec()),
+        (Some(c), Some(r)) => {
+            if c.iter().any(|x| x == "*") {
+                return Some(r.to_vec());
+            }
+            if r.iter().any(|x| x == "*") {
+                return Some(c.to_vec());
+            }
+            let mut out = Vec::new();
+            for entry in r {
+                if c.iter().any(|ce| ce == entry) && !out.contains(entry) {
+                    out.push(entry.clone());
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
+/// Returns `true` iff `target_principal` (bare or `role:...`) or `target_role` is allowed by
+/// `allowed_peers`. An empty slice `[]` always fails closed (`false`).
+pub fn is_peer_allowed(
+    allowed_peers: &[String],
+    target_principal: &str,
+    target_role: Option<&str>,
+) -> bool {
+    let roles: Vec<String> = target_role.into_iter().map(str::to_string).collect();
+    is_peer_allowed_roles(allowed_peers, target_principal, &roles)
+}
+
+/// Multi-role variant of [`is_peer_allowed`], matching when `target_principal` or any role in
+/// `target_roles` is permitted by `allowed_peers`.
+pub fn is_peer_allowed_roles(
+    allowed_peers: &[String],
+    target_principal: &str,
+    target_roles: &[String],
+) -> bool {
+    let trimmed = target_principal.trim();
+    let bare_target = trimmed
+        .strip_prefix("agent://")
+        .or_else(|| trimmed.strip_prefix("agent:"))
+        .unwrap_or(trimmed);
+    let clean_roles: Vec<&str> = target_roles
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.get(..5).filter(|p| p.eq_ignore_ascii_case("role:")).map(|_| &s[5..]).unwrap_or(s)
+        })
+        .collect();
+    allowed_peers.iter().any(|entry| {
+        if entry == "*" {
+            return true;
+        }
+        if let Some(allowed_role) =
+            entry.get(..5).filter(|p| p.eq_ignore_ascii_case("role:")).map(|_| &entry[5..])
+        {
+            if bare_target.eq_ignore_ascii_case(entry) {
+                return true;
+            }
+            return clean_roles.iter().any(|r| r.eq_ignore_ascii_case(allowed_role));
+        }
+        bare_target == entry
+    })
+}
+
+pub fn read_trusted_effort(
+    trusted: &BTreeMap<String, Value>,
+) -> Result<Option<impromptu_turn::ReasoningEffort>, String> {
+    let Some(val) = trusted.get("effort").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let raw =
+        val.as_str().ok_or_else(|| "invalid trusted['effort']: expected string".to_string())?;
+    impromptu_turn::ReasoningEffort::parse(raw).map(Some)
+}
+
+pub fn read_trusted_allowed_peers(
+    trusted: &BTreeMap<String, Value>,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(val) = trusted.get("allowed_peers").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "invalid trusted['allowed_peers']: expected array".to_string())?;
+    let mut raw = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("invalid trusted['allowed_peers'][{i}]: expected string"))?;
+        raw.push(s.to_string());
+    }
+    normalize_allowed_peers_list(&raw, "trusted.allowed_peers").map(Some)
+}
+
+/// Default shared supervisor control-event handle for legacy `lead` supervisors.
+pub const DEFAULT_SUPERVISOR_CONTROL_HANDLE: &str = "supervisor:role:lead";
+
+/// Declarative `[swarm.supervisor]` (or per-role `[roles.<id>.supervisor]`) capability config
+/// (`specs/agent-types.md` §2.3).
+///
+/// Omitted fields (`None`) preserve legacy role defaults during the M0.1 -> M0.2 config cutover
+/// (`true` + `"supervisor:role:lead"` for `lead`, `false` + `None` for all other agent types).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SupervisorConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_tasks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_spawn: Option<bool>,
+    /// Shared supervisor control-event handle (e.g. `"supervisor:role:cos"`). Empty string disables
+    /// listening on a shared handle while preserving `supervisor:<self_principal>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_handle: Option<String>,
+}
+
+/// Resolved concrete supervisor capabilities for a single agent instance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SupervisorCapabilities {
+    pub dispatch_tasks: bool,
+    pub watchdog: bool,
+    pub can_spawn: bool,
+    pub control_handle: Option<String>,
+}
+
+impl SupervisorCapabilities {
+    pub fn legacy_lead() -> Self {
+        Self {
+            dispatch_tasks: true,
+            watchdog: true,
+            can_spawn: true,
+            control_handle: Some(DEFAULT_SUPERVISOR_CONTROL_HANDLE.to_string()),
+        }
+    }
+
+    pub fn is_supervisor(&self) -> bool {
+        self.can_spawn || self.dispatch_tasks || self.watchdog || self.control_handle.is_some()
+    }
+}
+
+fn validate_control_handle(raw: &str, label: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Some(rest) = trimmed.strip_prefix("supervisor:") else {
+        return Err(format!(
+            "invalid {label}.control_handle '{trimmed}': must start with 'supervisor:'"
+        ));
+    };
+    if rest.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "invalid {label}.control_handle '{trimmed}': must have a non-empty target without whitespace or control characters"
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+impl SupervisorConfig {
+    /// Returns legacy omitted-key defaults (`lead` enabled, every other agent type disabled)
+    /// until M0.2 completes the `[agents.*]` / `[deploy.*]` cutover.
+    pub fn legacy_defaults_for_role(role: Option<&str>) -> SupervisorCapabilities {
+        if role.is_some_and(|r| r.trim().eq_ignore_ascii_case("lead")) {
+            SupervisorCapabilities::legacy_lead()
+        } else {
+            SupervisorCapabilities::default()
+        }
+    }
+
+    pub fn from_config_value(val: &Value, label: &str) -> Result<Self, String> {
+        if val.is_null() {
+            return Ok(Self::default());
+        }
+        if !val.is_object() {
+            return Err(format!("invalid {label}: expected a table"));
+        }
+        let mut parsed: Self =
+            serde_json::from_value(val.clone()).map_err(|e| format!("invalid {label}: {e}"))?;
+        if let Some(ref raw) = parsed.control_handle {
+            parsed.control_handle = Some(validate_control_handle(raw, label)?.unwrap_or_default());
+        }
+        Ok(parsed)
+    }
+
+    pub fn apply_to(&self, target: &mut SupervisorCapabilities) {
+        if let Some(v) = self.dispatch_tasks {
+            target.dispatch_tasks = v;
+        }
+        if let Some(v) = self.watchdog {
+            target.watchdog = v;
+        }
+        if let Some(v) = self.can_spawn {
+            target.can_spawn = v;
+        }
+        if let Some(ref h) = self.control_handle {
+            let trimmed = h.trim();
+            target.control_handle = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+    }
+
+    fn apply_role_tables(
+        root: &Value,
+        path: &std::path::Path,
+        role: Option<&str>,
+        out: &mut SupervisorCapabilities,
+    ) -> Result<(), String> {
+        Self::apply_role_tables_inner(root, path, role, out, true)
+    }
+
+    fn apply_role_tables_inner(
+        root: &Value,
+        path: &std::path::Path,
+        role: Option<&str>,
+        out: &mut SupervisorCapabilities,
+        require_bundle_dir: bool,
+    ) -> Result<(), String> {
+        let Some(r) = role.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        if root.get("agents").is_some_and(|v| !v.is_null()) {
+            let catalog = crate::agent_types::AgentCatalog::from_config_root(root, path)?;
+            let Some(entry) = catalog.lookup_role(Some(r)) else {
+                return Ok(());
+            };
+            if entry.origin == crate::agent_types::AgentEntryOrigin::LegacyRole {
+                if let Some(raw) = catalog.legacy_role_raw(Some(r)) {
+                    return Self::apply_supervisor_fields(raw, &format!("roles.{r}"), path, out);
+                }
+                return Ok(());
+            }
+            if entry.origin == crate::agent_types::AgentEntryOrigin::LegacyPool
+                || entry.config.runtime.as_imp().is_none()
+            {
+                return Ok(());
+            }
+            let order = catalog.extends_order(&entry.id)?;
+            let missing_bundle = !require_bundle_dir
+                && order.iter().any(|aid| {
+                    let e = &catalog.agents[aid];
+                    e.config.runtime.as_imp().and_then(|i| i.bundle.as_ref()).is_some_and(|b| {
+                        crate::agent_bundle::resolve_bundle_path(
+                            b,
+                            e.base_dir.as_deref(),
+                            e.confine_root.as_deref(),
+                        )
+                        .is_ok_and(|p| !p.is_dir())
+                    })
+                });
+            if missing_bundle {
+                for aid in &order {
+                    let e = &catalog.agents[aid];
+                    if let Some(imp) = e.config.runtime.as_imp() {
+                        if let Some(v) = imp
+                            .config
+                            .get("swarm")
+                            .and_then(|s| s.get("supervisor"))
+                            .filter(|v| !v.is_null())
+                        {
+                            let lbl = format!(
+                                "[agents.{aid}.config.swarm.supervisor] in {}",
+                                path.display()
+                            );
+                            Self::from_config_value(v, &lbl)?.apply_to(out);
+                        }
+                    }
+                    if let Some(ref v) = e.config.supervisor {
+                        let lbl = format!("[agents.{aid}.supervisor] in {}", path.display());
+                        Self::from_config_value(v, &lbl)?.apply_to(out);
+                    }
+                }
+                return Ok(());
+            }
+            let resolved = catalog
+                .resolve_agent(&entry.id, &crate::agent_bundle::BundleResolveOptions::default())?;
+            Self::apply_supervisor_fields(
+                &resolved.config,
+                &format!("agents.{}.config", entry.id),
+                path,
+                out,
+            )?;
+            if let Some(ref v) = resolved.supervisor {
+                let label = format!("[agents.{}.supervisor] in {}", entry.id, path.display());
+                Self::from_config_value(v, &label)?.apply_to(out);
+            }
+            return Ok(());
+        }
+        let Some(entry) = root
+            .get("roles")
+            .and_then(Value::as_object)
+            .and_then(|roles| impromptu_core::config::match_role_iter(roles.iter(), Some(r)))
+        else {
+            return Ok(());
+        };
+        Self::apply_supervisor_fields(entry, &format!("roles.{r}"), path, out)
+    }
+
+    fn apply_supervisor_fields(
+        entry: &Value,
+        prefix: &str,
+        path: &std::path::Path,
+        out: &mut SupervisorCapabilities,
+    ) -> Result<(), String> {
+        if let Some(v) =
+            entry.get("swarm").and_then(|s| s.get("supervisor")).filter(|v| !v.is_null())
+        {
+            let label = format!("[{prefix}.swarm.supervisor] in {}", path.display());
+            Self::from_config_value(v, &label)?.apply_to(out);
+        }
+        if let Some(v) = entry.get("supervisor").filter(|v| !v.is_null()) {
+            let label = format!("[{prefix}.supervisor] in {}", path.display());
+            Self::from_config_value(v, &label)?.apply_to(out);
+        }
+        Ok(())
+    }
+
+    fn load_top_level(root: &Value, path: &std::path::Path) -> Result<Option<Self>, String> {
+        let Some(v) = root.get("swarm").and_then(|s| s.get("supervisor")).filter(|v| !v.is_null())
+        else {
+            return Ok(None);
+        };
+        let label = format!("[swarm.supervisor] in {}", path.display());
+        Self::from_config_value(v, &label).map(Some)
+    }
+
+    /// Resolves effective supervisor capabilities for the running agent itself:
+    /// legacy role default <- `[swarm.supervisor]` <- `[roles.<role>.swarm.supervisor]` <-
+    /// `[roles.<role>.supervisor]`.
+    pub fn resolve_for_role(
+        config_path: Option<&std::path::Path>,
+        role: Option<&str>,
+    ) -> Result<SupervisorCapabilities, String> {
+        let mut out = Self::legacy_defaults_for_role(role);
+        let Some(p) = config_path.filter(|p| p.is_file()) else {
+            return Ok(out);
+        };
+        let root = impromptu_core::config::load_config_json(p)?;
+        if let Some(top) = Self::load_top_level(&root, p)? {
+            top.apply_to(&mut out);
+        }
+        Self::apply_role_tables(&root, p, role, &mut out)?;
+        Ok(out)
+    }
+
+    /// Resolves supervisor capabilities for a spawned child role without inheriting the parent's
+    /// top-level `[swarm.supervisor]` table (preventing implicit `can_spawn` amplification).
+    pub fn resolve_for_child_role(
+        config_path: Option<&std::path::Path>,
+        role: Option<&str>,
+    ) -> Result<SupervisorCapabilities, String> {
+        let mut out = Self::legacy_defaults_for_role(role);
+        let Some(p) = config_path.filter(|p| p.is_file()) else {
+            return Ok(out);
+        };
+        let root = impromptu_core::config::load_config_json(p)?;
+        Self::apply_role_tables(&root, p, role, &mut out)?;
+        Ok(out)
+    }
+
+    /// Same as [`Self::resolve_for_peer_role`], reusing an already-parsed config JSON `root`.
+    pub fn resolve_for_peer_role_from_root(
+        root: &Value,
+        path: &std::path::Path,
+        role: Option<&str>,
+    ) -> Result<SupervisorCapabilities, String> {
+        let mut out = Self::legacy_defaults_for_role(role);
+        if let (Some(r), Some(top)) =
+            (role.map(str::trim).filter(|s| !s.is_empty()), Self::load_top_level(root, path)?)
+        {
+            let expected = format!("supervisor:role:{}", r.to_ascii_lowercase());
+            if top.control_handle.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&expected)) {
+                top.apply_to(&mut out);
+            }
+        }
+        Self::apply_role_tables_inner(root, path, role, &mut out, false)?;
+        Ok(out)
+    }
+
+    /// Resolves supervisor capabilities for a peer actor in a shared Store (e.g. UI routing),
+    /// applying per-role tables plus a matching top-level `[swarm.supervisor].control_handle`
+    /// (`supervisor:role:<role>`), without marking unrelated peer roles as supervisors.
+    pub fn resolve_for_peer_role(
+        config_path: Option<&std::path::Path>,
+        role: Option<&str>,
+    ) -> Result<SupervisorCapabilities, String> {
+        let Some(p) = config_path.filter(|p| p.is_file()) else {
+            return Ok(Self::legacy_defaults_for_role(role));
+        };
+        let root = impromptu_core::config::load_config_json(p)?;
+        Self::resolve_for_peer_role_from_root(&root, p, role)
+    }
+
+    /// Returns the configured shared `[swarm.supervisor].control_handle`, defaulting to
+    /// [`DEFAULT_SUPERVISOR_CONTROL_HANDLE`] when omitted or empty.
+    pub fn default_control_handle_from_path(
+        config_path: Option<&std::path::Path>,
+    ) -> Result<String, String> {
+        let Some(p) = config_path.filter(|p| p.is_file()) else {
+            return Ok(DEFAULT_SUPERVISOR_CONTROL_HANDLE.to_string());
+        };
+        let root = impromptu_core::config::load_config_json(p)?;
+        Ok(Self::load_top_level(&root, p)?
+            .and_then(|c| c.control_handle)
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_SUPERVISOR_CONTROL_HANDLE.to_string()))
     }
 }
 
@@ -526,6 +1069,9 @@ pub type InprocChildAuthorizer =
 pub struct SpawnConfig {
     pub self_principal: String,
     pub is_lead: bool,
+    /// Explicit supervisor capabilities (from `[swarm.supervisor]`). When `None`, derived from
+    /// the legacy `is_lead` flag so existing callers remain compatible until M0.2.
+    pub supervisor: Option<SupervisorCapabilities>,
     pub persistent: bool,
     pub depth: u32,
     /// Fallback URI scheme used when a spawn call omits `target` (default `"inproc"`).
@@ -557,11 +1103,38 @@ pub struct SpawnConfig {
 
 type EventQueueRef = impromptu_core::EventQueue;
 
+impl SpawnConfig {
+    /// Returns effective supervisor capabilities, preferring explicit [`Self::supervisor`]
+    /// (`[swarm.supervisor]`) and falling back to the legacy `is_lead` flag.
+    pub fn supervisor_capabilities(&self) -> SupervisorCapabilities {
+        if let Some(ref sup) = self.supervisor {
+            sup.clone()
+        } else if self.is_lead {
+            SupervisorCapabilities::legacy_lead()
+        } else {
+            SupervisorCapabilities::default()
+        }
+    }
+
+    pub fn can_spawn(&self) -> bool {
+        self.supervisor.as_ref().map_or(self.is_lead, |s| s.can_spawn)
+    }
+
+    pub fn control_handle(&self) -> Option<&str> {
+        match self.supervisor.as_ref() {
+            Some(s) => s.control_handle.as_deref(),
+            None if self.is_lead => Some(DEFAULT_SUPERVISOR_CONTROL_HANDLE),
+            None => None,
+        }
+    }
+}
+
 impl Default for SpawnConfig {
     fn default() -> Self {
         Self {
             self_principal: default_self_principal(),
             is_lead: false,
+            supervisor: None,
             persistent: false,
             depth: 0,
             default_scheme: INPROC_SCHEME.into(),

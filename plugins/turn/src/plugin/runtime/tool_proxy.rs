@@ -11,7 +11,7 @@ use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use crate::{
     lock_or_recover, Context, ContextToolExt, ContextTurnExt, EventQueue, Func, FuncToolExt,
     InputTurnExt, NestedSideEffects, Output, OutputTurnExt, Part, StatePatch, ToolCall,
-    TurnState as State,
+    TurnState as State, TURN_START_EVENT,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -220,10 +220,71 @@ async fn maybe_escalate_compact(
     )
 }
 
+const MAX_TURN_START_SYSTEM_CACHE_ENTRIES: usize = 32;
+
+/// Cached `(prepend_system, append_system)` additions for one `turn.start` scope key.
+type SystemPromptAdditions = (Option<String>, Option<String>);
+
+/// Per-callback last-known-good `(prepend_system, append_system)` cache for blocking
+/// `turn.start` callbacks configured with `on_timeout = "fail_open"`.
+///
+/// The turn engine resets `system_prompt` to the base prompt before dispatching `turn.start`, so
+/// replaying only the last validated system-prompt additions on `RpcErrorCode::Timeout` prevents
+/// transient plugin timeouts from stripping/re-adding large frozen blocks and busting KV caches.
+#[derive(Default)]
+pub(crate) struct TurnStartSystemCache {
+    entries: Mutex<BTreeMap<String, SystemPromptAdditions>>,
+}
+
+impl TurnStartSystemCache {
+    fn scope_key(trusted: &BTreeMap<String, Value>) -> String {
+        let field = |k: &str| trusted.get(k).and_then(Value::as_str).unwrap_or("");
+        format!("{}\0{}\0{}", field("spawn_id"), field("principal"), field("role"))
+    }
+
+    pub(crate) fn clear_for(&self, trusted: &BTreeMap<String, Value>) {
+        let key = Self::scope_key(trusted);
+        lock_or_recover(&self.entries).remove(&key);
+    }
+
+    fn record(&self, key: String, prepend: Option<String>, append: Option<String>) {
+        let mut map = lock_or_recover(&self.entries);
+        if prepend.is_none() && append.is_none() {
+            map.remove(&key);
+            return;
+        }
+        if !map.contains_key(&key) {
+            while map.len() >= MAX_TURN_START_SYSTEM_CACHE_ENTRIES {
+                let evict = map
+                    .keys()
+                    .find(|k| !k.starts_with('\0'))
+                    .or_else(|| map.keys().next())
+                    .cloned();
+                let Some(evict) = evict else { break };
+                map.remove(&evict);
+            }
+        }
+        map.insert(key, (prepend, append));
+    }
+
+    fn replay_output(&self, key: &str) -> Option<Output> {
+        let (prepend_system, append_system) = lock_or_recover(&self.entries).get(key)?.clone();
+        if prepend_system.is_none() && append_system.is_none() {
+            return None;
+        }
+        Some(Output::default().with_patch(StatePatch {
+            prepend_system,
+            append_system,
+            ..Default::default()
+        }))
+    }
+}
+
 pub(crate) struct BlockingCallbackOpts<'a> {
     pub timeout: Duration,
     pub on_timeout: OnTimeout,
     pub cancel: Option<&'a CancellationToken>,
+    pub turn_start_cache: Option<&'a TurnStartSystemCache>,
 }
 
 pub(crate) async fn invoke_blocking_callback(
@@ -231,19 +292,9 @@ pub(crate) async fn invoke_blocking_callback(
     spec: &PluginSpec,
     params: EventParams,
     state: Option<&State>,
-    timeout: Duration,
-    on_timeout: OnTimeout,
-    cancel: Option<&CancellationToken>,
+    opts: BlockingCallbackOpts<'_>,
 ) -> Result<Output, String> {
-    invoke_blocking_callback_trusted(
-        handle,
-        spec,
-        params,
-        BTreeMap::new(),
-        state,
-        BlockingCallbackOpts { timeout, on_timeout, cancel },
-    )
-    .await
+    invoke_blocking_callback_trusted(handle, spec, params, BTreeMap::new(), state, opts).await
 }
 
 pub(crate) async fn invoke_blocking_callback_trusted(
@@ -254,7 +305,10 @@ pub(crate) async fn invoke_blocking_callback_trusted(
     state: Option<&State>,
     opts: BlockingCallbackOpts<'_>,
 ) -> Result<Output, String> {
-    let BlockingCallbackOpts { timeout, on_timeout, cancel } = opts;
+    let BlockingCallbackOpts { timeout, on_timeout, cancel, turn_start_cache } = opts;
+    let lkg = turn_start_cache
+        .filter(|_| params.kind == TURN_START_EVENT && on_timeout == OnTimeout::FailOpen)
+        .map(|cache| (cache, TurnStartSystemCache::scope_key(&trusted)));
     let res = if trusted.is_empty() {
         handle
             .request::<EventParams, EventHandleResult>(METHOD_EVENT_HANDLE, &params, timeout, cancel)
@@ -273,10 +327,33 @@ pub(crate) async fn invoke_blocking_callback_trusted(
     };
     match res {
         Ok(reply) => {
-            maybe_escalate_compact(handle, spec, &params, state, reply, timeout, cancel).await
+            let sys_pair = lkg.as_ref().map(|_| {
+                reply
+                    .patch
+                    .as_ref()
+                    .map(|p| (p.prepend_system.clone(), p.append_system.clone()))
+                    .unwrap_or((None, None))
+            });
+            let out =
+                maybe_escalate_compact(handle, spec, &params, state, reply, timeout, cancel).await?;
+            if let (Some((cache, key)), Some((prepend, append))) = (lkg, sys_pair) {
+                cache.record(key, prepend, append);
+            }
+            Ok(out)
         }
         Err(e) if e.error_code() == Some(RpcErrorCode::Timeout) => match on_timeout {
-            OnTimeout::FailOpen => Ok(Output::default()),
+            OnTimeout::FailOpen => {
+                if let Some(replayed) = lkg.as_ref().and_then(|(c, k)| c.replay_output(k)) {
+                    eprintln!(
+                        "[plugin:{}] turn.start timed out after {}ms; replaying last-known-good system prompt",
+                        handle.plugin_name(),
+                        timeout.as_millis()
+                    );
+                    Ok(replayed)
+                } else {
+                    Ok(Output::default())
+                }
+            }
             OnTimeout::FailClosed => {
                 Err(format!("plugin '{}' event/handle: {e}", handle.plugin_name()))
             }
@@ -493,14 +570,15 @@ impl ContextToolBridge {
         };
         let ctx = sess.ctx.lock().await;
         let allowed = ctx.authorized_tool_names();
-        let tools = ctx
+        let ordered: BTreeMap<String, ToolDecl> = ctx
             .funcs
             .iter()
             .filter(|f| f.is_tool() && !f.name.is_empty())
             .filter(|f| !blocked.contains(&f.name))
             .filter(|f| allowed.as_ref().is_none_or(|names| names.iter().any(|n| n == &f.name)))
-            .map(|f| tool_decl_from_func(f, None))
+            .map(|f| (f.name.clone(), tool_decl_from_func(f, None)))
             .collect();
+        let tools = ordered.into_values().collect();
         Ok(ToolsListResult { tools })
     }
 

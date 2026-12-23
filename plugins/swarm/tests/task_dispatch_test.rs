@@ -13,11 +13,10 @@ use impromptu_store::{
 };
 use impromptu_swarm::{
     extract_task_file_scopes, lock_node_id_for_task, plan_dispatch_cycle, ActorBridge,
-    ActorBridgeConfig, CanaryPromotionGate, ChildSpec, DispatchLedger, GateError, LockIndex,
-    LockLease, LockMode, PromotionReceipt, RemoteHandle, RemoteTransport, Spawn, SpawnConfig,
-    SpawnWorkspace, Swarm, TaskDispatchConfig, TaskDispatcher, EDGE_APPROVES, EDGE_KIND_DEPENDS_ON,
-    EVENT_TASK_CIRCUIT_OPEN, GATE_TEMPFAIL_EXIT_CODE, STATE_LOCKS_INDEX, STATE_TASK_DISPATCH_PAUSE,
-    STATE_TASK_DISPATCH_STATE,
+    ActorBridgeConfig, ChildSpec, DispatchLedger, LockIndex, LockLease, LockMode, RemoteHandle,
+    RemoteTransport, Spawn, SpawnConfig, SpawnWorkspace, Swarm, TaskDispatchConfig,
+    TaskDispatcher, EDGE_APPROVES, EDGE_KIND_DEPENDS_ON, EVENT_TASK_CIRCUIT_OPEN,
+    STATE_LOCKS_INDEX, STATE_TASK_DISPATCH_PAUSE, STATE_TASK_DISPATCH_STATE,
 };
 use impromptu_workspace::{Workspace, WorkspaceConfig};
 use serde_json::{json, Value};
@@ -57,6 +56,9 @@ fn put_task(
         for (k, v) in src {
             dst.insert(k.clone(), v.clone());
         }
+    }
+    if matches!(status, "approved" | "done") && body.get("required_approvals").is_none() {
+        body["required_approvals"] = json!(0);
     }
     store
         .node_put(
@@ -106,44 +108,8 @@ impl RemoteTransport for RecordingRemote {
     }
 }
 
-struct StubCanaryGate {
-    calls: AtomicUsize,
-    fail_until_call: usize,
-}
 
-impl StubCanaryGate {
-    fn always_pass() -> Arc<Self> {
-        Arc::new(Self { calls: AtomicUsize::new(0), fail_until_call: 0 })
-    }
 
-    fn fail_first_n(n: usize) -> Arc<Self> {
-        Arc::new(Self { calls: AtomicUsize::new(0), fail_until_call: n })
-    }
-}
-
-#[async_trait]
-impl CanaryPromotionGate for StubCanaryGate {
-    async fn verify_and_promote(
-        &self,
-        task: &impromptu_store::Node,
-    ) -> Result<PromotionReceipt, GateError> {
-        let idx = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        if idx <= self.fail_until_call {
-            return Err(GateError::Fatal(format!(
-                "simulated :7701 canary failure #{idx} on {}",
-                task.id
-            )));
-        }
-        Ok(PromotionReceipt {
-            canary_passed: true,
-            promoted: true,
-            rolled_back: false,
-            summary: format!(":7701 canary + LKG promoted {} (call #{idx})", task.id),
-            details: json!({ "call": idx }),
-            ..Default::default()
-        })
-    }
-}
 
 fn build_supervisor(
     store: Store,
@@ -273,9 +239,7 @@ async fn dispatcher_serializes_locks_caps_wip_and_spawns_isolated_dev_sandbox() 
         }),
         ..TaskDispatchConfig::default()
     };
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg)
-        .unwrap()
-        .with_canary_gate(StubCanaryGate::always_pass());
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
 
     let rep = dispatcher.run_once().await.unwrap();
     let dispatched: Vec<&str> = rep.dispatched.iter().map(|d| d.task_id.as_str()).collect();
@@ -325,10 +289,7 @@ async fn canary_promotion_gates_done_releases_lock_and_unblocks_overlapping_task
         dev_workspace: None,
         ..TaskDispatchConfig::default()
     };
-    let gate = StubCanaryGate::always_pass();
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg)
-        .unwrap()
-        .with_canary_gate(Arc::clone(&gate) as Arc<dyn CanaryPromotionGate>);
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
 
     // 1. Dispatches t-ui-a and holds lock on ui/**, deferring t-ui-b.
     let r1 = dispatcher.run_once().await.unwrap();
@@ -382,60 +343,15 @@ async fn canary_promotion_gates_done_releases_lock_and_unblocks_overlapping_task
         r2.dispatched.iter().map(|d| d.task_id.as_str()).collect::<Vec<_>>(),
         vec!["t-ui-b"]
     );
-    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
 
     let done_node = store.node_get("t-ui-a").unwrap().unwrap();
     assert!(done_node.tags.contains(&"status:done".to_string()));
-    assert_eq!(done_node.body["promotion_receipt"]["promoted"], json!(true));
+    assert!(done_node.body.get("promoted_at_ms").and_then(Value::as_i64).is_some());
+    assert!(done_node.body.get("promotion_receipt").is_none());
     assert!(store.node_get(&lock_node_id_for_task("t-ui-a")).unwrap().is_none());
     assert!(store.node_get(&lock_node_id_for_task("t-ui-b")).unwrap().is_some());
 }
 
-#[tokio::test]
-async fn circuit_breaker_parks_task_and_halts_dispatch_after_two_canary_failures() {
-    let root = TempDir::new().unwrap();
-    let store = open_memory_store_with_swarm();
-    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
-
-    put_task(&store, "t-bad", "approved", 1, &["ui"], json!({ "required_approvals": 0 }));
-    put_task(&store, "t-next", "todo", 2, &["host"], json!({}));
-
-    let cfg = TaskDispatchConfig {
-        enabled: true,
-        max_concurrent_tasks: 2,
-        max_consecutive_failures: 2,
-        canary_retry_backoff_ms: 0,
-        worker_target_scheme: "mock".into(),
-        dev_workspace: None,
-        ..TaskDispatchConfig::default()
-    };
-    let gate = StubCanaryGate::fail_first_n(10);
-    let dispatcher =
-        TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap().with_canary_gate(gate);
-
-    // Failure #1: consecutive_failures=1, NOT parked yet; t-next still dispatches.
-    let r1 = dispatcher.run_once().await.unwrap();
-    assert_eq!(r1.failed, vec!["t-bad"]);
-    assert!(r1.circuit_opened.is_empty());
-    assert!(!r1.global_circuit_open);
-
-    // Failure #2: >=2 consecutive failures trips circuit breaker, parks t-bad, halts new work.
-    put_task(&store, "t-later", "todo", 1, &["core"], json!({}));
-    let r2 = dispatcher.run_once().await.unwrap();
-    assert_eq!(r2.circuit_opened, vec!["t-bad"]);
-    assert!(r2.global_circuit_open);
-    assert!(r2.dispatched.is_empty());
-
-    let bad_node = store.node_get("t-bad").unwrap().unwrap();
-    assert!(bad_node.tags.contains(&"status:blocked".to_string()));
-    assert!(bad_node.tags.contains(&"parked".to_string()));
-    assert!(bad_node.tags.contains(&"circuit-open".to_string()));
-    assert_eq!(bad_node.body["circuit_open"], json!(true));
-
-    // Verify circuit-open escalation event was emitted.
-    let evs = store.events_since(0, Some(200)).unwrap();
-    assert!(evs.iter().any(|e| e.kind == EVENT_TASK_CIRCUIT_OPEN));
-}
 
 #[tokio::test]
 async fn stale_worker_exit_retries_once_then_parks() {
@@ -542,9 +458,10 @@ async fn orphan_lock_and_direct_task_closure_do_not_deadlock_dispatches() {
     tags_done.push("status:done".into());
     let mut body_done = n.body.clone();
     body_done["status"] = json!("done");
+    body_done["required_approvals"] = json!(0);
     store
         .node_put(
-            &Caller::new("lead"),
+            &Caller::new("human:owner"),
             NodePutReq {
                 id: Some("t1".into()),
                 tags: tags_done,
@@ -563,75 +480,6 @@ async fn orphan_lock_and_direct_task_closure_do_not_deadlock_dispatches() {
     assert!(store.node_get(&lock_node_id_for_task("t1")).unwrap().is_none());
 }
 
-#[tokio::test]
-async fn global_canary_circuit_breaker_trips_across_distinct_tasks_and_backoff_holds_lock() {
-    let root = TempDir::new().unwrap();
-    let store = open_memory_store_with_swarm();
-    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
-
-    put_task(&store, "t-a", "approved", 1, &["ui"], json!({}));
-    put_task(&store, "t-ui-wait", "todo", 2, &["ui"], json!({}));
-
-    let cfg = TaskDispatchConfig {
-        enabled: true,
-        max_concurrent_tasks: 2,
-        max_consecutive_failures: 3,
-        max_global_canary_failures: 2,
-        canary_retry_backoff_ms: 30_000,
-        worker_target_scheme: "mock".into(),
-        dev_workspace: None,
-        ..TaskDispatchConfig::default()
-    };
-    let gate = StubCanaryGate::fail_first_n(10);
-    let dispatcher =
-        TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap().with_canary_gate(gate);
-
-    // Pre-create lock for t-a as if worker had dispatched it.
-    let lock_id = lock_node_id_for_task("t-a");
-    store
-        .commit_as(
-            &Caller::new("lead"),
-            &[],
-            &[
-                CommitOp::PutNode {
-                    id: Some(lock_id.clone()),
-                    tags: vec!["lock".into()],
-                    owner: "lead".into(),
-                    body: json!({ "paths": ["ui/**"], "mode": "exclusive", "task_id": "t-a" }),
-                },
-                CommitOp::PutEdge {
-                    actor: "agent:lead".into(),
-                    src: "agent:lead".into(),
-                    dst: Handle::Node(lock_id.clone()),
-                    kind: Some("claims".into()),
-                },
-            ],
-        )
-        .unwrap();
-
-    // Sweep 1: t-a fails canary #1 -> stays `approved` in backoff, keeps lock (t-ui-wait deferred).
-    let r1 = dispatcher.run_once().await.unwrap();
-    assert_eq!(r1.failed, vec!["t-a"]);
-    assert!(!r1.global_circuit_open);
-    assert_eq!(r1.deferred_lock_conflicts, vec!["t-ui-wait"]);
-    assert!(store.node_get(&lock_id).unwrap().is_some());
-
-    // Sweep 2 (immediately): t-a is in 30s backoff -> NOT spin-retried!
-    let r2 = dispatcher.run_once().await.unwrap();
-    assert!(r2.failed.is_empty());
-    assert!(r2.promoted.is_empty());
-
-    // Now distinct task `t-b` fails canary -> 2nd consecutive global canary failure trips global circuit!
-    put_task(&store, "t-b", "approved", 1, &["host"], json!({}));
-    put_task(&store, "t-host-wait", "todo", 2, &["core"], json!({}));
-    let r3 = dispatcher.run_once().await.unwrap();
-    assert_eq!(r3.failed, vec!["t-b"]);
-    assert!(r3.global_circuit_open);
-    assert!(r3.dispatched.is_empty());
-    let ledger = dispatcher.load_ledger().unwrap();
-    assert!(ledger.circuit_open);
-    assert_eq!(ledger.global_canary_failures, 2);
-}
 
 #[tokio::test]
 async fn done_prerequisite_beyond_500_historical_tasks_unblocks_dependent() {
@@ -669,61 +517,6 @@ async fn done_prerequisite_beyond_500_historical_tasks_unblocks_dependent() {
     assert!(rep.deferred_blocked.is_empty());
 }
 
-#[tokio::test]
-async fn cmd_canary_promotion_gate_passes_json_on_stdin_and_enforces_timeout() {
-    let store = open_memory_store_with_swarm();
-    put_task(&store, "t-cmd", "approved", 1, &["ui"], json!({}));
-    let task_node = store.node_get("t-cmd").unwrap().unwrap();
-
-    // Verify stdin carries task JSON and IMP_CANARY_TASK_JSON is absent (avoids Linux env E2BIG).
-    let gate_ok = impromptu_swarm::CmdCanaryPromotionGate {
-        submit_cmd: None,
-        canary_verify_cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            "test -z \"$IMP_CANARY_TASK_JSON\" && grep -q t-cmd".into(),
-        ]),
-        lkg_promote_cmd: None,
-        rollback_cmd: None,
-        timeout_secs: 5,
-    };
-    let receipt = gate_ok.verify_and_promote(&task_node).await.unwrap();
-    assert!(receipt.canary_passed);
-    assert!(!receipt.promoted);
-
-    // Verify timeout fires cleanly on a hung command and classifies as TempFail (never trips circuit).
-    let gate_timeout = impromptu_swarm::CmdCanaryPromotionGate {
-        submit_cmd: None,
-        canary_verify_cmd: Some(vec!["/bin/sleep".into(), "5".into()]),
-        lkg_promote_cmd: None,
-        rollback_cmd: None,
-        timeout_secs: 1,
-    };
-    let err = gate_timeout.verify_and_promote(&task_node).await.unwrap_err();
-    assert!(err.is_tempfail(), "gate timeout must be TempFail, got: {err}");
-    assert!(err.to_string().contains("timed out"), "unexpected err: {err}");
-
-    let root = TempDir::new().unwrap();
-    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
-    let disp = TaskDispatcher::new(
-        store.clone(),
-        spawn.handle(),
-        TaskDispatchConfig {
-            enabled: true,
-            worker_target_scheme: "mock".into(),
-            dev_workspace: None,
-            canary_retry_backoff_ms: 60_000,
-            ..TaskDispatchConfig::default()
-        },
-    )
-    .unwrap()
-    .with_canary_gate(Arc::new(gate_timeout));
-    let rep = disp.run_once().await.unwrap();
-    assert_eq!(rep.deferred_promotions, vec!["t-cmd"]);
-    assert!(!rep.global_circuit_open);
-    assert_eq!(disp.load_ledger().unwrap().global_canary_failures, 0);
-    spawn.handle().shutdown_all().await;
-}
 
 #[tokio::test]
 async fn external_pause_override_node_opens_circuit_breaker_and_halts_dispatch() {
@@ -1907,7 +1700,6 @@ async fn inproc_worker_clean_handoff_to_in_review_exits_and_awaits_approved_gate
         .expect("install ActorBridge");
     sh.sync_context(&parent);
 
-    let gate = StubCanaryGate::always_pass();
     let cfg = TaskDispatchConfig {
         enabled: true,
         max_concurrent_tasks: 1,
@@ -1919,9 +1711,7 @@ async fn inproc_worker_clean_handoff_to_in_review_exits_and_awaits_approved_gate
         }),
         ..TaskDispatchConfig::default()
     };
-    let dispatcher = TaskDispatcher::new(store.clone(), sh.clone(), cfg)
-        .unwrap()
-        .with_canary_gate(Arc::clone(&gate) as Arc<dyn CanaryPromotionGate>);
+    let dispatcher = TaskDispatcher::new(store.clone(), sh.clone(), cfg).unwrap();
 
     let r1 = dispatcher.run_once().await.unwrap();
     assert_eq!(r1.dispatched.len(), 1);
@@ -1945,7 +1735,6 @@ async fn inproc_worker_clean_handoff_to_in_review_exits_and_awaits_approved_gate
     let r2 = dispatcher.run_once().await.unwrap();
     assert!(r2.failed.is_empty());
     assert!(r2.promoted.is_empty());
-    assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
 
     // Reviewer approves -> ReviewGate moves to status:approved -> next sweep promotes -> status:done.
     store
@@ -1962,148 +1751,9 @@ async fn inproc_worker_clean_handoff_to_in_review_exits_and_awaits_approved_gate
         .unwrap();
     let r3 = dispatcher.run_once().await.unwrap();
     assert_eq!(r3.promoted, vec![task_id]);
-    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     assert!(store.node_get(task_id).unwrap().unwrap().tags.contains(&"status:done".to_string()));
 }
 
-#[tokio::test]
-async fn canary_gate_tempfail_exit_75_defers_without_burning_failure_budget() {
-    let root = TempDir::new().unwrap();
-    let store = open_memory_store_with_swarm();
-    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
-
-    let task_id = "t-tempfail";
-    put_task(&store, task_id, "approved", 1, &["ui"], json!({}));
-
-    let marker = root.path().join("lock_busy.flag");
-    std::fs::write(&marker, "busy").unwrap();
-    let rollback_marker = root.path().join("rollback_ran.flag");
-
-    // First verify CmdCanaryPromotionGate distinguishes exit 75 from fatal errors and does NOT
-    // invoke rollback_cmd when lkg_promote_cmd exits 75.
-    let cmd_gate_promote_75 = impromptu_swarm::CmdCanaryPromotionGate {
-        submit_cmd: None,
-        canary_verify_cmd: Some(vec!["/bin/true".into()]),
-        lkg_promote_cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            format!(
-                "if [ -f '{}' ]; then echo 'lock busy' >&2; exit {GATE_TEMPFAIL_EXIT_CODE}; fi",
-                marker.display()
-            ),
-        ]),
-        rollback_cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            format!("touch '{}'", rollback_marker.display()),
-        ]),
-        timeout_secs: 5,
-    };
-    let task_node = store.node_get(task_id).unwrap().unwrap();
-    let err = cmd_gate_promote_75.verify_and_promote(&task_node).await.unwrap_err();
-    assert!(err.is_tempfail(), "expected TempFail for exit 75, got {err:?}");
-    assert!(
-        !rollback_marker.exists(),
-        "rollback_cmd must NOT run when lkg_promote_cmd defers with exit 75"
-    );
-
-    // Wire a CmdCanaryPromotionGate whose canary_verify_cmd exits 75 while marker exists,
-    // with max_consecutive_failures=2 and max_global_canary_failures=2: repeating exit 75
-    // 3 times must NOT open the circuit breaker or mark the task failed/blocked, must apply
-    // backoff when configured, and must promote cleanly once the marker is removed.
-    let cfg = TaskDispatchConfig {
-        enabled: true,
-        max_consecutive_failures: 2,
-        max_global_canary_failures: 2,
-        canary_retry_backoff_ms: 0,
-        canary_verify_cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            format!(
-                "if [ -f '{}' ]; then echo 'audit lock busy' >&2; exit {GATE_TEMPFAIL_EXIT_CODE}; fi",
-                marker.display()
-            ),
-        ]),
-        lkg_promote_cmd: Some(vec!["/bin/true".into()]),
-        rollback_cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            format!("touch '{}'", rollback_marker.display()),
-        ]),
-        ..TaskDispatchConfig::default()
-    };
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
-
-    for attempt in 1..=3 {
-        let rep = dispatcher.run_once().await.unwrap();
-        assert_eq!(
-            rep.deferred_promotions,
-            vec![task_id],
-            "attempt {attempt}: expected deferred_promotions"
-        );
-        assert!(rep.failed.is_empty(), "attempt {attempt}: must not record failure");
-        assert!(rep.circuit_opened.is_empty(), "attempt {attempt}: must not trip circuit");
-        assert!(!rep.global_circuit_open, "attempt {attempt}: global circuit must stay closed");
-
-        let ledger = dispatcher.load_ledger().unwrap();
-        assert!(!ledger.circuit_open);
-        assert_eq!(ledger.global_canary_failures, 0);
-        let rec = ledger.tasks.get(task_id).unwrap();
-        assert_eq!(rec.consecutive_failures, 0);
-        assert!(!rec.parked);
-
-        let node = store.node_get(task_id).unwrap().unwrap();
-        assert!(
-            node.tags.contains(&"status:approved".to_string()),
-            "task must remain status:approved on exit 75"
-        );
-    }
-
-    // Remove lock marker -> zero-backoff dispatcher immediately promotes t-tempfail to done.
-    std::fs::remove_file(&marker).unwrap();
-    let rep_done = dispatcher.run_once().await.unwrap();
-    assert_eq!(rep_done.promoted, vec![task_id]);
-    let done_node = store.node_get(task_id).unwrap().unwrap();
-    assert!(done_node.tags.contains(&"status:done".to_string()));
-    assert!(done_node.body.get("next_canary_retry_at_ms").is_none());
-    assert!(done_node.body.get("last_canary_deferred").is_none());
-    assert!(!rollback_marker.exists());
-
-    // Now test that backoff is populated and respected on a fresh task before retry_ready elapses.
-    let task_backoff_id = "t-tempfail-backoff";
-    put_task(&store, task_backoff_id, "approved", 1, &["ui"], json!({}));
-    std::fs::write(&marker, "busy").unwrap();
-    let cfg_backoff = TaskDispatchConfig {
-        enabled: true,
-        max_consecutive_failures: 2,
-        max_global_canary_failures: 2,
-        canary_retry_backoff_ms: 60_000,
-        canary_verify_cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            format!(
-                "if [ -f '{}' ]; then echo 'audit lock busy' >&2; exit {GATE_TEMPFAIL_EXIT_CODE}; fi",
-                marker.display()
-            ),
-        ]),
-        lkg_promote_cmd: Some(vec!["/bin/true".into()]),
-        ..TaskDispatchConfig::default()
-    };
-    let dispatcher_backoff =
-        TaskDispatcher::new(store.clone(), spawn.handle(), cfg_backoff).unwrap();
-    let rep_b1 = dispatcher_backoff.run_once().await.unwrap();
-    assert_eq!(rep_b1.deferred_promotions, vec![task_backoff_id]);
-    let ledger_b1 = dispatcher_backoff.load_ledger().unwrap();
-    assert!(ledger_b1.tasks.get(task_backoff_id).unwrap().next_retry_at_ms.is_some());
-    let node_b1 = store.node_get(task_backoff_id).unwrap().unwrap();
-    assert!(node_b1.body.get("next_canary_retry_at_ms").is_some());
-
-    // Immediate next sweep is skipped by backoff even after removing the lock marker.
-    std::fs::remove_file(&marker).unwrap();
-    let rep_b2 = dispatcher_backoff.run_once().await.unwrap();
-    assert!(rep_b2.promoted.is_empty());
-    assert!(rep_b2.deferred_promotions.is_empty());
-}
 
 struct VetoHookPlugin(Context);
 
@@ -2225,7 +1875,6 @@ alpha = "model-alpha"
         store.node_get("t-wl").unwrap().unwrap().body["dispatched_model"].as_str(),
         Some("model-wl")
     );
-    spawn.handle().shutdown_all().await;
 }
 
 #[tokio::test]
@@ -2375,7 +2024,6 @@ async fn dispatch_defers_on_quota_cooldown_and_resumes_after_clear_or_expiry() {
     assert!(r2.deferred_cooldown.is_empty());
     assert_eq!(r2.dispatched.len(), 1);
     assert_eq!(r2.dispatched[0].task_id, "t-hot");
-    spawn.handle().shutdown_all().await;
 }
 
 struct VetoingRemote {
@@ -2408,74 +2056,6 @@ impl RemoteTransport for VetoingRemote {
 
 #[tokio::test]
 async fn dispatch_defers_on_pool_caps_model_pool_caps_and_429_without_circuit_break() {
-    use impromptu_swarm::PoolCaps;
-    use std::collections::BTreeMap;
-
-    // 1. Real `PoolCaps` store hook capping `role:worker` at 1.
-    let store = open_memory_store_with_swarm();
-    let mut caps = BTreeMap::new();
-    caps.insert("role:worker".into(), 1);
-    store
-        .install_hook_plugin(&PoolCaps {
-            enabled: true,
-            caps,
-            count_actors: true,
-            count_tasks: false,
-        })
-        .unwrap();
-
-    put_task(&store, "t-1", "todo", 0, &[], json!({"file_scopes": ["one.rs"]}));
-    put_task(&store, "t-2", "todo", 1, &[], json!({"file_scopes": ["two.rs"]}));
-
-    let remote =
-        Arc::new(VetoingRemote { fail_err: Mutex::new(None), spawn_calls: AtomicUsize::new(0) });
-    let spawn = Spawn::new(SpawnConfig {
-        self_principal: "lead".into(),
-        is_lead: true,
-        default_scheme: "mock".into(),
-        remotes: vec![remote.clone()],
-        ..SpawnConfig::default()
-    });
-    let mut ctx = Context::default();
-    ctx.install(&spawn).unwrap();
-    ctx.install(&ActorBridge::new(ActorBridgeConfig::new(store.clone(), spawn.handle()))).unwrap();
-
-    let cfg = TaskDispatchConfig {
-        enabled: true,
-        max_concurrent_tasks: 4,
-        max_consecutive_failures: 2,
-        worker_target_scheme: "mock".into(),
-        dev_workspace: None,
-        poll_interval_secs: 60,
-        ..Default::default()
-    };
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
-
-    // 3 consecutive sweeps hit PoolCaps on t-2 without parking or opening circuit breaker.
-    for i in 0..3 {
-        let rep = dispatcher.run_once().await.unwrap();
-        if i == 0 {
-            assert_eq!(rep.dispatched.len(), 1);
-            assert_eq!(rep.dispatched[0].task_id, "t-1");
-        } else {
-            assert!(rep.dispatched.is_empty());
-        }
-        assert_eq!(rep.deferred_pool_cap, vec!["t-2"], "sweep {i}: {rep:?}");
-        assert!(rep.circuit_opened.is_empty());
-        assert!(!rep.global_circuit_open);
-    }
-    let t2 = store.node_get("t-2").unwrap().unwrap();
-    assert!(t2.has_tag("status:todo"), "tags={:?}", t2.tags);
-    assert!(t2.body.get("dispatched_worker").is_none());
-    assert!(t2.body.get("last_dispatch_deferred").is_some());
-    assert!(
-        store.node_get(&lock_node_id_for_task("t-2")).unwrap().is_none_or(|n| n.deleted),
-        "deferred claim must release lock"
-    );
-    let ledger = dispatcher.load_ledger().unwrap();
-    assert_eq!(ledger.tasks.get("t-2").map_or(0, |r| r.consecutive_failures), 0);
-    assert_eq!(ledger.tasks.get("t-2").map_or(0, |r| r.dispatch_attempts), 0);
-
     // 2. `model_pool_caps exceeded` and `HTTP 429` / `RESOURCE_EXHAUSTED` vetoes also defer cleanly,
     //    and `run_loop` does not spin on its own rollback events.
     let store2 = open_memory_store_with_swarm();
@@ -2498,6 +2078,15 @@ async fn dispatch_defers_on_pool_caps_model_pool_caps_and_429_without_circuit_br
     ctx2.install(&spawn2).unwrap();
     ctx2.install(&ActorBridge::new(ActorBridgeConfig::new(store2.clone(), spawn2.handle())))
         .unwrap();
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        max_consecutive_failures: 2,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        poll_interval_secs: 60,
+        ..TaskDispatchConfig::default()
+    };
     let d2 = TaskDispatcher::new(store2.clone(), spawn2.handle(), cfg).unwrap();
 
     let stop = tokio_util::sync::CancellationToken::new();
@@ -2519,7 +2108,6 @@ async fn dispatch_defers_on_pool_caps_model_pool_caps_and_429_without_circuit_br
     assert!(rep_429.circuit_opened.is_empty());
     assert_eq!(d2.load_ledger().unwrap().tasks.get("t-v").map_or(0, |r| r.consecutive_failures), 0);
 
-    spawn.handle().shutdown_all().await;
     spawn2.handle().shutdown_all().await;
 }
 
@@ -2632,7 +2220,6 @@ async fn dispatch_composes_with_host_placement_affinity_and_capacity_deferral() 
             .map_or(0, |r| r.consecutive_failures),
         0
     );
-    spawn.handle().shutdown_all().await;
 }
 
 #[tokio::test]
@@ -2705,7 +2292,6 @@ worker_target_scheme = "mock"
     cfg_with_dwm.role_worker_model = Some("worker-from-role".into());
     assert_eq!(resolve_dispatch_model(&node, &cfg_with_dwm).as_deref(), Some("worker-from-role"));
 
-    spawn.handle().shutdown_all().await;
 }
 
 #[tokio::test]
@@ -2838,7 +2424,6 @@ async fn upgrade_auto_clear_resets_non_external_circuit_and_respects_external_pa
 
     // Upgrading to rev-2 with auto_clear_circuit_on_upgrade must clear circuit and promote t-can,
     // while leaving non-canary t-disp parked in blocked.
-    let ok_gate = StubCanaryGate::fail_first_n(0);
     let cfg_v2 = TaskDispatchConfig {
         enabled: true,
         worker_target_scheme: "mock".into(),
@@ -2848,8 +2433,7 @@ async fn upgrade_auto_clear_resets_non_external_circuit_and_respects_external_pa
         ..TaskDispatchConfig::default()
     };
     let disp_v2 = TaskDispatcher::new(store.clone(), spawn.handle(), cfg_v2)
-        .unwrap()
-        .with_canary_gate(ok_gate.clone());
+.unwrap();
     let rep = disp_v2.run_once().await.unwrap();
     assert!(!rep.global_circuit_open, "{rep:?}");
     assert_eq!(rep.promoted, vec!["t-can"]);
@@ -2889,8 +2473,7 @@ async fn upgrade_auto_clear_resets_non_external_circuit_and_respects_external_pa
             ..TaskDispatchConfig::default()
         },
     )
-    .unwrap()
-    .with_canary_gate(ok_gate.clone());
+    .unwrap();
     let _ = disp_v2b.run_once().await.unwrap();
     assert_eq!(disp_v2b.load_ledger().unwrap().global_canary_failures, 0);
 
@@ -2919,12 +2502,10 @@ async fn upgrade_auto_clear_resets_non_external_circuit_and_respects_external_pa
         promotion_rev: Some("rev-3".into()),
         ..TaskDispatchConfig::default()
     };
-    let disp_v3 =
-        TaskDispatcher::new(store.clone(), spawn.handle(), cfg_v3).unwrap().with_canary_gate(ok_gate);
+    let disp_v3 = TaskDispatcher::new(store.clone(), spawn.handle(), cfg_v3).unwrap();
     let rep_paused = disp_v3.run_once().await.unwrap();
     assert!(rep_paused.global_circuit_open, "external pause must stay open across upgrade");
 
-    spawn.handle().shutdown_all().await;
 }
 
 #[tokio::test]
@@ -3069,135 +2650,6 @@ async fn persisted_keep_alive_worker_revives_on_supervisor_restart_while_stopped
     ctx_handle2.abort();
 }
 
-#[tokio::test]
-async fn slow_canary_promotion_does_not_starve_disjoint_todo_dispatch_in_run_loop() {
-    struct NotifySlowGate {
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-    }
-    #[async_trait]
-    impl CanaryPromotionGate for NotifySlowGate {
-        async fn verify_and_promote(
-            &self,
-            task: &impromptu_store::Node,
-        ) -> Result<PromotionReceipt, GateError> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(PromotionReceipt {
-                canary_passed: true,
-                promoted: true,
-                rolled_back: false,
-                summary: format!("promoted {}", task.id),
-                details: json!({}),
-                ..Default::default()
-            })
-        }
-    }
-
-    let root = TempDir::new().unwrap();
-    let store = open_memory_store_with_swarm();
-    let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, false);
-
-    put_task(
-        &store,
-        "t-approved",
-        "approved",
-        1,
-        &["ui"],
-        json!({ "required_approvals": 0 }),
-    );
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let disp = TaskDispatcher::new(
-        store.clone(),
-        spawn.handle(),
-        TaskDispatchConfig {
-            enabled: true,
-            max_concurrent_tasks: 2,
-            poll_interval_secs: 1,
-            worker_target_scheme: "mock".into(),
-            dev_workspace: None,
-            ..TaskDispatchConfig::default()
-        },
-    )
-    .unwrap()
-    .with_canary_gate(Arc::new(NotifySlowGate {
-        entered: entered.clone(),
-        release: release.clone(),
-    }));
-
-    let stop = tokio_util::sync::CancellationToken::new();
-    let disp_loop = disp.clone();
-    let stop_loop = stop.clone();
-    let loop_handle = tokio::spawn(async move { disp_loop.run_loop(stop_loop).await });
-
-    // Wait until t-approved is actively blocked inside verify_and_promote.
-    tokio::time::timeout(Duration::from_secs(3), entered.notified())
-        .await
-        .expect("t-approved must enter slow verify_and_promote");
-
-    // Submit a disjoint P0 human_feedback todo task AND an overlapping todo task while
-    // t-approved is still blocked in promotion.
-    put_task(
-        &store,
-        "t-p0-fb",
-        "todo",
-        0,
-        &["host", "source:human_feedback"],
-        json!({}),
-    );
-    put_task(&store, "t-overlap", "todo", 1, &["ui"], json!({}));
-
-    let d1 = tokio::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        let fb = store.node_get("t-p0-fb").unwrap().unwrap();
-        let fb_spawned = remote.spawned.lock().unwrap().iter().any(|s| s.principal.contains("t-p0-fb"));
-        if fb.tags.contains(&"status:in_progress".to_string()) && fb_spawned {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < d1,
-            "disjoint P0 human_feedback todo task starved behind slow promotion: tags={:?} spawned={}",
-            fb.tags,
-            fb_spawned
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let ov = store.node_get("t-overlap").unwrap().unwrap();
-    assert!(
-        ov.tags.contains(&"status:todo".to_string()),
-        "overlapping todo task must stay deferred while t-approved is promoting: {:?}",
-        ov.tags
-    );
-    assert!(
-        remote.spawned.lock().unwrap().iter().any(|s| s.principal.contains("t-p0-fb")),
-        "P0 human_feedback worker must have spawned while promotion was blocked"
-    );
-
-    // Release slow promotion -> t-approved finishes done, then t-overlap dispatches cleanly.
-    release.notify_one();
-    let d2 = tokio::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        let app = store.node_get("t-approved").unwrap().unwrap();
-        let ov2 = store.node_get("t-overlap").unwrap().unwrap();
-        if app.tags.contains(&"status:done".to_string())
-            && ov2.tags.contains(&"status:in_progress".to_string())
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < d2,
-            "expected t-approved=done and t-overlap=in_progress after release: app={:?} ov={:?}",
-            app.tags,
-            ov2.tags
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-
-    stop.cancel();
-    let _ = loop_handle.await;
-    spawn.handle().shutdown_all().await;
-}
 
 #[tokio::test]
 async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoint_first() {
@@ -3227,9 +2679,7 @@ async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoi
         }),
         ..TaskDispatchConfig::default()
     };
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg)
-        .unwrap()
-        .with_canary_gate(StubCanaryGate::always_pass());
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
 
     let rep = dispatcher.run_once().await.unwrap();
     assert!(rep.failed.is_empty(), "unexpected failures: {:?}", rep.failed);
@@ -3279,9 +2729,10 @@ async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoi
     let rev = store.node_get("t-rev").unwrap().unwrap();
     let mut done_body = rev.body.clone();
     done_body["status"] = json!("done");
+    done_body["required_approvals"] = json!(0);
     store
         .commit_as(
-            &Caller::new("lead"),
+            &Caller::new("human:owner"),
             &[],
             &[CommitOp::PutNode {
                 id: Some("t-rev".into()),
@@ -3300,7 +2751,6 @@ async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoi
     let fourth_cwd = remote.spawned.lock().unwrap()[3].cwd.clone().expect("4th cwd");
     assert!(cwds.insert(fourth_cwd), "4th worker must get a distinct workspace");
 
-    spawn.handle().shutdown_all().await;
 }
 
 #[tokio::test]
@@ -3348,9 +2798,7 @@ async fn shared_tree_without_dev_workspace_strictly_serializes_overlapping_scope
     assert!(blocked_plan.dispatches.is_empty());
     assert_eq!(blocked_plan.deferred_lock_conflicts, vec!["t-vp-1", "t-ui-1", "t-ui-2"]);
 
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg)
-        .unwrap()
-        .with_canary_gate(StubCanaryGate::always_pass());
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
     let rep = dispatcher.run_once().await.unwrap();
     let ids: Vec<&str> = rep.dispatched.iter().map(|d| d.task_id.as_str()).collect();
     assert_eq!(ids, vec!["t-ui-1"]);
@@ -3364,7 +2812,6 @@ async fn shared_tree_without_dev_workspace_strictly_serializes_overlapping_scope
     assert_eq!(lock_idx.leases.len(), 1);
     assert_eq!(lock_idx.leases[0].mode, LockMode::Exclusive);
 
-    spawn.handle().shutdown_all().await;
 }
 
 #[test]
@@ -3590,7 +3037,6 @@ async fn proc_scheme_spawns_parallel_overlapping_workers_with_isolated_cwd_and_w
     }
 
     std::fs::write(&release_flag, b"ok").unwrap();
-    spawn.handle().shutdown_all().await;
 }
 
 #[tokio::test]
@@ -3752,243 +3198,7 @@ system_prompt = "Role: worker. Ship cleanly."
     sh.shutdown_all().await;
 }
 
-#[tokio::test]
-async fn submit_before_promote_persists_submitted_cl_and_enforces_dev_verified_gate() {
-    let root = TempDir::new().unwrap();
-    let store = open_memory_store_with_swarm();
-    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
 
-    let log_file = root.path().join("calls.log");
-    let canary_mode = root.path().join("canary.mode");
-    let promote_mode = root.path().join("promote.mode");
-    std::fs::write(&canary_mode, "tempfail").unwrap();
-    std::fs::write(&promote_mode, "stale").unwrap();
-
-    // Approve t-sub-ok with pending_cl via task_review (or directly on an in-memory store).
-    put_task(&store, "t-sub-ok", "in_review", 1, &["ui"], json!({ "pending_cl": "cl/4201" }));
-    store
-        .commit_as(
-            &Caller::new("agent:rev1"),
-            &[],
-            &[CommitOp::PutEdge {
-                actor: "agent:rev1".into(),
-                src: "agent:rev1".into(),
-                dst: Handle::Node("t-sub-ok".into()),
-                kind: Some(EDGE_APPROVES.into()),
-            }],
-        )
-        .unwrap();
-    assert!(store.node_get("t-sub-ok").unwrap().unwrap().has_tag("status:approved"));
-
-    let submit_script = format!(
-        "echo \"submit:$IMP_TASK_ID:$IMP_PENDING_CL\" >> '{log}'; \
-         grep -q '4201' || exit 2; \
-         echo '{{\"submitted_cl\":4205,\"already_submitted\":false,\"summary\":\"submitted 4205\"}}'",
-        log = log_file.display()
-    );
-    let canary_script = format!(
-        "body=$(cat); \
-         echo \"canary:$IMP_TASK_ID:$IMP_SUBMITTED_CL\" >> '{log}'; \
-         test \"$IMP_SUBMITTED_CL\" = '4205' || exit 3; \
-         printf '%s' \"$body\" | grep -q '\"submitted_cl\":4205' || exit 4; \
-         mode=$(cat '{mode}'); \
-         if [ \"$mode\" = 'tempfail' ]; then echo 'head lagging' >&2; exit {tf}; fi; \
-         echo 'sync: dev-verified cl/4205'",
-        log = log_file.display(),
-        mode = canary_mode.display(),
-        tf = GATE_TEMPFAIL_EXIT_CODE,
-    );
-    let promote_script = format!(
-        "echo \"promote:$IMP_TASK_ID:$IMP_SUBMITTED_CL\" >> '{log}'; \
-         test \"$IMP_SUBMITTED_CL\" = '4205' || exit 5; \
-         mode=$(cat '{mode}'); \
-         if [ \"$mode\" = 'stale' ]; then echo 'promote: 1 binary -> bin dev_verified=[cl=cl/4204 sha=aaa111]'; \
-         elif [ \"$mode\" = 'missing' ]; then echo 'promote: 1 binary -> bin'; \
-         else echo 'promote: 1 binary -> bin dev_verified=[cl=cl/4205 sha=bbb222]'; fi",
-        log = log_file.display(),
-        mode = promote_mode.display(),
-    );
-
-    let cfg = TaskDispatchConfig {
-        enabled: true,
-        worker_target_scheme: "mock".into(),
-        dev_workspace: None,
-        max_consecutive_failures: 4,
-        max_canary_failures: 4,
-        max_global_canary_failures: 4,
-        canary_retry_backoff_ms: 0,
-        submit_cmd: Some(vec!["/bin/sh".into(), "-c".into(), submit_script]),
-        canary_verify_cmd: Some(vec!["/bin/sh".into(), "-c".into(), canary_script]),
-        lkg_promote_cmd: Some(vec!["/bin/sh".into(), "-c".into(), promote_script]),
-        ..TaskDispatchConfig::default()
-    };
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
-
-    // Sweep 1: submit succeeds (4201 -> 4205), canary returns EX_TEMPFAIL (75).
-    // submitted_cl MUST already be durably persisted on the task node before canary completes.
-    let rep1 = dispatcher.run_once().await.unwrap();
-    assert_eq!(rep1.deferred_promotions, vec!["t-sub-ok"]);
-    assert!(rep1.promoted.is_empty());
-    let n1 = store.node_get("t-sub-ok").unwrap().unwrap();
-    assert!(n1.has_tag("status:approved"));
-    assert_eq!(n1.body["submitted_cl"], json!(4205));
-    assert_eq!(n1.body["cl_verified"], json!(true));
-    assert!(n1.body.get("pending_cl").is_none());
-
-    // Sweep 2: canary passes, promote reports stale dev_verified cl/4204 < 4205 -> refused!
-    std::fs::write(&canary_mode, "ok").unwrap();
-    let rep2 = dispatcher.run_once().await.unwrap();
-    assert!(rep2.promoted.is_empty());
-    assert_eq!(rep2.failed, vec!["t-sub-ok"]);
-    let n2 = store.node_get("t-sub-ok").unwrap().unwrap();
-    assert!(n2.has_tag("status:approved"));
-    let err2 = n2.body["last_canary_error"].as_str().unwrap_or("");
-    assert!(err2.contains("4204") && err2.contains("4205"), "unexpected err: {err2}");
-
-    // Sweep 3: promote omits dev_verified CL altogether -> still refused (fail closed)!
-    std::fs::write(&promote_mode, "missing").unwrap();
-    let rep3 = dispatcher.run_once().await.unwrap();
-    assert!(rep3.promoted.is_empty());
-    assert_eq!(rep3.failed, vec!["t-sub-ok"]);
-    assert!(store.node_get("t-sub-ok").unwrap().unwrap().has_tag("status:approved"));
-
-    // Sweep 4: promote reports dev_verified cl/4205 >= 4205 -> flips to status:done!
-    std::fs::write(&promote_mode, "ok").unwrap();
-    let rep4 = dispatcher.run_once().await.unwrap();
-    assert_eq!(rep4.promoted, vec!["t-sub-ok"]);
-    let n4 = store.node_get("t-sub-ok").unwrap().unwrap();
-    assert!(n4.has_tag("status:done"));
-    assert_eq!(n4.body["submitted_cl"], json!(4205));
-    assert_eq!(n4.body["promotion_receipt"]["submitted_cl"], json!(4205));
-    assert_eq!(n4.body["promotion_receipt"]["dev_verified_cl"], json!(4205));
-
-    // submit_cmd MUST have executed strictly once across all 4 sweeps (idempotent reuse).
-    let calls = std::fs::read_to_string(&log_file).unwrap();
-    let submit_lines: Vec<&str> = calls.lines().filter(|l| l.starts_with("submit:")).collect();
-    assert_eq!(submit_lines, vec!["submit:t-sub-ok:cl/4201"], "calls:\n{calls}");
-    assert!(calls.lines().next().unwrap().starts_with("submit:"));
-}
-
-#[tokio::test]
-async fn submit_failure_returns_to_in_progress_preserves_pending_cl_and_parks_without_global_circuit()
-{
-    let root = TempDir::new().unwrap();
-    let store = in_memory_store();
-    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
-
-    let canary_marker = root.path().join("canary_ran");
-    let submit_marker = root.path().join("submit_calls");
-    put_task(
-        &store,
-        "t-conflict",
-        "approved",
-        1,
-        &["ui"],
-        json!({
-            "pending_cl": "4301",
-            "auto_dispatched": true,
-            "dispatched_worker": "w-t-conflict-a1",
-        }),
-    );
-    put_task(&store, "t-missing", "approved", 2, &["core"], json!({}));
-
-    let cfg = TaskDispatchConfig {
-        enabled: true,
-        worker_target_scheme: "mock".into(),
-        dev_workspace: None,
-        max_consecutive_failures: 2,
-        max_global_canary_failures: 2,
-        canary_retry_backoff_ms: 60_000,
-        submit_cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            format!(
-                "echo \"$IMP_TASK_ID\" >> '{}'; echo 'merge conflict in ui/app.ts' >&2; exit 1",
-                submit_marker.display()
-            ),
-        ]),
-        canary_verify_cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            format!("touch '{}'", canary_marker.display()),
-        ]),
-        lkg_promote_cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            format!("touch '{}'", canary_marker.display()),
-        ]),
-        ..TaskDispatchConfig::default()
-    };
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
-
-    let rep1 = dispatcher.run_once().await.unwrap();
-    assert!(rep1.promoted.is_empty());
-    assert!(!rep1.global_circuit_open);
-    assert!(!canary_marker.exists(), "canary/promote must not run after submit failure");
-
-    let c1 = store.node_get("t-conflict").unwrap().unwrap();
-    assert!(c1.has_tag("status:in_progress"), "tags={:?}", c1.tags);
-    assert_eq!(c1.body["pending_cl"], json!("4301"));
-    assert!(c1.body["last_submit_error"].as_str().unwrap().contains("merge conflict"));
-    assert_eq!(c1.body["needs_redispatch"], json!(true));
-    assert!(c1.body.get("dispatched_worker").is_none());
-    assert_eq!(c1.body["consecutive_failures"], json!(1));
-
-    let m1 = store.node_get("t-missing").unwrap().unwrap();
-    assert!(m1.has_tag("status:in_progress"), "tags={:?}", m1.tags);
-    assert!(m1.body["last_submit_error"].as_str().unwrap().contains("missing pending_cl"));
-    // Missing pending_cl failed before even spawning submit_cmd.
-    let submitted = std::fs::read_to_string(&submit_marker).unwrap();
-    assert_eq!(submitted.lines().collect::<Vec<_>>(), vec!["t-conflict"]);
-
-    // Immediate second sweep inside backoff must NOT double-count t-conflict as a stale worker.
-    let rep2 = dispatcher.run_once().await.unwrap();
-    assert!(rep2.failed.is_empty());
-    assert!(rep2.circuit_opened.is_empty());
-    assert_eq!(
-        store.node_get("t-conflict").unwrap().unwrap().body["consecutive_failures"],
-        json!(1)
-    );
-
-    // Clear backoff and re-approve t-conflict to verify 2nd submit failure parks the task without
-    // opening the global canary circuit breaker.
-    let sid = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
-    let mut ledger: DispatchLedger =
-        serde_json::from_value(store.node_get(&sid).unwrap().unwrap().body).unwrap();
-    ledger.tasks.get_mut("t-conflict").unwrap().next_retry_at_ms = None;
-    store
-        .node_put(
-            &Caller::new("agent:lead"),
-            NodePutReq {
-                id: Some(sid.clone()),
-                tags: vec!["state".into()],
-                body: serde_json::to_value(&ledger).unwrap(),
-                expected_version: None,
-            },
-        )
-        .unwrap();
-    put_task(&store, "t-conflict", "approved", 1, &["ui"], json!({ "pending_cl": "4301" }));
-
-    let rep3 = dispatcher.run_once().await.unwrap();
-    assert_eq!(rep3.circuit_opened, vec!["t-conflict"]);
-    assert!(!rep3.global_circuit_open, "submit failure must not open global canary circuit");
-    let c3 = store.node_get("t-conflict").unwrap().unwrap();
-    assert!(c3.has_tag("status:blocked"));
-    assert!(c3.has_tag("parked"));
-    assert!(c3.has_tag("circuit-open"));
-    assert_eq!(c3.body["parked_stage"], json!("submit"));
-    assert_eq!(c3.body["pending_cl"], json!("4301"));
-
-    let ledger_after: DispatchLedger =
-        serde_json::from_value(store.node_get(&sid).unwrap().unwrap().body).unwrap();
-    assert!(!ledger_after.circuit_open);
-    assert_eq!(ledger_after.global_canary_failures, 0);
-    assert!(store
-        .events_since(0, Some(200))
-        .unwrap()
-        .iter()
-        .any(|e| e.kind == EVENT_TASK_CIRCUIT_OPEN && e.payload["task_id"] == json!("t-conflict")));
-}
 
 #[tokio::test]
 async fn zero_diff_already_shipped_skips_submit_and_promote_without_receipt_and_rejects_conflict() {
@@ -4087,14 +3297,13 @@ async fn retry_carries_pending_cl_and_reuses_existing_workspace() {
     assert_eq!(t1.body["workspace_path"], json!(ws1_path.display().to_string()));
 
     // Worker records pending_cl via task_update, then exits without reaching in_review.
-    impromptu_swarm::edges::task_update(
+    impromptu_tasks::update_task_in_store(
         &store,
         &Caller::new(format!("agent:{w1}")),
-        impromptu_swarm::edges::TaskUpdateReq {
-            task_id: "t-retry".into(),
-            pending_cl: Some("cl/4501".into()),
+        &impromptu_tasks::TasksConfig::default(), impromptu_tasks::TaskUpdateReq { task_id: "t-retry".into(),
+            pending_change: Some(json!("cl/4501")),
             ..Default::default()
-        },
+        }
     )
     .unwrap();
     spawn
@@ -4316,7 +3525,6 @@ async fn gc_stale_workspaces_only_removes_clean_terminal_or_superseded_and_never
     assert!(rep2.gc_removed_workspaces.is_empty());
     assert!(rep2.gc_skipped_dirty.is_empty());
     assert_eq!(gc_calls.lock().unwrap().len(), calls1.len());
-    spawn.handle().shutdown_all().await;
 }
 
 #[tokio::test]
@@ -4342,9 +3550,7 @@ async fn task_dispatcher_auto_reaps_done_cancelled_superseded_blocked_and_legacy
         require_review_approval: true,
         ..TaskDispatchConfig::default()
     };
-    let dispatcher = TaskDispatcher::new(store.clone(), sh.clone(), cfg)
-        .unwrap()
-        .with_canary_gate(StubCanaryGate::always_pass());
+    let dispatcher = TaskDispatcher::new(store.clone(), sh.clone(), cfg).unwrap();
 
     // --- Case (1a) Promoted `done` + 0-diff `already_shipped` `done` + Case (1b) `cancelled` ---
     put_task(
@@ -4895,14 +4101,13 @@ async fn dispatch_disambiguates_preexisting_workspaces_without_failure_or_clobbe
     // Record pending_cl on task-7, remove its attempt-1 workspace directory so attempt 2 must
     // allocate a fresh workspace (colliding with pre-existing dev-task-7-a2), and stop w-task-7-a1.
     let ws7_a1_path = std::path::PathBuf::from(rec7.last_workspace_path.as_deref().unwrap());
-    impromptu_swarm::edges::task_update(
+    impromptu_tasks::update_task_in_store(
         &store,
         &Caller::new("agent:w-task-7-a1"),
-        impromptu_swarm::edges::TaskUpdateReq {
-            task_id: "task-7".into(),
-            pending_cl: Some("cl/7707".into()),
+        &impromptu_tasks::TasksConfig::default(), impromptu_tasks::TaskUpdateReq { task_id: "task-7".into(),
+            pending_change: Some(json!("cl/7707")),
             ..Default::default()
-        },
+        }
     )
     .unwrap();
     std::fs::remove_dir_all(&ws7_a1_path).unwrap();
@@ -4970,7 +4175,6 @@ async fn dispatch_disambiguates_preexisting_workspaces_without_failure_or_clobbe
     assert!(pre_a1_r1.is_dir());
     assert_eq!(std::fs::read_to_string(pre_a2.join("sentinel.txt")).unwrap(), "do-not-touch-a2");
 
-    spawn.handle().shutdown_all().await;
 }
 
 #[tokio::test]
@@ -5071,7 +4275,6 @@ async fn dispatch_disambiguates_prefixed_backend_collision_for_long_task_id_and_
         assert_eq!(ledger.tasks[tid].consecutive_failures, 1, "for {tid}");
     }
 
-    spawn.handle().shutdown_all().await;
 }
 
 #[tokio::test]
@@ -5173,7 +4376,6 @@ async fn dispatch_surfaces_worker_last_turn_error_and_updates_last_dispatch_erro
         "{circuit_ev:?}"
     );
 
-    spawn.handle().shutdown_all().await;
 }
 
 #[tokio::test]
@@ -5302,330 +4504,9 @@ worker_target_scheme = "mock"
     .unwrap();
     assert_eq!(dispatch_one("t-7", 6).await.as_deref(), Some("model-fallback-2"));
 
-    spawn.handle().shutdown_all().await;
 }
 
-#[tokio::test]
-async fn post_submit_canary_failure_decoupled_from_presubmit_failures_retries_and_recovers() {
-    let root = TempDir::new().unwrap();
-    let store = in_memory_store();
-    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
-    let self_caller = Caller::new(&spawn.handle().config().self_principal);
-    let state_id = format_state_node_id(&self_caller.principal, STATE_TASK_DISPATCH_STATE).unwrap();
 
-    let submit_mode = root.path().join("submit_mode");
-    let canary_mode = root.path().join("canary_mode");
-    let log_file = root.path().join("calls.log");
-    std::fs::write(&submit_mode, "fail").unwrap();
-    std::fs::write(&canary_mode, "fail").unwrap();
-
-    let submit_script = format!(
-        "echo \"submit:$IMP_TASK_ID:$IMP_PENDING_CL\" >> '{log}'; \
-         if [ \"$(cat '{mode}')\" = 'fail' ]; then echo 'CheckLint failed' >&2; exit 1; fi; \
-         echo '{{\"submitted_cl\": 7005, \"summary\": \"submitted 7005\"}}'",
-        log = log_file.display(),
-        mode = submit_mode.display(),
-    );
-    let canary_script = format!(
-        "echo \"canary:$IMP_TASK_ID:$IMP_SUBMITTED_CL\" >> '{log}'; \
-         if [ \"$(cat '{mode}')\" = 'fail' ]; then echo 'transient forge flake' >&2; exit 1; fi; \
-         echo 'canary ok'",
-        log = log_file.display(),
-        mode = canary_mode.display(),
-    );
-    let promote_script = format!(
-        "echo \"promote:$IMP_TASK_ID:$IMP_SUBMITTED_CL\" >> '{log}'; \
-         echo 'promote: 1 binary -> bin dev_verified=[cl=cl/7005 sha=abc123]'",
-        log = log_file.display(),
-    );
-
-    put_task(&store, "t-flake", "approved", 1, &["ui"], json!({ "pending_cl": "7001" }));
-
-    let cfg = TaskDispatchConfig {
-        enabled: true,
-        worker_target_scheme: "mock".into(),
-        dev_workspace: None,
-        max_consecutive_failures: 2,
-        max_canary_failures: 2,
-        max_global_canary_failures: 2,
-        canary_retry_backoff_ms: 60_000,
-        submit_cmd: Some(vec!["/bin/sh".into(), "-c".into(), submit_script]),
-        canary_verify_cmd: Some(vec!["/bin/sh".into(), "-c".into(), canary_script]),
-        lkg_promote_cmd: Some(vec!["/bin/sh".into(), "-c".into(), promote_script]),
-        ..TaskDispatchConfig::default()
-    };
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
-
-    // 1. Pre-submit failure -> consecutive_failures = 1, canary_failures = 0, global = 0.
-    let r1 = dispatcher.run_once().await.unwrap();
-    assert_eq!(r1.failed, vec!["t-flake"]);
-    assert!(r1.circuit_opened.is_empty());
-    assert!(!r1.global_circuit_open);
-    let l1 = dispatcher.load_ledger().unwrap();
-    assert_eq!(l1.tasks["t-flake"].consecutive_failures, 1);
-    assert_eq!(l1.tasks["t-flake"].canary_failures, 0);
-    assert_eq!(l1.global_canary_failures, 0);
-
-    // 2. Simulate worker fix + re-approval and clear submit backoff.
-    let n1 = store.node_get("t-flake").unwrap().unwrap();
-    assert!(n1.has_tag("status:in_progress"));
-    assert_eq!(n1.body["pending_cl"], json!("7001"));
-    let mut tags: Vec<String> = n1.tags.into_iter().filter(|t| !t.starts_with("status:")).collect();
-    tags.push("status:approved".into());
-    let mut body = n1.body.clone();
-    body["status"] = json!("approved");
-    store
-        .node_put(
-            &self_caller,
-            NodePutReq {
-                id: Some("t-flake".into()),
-                tags,
-                body,
-                expected_version: Some(n1.version),
-            },
-        )
-        .unwrap();
-    let mut clear_backoff = dispatcher.load_ledger().unwrap();
-    clear_backoff.tasks.get_mut("t-flake").unwrap().next_retry_at_ms = Some(0);
-    store
-        .node_put(
-            &self_caller,
-            NodePutReq {
-                id: Some(state_id.clone()),
-                tags: vec!["state".into()],
-                body: serde_json::to_value(&clear_backoff).unwrap(),
-                expected_version: None,
-            },
-        )
-        .unwrap();
-
-    // 3. Submit succeeds (7005), 1st post-submit canary fails -> MUST NOT park or trip global breaker.
-    std::fs::write(&submit_mode, "ok").unwrap();
-    let seq_before = store.head_seq().unwrap();
-    let r2 = dispatcher.run_once().await.unwrap();
-    assert_eq!(r2.failed, vec!["t-flake"]);
-    assert!(r2.circuit_opened.is_empty(), "must not park on 1st post-submit canary flake: {r2:?}");
-    assert!(!r2.global_circuit_open, "global breaker must stay closed on 1st canary flake");
-    let n2 = store.node_get("t-flake").unwrap().unwrap();
-    assert!(n2.has_tag("status:approved"), "tags={:?}", n2.tags);
-    assert!(!n2.has_tag("parked"));
-    assert!(!n2.has_tag("circuit-open"));
-    assert_eq!(n2.body["submitted_cl"], json!(7005));
-    assert!(n2.body.get("pending_cl").is_none());
-    assert_eq!(n2.body["consecutive_failures"], json!(1));
-    assert_eq!(n2.body["canary_failures"], json!(1));
-    assert!(n2.body["last_canary_error"].as_str().unwrap().contains("transient forge flake"));
-    let next_retry = n2.body["next_canary_retry_at_ms"].as_i64().unwrap();
-    assert!(next_retry >= r2.swept_at_ms + 60_000);
-
-    let l2 = dispatcher.load_ledger().unwrap();
-    assert_eq!(l2.tasks["t-flake"].consecutive_failures, 1);
-    assert_eq!(l2.tasks["t-flake"].canary_failures, 1);
-    assert!(!l2.tasks["t-flake"].parked);
-    assert_eq!(l2.global_canary_failures, 1);
-    assert!(!l2.circuit_open);
-    let evs2 = store.events_since(seq_before, Some(100)).unwrap();
-    assert!(!evs2.iter().any(|e| e.kind == EVENT_TASK_CIRCUIT_OPEN));
-
-    // 4. Immediate sweep inside canary_retry_backoff_ms does not spin-retry.
-    let r3 = dispatcher.run_once().await.unwrap();
-    assert!(r3.failed.is_empty() && r3.promoted.is_empty());
-
-    // 5. After backoff elapses, 2nd canary + promote succeed -> status:done & counters reset.
-    let mut ready = dispatcher.load_ledger().unwrap();
-    ready.tasks.get_mut("t-flake").unwrap().next_retry_at_ms = Some(0);
-    store
-        .node_put(
-            &self_caller,
-            NodePutReq {
-                id: Some(state_id),
-                tags: vec!["state".into()],
-                body: serde_json::to_value(&ready).unwrap(),
-                expected_version: None,
-            },
-        )
-        .unwrap();
-    std::fs::write(&canary_mode, "ok").unwrap();
-    let r4 = dispatcher.run_once().await.unwrap();
-    assert_eq!(r4.promoted, vec!["t-flake"]);
-    assert!(!r4.global_circuit_open);
-    let n4 = store.node_get("t-flake").unwrap().unwrap();
-    assert!(n4.has_tag("status:done"));
-    assert_eq!(n4.body["submitted_cl"], json!(7005));
-    assert_eq!(n4.body["canary_failures"], json!(0));
-    assert!(n4.body.get("last_canary_error").is_none());
-    let l4 = dispatcher.load_ledger().unwrap();
-    assert_eq!(l4.tasks["t-flake"].consecutive_failures, 0);
-    assert_eq!(l4.tasks["t-flake"].canary_failures, 0);
-    assert_eq!(l4.global_canary_failures, 0);
-    assert!(!l4.circuit_open);
-
-    // submit_cmd ran once on pre-submit failure and once on success (never re-submitted on retry).
-    let calls = std::fs::read_to_string(&log_file).unwrap();
-    let lines: Vec<&str> = calls.lines().collect();
-    assert_eq!(
-        lines,
-        vec![
-            "submit:t-flake:7001",
-            "submit:t-flake:7001",
-            "canary:t-flake:7005",
-            "canary:t-flake:7005",
-            "promote:t-flake:7005",
-        ]
-    );
-}
-
-#[tokio::test]
-async fn post_submit_persistent_canary_failure_parks_opens_global_breaker_and_escalates_urgently() {
-    // Config validation + rollback-safe default omission.
-    let bad_cfg = TaskDispatchConfig { max_canary_failures: 0, ..TaskDispatchConfig::default() };
-    assert!(bad_cfg.validate().is_err());
-    let default_json = serde_json::to_value(TaskDispatchConfig::default()).unwrap();
-    assert!(
-        default_json.get("max_canary_failures").is_none(),
-        "default max_canary_failures should be omitted for rollback compatibility"
-    );
-    let custom_cfg = TaskDispatchConfig { max_canary_failures: 3, ..TaskDispatchConfig::default() };
-    let custom_json = serde_json::to_value(&custom_cfg).unwrap();
-    assert_eq!(custom_json["max_canary_failures"], json!(3));
-    let round_trip: TaskDispatchConfig = serde_json::from_value(custom_json).unwrap();
-    assert_eq!(round_trip.max_canary_failures, 3);
-    assert_eq!(impromptu_swarm::task_dispatch::DEFAULT_MAX_CANARY_FAILURES, 2);
-
-    let root = TempDir::new().unwrap();
-    let store = in_memory_store();
-    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
-    let self_caller = Caller::new(&spawn.handle().config().self_principal);
-    let state_id = format_state_node_id(&self_caller.principal, STATE_TASK_DISPATCH_STATE).unwrap();
-
-    // Seed pre-submit consecutive_failures = 1.
-    let mut seeded = DispatchLedger::default();
-    seeded.tasks.insert(
-        "t-broken".into(),
-        impromptu_swarm::TaskDispatchRecord { consecutive_failures: 1, ..Default::default() },
-    );
-    store
-        .node_put(
-            &self_caller,
-            NodePutReq {
-                id: Some(state_id.clone()),
-                tags: vec!["state".into()],
-                body: serde_json::to_value(&seeded).unwrap(),
-                expected_version: None,
-            },
-        )
-        .unwrap();
-    put_task(&store, "t-broken", "approved", 1, &["swarm"], json!({ "pending_cl": "8001" }));
-
-    let cfg = TaskDispatchConfig {
-        enabled: true,
-        worker_target_scheme: "mock".into(),
-        dev_workspace: None,
-        max_consecutive_failures: 2,
-        max_canary_failures: 2,
-        max_global_canary_failures: 2,
-        canary_retry_backoff_ms: 0,
-        escalation_target: "role:lead".into(),
-        auto_clear_circuit_on_upgrade: true,
-        promotion_rev: Some("rev-1".into()),
-        submit_cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            "echo '{\"submitted_cl\": 8005}'".into(),
-        ]),
-        canary_verify_cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            "echo 'persistent canary breakage' >&2; exit 1".into(),
-        ]),
-        lkg_promote_cmd: Some(vec!["/bin/sh".into(), "-c".into(), "echo ok".into()]),
-        ..TaskDispatchConfig::default()
-    };
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
-
-    // Strike 1: stays approved, global breaker closed.
-    let r1 = dispatcher.run_once().await.unwrap();
-    assert_eq!(r1.failed, vec!["t-broken"]);
-    assert!(!r1.global_circuit_open);
-    assert_eq!(dispatcher.load_ledger().unwrap().tasks["t-broken"].canary_failures, 1);
-
-    // Strike 2: parks task status:blocked preserving submitted_cl, opens global breaker, escalates.
-    let seq_before = store.head_seq().unwrap();
-    let r2 = dispatcher.run_once().await.unwrap();
-    assert_eq!(r2.circuit_opened, vec!["t-broken"]);
-    assert!(r2.global_circuit_open);
-
-    let parked = store.node_get("t-broken").unwrap().unwrap();
-    assert!(parked.has_tag("status:blocked"));
-    assert!(parked.has_tag("parked"));
-    assert!(parked.has_tag("circuit-open"));
-    assert_eq!(parked.body["submitted_cl"], json!(8005));
-    assert!(parked.body.get("pending_cl").is_none());
-    assert_eq!(parked.body["parked_stage"], json!("canary"));
-    assert_eq!(parked.body["consecutive_failures"], json!(1));
-    assert_eq!(parked.body["canary_failures"], json!(2));
-    assert!(parked.body.get("next_canary_retry_at_ms").is_none());
-    assert!(parked.body["last_canary_error"]
-        .as_str()
-        .unwrap()
-        .contains("persistent canary breakage"));
-
-    let evs = store.events_since(seq_before, Some(100)).unwrap();
-    let esc = evs
-        .iter()
-        .find(|e| e.kind == EVENT_TASK_CIRCUIT_OPEN && e.payload["task_id"] == json!("t-broken"))
-        .expect("expected urgent EVENT_TASK_CIRCUIT_OPEN escalation");
-    assert_eq!(esc.target, "role:lead");
-    assert_eq!(esc.payload["urgent"], json!(true));
-    assert_eq!(esc.payload["severity"], json!("urgent"));
-    assert_eq!(esc.payload["submitted_cl"], json!(8005));
-    assert_eq!(esc.payload["canary_failures"], json!(2));
-    assert_eq!(esc.payload["max_canary_failures"], json!(2));
-    let retry_instr = esc.payload["retry_instruction"].as_str().unwrap();
-    assert!(retry_instr.contains("IMP_TASK_ID=t-broken IMP_SUBMITTED_CL=8005"), "{retry_instr}");
-    assert!(retry_instr.contains("reset_circuit"), "{retry_instr}");
-    assert!(retry_instr.contains(STATE_TASK_DISPATCH_PAUSE), "{retry_instr}");
-    assert!(retry_instr.contains(STATE_TASK_DISPATCH_STATE), "{retry_instr}");
-    assert!(retry_instr.contains("status:approved"), "{retry_instr}");
-    assert!(esc.payload["text"].as_str().unwrap().contains("[urgent][escalation]"));
-
-    // Upgrade auto-clear resets canary_failures back to 0 and promotes once the gate is fixed.
-    let mut cfg_v2 = cfg;
-    cfg_v2.promotion_rev = Some("rev-2".into());
-    cfg_v2.canary_verify_cmd = Some(vec!["/bin/sh".into(), "-c".into(), "echo ok".into()]);
-    cfg_v2.lkg_promote_cmd = Some(vec![
-        "/bin/sh".into(),
-        "-c".into(),
-        "echo 'dev_verified=[cl=cl/8005 sha=def456]'".into(),
-    ]);
-    let disp_v2 = TaskDispatcher::new(store.clone(), spawn.handle(), cfg_v2).unwrap();
-    let r3 = disp_v2.run_once().await.unwrap();
-    assert_eq!(r3.promoted, vec!["t-broken"]);
-    assert!(!r3.global_circuit_open);
-    let l3 = disp_v2.load_ledger().unwrap();
-    assert_eq!(l3.tasks["t-broken"].canary_failures, 0);
-    assert_eq!(l3.global_canary_failures, 0);
-
-    // Per-task exhaustion with max_canary_failures=1 < max_global_canary_failures=2 parks the task
-    // and escalates urgently WITHOUT opening the global breaker on the 1st canary failure.
-    put_task(&store, "t-single", "approved", 1, &["core"], json!({ "submitted_cl": 8010 }));
-    let cfg_single = TaskDispatchConfig {
-        enabled: true,
-        worker_target_scheme: "mock".into(),
-        dev_workspace: None,
-        max_canary_failures: 1,
-        max_global_canary_failures: 2,
-        canary_retry_backoff_ms: 0,
-        canary_verify_cmd: Some(vec!["/bin/sh".into(), "-c".into(), "exit 1".into()]),
-        ..TaskDispatchConfig::default()
-    };
-    let disp_single = TaskDispatcher::new(store.clone(), spawn.handle(), cfg_single).unwrap();
-    let r_single = disp_single.run_once().await.unwrap();
-    assert_eq!(r_single.circuit_opened, vec!["t-single"]);
-    assert!(!r_single.global_circuit_open);
-    assert!(!disp_single.load_ledger().unwrap().circuit_open);
-    assert_eq!(disp_single.load_ledger().unwrap().global_canary_failures, 1);
-}
 
 #[test]
 fn extract_task_file_scopes_maps_plugins_verifiers_and_discovers_repo_layers() {
@@ -5818,9 +4699,7 @@ async fn stage_cleanup_cmd_runs_once_on_blocked_cancelled_and_circuit_open_only(
         ],
         ..TaskDispatchConfig::default()
     };
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone())
-        .unwrap()
-        .with_canary_gate(StubCanaryGate::always_pass());
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
 
     let r1 = dispatcher.run_once().await.unwrap();
     assert_eq!(r1.dispatched.len(), 3);
@@ -5859,17 +4738,39 @@ async fn stage_cleanup_cmd_runs_once_on_blocked_cancelled_and_circuit_open_only(
     assert_eq!(read_lines().len(), 3);
     assert_eq!(read_lines()[2], "env=t-block args=reset-dev --if-task t-block --json");
 
-    // Tripping circuit-open on an approved task invokes stage_cleanup_cmd once (and NOT on the
-    // first non-tripping failure while the task remains `approved`).
-    let fail_dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg)
-        .unwrap()
-        .with_canary_gate(StubCanaryGate::fail_first_n(10));
-    put_task(&store, "t-circuit", "approved", 1, &["core"], json!({ "required_approvals": 0 }));
+    // Tripping circuit-open on an approved task with conflicting `already_shipped` + `pending_cl`
+    // invokes stage_cleanup_cmd once (and NOT on the first non-tripping failure).
+    let fail_dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    put_task(
+        &store,
+        "t-circuit",
+        "approved",
+        1,
+        &["core"],
+        json!({
+            "required_approvals": 0,
+            "resolution": "already_shipped",
+            "pending_cl": "cl/999",
+        }),
+    );
     let rf1 = fail_dispatcher.run_once().await.unwrap();
     assert_eq!(rf1.failed, vec!["t-circuit"]);
     assert!(rf1.circuit_opened.is_empty());
-    assert_eq!(read_lines().len(), 3, "non-tripping approved retry must not clean stage");
+    assert_eq!(read_lines().len(), 3, "non-tripping failure must not clean stage");
 
+    // Re-enter approved with the same unresolved conflict -> trips per-task circuit-open.
+    put_task(
+        &store,
+        "t-circuit",
+        "approved",
+        1,
+        &["core"],
+        json!({
+            "required_approvals": 0,
+            "resolution": "already_shipped",
+            "pending_cl": "cl/999",
+        }),
+    );
     let rf2 = fail_dispatcher.run_once().await.unwrap();
     assert_eq!(rf2.circuit_opened, vec!["t-circuit"]);
     assert_eq!(read_lines().len(), 4);
@@ -5941,4 +4842,1507 @@ async fn stage_cleanup_cmd_nonzero_exit_and_timeout_are_non_fatal_and_bounded() 
         "stage_cleanup_cmd exceeded bounded timeout: {:?}",
         started.elapsed()
     );
+}
+
+
+
+
+
+
+fn seed_ledger(store: &Store, principal: &str, ledger: &DispatchLedger) {
+    let caller = Caller::new(principal);
+    let sid = format_state_node_id(&caller.principal, STATE_TASK_DISPATCH_STATE).unwrap();
+    store
+        .node_put(
+            &caller,
+            NodePutReq {
+                id: Some(sid),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(ledger).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+}
+
+
+
+#[tokio::test]
+async fn external_pause_hard_stops_all_lanes_including_layered_over_canary_circuit_and_snapshot() {
+    use impromptu_swarm::{read_role_pools_snapshot, RolePoolsSnapshot};
+
+    // Rollback-safety: default serialized structs omit new false booleans.
+    let def_ledger = serde_json::to_value(DispatchLedger::default()).unwrap();
+    assert!(def_ledger.get("external_pause_active").is_none());
+    let def_snap = serde_json::to_value(RolePoolsSnapshot::default()).unwrap();
+    assert!(def_snap.get("canary_circuit_open").is_none());
+
+    let root = TempDir::new().unwrap();
+    let cfg_path = root.path().join("swarm.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+max_concurrent_tasks = 6
+worker_target_scheme = "mock"
+canary_retry_backoff_ms = 30000
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 6
+workspace_mode = "none"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 4
+workspace_mode = "none"
+
+[swarm.pools.auditor]
+lifecycle = "oneshot"
+scope = "thread"
+command = ["/usr/bin/env", "auditor"]
+"#,
+    )
+    .unwrap();
+
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    seed_ledger(
+        &store,
+        "lead",
+        &DispatchLedger {
+            circuit_open: true,
+            circuit_opened_by_external_pause: false,
+            global_canary_failures: 2,
+            circuit_reason: Some("canary boom".into()),
+            circuit_opened_at_ms: Some(10_000),
+            last_promotion_rev: Some("rev-1".into()),
+            ..DispatchLedger::default()
+        },
+    );
+
+    // Canary-only snapshot: reviewer/auditor stay unpaused; worker signals non-P0 hold.
+    let s_canary =
+        read_role_pools_snapshot(&store, Some(&cfg_path), &[], Some("lead"), 120, 20_000).unwrap();
+    assert!(!s_canary.paused);
+    assert!(!s_canary.paused_by_external_override);
+    assert!(s_canary.canary_circuit_open);
+    assert_eq!(s_canary.pause_reason.as_deref(), Some("canary boom"));
+    assert!(s_canary.pools["worker"].paused);
+    assert!(s_canary.pools["worker"]
+        .pause_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("P0 repair")));
+    assert!(!s_canary.pools["reviewer"].paused);
+    assert!(!s_canary.pools["auditor"].paused);
+
+    // Layer explicit external pause over the already-open canary breaker.
+    let pause_id = format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE).unwrap();
+    store
+        .node_put(
+            &Caller::new("human:owner"),
+            NodePutReq {
+                id: Some(pause_id.clone()),
+                tags: vec!["state".into()],
+                body: json!({ "paused": true, "reason": "operator freeze" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let s_paused =
+        read_role_pools_snapshot(&store, Some(&cfg_path), &[], Some("lead"), 120, 21_000).unwrap();
+    assert!(s_paused.paused && s_paused.paused_by_external_override);
+    assert!(!s_paused.canary_circuit_open);
+    assert_eq!(s_paused.pause_reason.as_deref(), Some("operator freeze"));
+    assert!(s_paused.pools.values().all(|p| p.paused));
+
+    put_task(&store, "t-p0-todo", "todo", 0, &[], json!({ "file_scopes": ["p1/**"] }));
+    put_task(&store, "t-p0-rev", "in_review", 0, &[], json!({ "file_scopes": ["p2/**"] }));
+    put_task(
+        &store,
+        "t-p0-app",
+        "approved",
+        0,
+        &[],
+        json!({ "file_scopes": ["p3/**"], "pending_cl": "701" }),
+    );
+    put_task(
+        &store,
+        "t-p1-app",
+        "approved",
+        1,
+        &[],
+        json!({ "file_scopes": ["p4/**"], "pending_cl": "702" }),
+    );
+    put_task(
+        &store,
+        "t-p1-sub",
+        "approved",
+        1,
+        &[],
+        json!({ "file_scopes": ["p5/**"], "submitted_cl": 1703, "cl_verified": true }),
+    );
+
+    let mut cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    cfg.auto_clear_circuit_on_upgrade = true;
+    cfg.promotion_rev = Some("rev-2".into());
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
+
+    // Full hard stop across P0 worker dispatch, reviewer dispatch, promote, and upgrade clear.
+    let held = dispatcher.run_once_at(22_000).await.unwrap();
+    assert!(held.global_circuit_open);
+    assert!(held.dispatched.is_empty());
+    assert!(held.role_dispatched.is_empty());
+    assert!(held.promoted.is_empty());
+    let l_held = dispatcher.load_ledger().unwrap();
+    assert!(l_held.is_externally_paused());
+    assert!(!l_held.circuit_opened_by_external_pause);
+    assert_eq!(l_held.global_canary_failures, 2);
+    assert_eq!(l_held.circuit_opened_at_ms, Some(10_000));
+
+    // Unpausing WITHOUT reset_circuit preserves the underlying canary breaker.
+    store
+        .node_put(
+            &Caller::new("human:owner"),
+            NodePutReq {
+                id: Some(pause_id.clone()),
+                tags: vec!["state".into()],
+                body: json!({ "paused": false }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let s_unpaused =
+        read_role_pools_snapshot(&store, Some(&cfg_path), &[], Some("lead"), 120, 23_000).unwrap();
+    assert!(!s_unpaused.paused && !s_unpaused.paused_by_external_override);
+    assert!(s_unpaused.canary_circuit_open);
+    assert_eq!(s_unpaused.pause_reason.as_deref(), Some("canary boom"));
+    assert!(!s_unpaused.pools["reviewer"].paused);
+
+    let mut hold_cfg = cfg.clone();
+    hold_cfg.auto_promote_approved = false;
+    let hold_dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), hold_cfg).unwrap();
+    let after_unpause = hold_dispatcher.run_once_at(24_000).await.unwrap();
+    assert!(after_unpause.global_circuit_open);
+    assert_eq!(
+        after_unpause.dispatched.iter().map(|d| d.task_id.as_str()).collect::<Vec<_>>(),
+        vec!["t-p0-todo"]
+    );
+    assert_eq!(
+        after_unpause.role_dispatched.iter().map(|d| d.scope_id.as_str()).collect::<Vec<_>>(),
+        vec!["t-p0-rev"]
+    );
+    assert!(store.node_get("t-p1-sub").unwrap().unwrap().has_tag("status:approved"));
+    assert!(store.node_get("t-p1-app").unwrap().unwrap().has_tag("status:approved"));
+
+    // One-shot reset_circuit clears the canary breaker and drains all queued approved tasks once.
+    store
+        .node_put(
+            &Caller::new("human:owner"),
+            NodePutReq {
+                id: Some(pause_id),
+                tags: vec!["state".into()],
+                body: json!({ "paused": false, "reset_circuit": true }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let after_reset = dispatcher.run_once_at(25_000).await.unwrap();
+    assert!(!after_reset.global_circuit_open);
+    let mut promoted = after_reset.promoted.clone();
+    promoted.sort();
+    assert_eq!(promoted, vec!["t-p0-app", "t-p1-app", "t-p1-sub"], "after_reset={after_reset:?}");
+    let s_closed =
+        read_role_pools_snapshot(&store, Some(&cfg_path), &[], Some("lead"), 120, 26_000).unwrap();
+    assert!(!s_closed.paused && !s_closed.canary_circuit_open);
+    assert!(s_closed.pools.values().all(|p| !p.paused));
+
+    // Standalone external pause from a closed circuit also stops P0 dispatch, review, submit, promote.
+    let pause_id2 = format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE).unwrap();
+    store
+        .node_put(
+            &Caller::new("human:owner"),
+            NodePutReq {
+                id: Some(pause_id2.clone()),
+                tags: vec!["state".into()],
+                body: json!({ "paused": true, "reason": "standalone stop" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    put_task(&store, "t-p0-todo2", "todo", 0, &[], json!({ "file_scopes": ["p6/**"] }));
+    put_task(&store, "t-p0-rev2", "in_review", 0, &[], json!({ "file_scopes": ["p7/**"] }));
+    put_task(
+        &store,
+        "t-p0-app2",
+        "approved",
+        0,
+        &[],
+        json!({ "file_scopes": ["p8/**"], "pending_cl": "704" }),
+    );
+    let standalone_held = dispatcher.run_once_at(27_000).await.unwrap();
+    assert!(standalone_held.global_circuit_open);
+    assert!(standalone_held.dispatched.is_empty());
+    assert!(standalone_held.role_dispatched.is_empty());
+    assert!(standalone_held.promoted.is_empty());
+    assert!(dispatcher.load_ledger().unwrap().circuit_opened_by_external_pause);
+
+    store
+        .node_put(
+            &Caller::new("human:owner"),
+            NodePutReq {
+                id: Some(pause_id2),
+                tags: vec!["state".into()],
+                body: json!({ "paused": false }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let standalone_resumed = dispatcher.run_once_at(28_000).await.unwrap();
+    assert!(!standalone_resumed.global_circuit_open);
+    assert_eq!(standalone_resumed.promoted, vec!["t-p0-app2"]);
+    assert_eq!(
+        standalone_resumed.dispatched.iter().map(|d| d.task_id.as_str()).collect::<Vec<_>>(),
+        vec!["t-p0-todo2"]
+    );
+    assert_eq!(
+        standalone_resumed.role_dispatched.iter().map(|d| d.scope_id.as_str()).collect::<Vec<_>>(),
+        vec!["t-p0-rev2"]
+    );
+
+}
+
+#[tokio::test]
+async fn dispatch_sets_working_on_edge_and_clears_on_terminal_handoff() {
+    use impromptu_tasks::{review_task_in_store as task_review, ReviewVerdict, TaskReviewReq};
+    use impromptu_swarm::{
+        actor_get, actor_upsert_host_spawn, ActorUpsertReq, PoolBinding, RoleLifecycle,
+        RolePoolConfig,
+    };
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+
+    let mut cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 2,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        ..TaskDispatchConfig::default()
+    };
+    cfg.pools.insert(
+        "prover".into(),
+        RolePoolConfig {
+            lifecycle: RoleLifecycle::Scoped,
+            binding: PoolBinding::Role,
+            on_status: Some("in_review".into()),
+            ..RolePoolConfig::default()
+        },
+    );
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    put_task(&store, "t1", "todo", 1, &["ui"], json!({ "roles": ["prover"] }));
+    let rep1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep1.dispatched.len(), 1);
+    let w_id = rep1.dispatched[0].worker_id.clone();
+
+    // Wait for ActorBridge `after_started` / `dispatch` to have registered `w_id` with `working_on`.
+    let w_actor = actor_get(&store, &w_id).unwrap().expect("dispatched worker actor");
+    assert_eq!(w_actor.working_on.as_deref(), Some("t1"), "actor={w_actor:?}");
+
+    // Transition to `in_review` triggers `prover` (`PoolBinding::Role`) AND `reviewer` (`TaskReview`).
+    // `prover` must get `working_on`, while `reviewer` must NOT get `working_on` (so `task_review`
+    // never blocks it as an implementer self-approval).
+    put_task(
+        &store,
+        "t1",
+        "in_review",
+        1,
+        &["ui"],
+        json!({ "roles": ["prover"], "reviewers": ["reviewer-t1-r1"] }),
+    );
+    let _ = spawn
+        .handle()
+        .tool_stop(impromptu_swarm::AgentStopArgs {
+            principal: w_id.clone(),
+            delete: Some(false),
+            reason: Some("round_done".into()),
+        })
+        .await;
+    let rep2 = dispatcher.run_once().await.unwrap();
+    assert!(
+        rep2.retired_principals.iter().any(|p| p == &w_id),
+        "expected worker retired on in_review handoff: {rep2:?}"
+    );
+    assert_eq!(actor_get(&store, &w_id).unwrap().and_then(|a| a.working_on), None);
+    assert!(
+        rep2.role_dispatched
+            .iter()
+            .any(|d| d.role == "prover" && d.binding == PoolBinding::Role),
+        "expected prover dispatch: {rep2:?}"
+    );
+    let prover_id = rep2
+        .role_dispatched
+        .iter()
+        .find(|d| d.role == "prover")
+        .unwrap()
+        .principal
+        .clone();
+    assert_eq!(
+        actor_get(&store, &prover_id).unwrap().and_then(|a| a.working_on).as_deref(),
+        Some("t1")
+    );
+    // Register a reviewer actor and ensure `dispatch_role_slot` does NOT attach `working_on`.
+    actor_upsert_host_spawn(
+        &store,
+        &Caller::new("reviewer-t1-r1"),
+        ActorUpsertReq {
+            id: Some("reviewer-t1-r1".into()),
+            tags: vec!["actor".into(), "agent".into(), "role:reviewer".into()],
+            ..Default::default()
+        },
+        &["actor".into(), "role:reviewer".into()],
+    )
+    .unwrap();
+    task_review(
+        &store,
+        &Caller::new("reviewer-t1-r1"),
+        TaskReviewReq {
+            store: None,
+            task_id: "t1".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("ok".into()),
+            defect_class: None,
+        },
+    )
+    .expect("reviewer without working_on must be allowed to approve");
+
+    // Reap / retire terminal task clears `prover` `working_on` as well.
+    put_task(&store, "t1", "done", 1, &["ui"], json!({}));
+    let _ = spawn
+        .handle()
+        .tool_stop(impromptu_swarm::AgentStopArgs {
+            principal: prover_id.clone(),
+            delete: Some(false),
+            reason: Some("done".into()),
+        })
+        .await;
+    let rep3 = dispatcher.run_once().await.unwrap();
+    assert!(
+        rep3.retired_principals.iter().any(|p| p == &prover_id)
+            || rep3.reaped_workers.iter().any(|p| p == &prover_id)
+            || actor_get(&store, &prover_id).unwrap().is_none_or(|a| a.working_on.is_none()),
+        "expected prover retired/cleared on done: {rep3:?}"
+    );
+    assert_eq!(
+        actor_get(&store, &prover_id).unwrap().and_then(|a| a.working_on),
+        None
+    );
+}
+
+#[tokio::test]
+async fn run_loop_background_workspace_gc_does_not_block_dispatch_when_gc_hangs() {
+    use impromptu_core::{Func, Output};
+    use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
+    use impromptu_swarm::TaskDispatchRecord;
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, _remote, mut ctx) = build_supervisor(store.clone(), &root, false);
+
+    let gc_entered = Arc::new(tokio::sync::Notify::new());
+    let gc_release = Arc::new(tokio::sync::Notify::new());
+    let gc_entered_c = Arc::clone(&gc_entered);
+    let gc_release_c = Arc::clone(&gc_release);
+    ctx.tool(
+        Func::tool(
+            json!({"name": "workspace_gc", "description": "gc", "parameters": {"type": "object"}}),
+            move |inp| {
+                let gc_entered = Arc::clone(&gc_entered_c);
+                let gc_release = Arc::clone(&gc_release_c);
+                async move {
+                    let id = inp.event.payload["id"].as_str().unwrap_or("").to_string();
+                    gc_entered.notify_waiters();
+                    gc_release.notified().await;
+                    Ok(Output::text(json!({"removed": [id], "skipped_dirty": []}).to_string()))
+                }
+            },
+        )
+        .with_door(DoorClass::OneWay),
+    );
+    spawn.handle().sync_context(&ctx);
+
+    put_task(&store, "t-done-gc", "done", 1, &["ui"], json!({}));
+    let mut ledger = DispatchLedger::default();
+    ledger.tasks.insert(
+        "t-done-gc".into(),
+        TaskDispatchRecord {
+            last_workspace_id: Some("dev-t-done-gc-a1".into()),
+            ..Default::default()
+        },
+    );
+    let ledger_id = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some(ledger_id),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ledger).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 2,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        poll_interval_secs: 1,
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let stop = impromptu_core::CancellationToken::new();
+    let d_loop = dispatcher.clone();
+    let stop_loop = stop.clone();
+    let loop_handle = tokio::spawn(async move { d_loop.run_loop(stop_loop).await });
+
+    tokio::time::timeout(Duration::from_secs(5), gc_entered.notified())
+        .await
+        .expect("background workspace_gc entered");
+
+    // While `workspace_gc` is still hung, inserting a new `todo` task must dispatch cleanly.
+    put_task(&store, "t-fast-dispatch", "todo", 1, &["store"], json!({}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let node = store.node_get("t-fast-dispatch").unwrap().unwrap();
+        if node.body["status"] == json!("in_progress") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run_loop dispatch starved while workspace_gc hung"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    gc_release.notify_waiters();
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(5), loop_handle)
+        .await
+        .expect("run_loop stopped cleanly")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn task_dispatcher_skips_approved_promotion_when_auto_promote_approved_is_false() {
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+
+    put_task(
+        &store,
+        "t-app",
+        "approved",
+        1,
+        &["ui"],
+        json!({ "file_scopes": ["p1/**"], "pending_cl": "701" }),
+    );
+    put_task(
+        &store,
+        "t-todo-same",
+        "todo",
+        1,
+        &["ui"],
+        json!({ "file_scopes": ["p1/**"] }),
+    );
+    put_task(
+        &store,
+        "t-todo-disjoint",
+        "todo",
+        1,
+        &["store"],
+        json!({ "file_scopes": ["p2/**"] }),
+    );
+
+    let sentinel = root.path().join("legacy_gate_must_never_run");
+    let touch_sentinel = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        format!("echo ran >> '{}'; exit 1", sentinel.display()),
+    ];
+    let mut cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        auto_promote_approved: false,
+        submit_cmd: Some(touch_sentinel.clone()),
+        canary_verify_cmd: Some(touch_sentinel.clone()),
+        lkg_promote_cmd: Some(touch_sentinel.clone()),
+        rollback_cmd: Some(touch_sentinel),
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
+
+    let rep = dispatcher.run_once_at(10_000).await.unwrap();
+    assert!(rep.promoted.is_empty(), "auto_promote_approved=false must not promote");
+    assert!(!sentinel.exists(), "deleted legacy promotion commands must never execute");
+    assert!(
+        store.node_get("t-app").unwrap().unwrap().has_tag("status:approved"),
+        "t-app stays approved for plugins/flywheel PromoteTrain"
+    );
+    assert!(
+        rep.dispatched.iter().any(|d| d.task_id == "t-todo-disjoint"),
+        "disjoint todo task must still dispatch: {:?}",
+        rep.dispatched
+    );
+    assert!(
+        !rep.dispatched.iter().any(|d| d.task_id == "t-todo-same"),
+        "overlapping scope p1/** held by approved task must stay protected: {:?}",
+        rep.dispatched
+    );
+
+    // Even with `auto_promote_approved = true`, TaskDispatcher completes `approved -> done`
+    // purely in-process and never spawns deprecated submit/canary/promote/rollback subprocesses.
+    cfg.auto_promote_approved = true;
+    let auto_disp = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let rep2 = auto_disp.run_once_at(20_000).await.unwrap();
+    assert_eq!(rep2.promoted, vec!["t-app"]);
+    assert!(!sentinel.exists(), "deleted legacy promotion commands must never execute");
+    assert!(store.node_get("t-app").unwrap().unwrap().has_tag("status:done"));
+}
+
+
+#[test]
+fn m1_3_leaf_only_selector_ancestor_deps_and_review_gate_container_skip() {
+    use impromptu_store::Precondition;
+    use impromptu_swarm::edges::{EDGE_KIND_DEPENDS_ON, EDGE_KIND_SUBTASK_OF};
+    use impromptu_swarm::review_gate::{ReviewGate, ReviewMode};
+    use impromptu_swarm::task_dispatch::{SwarmDispatchSelector, SwarmDispatchTagSelector};
+
+    let now_ms = 1_700_000_000_000i64;
+    let store = open_memory_store_with_swarm();
+    let lead = Caller::agent("lead").unwrap();
+    let worker = Caller::agent("w1").unwrap();
+    let reviewer = Caller::agent("rev1").unwrap();
+
+    // 1. Container `t-epic` with `subtask_of` child `t-leaf`, plus parent prereq `t-prereq`.
+    put_task(
+        &store,
+        "t-prereq",
+        "todo",
+        1,
+        &["scope:a", "manual"],
+        json!({ "channel": "swarm", "created_ms": 1, "required_approvals": 0 }),
+    );
+    put_task(
+        &store,
+        "t-epic",
+        "todo",
+        0,
+        &["task:container"],
+        json!({ "channel": "swarm", "created_ms": 2 }),
+    );
+    put_task(
+        &store,
+        "t-leaf",
+        "todo",
+        0,
+        &["scope:b"],
+        json!({ "channel": "swarm", "created_ms": 3 }),
+    );
+    // Personal / cos / needs_decision / manual tasks in shared Store.
+    put_task(
+        &store,
+        "t-personal",
+        "todo",
+        0,
+        &["personal"],
+        json!({ "channel": "main", "created_ms": 4 }),
+    );
+    put_task(
+        &store,
+        "t-cos",
+        "todo",
+        0,
+        &["cos", "exec:swarm"],
+        json!({ "channel": "main", "created_ms": 5 }),
+    );
+    put_task(
+        &store,
+        "t-cos-manual",
+        "todo",
+        0,
+        &["cos", "manual", "exec:swarm"],
+        json!({ "channel": "main", "created_ms": 6 }),
+    );
+    put_task(
+        &store,
+        "t-needs-decision",
+        "needs_decision",
+        0,
+        &["exec:swarm"],
+        json!({ "channel": "main", "created_ms": 7 }),
+    );
+
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutEdge {
+                    actor: lead.principal.clone(),
+                    src: "t-leaf".into(),
+                    dst: Handle::Node("t-epic".into()),
+                    kind: Some(EDGE_KIND_SUBTASK_OF.into()),
+                },
+                CommitOp::PutEdge {
+                    actor: lead.principal.clone(),
+                    src: "t-epic".into(),
+                    dst: Handle::Node("t-prereq".into()),
+                    kind: Some(EDGE_KIND_DEPENDS_ON.into()),
+                },
+            ],
+        )
+        .unwrap();
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 8,
+        dev_workspace: Some(SpawnWorkspace {
+            backend: Some("tempdir".into()),
+            ..Default::default()
+        }),
+        ..TaskDispatchConfig::default()
+    };
+
+    let all_nodes = store
+        .node_query(impromptu_store::NodeQuery { tags: vec!["task".into()], ..Default::default() })
+        .unwrap();
+    let mut all_edges = store.edge_list_kind(None, None, Some(EDGE_KIND_SUBTASK_OF)).unwrap();
+    all_edges.extend(store.edge_list_kind(None, None, Some(EDGE_KIND_DEPENDS_ON)).unwrap());
+
+    // While `t-prereq` is incomplete:
+    // - `t-epic` (container) is skipped completely (neither dispatched nor listed as blocked leaf)
+    // - `t-leaf` inherits `t-epic`'s `depends_on t-prereq` so it's deferred_blocked
+    // - `t-personal`, `t-cos`, `t-cos-manual`, `t-needs-decision` are all excluded!
+    let plan1 = plan_dispatch_cycle(
+        now_ms,
+        &cfg,
+        &all_nodes,
+        &impromptu_swarm::path_locks::LockIndex::default(),
+        &all_edges,
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    assert!(plan1.dispatches.is_empty(), "plan1.dispatches={:?}", plan1.dispatches);
+    assert_eq!(plan1.deferred_blocked, vec!["t-leaf".to_string()]);
+
+    // Mark `t-prereq` done -> `t-leaf` dispatches, `t-epic` still skipped as container!
+    let prereq_n = store.node_get("t-prereq").unwrap().unwrap();
+    store
+        .commit_as(
+            &lead,
+            &[Precondition::NodeVersion { id: "t-prereq".into(), expected: prereq_n.version }],
+            &[
+                CommitOp::RemoveTags {
+                    actor: lead.principal.clone(),
+                    id: "t-prereq".into(),
+                    tags: vec!["status:todo".into()],
+                },
+                CommitOp::AddTags {
+                    actor: lead.principal.clone(),
+                    id: "t-prereq".into(),
+                    tags: vec!["status:done".into()],
+                },
+            ],
+        )
+        .unwrap();
+    let all_nodes = store
+        .node_query(impromptu_store::NodeQuery { tags: vec!["task".into()], ..Default::default() })
+        .unwrap();
+    let plan2 = plan_dispatch_cycle(
+        now_ms,
+        &cfg,
+        &all_nodes,
+        &impromptu_swarm::path_locks::LockIndex::default(),
+        &all_edges,
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    let ids2: Vec<&str> = plan2.dispatches.iter().map(|d| d.task_id.as_str()).collect();
+    assert_eq!(ids2, vec!["t-leaf"]);
+
+    // Explicit `[swarm.dispatch]` selector opts in matching `cos` task without `manual`,
+    // while keeping `t-cos-manual`, `t-personal` (missing `exec:swarm`), `t-needs-decision`,
+    // and `t-epic` (container) excluded.
+    let mut cfg_sel = cfg.clone();
+    cfg_sel.dispatch = SwarmDispatchSelector {
+        channels: vec!["main".into()],
+        channel: None,
+        tags: SwarmDispatchTagSelector {
+            any: vec!["exec:swarm".into()],
+            ..SwarmDispatchTagSelector::default()
+        },
+    };
+    let plan3 = plan_dispatch_cycle(
+        now_ms,
+        &cfg_sel,
+        &all_nodes,
+        &impromptu_swarm::path_locks::LockIndex::default(),
+        &all_edges,
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    let ids3: Vec<&str> = plan3.dispatches.iter().map(|d| d.task_id.as_str()).collect();
+    assert_eq!(ids3, vec!["t-cos"]);
+
+    // Deleting `t-leaf` turns `t-epic` back into a leaf!
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[CommitOp::DeleteNode { actor: lead.principal.clone(), id: "t-leaf".into() }],
+        )
+        .unwrap();
+    let all_nodes_after_del = store
+        .node_query(impromptu_store::NodeQuery { tags: vec!["task".into()], ..Default::default() })
+        .unwrap();
+    let plan4 = plan_dispatch_cycle(
+        now_ms,
+        &cfg,
+        &all_nodes_after_del,
+        &impromptu_swarm::path_locks::LockIndex::default(),
+        &all_edges,
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    let ids4: Vec<&str> = plan4.dispatches.iter().map(|d| d.task_id.as_str()).collect();
+    assert_eq!(ids4, vec!["t-epic"]);
+
+    // Verify `[swarm.dispatch]` parses alongside strict `[swarm.task_dispatch]` without breaking
+    // rollback compatibility.
+    let td = tempfile::tempdir().unwrap();
+    let cfg_path = td.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+[swarm.dispatch]
+channels = ["swarm", "main"]
+[swarm.dispatch.tags]
+any = ["exec:swarm"]
+"#,
+    )
+    .unwrap();
+    let loaded = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    assert!(loaded.enabled);
+    assert_eq!(loaded.dispatch.channels, vec!["swarm", "main"]);
+    assert_eq!(loaded.dispatch.tags.any, vec!["exec:swarm"]);
+
+    // ReviewGate: skips containers (checking live `subtask_of` edges directly), still enforces
+    // self-approval veto, and does NOT skip a spoofed `task:container` with 0 children.
+    let backend = Arc::new(impromptu_store::MemoryBackend::new());
+    let mut rg_ctx = Context::new();
+    rg_ctx
+        .install(&ReviewGate {
+            enabled: true,
+            default_required_approvals: 1,
+            block_self_approve: true,
+            mode: ReviewMode::Fixed,
+            reviewers: vec![reviewer.principal.clone()],
+            ..ReviewGate::default()
+        })
+        .unwrap();
+    let hooks = impromptu_store::StoreHooks::new("default", backend.clone(), rg_ctx).unwrap();
+    let rg_store = Store::from_backend_unhooked(backend).with_hooks(hooks);
+
+    rg_store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("c-parent".into()),
+                    tags: vec!["task".into(), "task:container".into(), "status:todo".into()],
+                    owner: lead.principal.clone(),
+                    body: json!({ "title": "Container", "status": "todo" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("c-child".into()),
+                    tags: vec!["task".into(), "status:todo".into()],
+                    owner: worker.principal.clone(),
+                    body: json!({ "title": "Leaf", "status": "todo" }),
+                },
+                CommitOp::PutEdge {
+                    actor: lead.principal.clone(),
+                    src: "c-child".into(),
+                    dst: Handle::Node("c-parent".into()),
+                    kind: Some(EDGE_KIND_SUBTASK_OF.into()),
+                },
+                CommitOp::PutNode {
+                    id: Some("spoof-container".into()),
+                    tags: vec!["task".into(), "task:container".into(), "status:in_review".into()],
+                    owner: worker.principal.clone(),
+                    body: json!({ "title": "Spoof", "status": "in_review" }),
+                },
+            ],
+        )
+        .unwrap();
+
+    // Container enters `in_review`: ReviewGate skips auto-assigning reviewers onto it.
+    let cp = rg_store.node_get("c-parent").unwrap().unwrap();
+    rg_store
+        .commit_as(
+            &worker,
+            &[Precondition::NodeVersion { id: "c-parent".into(), expected: cp.version }],
+            &[
+                CommitOp::RemoveTags {
+                    actor: worker.principal.clone(),
+                    id: "c-parent".into(),
+                    tags: vec!["status:todo".into()],
+                },
+                CommitOp::AddTags {
+                    actor: worker.principal.clone(),
+                    id: "c-parent".into(),
+                    tags: vec!["status:in_review".into()],
+                },
+            ],
+        )
+        .unwrap();
+    assert!(
+        rg_store.edge_list(Some("c-parent"), None).unwrap().is_empty(),
+        "ReviewGate must not auto-assign review_by onto container"
+    );
+
+    // Self-approval veto on `approves` edge STILL fires even on containers!
+    let self_app = rg_store.commit_as(
+        &lead,
+        &[],
+        &[CommitOp::PutEdge {
+            actor: lead.principal.clone(),
+            src: lead.principal.clone(),
+            dst: Handle::Node("c-parent".into()),
+            kind: Some("approves".into()),
+        }],
+    );
+    assert!(self_app.is_err(), "ReviewGate must keep self-approval veto on approves edge");
+
+    // Container can move to `approved` / `done` with 0 approvals.
+    let cp = rg_store.node_get("c-parent").unwrap().unwrap();
+    rg_store
+        .commit_as(
+            &worker,
+            &[Precondition::NodeVersion { id: "c-parent".into(), expected: cp.version }],
+            &[
+                CommitOp::RemoveTags {
+                    actor: worker.principal.clone(),
+                    id: "c-parent".into(),
+                    tags: vec!["status:in_review".into()],
+                },
+                CommitOp::AddTags {
+                    actor: worker.principal.clone(),
+                    id: "c-parent".into(),
+                    tags: vec!["status:done".into()],
+                },
+            ],
+        )
+        .unwrap();
+
+    // Spoofed `task:container` with 0 live `subtask_of` children is STILL blocked by ReviewGate.
+    let sc = rg_store.node_get("spoof-container").unwrap().unwrap();
+    let spoof_err = rg_store
+        .commit_as(
+            &worker,
+            &[Precondition::NodeVersion { id: "spoof-container".into(), expected: sc.version }],
+            &[
+                CommitOp::RemoveTags {
+                    actor: worker.principal.clone(),
+                    id: "spoof-container".into(),
+                    tags: vec!["status:in_review".into()],
+                },
+                CommitOp::AddTags {
+                    actor: worker.principal.clone(),
+                    id: "spoof-container".into(),
+                    tags: vec!["status:done".into()],
+                },
+            ],
+        )
+        .unwrap_err();
+    assert!(spoof_err.to_string().contains("required approvals"), "err={spoof_err}");
+}
+
+#[test]
+fn r2_dispatcher_treats_archived_and_deleted_task_prereqs_as_blocking() {
+    let store = open_memory_store_with_swarm();
+    let lead = Caller::new("agent:lead");
+    put_task(&store, "t-arch-prereq", "archived", 1, &[], json!({}));
+    put_task(&store, "t-blocked-arch", "todo", 1, &[], json!({}));
+    put_task(&store, "t-del-prereq", "done", 1, &[], json!({}));
+    put_task(&store, "t-blocked-del", "todo", 1, &[], json!({}));
+    put_task(&store, "t-done-prereq", "done", 1, &[], json!({}));
+    put_task(&store, "t-ready", "todo", 1, &[], json!({}));
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutEdge {
+                    actor: lead.principal.clone(),
+                    src: "t-blocked-arch".into(),
+                    dst: Handle::Node("t-arch-prereq".into()),
+                    kind: Some(EDGE_KIND_DEPENDS_ON.into()),
+                },
+                CommitOp::PutEdge {
+                    actor: lead.principal.clone(),
+                    src: "t-blocked-del".into(),
+                    dst: Handle::Node("t-del-prereq".into()),
+                    kind: Some(EDGE_KIND_DEPENDS_ON.into()),
+                },
+                CommitOp::PutEdge {
+                    actor: lead.principal.clone(),
+                    src: "t-ready".into(),
+                    dst: Handle::Node("t-done-prereq".into()),
+                    kind: Some(EDGE_KIND_DEPENDS_ON.into()),
+                },
+                CommitOp::DeleteNode {
+                    actor: lead.principal.clone(),
+                    id: "t-del-prereq".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    let all_nodes = store
+        .node_query(impromptu_store::NodeQuery {
+            tags: vec!["task".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let all_edges = store.edge_list_kind(None, None, Some(EDGE_KIND_DEPENDS_ON)).unwrap();
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        ..TaskDispatchConfig::default()
+    };
+    let plan = plan_dispatch_cycle(
+        0,
+        &cfg,
+        &all_nodes,
+        &impromptu_swarm::path_locks::LockIndex::default(),
+        &all_edges,
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    let dispatched: Vec<&str> = plan.dispatches.iter().map(|d| d.task_id.as_str()).collect();
+    assert_eq!(dispatched, vec!["t-ready"]);
+    let blocked: Vec<&str> = plan.deferred_blocked.iter().map(|s| s.as_str()).collect();
+    assert!(blocked.contains(&"t-blocked-arch"), "blocked={blocked:?}");
+    assert!(blocked.contains(&"t-blocked-del"), "blocked={blocked:?}");
+}
+
+
+
+
+#[tokio::test]
+async fn worker_stop_and_resume_round_trip_preserves_workspace_cl_checkpoint_and_is_idempotent() {
+    use impromptu_swarm::checkpoint::{
+        checkpoint_path_for_principal, write_checkpoint_atomic, PauseCheckpoint, ShutdownReason,
+        PAUSE_CHECKPOINT_SCHEMA_VERSION,
+    };
+    use impromptu_swarm::{
+        actor_get, is_task_user_stopped, role_slot_key, WorkerLifecycleAction,
+        META_MANUALLY_STOPPED, PARKED_STAGE_STOPPED, TAG_CIRCUIT_OPEN, TAG_PARKED,
+    };
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, true);
+
+    let cleanup_log = root.path().join("stage_cleanup.log");
+    let cleanup_script = root.path().join("cleanup.sh");
+    std::fs::write(
+        &cleanup_script,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", cleanup_log.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cleanup_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    put_task(&store, "t-sr", "todo", 1, &["ui"], json!({}));
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 2,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: Some(SpawnWorkspace {
+            backend: Some("tempdir".into()),
+            source_cwd: Some(root.path().to_path_buf()),
+            ..SpawnWorkspace::default()
+        }),
+        stage_cleanup_cmd: vec![cleanup_script.to_string_lossy().into_owned(), "{task_id}".into()],
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    let r1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r1.dispatched.len(), 1);
+    let worker_id = r1.dispatched[0].worker_id.clone();
+    assert!(spawn.handle().is_running(&worker_id));
+
+    let running_task = store.node_get("t-sr").unwrap().unwrap();
+    let ws_id = running_task.body["workspace_id"].as_str().unwrap().to_string();
+    let ws_path = running_task.body["workspace_path"].as_str().unwrap().to_string();
+    let dirty_file = std::path::Path::new(&ws_path).join("uncommitted.txt");
+    std::fs::write(&dirty_file, "keep my dirty edits").unwrap();
+
+    // Record pending_cl on the task and write a matching pause_checkpoint.json sidecar.
+    let mut body = running_task.body.clone();
+    body["pending_cl"] = json!("123456");
+    store
+        .node_put(
+            &Caller::new(&worker_id),
+            NodePutReq {
+                id: Some("t-sr".into()),
+                tags: running_task.tags.clone(),
+                body,
+                expected_version: Some(running_task.version),
+            },
+        )
+        .unwrap();
+
+    let ledger_before = dispatcher.load_ledger().unwrap();
+    let slot_before = ledger_before.tasks["t-sr"]
+        .role_slots
+        .get(&role_slot_key("worker", 1))
+        .unwrap()
+        .clone();
+    let state_dir = root.path().join("spawn_state");
+    let ckpt_path = checkpoint_path_for_principal(&state_dir, &worker_id).unwrap();
+    write_checkpoint_atomic(
+        &ckpt_path,
+        &PauseCheckpoint {
+            schema_version: PAUSE_CHECKPOINT_SCHEMA_VERSION,
+            principal: worker_id.clone(),
+            role: slot_before.role.clone(),
+            scope_id: "t-sr".into(),
+            trace_id: slot_before.trace_id.clone().unwrap_or_default(),
+            session_id: slot_before.session_id.clone(),
+            cwd: Some(ws_path.clone()),
+            workspace_id: Some(ws_id.clone()),
+            pending_cl: Some("123456".into()),
+            active_form: Some("editing widget".into()),
+            turn: 1,
+            step: 4,
+            completed_steps_in_run: 3,
+            shutdown_reason: ShutdownReason::GracefulShutdown,
+            created_at_ms: 5_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(ckpt_path.is_file());
+
+    // Stop active worker cleanly.
+    let stop1 = dispatcher
+        .stop_worker(&worker_id, "human:owner", Some("pause for review"))
+        .await
+        .unwrap();
+    assert_eq!(stop1.action, WorkerLifecycleAction::Stop);
+    assert!(stop1.handled_as_task_worker);
+    assert!(!stop1.already_in_state);
+    assert_eq!(stop1.task_id.as_deref(), Some("t-sr"));
+    assert!(!spawn.handle().is_running(&worker_id));
+
+    // Task is intentionally parked without circuit-open or failure increments; workspace/CL/ckpt intact.
+    let stopped_task = store.node_get("t-sr").unwrap().unwrap();
+    assert!(is_task_user_stopped(&stopped_task));
+    assert_eq!(stopped_task.body["status"], "blocked");
+    assert_eq!(stopped_task.body["parked_stage"], PARKED_STAGE_STOPPED);
+    assert_eq!(stopped_task.body["parked_reason"], "pause for review");
+    assert_eq!(stopped_task.body["workspace_id"], ws_id);
+    assert_eq!(stopped_task.body["workspace_path"], ws_path);
+    assert_eq!(stopped_task.body["pending_cl"], "123456");
+    assert!(stopped_task.tags.iter().any(|t| t == TAG_PARKED));
+    assert!(!stopped_task.tags.iter().any(|t| t == TAG_CIRCUIT_OPEN));
+    assert_eq!(std::fs::read_to_string(&dirty_file).unwrap(), "keep my dirty edits");
+    assert!(ckpt_path.is_file(), "pause checkpoint must survive operator stop");
+
+    // Lock released and stage_cleanup_cmd invoked once.
+    let lock_node = store.node_get(&lock_node_id_for_task("t-sr")).unwrap();
+    assert!(lock_node.is_none_or(|n| n.deleted), "task lock must be released on stop");
+    assert_eq!(std::fs::read_to_string(&cleanup_log).unwrap().trim(), "t-sr");
+
+    // Ledger & actor latched without tripping global canary circuit breaker or retiring actor.
+    let ledger_stopped = dispatcher.load_ledger().unwrap();
+    assert!(!ledger_stopped.circuit_open);
+    assert_eq!(ledger_stopped.global_canary_failures, 0);
+    let rec_stopped = &ledger_stopped.tasks["t-sr"];
+    assert!(rec_stopped.parked);
+    assert_eq!(rec_stopped.consecutive_failures, 0);
+    let slot_stopped = &rec_stopped.role_slots[&role_slot_key("worker", 1)];
+    assert!(slot_stopped.parked);
+    assert!(!slot_stopped.active);
+    assert!(!slot_stopped.pending_resume);
+    assert_eq!(slot_stopped.consecutive_failures, 0);
+    let actor_stopped = actor_get(&store, &worker_id).unwrap().unwrap();
+    assert_eq!(actor_stopped.meta.get(META_MANUALLY_STOPPED), Some(&json!(true)));
+    assert!(actor_stopped.offline);
+    assert!(!impromptu_swarm::is_retired_actor(&actor_stopped));
+
+    // Duplicate stop is idempotent and does not re-run stage cleanup.
+    let stop2 = dispatcher.stop_worker(&worker_id, "human:owner", None).await.unwrap();
+    assert!(stop2.already_in_state);
+    assert_eq!(std::fs::read_to_string(&cleanup_log).unwrap().lines().count(), 1);
+
+    // Subsequent dispatcher ticks must NOT auto-respawn or delete checkpoint/workspace.
+    let r_idle = dispatcher.run_once().await.unwrap();
+    assert!(r_idle.dispatched.is_empty(), "stopped worker must stay stopped");
+    assert_eq!(remote.spawned.lock().unwrap().len(), 1);
+    assert!(ckpt_path.is_file(), "checkpoint must survive idle sweep while stopped");
+    assert_eq!(std::fs::read_to_string(&dirty_file).unwrap(), "keep my dirty edits");
+
+    // Resume clears latches and is idempotent on double-call.
+    let res1 = dispatcher.resume_worker(&worker_id).await.unwrap();
+    assert_eq!(res1.action, WorkerLifecycleAction::Resume);
+    assert!(res1.handled_as_task_worker);
+    assert!(!res1.already_in_state);
+    assert_eq!(res1.resume_stage.as_deref(), Some("dispatch"));
+    assert!(!res1.pause.paused);
+
+    let res2 = dispatcher.resume_worker(&worker_id).await.unwrap();
+    assert!(res2.already_in_state, "duplicate resume before tick must be idempotent");
+
+    let actor_cleared = actor_get(&store, &worker_id).unwrap().unwrap();
+    assert!(actor_cleared.meta.get(META_MANUALLY_STOPPED).is_none());
+
+    // Next tick resumes the same scoped worker with --resume, same workspace, dirty edits, & pending_cl.
+    let r_resumed = dispatcher.run_once().await.unwrap();
+    assert_eq!(r_resumed.dispatched.len(), 1);
+    assert_eq!(r_resumed.dispatched[0].worker_id, worker_id);
+    assert!(spawn.handle().is_running(&worker_id));
+    let spawned = remote.spawned.lock().unwrap().clone();
+    assert_eq!(spawned.len(), 2);
+    let resumed_spec = &spawned[1];
+    assert_eq!(resumed_spec.principal, worker_id);
+    assert_eq!(resumed_spec.cwd.as_deref(), Some(std::path::Path::new(&ws_path)));
+    assert!(
+        resumed_spec.extra_args.iter().any(|a| a == "--resume"),
+        "expected --resume in extra_args: {:?}",
+        resumed_spec.extra_args
+    );
+    assert_eq!(std::fs::read_to_string(&dirty_file).unwrap(), "keep my dirty edits");
+
+    let resumed_task = store.node_get("t-sr").unwrap().unwrap();
+    assert_eq!(resumed_task.body["status"], "in_progress");
+    assert_eq!(resumed_task.body["workspace_id"], ws_id);
+    assert_eq!(resumed_task.body["workspace_path"], ws_path);
+    assert_eq!(resumed_task.body["pending_cl"], "123456");
+    assert!(resumed_task.body.get("parked_stage").is_none());
+    assert!(resumed_task.body.get("parked_reason").is_none());
+    assert!(!resumed_task.tags.iter().any(|t| t == TAG_PARKED || t == TAG_CIRCUIT_OPEN));
+
+    // Calling resume while already running is idempotent (no duplicate spawn).
+    let res3 = dispatcher.resume_worker(&worker_id).await.unwrap();
+    assert!(res3.already_in_state);
+    let r_after = dispatcher.run_once().await.unwrap();
+    assert!(r_after.dispatched.is_empty());
+    assert_eq!(remote.spawned.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn worker_resume_clears_circuit_open_handles_canary_without_resubmit_and_rejects_invalid() {
+    use impromptu_swarm::{
+        role_slot_key, RunOutcome, TaskDispatchRecord, WorkerLifecycleError, PARKED_STAGE_CANARY,
+        TAG_CIRCUIT_OPEN, TAG_PARKED,
+    };
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, bridge, remote, _ctx) = build_supervisor(store.clone(), &root, false);
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 2,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: Some(SpawnWorkspace {
+            backend: Some("tempdir".into()),
+            source_cwd: Some(root.path().to_path_buf()),
+            ..SpawnWorkspace::default()
+        }),
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // 1. Step-capped / parked (circuit-open) worker with rec.parked + slot.parked + future backoff.
+    let ws_dir = root.path().join("existing_ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(ws_dir.join("wip.rs"), "// dirty").unwrap();
+    put_task(
+        &store,
+        "t-cap",
+        "blocked",
+        1,
+        &["swarm", TAG_PARKED, TAG_CIRCUIT_OPEN],
+        json!({
+            "auto_dispatched": true,
+            "dispatched_worker": "worker-t-cap",
+            "dispatched_workers": ["worker-t-cap"],
+            "workspace_id": "dev-t-cap-a1",
+            "workspace_path": ws_dir.to_string_lossy(),
+            "pending_cl": "555111",
+            "circuit_open": true,
+            "parked_stage": "dispatch",
+            "parked_reason": "turn step cap reached",
+            "consecutive_failures": 3,
+        }),
+    );
+    let mut ledger = DispatchLedger::default();
+    let mut cap_rec = TaskDispatchRecord {
+        dispatch_attempts: 1,
+        consecutive_failures: 3,
+        parked: true,
+        next_retry_at_ms: Some(i64::MAX / 4),
+        last_worker: Some("worker-t-cap".into()),
+        last_workspace_id: Some("dev-t-cap-a1".into()),
+        last_workspace_path: Some(ws_dir.to_string_lossy().into_owned()),
+        pending_cl: Some("555111".into()),
+        last_error: Some("turn step cap reached".into()),
+        ..Default::default()
+    };
+    cap_rec.role_slots.insert(
+        role_slot_key("worker", 1),
+        impromptu_swarm::RoleSlotState {
+            role: "worker".into(),
+            seat: 1,
+            binding: impromptu_swarm::PoolBinding::TaskClaim,
+            lifecycle: impromptu_swarm::RoleLifecycle::Scoped,
+            principal: "worker-t-cap".into(),
+            attempt: 1,
+            round: 1,
+            parked: true,
+            consecutive_failures: 3,
+            next_retry_at_ms: Some(i64::MAX / 4),
+            last_outcome: Some(RunOutcome::Failed),
+            ..Default::default()
+        },
+    );
+    ledger.tasks.insert("t-cap".into(), cap_rec);
+
+    // 2. Canary-parked task with submitted_cl already landed (and reviewer approval edge).
+    put_task(
+        &store,
+        "t-can",
+        "in_review",
+        1,
+        &["ui"],
+        json!({
+            "auto_dispatched": true,
+            "dispatched_worker": "worker-t-can",
+            "dispatched_workers": ["worker-t-can"],
+            "submitted_cl": 777_888,
+        }),
+    );
+    store
+        .commit_as(
+            &Caller::new("reviewer-1"),
+            &[],
+            &[CommitOp::PutEdge {
+                actor: "agent:reviewer-1".into(),
+                src: "agent:reviewer-1".into(),
+                dst: Handle::Node("t-can".into()),
+                kind: Some(EDGE_APPROVES.into()),
+            }],
+        )
+        .unwrap();
+    let can_app = store.node_get("t-can").unwrap().unwrap();
+    let mut can_body = can_app.body.clone();
+    can_body["status"] = json!("blocked");
+    can_body["parked_stage"] = json!(PARKED_STAGE_CANARY);
+    can_body["parked_reason"] = json!("canary flake");
+    can_body["circuit_open"] = json!(true);
+    can_body["canary_failures"] = json!(2);
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some("t-can".into()),
+                tags: vec!["task".into(), "ui".into(), "status:blocked".into(), TAG_PARKED.into(), TAG_CIRCUIT_OPEN.into()],
+                body: can_body,
+                expected_version: Some(can_app.version),
+            },
+        )
+        .unwrap();
+    ledger.tasks.insert(
+        "t-can".into(),
+        TaskDispatchRecord {
+            parked: true,
+            consecutive_failures: 2,
+            canary_failures: 2,
+            next_retry_at_ms: Some(i64::MAX / 4),
+            submitted_cl: Some(777_888),
+            last_worker: Some("worker-t-can".into()),
+            ..Default::default()
+        },
+    );
+
+    let ledger_sid = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some(ledger_sid),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ledger).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // Resume step-capped worker: clears all node + ledger latches while preserving workspace & CL.
+    let cap_out = dispatcher.resume_worker("worker-t-cap").await.unwrap();
+    assert_eq!(cap_out.resume_stage.as_deref(), Some("dispatch"));
+    let l_after = dispatcher.load_ledger().unwrap();
+    let r_cap = &l_after.tasks["t-cap"];
+    assert!(!r_cap.parked);
+    assert_eq!(r_cap.consecutive_failures, 0);
+    assert!(r_cap.next_retry_at_ms.is_none());
+    let s_cap = &r_cap.role_slots[&role_slot_key("worker", 1)];
+    assert!(!s_cap.parked);
+    assert_eq!(s_cap.consecutive_failures, 0);
+    assert!(s_cap.next_retry_at_ms.is_none());
+
+    let cap_node = store.node_get("t-cap").unwrap().unwrap();
+    assert!(!cap_node.tags.iter().any(|t| t == TAG_PARKED || t == TAG_CIRCUIT_OPEN));
+    assert!(cap_node.body.get("parked_reason").is_none());
+    assert!(cap_node.body.get("parked_stage").is_none());
+    assert_eq!(cap_node.body["workspace_id"], "dev-t-cap-a1");
+    assert_eq!(cap_node.body["pending_cl"], "555111");
+
+    // Resume canary-parked worker: restores status:approved and promotes without calling submit().
+    let can_out = dispatcher.resume_worker("worker-t-can").await.unwrap();
+    assert_eq!(can_out.resume_stage.as_deref(), Some("canary"));
+    let can_node = store.node_get("t-can").unwrap().unwrap();
+    assert_eq!(can_node.body["status"], "approved");
+    assert_eq!(can_node.body["submitted_cl"], 777_888);
+    assert!(can_node.body.get("parked_stage").is_none());
+
+    let sweep = dispatcher.run_once().await.unwrap();
+    assert_eq!(sweep.promoted, vec!["t-can"]);
+    assert_eq!(store.node_get("t-can").unwrap().unwrap().body["submitted_cl"], 777_888);
+    assert_eq!(sweep.dispatched.len(), 1);
+    assert_eq!(sweep.dispatched[0].task_id, "t-cap");
+    assert_eq!(std::fs::read_to_string(ws_dir.join("wip.rs")).unwrap(), "// dirty");
+    {
+        let spawned = remote.spawned.lock().unwrap();
+        assert_eq!(spawned[0].cwd.as_deref(), Some(ws_dir.as_path()));
+        assert!(spawned[0].workspace.is_none(), "must reuse existing workspace without creating a new one");
+    }
+
+    // 3. Stale calls on terminal (t-can is now done) & handed-off (in_review) workers return Conflict.
+    assert!(matches!(
+        dispatcher.resume_worker("worker-t-can").await,
+        Err(WorkerLifecycleError::Conflict(_))
+    ));
+    assert!(matches!(
+        dispatcher.stop_worker("worker-t-can", "human:owner", None).await,
+        Err(WorkerLifecycleError::Conflict(_))
+    ));
+    put_task(
+        &store,
+        "t-rev",
+        "in_review",
+        1,
+        &["host"],
+        json!({ "dispatched_worker": "worker-t-rev", "auto_dispatched": true }),
+    );
+    assert!(matches!(
+        dispatcher.resume_worker("worker-t-rev").await,
+        Err(WorkerLifecycleError::Conflict(_))
+    ));
+    assert!(matches!(
+        dispatcher.stop_worker("worker-t-rev", "human:owner", None).await,
+        Err(WorkerLifecycleError::Conflict(_))
+    ));
+
+    // 4. Unauthorized supervisor control events are rejected at both Store and bridge;
+    //    authorized standing stop/resume works.
+    let unauth_err = store
+        .emit_event(
+            &Caller::new("rogue"),
+            "agent.start",
+            "supervisor:lead",
+            Some(json!({ "principal": "standing-1", "resume": true })),
+        )
+        .unwrap_err();
+    assert!(
+        unauth_err.contains("permission denied"),
+        "expected permission denied for rogue agent.start, got: {unauth_err}"
+    );
+
+    let human = impromptu_store::human_caller();
+    let spawn_ev = store
+        .emit_event(
+            &human,
+            "agent.spawn",
+            "supervisor:lead",
+            Some(json!({ "principal": "standing-1", "role": "worker", "keep_alive": true })),
+        )
+        .unwrap();
+    for (kind, payload) in [
+        ("agent.start", json!({ "principal": "standing-1", "resume": true })),
+        ("agent.stop", json!({ "principal": "standing-1" })),
+    ] {
+        let mut forged = spawn_ev.clone();
+        forged.actor = "agent:rogue".to_string();
+        forged.kind = kind.to_string();
+        forged.payload = payload;
+        assert!(!bridge.handle_control_event(&forged).await.unwrap());
+    }
+    assert!(bridge.handle_control_event(&spawn_ev).await.unwrap());
+    assert!(spawn.handle().is_running("standing-1"));
+
+    let stop_ev = store
+        .emit_event(
+            &human,
+            "agent.stop",
+            "supervisor:lead",
+            Some(json!({ "principal": "standing-1" })),
+        )
+        .unwrap();
+    assert!(bridge.handle_control_event(&stop_ev).await.unwrap());
+    assert!(!spawn.handle().is_running("standing-1"));
+    assert_eq!(
+        impromptu_swarm::actor_get(&store, "standing-1")
+            .unwrap()
+            .unwrap()
+            .meta
+            .get(impromptu_swarm::META_MANUALLY_STOPPED),
+        Some(&json!(true))
+    );
+
+    let resume_ev = store
+        .emit_event(
+            &human,
+            "agent.start",
+            "supervisor:lead",
+            Some(json!({ "principal": "standing-1", "resume": true })),
+        )
+        .unwrap();
+    assert!(bridge.handle_control_event(&resume_ev).await.unwrap());
+    assert!(spawn.handle().is_running("standing-1"));
+    // Duplicate standing resume is idempotent and does not spawn a second instance.
+    let count_before = remote.spawned.lock().unwrap().len();
+    assert!(bridge.handle_control_event(&resume_ev).await.unwrap());
+    assert_eq!(remote.spawned.lock().unwrap().len(), count_before);
 }

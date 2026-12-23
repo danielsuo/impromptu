@@ -1,230 +1,109 @@
-# Swarm, `Spawn`, Symmetric Actors & `Lightbulb` Reference
+# Swarm, `Spawn`, Actors & Coordination Reference
 
-Progressive-disclosure reference for `plugins/swarm/` (`impromptu_swarm`), the
-symmetric `N`-human + `M`-agent Actor graph, cross-agent `Store`-scope
-coordination `Plugin`s, silent `Lightbulb` `idea` `Node`s
-(`plugins/tape/src/lightbulb.rs`), and the OSS-vs-adapter boundary. Code is the
-source of truth; every section is tagged **`[Live at HEAD]`**,
-**`[In-Flight]`**, or **`[Queued Target]`** and must be updated in the same
-change when contracts move.
+On-demand reference for `plugins/swarm/` (`impromptu_swarm`), cross-plugin task
+and landing ownership (`plugins/tasks/`, `plugins/flywheel/`,
+`plugins/workspace/`), and `Lightbulb` (`plugins/tape/src/lightbulb.rs`). See
+[`../SKILL.md`](../SKILL.md) §2 for the 5 Swarm Coordination Axioms.
 
---------------------------------------------------------------------------------
+## 1. Crate Boundary & Store-Free `Spawn` `[Live at HEAD]`
 
-## 1. Crate Layout & Store-Free Boundary (`plugins/swarm/`) `[Live at HEAD]`
+`plugins/swarm/` has zero `rusqlite` dependency, zero sibling plugin imports,
+and zero `*(Plugin|Guard|Trigger|Rule|RulePack)` public types:
 
-`plugins/swarm/` owns all child-agent lifecycle and cross-agent coordination
-(replacing the supervisor and lifecycle modules deleted from `imp/`), with zero
-`rusqlite` dependency, zero sibling plugin imports, and zero
-`*(Plugin|Guard|Trigger|Rule|RulePack)` public type names (enforced by
-`verifiers/doctor.sh`):
+-   **`default = []` (Store-free)**: Compiles
+    `plugins/swarm/src/{spawn,limits,process}.rs` against `impromptu_core` +
+    `impromptu_turn` (`plugins/swarm/tests/spawn_store_free_test.rs`).
+-   **`features = ["store"]`**: Adds `ActorBridge`, Store-scope coordination
+    `Plugin`s, the `Swarm` composite (`plugins/swarm/src/lib.rs`), and the OOP
+    `impromptu-swarm` host (`plugins/swarm/src/bin/impromptu_swarm.rs`,
+    `plugins/swarm/plugin.toml`).
+-   **`Spawn` (`plugins/swarm/src/spawn/mod.rs`, `name() == "spawn"`)**: Manages
+    child lifecycle and `agent://<id>` `EmitRouter` routing across `inproc://`
+    (`InprocOptions`: `lifetime`, `fork_mode`, `state_mode`, `workspace`,
+    `strip_role_tools`), PGID-isolated `proc://`
+    (`plugins/swarm/src/process.rs`, scrubbing `IMP_STORE_*` tokens),
+    `stdio://`, `unix://`, `RemoteTransport` schemes, and external `EmitRouter`
+    URIs (`http(s)://`, `webhook://`, `store://`, `ui://`). Exposes
+    `agent_{spawn,start,stop,reload,send,list}`, enforces `allowed_peers` on
+    peer messaging, emits `spawn.{before,started,exited,reloaded}` and
+    `agent.{message,reply,exit}`, and optionally invokes `workspace_create` via
+    `Context` (`plugins/workspace/`, `WorkspaceBackend` with `GitWorktree` /
+    `TempDir` and `workspace_{create,list,diff,sync,merge,gc}`) with zero
+    cross-plugin import or implicit auto-delete.
+-   **`SpawnLimits` (`plugins/swarm/src/limits.rs`,
+    `name() == "spawn_limits"`)**: Decoupled Agent-scope policy (priority `-50`)
+    enforcing `max_depth`, `max_children`, `max_restarts`, `max_wall_ms`,
+    backoff, and rapid-crash circuit breaking (`trace.spawn_circuit_open`).
 
--   **`default = []` (100% Store-free)**: Compiles only
-    `plugins/swarm/src/{spawn,limits,process}.rs` against `impromptu_core` and
-    `impromptu_turn` — verified by
-    `plugins/swarm/tests/spawn_store_free_test.rs`.
--   **`features = ["store"]` (`dep:impromptu_store`, still zero `rusqlite`)**:
-    Adds `ActorBridge`, `ActorLiveness`, the Store-scope coordination `Plugin`s,
-    the `Swarm` composite `Plugin` (`plugins/swarm/src/lib.rs`), and the
-    standalone OOP `impromptu-swarm` binary
-    (`plugins/swarm/src/bin/impromptu_swarm.rs`, declared in
-    `plugins/swarm/plugin.toml` with `scope = "store"`).
+## 2. Symmetric Actor Graph, Role Bundles & `ActorBridge` `[Live at HEAD]`
 
---------------------------------------------------------------------------------
+-   **Actor `Node`s (`plugins/swarm/src/actors.rs`)**: `human:<id>` and
+    `agent:<id>` share one graph contract
+    (`tags = ["actor", "human"|"agent", "role:<r>", ...]`,
+    `ActorBody { endpoints, spec, meta, heartbeat_ms }`), addressed via typed
+    `Handle`s (`human:<id>`, `agent:<id>`, `role:<r>`, `node:<id>`) and
+    connected by registered non-empty typed `Edge`s (`replies_to`, `about`,
+    `depends_on`, `subtask_of`, `assigned_to`, `approves`, `requests_changes`,
+    `derived_from`; `node.owner` = immutable creator).
+-   **Declarative `[agents.<id>]` & `[deploy.<name>]`**
+    (`plugins/swarm/src/{agent_types,agent_bundle,role_pool,role_fork}.rs`):
+    Loads versioned thin role bundles
+    (`agents/{lead,worker,reviewer,pm,cos}/AGENT.md` with YAML frontmatter
+    stripped and `<config_dir>/agents` operator overlays) onto `standing` or
+    `scoped` (`task_claim`, `task_review`, `goal_shepherd`) lease pools with
+    symmetric `role_pool.{dispatched,completed,failed,escalated}` events,
+    monotonic `tool_policy` narrowing, and `SpareQuota` scaling
+    (`plugins/swarm/src/spare_quota.rs`).
+-   **`ActorBridge` (`plugins/swarm/src/actor_bridge/mod.rs`)**: Syncs actor
+    nodes/heartbeats, mints scoped Store tokens, wires `StoreWatcher` with
+    explicit `watch_targets` (e.g. `imp/recipes/store_swarm.toml`; never broad
+    `"human"` fanout) and post-turn cursor commits, runs `InReviewReconciler`
+    (`plugins/swarm/src/actor_bridge/review_reconcile.rs`), and guarantees
+    visible thread outcomes (`plugins/swarm/src/conversation.rs`,
+    `plugins/swarm/tests/lifecycle_test.rs`: reply on success, deduplicated
+    error reply + `meta.last_turn_error` / `worker.error` on failure).
 
-## 2. Store-Free `Spawn` & `SpawnLimits` `[Live at HEAD]`
+## 3. Store-Scope Coordination Groups & Canonical Owners `[Live at HEAD]`
 
--   **`Spawn` (`plugins/swarm/src/spawn/mod.rs`, `impl core::Plugin`,
-    `name() == "spawn"`)**:
-    -   Owns runtime child lifecycle and `agent://<id>` `EmitRouter` addressing
-        (`AGENT_SCHEME = "agent"`, `parse_agent_uri`) with **zero baked-in
-        `Store`**.
-    -   Supports in-process `Context::fork` children, PGID-isolated local OS
-        child processes (`plugins/swarm/src/process.rs`: `spawn_process_group`,
-        `terminate_process_group`, `reap_process_groups`, `IMP_STORE_*` token
-        scrubbing), `stdio://` binaries, pluggable `RemoteTransport` URI
-        schemes, and zero-supervision external `EmitRouter` endpoints via plain
-        target URIs (`inproc://`, `proc://`, `stdio://`, `unix://`, `agent://`,
-        `http(s)://`, `ui://`) plus typed `InprocOptions` (`lifetime`,
-        `fork_mode`, `state_mode`, `workspace`, `strip_role_tools`).
-    -   Accepts an optional explicit `cwd` or an optional explicit `workspace`
-        (`SpawnWorkspace`, mutually exclusive with `cwd`) that delegates to the
-        registered `workspace_create` tool on `Context` (from
-        `plugins/workspace/` or a downstream single-owner workspace plugin) with
-        zero cross-plugin import and zero automatic isolation, merge, or
-        cleanup; defaults to inheriting the parent working directory.
-    -   Registers tools `agent_spawn`, `agent_start`, `agent_stop`,
-        `agent_reload` (rolling drain + restart), `agent_send`, and
-        `agent_list`, and emits `spawn.before`, `spawn.started`, `spawn.exited`,
-        `spawn.reloaded`, `agent.message`, `agent.reply`, and `agent.exit`.
--   **`SpawnLimits` (`plugins/swarm/src/limits.rs`, `impl core::Plugin`,
-    `name() == "spawn_limits"`)**:
-    -   Decoupled Agent-scope policy
-        (`on = [spawn.before, spawn.started, spawn.exited]`, priority `-50`)
-        enforcing `max_depth`, `max_children`, `max_restarts`, `max_wall_ms`,
-        exponential restart backoff, and rapid-crash circuit breaking
-        (`spawn.counts`, `spawn.restart.*`, `trace.spawn_circuit_open`) so
-        limits can be tuned or disabled without touching `Spawn`.
+Cross-agent coordination runs on `Store` hooks under explicit single-plugin
+ownership (Axioms 1–2: pure `O(1)` `store.commit.before`, zero subprocess/VCS/
+network I/O):
 
---------------------------------------------------------------------------------
+Group (`Plugin`)                   | Canonical Owner                                          | Hooks & Responsibility
+---------------------------------- | -------------------------------------------------------- | ----------------------
+`TaskDag` (`task_dag`)             | `plugins/tasks/src/dag.rs` (`plugins/tasks/plugin.toml`) | `store.commit.{before,after}`: fail-closed `depends_on`/`blocks` cycle & blocker validation + `task.unblocked` auto-unblock (**sole** `task_dag` manifest owner; `plugins/swarm/plugin.toml` declares no `task_dag` group).
+`ReviewGate` (`review_gate`)       | `plugins/swarm/src/review_gate.rs`                       | `store.commit.{before,after}`: fail-closed approval quorum (`default_required_approvals`), self-review block, `O(1)` pre-committed fast-track receipt check (`plugins/swarm/src/fast_track.rs`), `task.approved` / `review.changes_requested`.
+`LandingGate` (`landing_gate`)     | `plugins/flywheel/src/landing_gate.rs`                   | `store.commit.before`: `O(1)` landing/health precondition gate; paired with out-of-band `MergeTrain` + `PromoteTrain` (sole submit/stage/canary/promote & feedback-intake owner).
+`WakeRouter` (`wake_router`)       | `plugins/swarm/src/wake_router.rs`                       | `store.commit.after` + lifecycle events -> `wake.dispatch`: cursor-tracked (`swarm.wake.cursor.*`), `MentionsOnly` default, code-fence-safe `@mention`/`role:<r>`/channel-lead routing, sticky opt-outs.
+`AttentionCap` (`attention_cap`)   | `plugins/swarm/src/attention_cap.rs`                     | `wake.dispatch`, `cron.tick`, `store.commit.before`: coalesces/rate-limits `wake.dispatch -> wake.deliver` (`trace.wake_coalesced`) and bounds open `idea` nodes.
+`ActorLiveness` (`actor_liveness`) | `plugins/swarm/src/actor_bridge/liveness.rs`             | `store.commit.after`, `cron.tick`: marks stale-heartbeat agent actors offline (`trace.actor_offline`; never expires humans).
+`PathLocks` / `PoolCaps`           | `plugins/swarm/src/{path_locks,pool_caps}.rs`            | Legacy `plugins/swarm/plugin.toml` lease/cap groups (superseded in isolated-workspace pools by `[deploy.*].max_concurrent`, `SpareQuota`, and `MergeTrain`).
 
-## 3. Symmetric `N`-Human & `M`-Agent Actor Graph + `ActorBridge` `[Live at HEAD]`
+### Scoped `pm-task-<id>` Shepherds (`plugins/swarm/src/goal_pm.rs`) `[Live at HEAD]`
 
-Humans and agents share **one** symmetric graph representation in `Store`
-(`plugins/swarm/src/actors.rs`, `plugins/swarm/src/actor_bridge/mod.rs`) —
-scaling uniformly from 1 human + 1 agent to `N` humans + `M` agents:
+`goal_upsert` with `owner = "pm:new"` / `"role:pm"` binds scoped
+`agent:pm-task-<id>` (`PoolScope::Goal`, `PoolBinding::GoalShepherd`); focused
+single-slice tasks stay on the zero-`pm` fast lane. While open and wakeable,
+`agent:pm-task-<id>` directly handles `origin_thread_id` follow-ups and
+goal-scoped task/wait/error/escalation wakes (explicit `@lead`, `pm`
+escalations, and offline/missing shepherds route to `lead`), sleeps at zero
+tokens between wakes, emits a compact `goal.pm_receipt` on terminal close,
+retires idempotently, and appears in `lead`'s tail-appended `[active-pm-tasks]`
+index (preserving KV cache).
 
--   **Actor `Node`s**: `id = "human:<id>"` or `"agent:<id>"`,
-    `tags = ["actor", "human" | "agent", "role:<r>", ...]`,
-    `body = ActorBody { endpoints: Vec<String>, spec, meta, heartbeat_ms }`
-    (plain validated `<scheme>://` URIs routed via `core::EmitRouter`), and
-    active work tracked via `working_on` `Edge`s.
--   **Addressing & targets**: Typed graph `Handle`s (`human:<id>`, `agent:<id>`,
-    `role:<r>`, `node:<id>`) and URI schemes (`human://<id>`, `agent://<id>`).
-    Assignments, dependencies, reviews, approvals, subscriptions, ownership,
-    escalations, and `idea` proposals all connect `human:*` and `agent:*` nodes
-    through the same `Node + Edge + StoreEvent` primitives.
--   **`ActorBridge` (`plugins/swarm/src/actor_bridge/mod.rs`,
-    `impl core::Plugin`, `name() == "actor_bridge"`)**:
-    -   Agent-scope bridge synchronizing an agent's Actor `Node`, heartbeats,
-        restart ledger, `agent_upsert` / `agent_list` tools,
-        `SwarmCapacityWatchdog`, and `StoreWatcher` subscriptions (with
-        at-least-once post-turn `watcher_cursors` commits via
-        `StoreWatcherHooks::cursor_advance` and `InReviewReconciler` in
-        `plugins/swarm/src/actor_bridge/review_reconcile.rs` for idle reviewer
-        startup/periodic `status:in_review` recovery).
-    -   Role `watch_targets` (for example in `imp/recipes/store_swarm.toml`)
-        must target explicit role/agent handles (`["role:chat"]`, never broad
-        `"human"` actor fanout) so unrelated roles do not wake on each other's
-        posts.
-    -   **Visible Outcome Guarantee (never Thinking-then-silent)**: When an
-        agent wakes on a conversational thread, success commits a reply via
-        `reply_in_store` (`plugins/swarm/src/conversation.rs`), while failure
-        (`model_error`, `error`, `denied`, `aborted`) records
-        `meta.last_turn_error`, escalates `worker.error` when configured, and
-        commits a deduplicated in-thread error reply — regression-tested in
-        `plugins/swarm/tests/lifecycle_test.rs`.
+## 4. `Lightbulb`, OSS Seam & In-Flight Contracts
 
---------------------------------------------------------------------------------
-
-## 4. Cross-Agent `Store`-Scope Coordination `Plugin`s `[Live at HEAD]`
-
-Single-agent rules belong on the Agent `Context` (`references/kernel.md` §4);
-strictly **cross-agent** coordination registers on `Store`'s hook `Context` /
-`EventQueue` (in-proc via `Swarm` / `Store::install_hook_plugin`, or OOP via
-`impromptu-swarm` in `[plugins]`). Each group is a standalone `core::Plugin`
-declared under `[[groups]]` in `plugins/swarm/plugin.toml`, toggled via
-`[plugins.<group>]`, and implemented with multi-event `OR` `Func.on` +
-`Option<StateFn>` + `StoreAfterCommit` (zero `RulePack` wrapper):
-
-`Plugin` (`[[groups]]` name)       | Module                                       | `on` (`OR` dispatch)                                                                 | `emits` & `StateFn` keys                                                                                                                         | Responsibility
----------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | --------------
-`ActorLiveness` (`actor_liveness`) | `plugins/swarm/src/actor_bridge/liveness.rs` | `store.commit.after`, `cron.tick` (`requires: [store, cron]`)                        | emits `trace.actor_offline`; reads `node:agent:*`                                                                                                | Marks stale-heartbeat agent actors `offline` (`DEFAULT_ACTOR_TTL_MS`).
-`TaskDag` (`task_dag`)             | `plugins/swarm/src/task_dag.rs`              | `store.commit.before`, `store.commit.after`                                          | emits `task.unblocked` (`node.unblocked`); reads `node:*`, `edges?kind=blocks`, `edges?kind=depends_on`                                          | Validates dependency edges and CAS-unblocks ready dependent tasks when blockers finish.
-`PathLocks` (`path_locks`)         | `plugins/swarm/src/path_locks.rs`            | `store.commit.before`, `store.commit.after`, `cron.tick` (`requires: [store, cron]`) | emits `trace.lock_released`, `trace.lock_expired`; reads `node:lock:*`, `edges?kind=claims`, r/w `swarm.locks.index`                             | Enforces shared/exclusive glob path leases (`patterns_overlap`) and reaps expired leases.
-`ReviewGate` (`review_gate`)       | `plugins/swarm/src/review_gate.rs`           | `store.commit.before`, `store.commit.after`                                          | emits `task.approved`, `review.changes_requested`; reads `node:*` and `approves`/`requests_changes`/`review_by`/`working_on`/`assigned_to` edges | Vetoes unapproved completion and transitions tasks on reviewer verdicts.
-`PoolCaps` (`pool_caps`)           | `plugins/swarm/src/pool_caps.rs`             | `store.commit.before`                                                                | emits `trace.pool_cap_reached`; r/w `swarm.pool.*`                                                                                               | Enforces per-pool and per-tier active concurrency ceilings.
-`WakeRouter` (`wake_router`)       | `plugins/swarm/src/wake_router.rs`           | `store.commit.after`, `task.unblocked`, `task.approved`, `review.changes_requested`  | emits `wake.dispatch`; reads `edges?kind=subscribes`, r/w `swarm.wake.cursor.*`                                                                  | Resolves `@mention`s, `role:<r>` targets, and `subscribes` edges with per-actor watermark cursors.
-`AttentionCap` (`attention_cap`)   | `plugins/swarm/src/attention_cap.rs`         | `store.commit.before`, `wake.dispatch`, `cron.tick` (`requires: [store, cron]`)      | emits `wake.deliver`, `trace.wake_coalesced`; r/w `swarm.attention.*`                                                                            | Coalesces/rate-limits outbound wakes and caps/deduplicates open `idea` `Node`s per scope.
-
---------------------------------------------------------------------------------
-
-## 5. Three-Layer Rule Encoding & Silent `Lightbulb` Ideas `[Live at HEAD]`
-
-Encode operational rules at the lowest deterministic layer:
-
-1.  **Layer 1 — Hard invariants**: Rust `core::Func`s installed via decoupled
-    `core::Plugin`s on Agent or `Store` `Context` (`ProtectedWrites`, `SafeFs`,
-    `ReviewGate`, `PathLocks`, `TaskDag`, `PoolCaps`, `SpawnLimits`).
-2.  **Layer 2 — Tunable budgets, toggles & schedules**: Declarative TOML
-    (`[plugins.<group>]`, `[[cron]]`) and versioned `Store` `Node`s consumed via
-    `StateFn` and `ConfigWatch<T>`.
-3.  **Layer 3 — Judgment & craft**: `SKILL.md` playbooks and repository
-    guidelines; graduate repeatable friction down into Layer 1 or Layer 2.
-
-### Silent Closure / `Lightbulb` (`plugins/tape/src/lightbulb.rs`) `[Live at HEAD]`
-
--   `Lightbulb` (`impl core::Plugin`, `name() == "lightbulb"`, Agent scope,
-    decoupled from `Tape` via `[plugins.lightbulb]`) subscribes to
-    `["turn.done", "tool.done", "turn.error"]`, tracks repeated errors/calls in
-    `state["lightbulb.signals"]`, and emits `trace.idea_proposed`.
--   Never edits `TurnState.messages` or the system prompt (and skips writes on
-    `dry_run`). When a `Store` is attached, it silently commits fingerprinted
-    `Node`s (`id = "idea_<key>"`,
-    `tags = ["idea", "status:open", "scope:<scope>"]`) under `agent:lightbulb`,
-    bounded and deduplicated on `store.commit.before` by Store-scope
-    `AttentionCap`.
--   Human triage (`ui/src/api_friction.rs`, `references/ui.md` §3) either
-    promotes an `idea` to a `decision` `Node` (`status:promoted` + `promoted_to`
-    `Edge`, freeing its `AttentionCap` slot) or dismisses it
-    (`status:dismissed` + `dismissed_by` `Edge`).
-
---------------------------------------------------------------------------------
-
-## 6. OSS `plugins/swarm/` vs Platform-Specific Adapters `[Live at HEAD]`
-
--   **OSS (`plugins/swarm/` and sibling OSS crates)** owns generic runtime
-    spawning (`Spawn`, `SpawnLimits`), the symmetric `human:*` / `agent:*` Actor
-    graph, `ActorBridge`, all generic Store coordination `Plugin`s (`TaskDag`,
-    `PathLocks`, `ReviewGate`, `PoolCaps`, `WakeRouter`, `AttentionCap`,
-    `ActorLiveness`), `Lightbulb`, and generic extension traits/RPCs
-    (`RemoteTransport`, `StoreBackend` / `store/*` RPC, `store.commit.*`,
-    `[[groups]]`).
--   **Downstream / platform-specific swarm adapters (outside OSS)** plug onto
-    those exact seams — registering `scope = "store"` or `scope = "agent"`
-    `core::Plugin`s for organization-specific distributed database backends,
-    custom VCS and code-review submission gates, remote VM/cluster placement,
-    and internal model-pool quota guardrails — with **zero** proprietary names,
-    paths, or special cases inside `plugins/swarm/` or `skills/`.
-
---------------------------------------------------------------------------------
-
-## 7. In-Flight & Queued Swarm / Workspace Contracts
-
-### `ContractGraph` Parity & Cross-Scope Relays `[In-Flight]`
-
--   Installs each `Swarm` sub-plugin via `ctx.install` so `installed_plugins()`
-    and `meta["plugin"]` track every Store coordination group individually,
-    deduplicates `plugins/swarm/src/lib.rs`'s `annotate_func` onto
-    `impromptu_core::annotate_contract`, models explicit cross-scope relays
-    (`Store` `wake.deliver` -> `Agent` `store.event`; `Agent` `spawn.before` ->
-    `Store` `store.commit.before`), and enforces connected-group cascade toggles
-    (such as `wake_router` <-> `attention_cap`).
-
-### Standalone Non-Prescriptive `Workspace` Plugin `[Live at HEAD]`
-
--   Ships `plugins/workspace/` (`Workspace` implementing `core::Plugin`,
-    `plugins/workspace/plugin.toml` / `impromptu-workspace`, zero sibling plugin
-    or `Store` dependencies) with a pluggable `WorkspaceBackend` trait
-    (`GitWorktree` and `TempDir` in OSS; custom VCS backends supplied by
-    downstream adapter plugins) and tools `workspace_create`, `workspace_list`,
-    `workspace_diff`, `workspace_sync`, `workspace_merge`, and `workspace_gc`
-    (refusing dirty or unmerged deletion unless `force: true`).
--   Decouples `plugins/swarm/src/spawn/mod.rs` from workspace isolation with
-    zero `swarm -> workspace` import: when a caller explicitly passes
-    `workspace` (`SpawnWorkspace`) to `agent_spawn` or `agent_start`, `Spawn`
-    invokes the registered `workspace_create` tool through `Context` and binds
-    the returned path without auto-merging or auto-deleting on exit, stop, or
-    reload.
-
-### URI-Inferred Topology, Warm `inproc://` & Spare-Quota Draining
-
--   **URI-inferred `EmitRouter` actor topology**: Plain validated URI strings
-    handled by owning plugins on `core::EmitRouter` (`inproc://`, `proc://`,
-    `stdio://`, `unix://`, and `agent://` in `plugins/swarm/`; `http(s)://` and
-    `webhook://` in `plugins/net/`; `store://` in `plugins/store/`; `ui://` in
-    `ui/`; and out-of-tree remote schemes via `RemoteTransport` / OOP
-    `emit/handle`), letting external actors join a `Store` without local process
-    supervision.
--   **Configurable `inproc://` spawns**: Explicit per-spawn options with clean
-    defaults — `lifetime` (`parent_scoped` child `CancellationToken` default |
-    `detached`), `fork_mode` (`warm` via `Context::fork` + `ForkHook` default |
-    `cold`), `state_mode` (`shared_inproc` default | `rpc`), `workspace`
-    (`inherit` default | `worktree` / `clone`), and `role`-scoped tool
-    stripping.
--   **Store domain absorption, `WakeRouter` code-block filter & `SpareQuota`**:
-    Absorb actor, conversation, steer, and dependency-readiness modules moved
-    out of `plugins/store/` (`references/store.md` §6); ignore `@mention` tokens
-    inside CommonMark inline code spans, fenced code blocks, and indented code
-    blocks in `WakeRouter::extract_mentions_and_roles`; and add a Store-scope
-    `SpareQuota` policy draining queued backlog tasks near quota-reset windows
-    alongside shared `QuotaGuard` marks (`references/kernel.md` §5).
+-   **`Lightbulb` (`plugins/tape/src/lightbulb.rs`, `[Live at HEAD]`)**:
+    Decoupled Agent-scope observer on `turn.done` / `tool.done` / `turn.error`
+    (never mutates prompts; skips `dry_run`), silently proposing deduplicated
+    `idea` nodes (`agent:lightbulb`) triaged via `ui/src/api_friction.rs`.
+-   **OSS vs. downstream adapters (`[Live at HEAD]`)**: OSS owns generic
+    spawning, actors, typed Store coordination, `Workspace`, `Flywheel`, and
+    extension traits (`RemoteTransport`, `StoreBackend` RPC, `[[groups]]`);
+    downstream adapters attach distributed Store backends, custom VCS/review
+    gates, and remote VM transports outside OSS with zero proprietary tokens in
+    `plugins/` or `skills/`.
+-   **`ContractGraph` cross-scope parity (`[In-Flight]`)**: Individual
+    `ctx.install` tracking via `impromptu_core::annotate_contract`, explicit
+    Store/Agent relay edges, and connected-group cascade toggles (`wake_router`
+    <-> `attention_cap`).

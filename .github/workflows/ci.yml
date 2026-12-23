@@ -116,7 +116,8 @@ jobs:
           fi
           /usr/bin/google-chrome --version
 
-      - name: Build store binary & run Chrome CDP UI smoke tests
+      - name: Build store & plugin binaries and run Chrome CDP UI smoke tests
         run: |
           cargo build -p impromptu_store --features sqlite --bin impromptu-store
-          cargo test -p impromptu_ui --test workspace_p3e_p4_test --test impromptu_ui_test -- --test-threads=2
+          cargo build -p impromptu_skills --bin impromptu-skills -p impromptu_tape --bin impromptu-tape -p impromptu_feedback --bin impromptu-feedback -p impromptu_models --bin impromptu-models
+          cargo test -p impromptu_ui --test ui_cdp_core_test --test ui_cdp_feedback_test --test ui_cdp_layout_test --test impromptu_ui_test -- --test-threads=2

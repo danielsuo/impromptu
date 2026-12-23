@@ -167,7 +167,10 @@ fn tape_method_specs_constants_and_plugin_toml_parity() {
     )
     .unwrap();
     assert!(manifest.tools.is_empty());
-    assert_eq!(manifest.emit_allow, vec!["trace.idea_proposed".to_string()]);
+    assert_eq!(
+        manifest.emit_allow,
+        vec!["trace.idea_proposed".to_string(), "trace.skill_prune_audit".to_string()]
+    );
     let expected_consumed: BTreeSet<String> =
         TAPE_CONSUMED_EVENTS.iter().map(|s| (*s).into()).collect();
     let cb_patterns: BTreeSet<String> = manifest
@@ -699,7 +702,7 @@ async fn r1_p1_lightbulb_commits_as_authenticated_principal_on_armed_store_witho
 
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("armed_lb.db");
-    let sock = tmp.path().join("lb.sock");
+    let sock = impromptu_store::resolve_shared_store_socket_path(&db_path);
     let sock_s = sock.clone();
     let srv = tokio::task::spawn_blocking(move || SharedStoreServer::spawn(None, None, &sock_s))
         .await
@@ -817,4 +820,130 @@ async fn r1_p1_lightbulb_commits_as_authenticated_principal_on_armed_store_witho
 
     drop(store);
     drop(srv);
+}
+
+#[tokio::test]
+async fn skill_prune_audit_enqueues_deduplicated_spare_quota_task_and_serves_rpcs() {
+    use impromptu_store::{RpcStoreOpener, StoreOpener, StoreTarget};
+    use impromptu_tape::{
+        SkillPruneAudit, SkillPruneAuditInput, SkillPruneAuditReport, SkillPruneAuditState,
+        SkillTelemetryInput, SkillTelemetryReport, EVENT_TRACE_SPARE_QUOTA_DISPATCH,
+        METHOD_TAPE_SKILL_PRUNE_AUDIT, METHOD_TAPE_SKILL_TELEMETRY,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("skills/unused")).unwrap();
+    std::fs::write(
+        repo.join("skills/unused/SKILL.md"),
+        "---\nname: unused\ndescription: Unused skill.\n---\nBody\n",
+    )
+    .unwrap();
+    let store = RpcStoreOpener::default()
+        .open(&StoreTarget::Sqlite(tmp.path().join("audit_store.db")))
+        .unwrap();
+    let mut policy = SkillPruneAudit::default()
+        .with_store(store.clone())
+        .with_principal("agent:auditor");
+    policy.min_sessions = 0;
+    policy.repo_root = fixture_str(&repo);
+    policy.enqueue_backlog_task = true;
+
+    let first = policy
+        .evaluate_event(
+            EVENT_TRACE_SPARE_QUOTA_DISPATCH,
+            &json!({"force": true}),
+            SkillPruneAuditState::default(),
+            false,
+            5_000_000,
+        )
+        .await;
+    let tid = first.report.unwrap().enqueued_task_id.expect("enqueued spare-quota task");
+    let created = store.node_get(&tid).unwrap().expect("task node stored");
+    for tag in ["task", "status:todo", "priority:3", "spare-quota", "backlog", "skill-hygiene"] {
+        assert!(created.tags.iter().any(|t| t == tag), "missing tag {tag} in {:?}", created.tags);
+    }
+    // Second identical audit is CAS-deduplicated (does not overwrite or re-enqueue).
+    let second = policy
+        .evaluate_event(
+            EVENT_TRACE_SPARE_QUOTA_DISPATCH,
+            &json!({"force": true}),
+            first.state,
+            false,
+            6_000_000,
+        )
+        .await;
+    assert!(second.report.unwrap().enqueued_task_id.is_none());
+
+    // Live OOP RPC round-trip for `tape/skill_telemetry` and `tape/skill_prune_audit`.
+    let bin = find_tape_bin();
+    let mut child = tokio::process::Command::new(&bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn impromptu-tape binary");
+    let peer = RpcPeer::spawn(
+        BufReader::new(child.stdout.take().unwrap()),
+        child.stdin.take().unwrap(),
+        RpcRegistry::new(),
+    );
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: RPC_VERSION,
+                agent_id: "audit-cli".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let tel: SkillTelemetryReport = peer
+        .call_typed(
+            METHOD_TAPE_SKILL_TELEMETRY,
+            &SkillTelemetryInput { repo_root: fixture_str(&repo), ..Default::default() },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tel.zero_read_skills, vec!["unused"]);
+    let audit: SkillPruneAuditReport = peer
+        .call_typed(
+            METHOD_TAPE_SKILL_PRUNE_AUDIT,
+            &SkillPruneAuditInput {
+                telemetry: SkillTelemetryInput { repo_root: fixture_str(&repo), ..Default::default() },
+                force: true,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.candidates.len(), 1);
+    assert_eq!(audit.candidates[0].skill_name, "unused");
+    let bad_pct: Result<SkillPruneAuditReport, _> = peer
+        .call_typed(
+            METHOD_TAPE_SKILL_PRUNE_AUDIT,
+            &SkillPruneAuditInput { low_read_through_pct: Some(150), ..Default::default() },
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(bad_pct.unwrap_err().code, RpcErrorCode::InvalidParams.code());
+    let _ = peer
+        .notify(
+            METHOD_PLUGIN_SHUTDOWN,
+            serde_json::to_value(ShutdownParams { reason: "skill_audit_test".into() }).unwrap(),
+        )
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+}
+
+fn fixture_str(p: &std::path::Path) -> Option<String> {
+    Some(p.to_string_lossy().into_owned())
 }

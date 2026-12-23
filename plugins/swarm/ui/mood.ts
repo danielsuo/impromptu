@@ -2,7 +2,7 @@
 // Zero DOM dependencies, zero I/O, zero cross-plugin imports.
 
 import type { EdgeRecord, Handle, JsonValue, NodeRecord } from '@imp/core/state.js';
-import { formatCompactSpan, isGenericHumanHandle, normalizeUserHandle } from './tokens.js';
+import { formatAgentHandle, formatCompactSpan, isGenericHumanHandle, normalizeUserHandle, shortMessageId } from './tokens.js';
 
 export const DEFAULT_WORKING_HOLD_MS = 1_500;
 export const DEFAULT_STALE_AFTER_MS = 180_000;
@@ -166,6 +166,7 @@ export interface RolePoolSnapshot {
   readonly sandbox: string;
   readonly workspaceMode: string;
   readonly readOnly: boolean;
+  readonly stopped?: boolean;
   readonly paused: boolean;
   readonly pauseReason: string;
   readonly latestRun: RoleRunReceiptSummary | null;
@@ -185,6 +186,7 @@ export interface RolePoolsSnapshot {
   readonly pauseReason: string;
   readonly pausedAtMs: number | null;
   readonly pausedByExternalOverride: boolean;
+  readonly canaryCircuitOpen?: boolean;
   readonly configWritable: boolean;
   readonly configWritableReason: string;
 }
@@ -722,7 +724,9 @@ export function projectAgents(
     const endpoints = Array.isArray(b['endpoints']) ? b['endpoints'].map(asStr).filter(Boolean) : [];
     const offline = node.tags.includes('offline') || asBool(pick('offline')) || asBool(pick('manually_stopped'));
     const workingOn = workingOnByAgent.get(id) ?? asStr(pick('working_on') ?? pick('workingOn'));
-    const threadRef = asStr(pick('thread_id') ?? pick('threadId') ?? pick('active_thread')).replace(/^node:/, '');
+    const threadRef = asStr(
+      pick('thread_id') ?? pick('threadId') ?? pick('active_thread') ?? pick('fork_origin_thread'),
+    ).replace(/^node:/, '');
     const msgRef = asStr(pick('message_id') ?? pick('messageId') ?? pick('active_message')).replace(/^node:/, '');
 
     const input: AgentInput = {
@@ -892,7 +896,7 @@ function matchesStatusBucket(a: ClassifiedAgent, bucket: string): boolean {
     case 'idle': return a.state === 'idle';
     case 'offline': return a.state === 'offline';
     case 'error': case 'throttled': case 'blocked': case 'stale': return a.state === bucket;
-    case 'paused': return a.isPool === true && a.state === 'blocked';
+    case 'paused': return a.isPool === true && (a.state === 'blocked' || a.state === 'offline');
     default: return a.state === bucket;
   }
 }
@@ -1008,7 +1012,8 @@ export function projectRolePoolRow(
   const latestLabel = latest ? (latest.scopeTitle || latest.scopeId) : '';
   const latestParts: string[] = [];
   if (latest && latestLabel) {
-    latestParts.push(`Last: ${latestLabel}${latest.principal ? ` (@${latest.principal})` : ''}`);
+    const who = latest.principal ? formatAgentHandle(latest.principal) : '';
+    latestParts.push(`Last: ${latestLabel}${who ? ` (${who})` : ''}`);
   }
   if (shortTrace) latestParts.push(`trace ${shortTrace}`);
   const latestText = latestParts.join(' · ');
@@ -1018,7 +1023,12 @@ export function projectRolePoolRow(
   let attention = false;
   let attentionReason = '';
   let activitySummary: string;
-  if (pool.paused) {
+  if (pool.stopped) {
+    const stopReason = pool.pauseReason.trim() || 'Stopped by operator';
+    state = 'offline';
+    stateLabel = `Stopped · ${activeCount}/${max}`;
+    activitySummary = latestText ? `${stopReason} · ${latestText}` : stopReason;
+  } else if (pool.paused) {
     state = 'blocked';
     stateLabel = `Paused · ${activeCount}/${max}`;
     attention = true;
@@ -1164,4 +1174,102 @@ export function filterAgents(
   });
   out.sort(compareClassifiedAgents);
   return out;
+}
+
+/** Shortens a long filesystem path to its trailing segments (full path stays in `title`). */
+export function compactWorkspacePath(raw: string, maxChars = 38): string {
+  const trimmed = raw.trim().replace(/\/+$/, '') || (raw.trim().startsWith('/') ? '/' : '');
+  if (!trimmed || trimmed.length <= maxChars) return trimmed;
+  const parts = trimmed.split('/').filter(Boolean);
+  if (parts.length <= 2) return trimmed;
+  const tail3 = `…/${parts.slice(-3).join('/')}`;
+  if (tail3.length <= maxChars) return tail3;
+  return `…/${parts.slice(-2).join('/')}`;
+}
+
+/** Strips embedded widget blocks, raw HTML, and lightweight Markdown syntax for single-line previews. */
+export function cleanPreviewText(raw: string, max = 140): string {
+  const plain = raw
+    .replace(/<html-(?:inline|widget)[\s\S]*?<\/html-(?:inline|widget)>/gi, ' [widget] ')
+    .replace(/```[^\n]*\n?/g, ' ')
+    .replace(/~~~[^\n]*\n?/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/<\/?[a-z][a-z0-9-]*(?:\s[^>]*)?>/gi, ' ')
+    .replace(/(^|\n)\s{0,3}#{1,6}\s+/g, '$1')
+    .replace(/(^|\n)\s*(?:[-*+]|>+)\s+/g, '$1')
+    .replace(/(\*\*|__|~~|`)/g, '')
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return plain.length <= max ? plain : `${plain.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
+}
+
+/** Resolved single-line preview snippet and jump target for an agent's active question/thread. */
+export interface AgentActiveThread {
+  readonly text: string;
+  readonly target: { readonly threadId?: string; readonly focusId?: string };
+  readonly loaded: boolean;
+}
+
+const stripNodeRef = (v: unknown): string => asStr(v).replace(/^node:/i, '').trim();
+
+/** Resolves an agent's active thread/message preview from explicit actor refs and loaded Store state. */
+export function resolveAgentActiveThread(
+  state: AgentState,
+  workingOn: string,
+  actor: NodeRecord | null | undefined,
+  messagesById: ReadonlyMap<string, { readonly id: string; readonly rootId: string | null; readonly body: string; readonly isAudit: boolean }>,
+  lookupNode?: (id: string) => NodeRecord | undefined,
+): AgentActiveThread | null {
+  const workRef = stripNodeRef(workingOn);
+  const active = state !== 'idle' && state !== 'offline';
+  if (state === 'offline' || (!active && !workRef)) return null;
+  const b = actor && isObj(actor.body) ? actor.body : null;
+  const m = b && isObj(b['meta']) ? b['meta'] : null;
+  const pick = (k: string): unknown => b?.[k] ?? m?.[k];
+  const threadRefs = active
+    ? ['active_thread', 'thread_id', 'threadId', 'fork_origin_thread', 'origin_thread']
+        .map((k) => stripNodeRef(pick(k))).filter(Boolean)
+    : [];
+  const rawNodes = active && Array.isArray(pick('active_nodes')) ? (pick('active_nodes') as unknown[]) : [];
+  const refs = active
+    ? [
+        ...['active_node', 'active_message', 'message_id', 'messageId', 'fork_origin_node', 'origin_node']
+          .map((k) => stripNodeRef(pick(k))),
+        ...rawNodes.map(stripNodeRef),
+        workRef,
+        ...threadRefs,
+      ]
+    : [workRef];
+  const explicitThread = threadRefs[0] ?? '';
+  const seen = new Set<string>();
+  const nonMsg = new Set<string>();
+  for (const id of refs) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const msg = messagesById.get(id);
+    if (msg) {
+      if (msg.isAudit) { nonMsg.add(id); continue; }
+      const text = cleanPreviewText(msg.body, 140);
+      if (!text) continue;
+      const threadId = msg.rootId || explicitThread || msg.id;
+      return { text, target: msg.id !== threadId ? { threadId, focusId: msg.id } : { threadId }, loaded: true };
+    }
+    const node = lookupNode?.(id);
+    if (!node || node.deleted) continue;
+    const nb = isObj(node.body) ? node.body : null;
+    const kind = asStr(nb?.['kind']).toLowerCase();
+    const isMsg = (node.tags.includes('message') || node.tags.includes('post'))
+      && !node.tags.includes('audit') && !node.tags.includes('system')
+      && nb?.['audit'] !== true && kind !== 'audit' && kind !== 'system';
+    if (!isMsg) { nonMsg.add(id); continue; }
+    const text = cleanPreviewText(asStr(nb?.['title']) || asStr(nb?.['body']) || asStr(nb?.['text']), 140);
+    if (!text) continue;
+    const threadId = stripNodeRef(nb?.['thread_id'] ?? nb?.['reply_to']) || explicitThread || id;
+    return { text, target: id !== threadId ? { threadId, focusId: id } : { threadId }, loaded: true };
+  }
+  const fallbackThread = threadRefs.find((id) => !nonMsg.has(id));
+  return fallbackThread
+    ? { text: `Thread #${shortMessageId(fallbackThread)}`, target: { threadId: fallbackThread }, loaded: false }
+    : null;
 }

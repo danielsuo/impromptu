@@ -1,0 +1,22 @@
+# {{TITLE}} (`{{NAME}}`)
+
+{{DESCRIPTION}}
+
+Asset-only Impromptu plugin bundle (no subprocess or Rust crate). Declare
+bundled skills, widgets, layouts, or themes in `plugin.toml` and keep
+`[capabilities].allow` scoped strictly to the asset types this bundle ships.
+
+## Layout
+
+-   `plugin.toml` — manifest (`rpc_version = 1`, least-privilege
+    `[capabilities]`).
+-   `tests/{{SNAKE}}_test.sh` — manifest and bundled-asset contract tests.
+-   `verifiers/verify.sh` — self-contained verifier (tests, optional strict-TS
+    widget check, and `imp plugin {check,compat}`).
+{{OPTIONAL_LAYOUT_BULLETS}}
+## Validate & Register
+
+```bash
+./verifiers/verify.sh
+imp plugin add .
+```

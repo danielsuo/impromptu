@@ -15,16 +15,46 @@ path = "src/bin/impromptu_flywheel.rs"
 name = "flywheel_test"
 path = "tests/flywheel_test.rs"
 
+[[test]]
+name = "ui_fast_test"
+path = "tests/ui_fast_test.rs"
+
+[[test]]
+name = "media_test"
+path = "tests/media_test.rs"
+
+[[test]]
+name = "health_test"
+path = "tests/health_test.rs"
+
+[[test]]
+name = "efficiency_test"
+path = "tests/efficiency_test.rs"
+
+[[test]]
+name = "shift_left_test"
+path = "tests/shift_left_test.rs"
+
 [dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+clap.workspace = true
+flate2.workspace = true
+globset.workspace = true
 impromptu_core.workspace = true
 impromptu_store.workspace = true
 impromptu_turn.workspace = true
+nix.workspace = true
+reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+impromptu_github.workspace = true
 impromptu_swarm = { workspace = true, features = ["store"] }
-tempfile.workspace = true

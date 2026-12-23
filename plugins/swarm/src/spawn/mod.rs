@@ -61,6 +61,14 @@ pub const STATE_SPAWN_TARGET_PREFIX: &str = "spawn.target.";
 /// Optional workspace-creation tool invoked only when a spawn request explicitly sets `workspace`
 /// (or an `inproc://` target sets `workspace=worktree|clone`).
 pub const TOOL_WORKSPACE_CREATE: &str = "workspace_create";
+/// Stop reason for an intentional, non-destructive operator/supervisor stop that latches
+/// `stopped_by_parent` / `manually_stopped` while preserving any saved pause checkpoint for an
+/// explicit `Resume`.
+pub const STOP_REASON_SUPERVISOR_CONTROL: &str = "supervisor_control_stop";
+
+pub(super) fn stop_reason_preserves_checkpoint(reason: Option<&str>) -> bool {
+    matches!(reason, Some("parent_shutdown" | "idle_page_out" | STOP_REASON_SUPERVISOR_CONTROL))
+}
 
 enum ActiveRuntime {
     Inproc {
@@ -139,6 +147,7 @@ pub(crate) struct RecordedExit {
     pub(crate) exit_code: Option<i32>,
     pub(crate) summary: String,
     pub(crate) stopped_by_parent: bool,
+    pub(crate) stop_reason: Option<String>,
 }
 
 struct SpawnShared {
@@ -701,7 +710,9 @@ impl SpawnHandle {
         let saved = lock_or_recover(&self.shared.saved_specs);
         let prefix = role
             .chars()
+            .map(|c| if c == '/' { '-' } else { c })
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(112)
             .collect::<String>();
         let prefix = if prefix.is_empty() { "worker".to_string() } else { prefix };
         for _ in 0..10_000 {

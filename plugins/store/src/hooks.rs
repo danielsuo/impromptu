@@ -8,6 +8,10 @@ use crate::backend::{
     CommitOp, CommitResult, Edge, Handle, Node, Precondition, StoreBackend, StoreEvent, StoreRead,
     StoreReadResult, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
+use crate::orm::{
+    EdgeSchema, GraphSchemaHandle, GraphSchemaProvider, GraphSchemaRegistry, NodeSchema, TypedEdge,
+    TypedNode,
+};
 use crate::policy::{
     format_state_node_id, ProtectedWrites, PERMISSION_DENIED_PREFIX, PROTECTED_WRITES_PLUGIN,
 };
@@ -148,6 +152,7 @@ pub struct StoreHooks {
     store_id: String,
     backend: std::sync::Weak<dyn StoreBackend>,
     ctx: RwLock<Arc<Context>>,
+    schema_registry: RwLock<Option<GraphSchemaHandle>>,
     commit_gate: tokio::sync::Mutex<()>,
     after_tx: mpsc::UnboundedSender<AfterBatch>,
     after_errors: Mutex<Vec<String>>,
@@ -168,7 +173,16 @@ impl StoreHooks {
     pub fn new(
         store_id: impl Into<String>,
         backend: Arc<dyn StoreBackend>,
+        ctx: Context,
+    ) -> Result<Arc<Self>, String> {
+        Self::new_with_schema_handle(store_id, backend, ctx, None)
+    }
+
+    pub(crate) fn new_with_schema_handle(
+        store_id: impl Into<String>,
+        backend: Arc<dyn StoreBackend>,
         mut ctx: Context,
+        schema_registry: Option<GraphSchemaHandle>,
     ) -> Result<Arc<Self>, String> {
         if ctx.max_event_depth == 0 {
             ctx.max_event_depth = DEFAULT_MAX_COMMIT_DEPTH;
@@ -192,6 +206,7 @@ impl StoreHooks {
             store_id: store_id.into(),
             backend: Arc::downgrade(&backend),
             ctx: RwLock::new(Arc::new(ctx)),
+            schema_registry: RwLock::new(schema_registry),
             commit_gate: tokio::sync::Mutex::new(()),
             after_tx,
             after_errors: Mutex::new(Vec::new()),
@@ -214,8 +229,77 @@ impl StoreHooks {
     ) -> Result<Arc<Self>, String> {
         let mut ctx = Context::new();
         ctx.max_event_depth = DEFAULT_MAX_COMMIT_DEPTH;
+        let schema_handle = policy.schema_handle();
         ctx.install(&policy)?;
-        Self::new(store_id, backend, ctx)
+        Self::new_with_schema_handle(store_id, backend, ctx, Some(schema_handle))
+    }
+
+    pub(crate) fn clear_schema_handle(&self) {
+        *self.schema_registry.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn require_schema_handle(&self) -> Result<GraphSchemaHandle, String> {
+        self.schema_registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(GraphSchemaHandle::share)
+            .ok_or_else(|| {
+                "cannot configure GraphSchemaRegistry: ProtectedWrites is not active on StoreHooks"
+                    .to_string()
+            })
+    }
+
+    /// Snapshots the active [`GraphSchemaRegistry`] enforced by [`ProtectedWrites`].
+    pub fn graph_schema_registry(&self) -> GraphSchemaRegistry {
+        self.schema_registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| (*h.snapshot()).clone())
+            .unwrap_or_default()
+    }
+
+    /// Mutates the [`GraphSchemaRegistry`] enforced in O(1) by [`ProtectedWrites`] without
+    /// registering any additional `store.commit.before` hook.
+    pub fn register_graph_schemas(
+        &self,
+        f: impl FnOnce(&mut GraphSchemaRegistry) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.require_schema_handle()?.try_mutate(f)
+    }
+
+    pub fn register_schema_provider<P: GraphSchemaProvider>(
+        &self,
+        provider: &P,
+    ) -> Result<(), String> {
+        self.register_graph_schemas(|reg| provider.register_graph_schemas(reg))
+    }
+
+    pub fn register_node_schema(&self, schema: NodeSchema) -> Result<(), String> {
+        self.register_graph_schemas(|reg| reg.register_node(schema))
+    }
+
+    pub fn register_edge_schema(&self, schema: EdgeSchema) -> Result<(), String> {
+        self.register_graph_schemas(|reg| reg.register_edge(schema))
+    }
+
+    pub fn register_typed_node<T: TypedNode>(&self) -> Result<(), String> {
+        self.register_graph_schemas(GraphSchemaRegistry::register_typed_node::<T>)
+    }
+
+    pub fn register_typed_edge<E: TypedEdge>(&self) -> Result<(), String> {
+        self.register_graph_schemas(GraphSchemaRegistry::register_typed_edge::<E>)
+    }
+
+    pub fn set_enforce_registered_schemas(&self, enforce: bool) -> Result<(), String> {
+        self.require_schema_handle()?.mutate(|reg| reg.enforce_registered_schemas = enforce);
+        Ok(())
+    }
+
+    pub fn set_require_non_empty_edge_kinds(&self, require: bool) -> Result<(), String> {
+        self.require_schema_handle()?.mutate(|reg| reg.require_non_empty_edge_kinds = require);
+        Ok(())
     }
 
     pub fn store_id(&self) -> &str {

@@ -27,6 +27,10 @@ path = "tests/rpc_contract_test.rs"
 name = "compaction_parity_test"
 path = "tests/compaction_parity_test.rs"
 
+[[test]]
+name = "compaction_property_test"
+path = "tests/compaction_property_test.rs"
+
 [dependencies]
 impromptu_turn.workspace = true
 impromptu_core.workspace = true
@@ -38,5 +42,6 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 impromptu_turn.workspace = true
+proptest = "1.11"
 tempfile.workspace = true
 toml.workspace = true

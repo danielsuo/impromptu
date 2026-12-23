@@ -1,0 +1,1189 @@
+"""Hermetic regression tests for verifiers/doctor.sh R2, D5, and D6 gates.
+
+Covers:
+- .jj (non-colocated, ancestor-root, stacked commits, rename, missing/failing jj
+  fail-closed, and IMPROMPTU_OWNER_APPROVED_CORE=1 unlock) and .git
+  PROTECTED_ROOTS parity, plus non-protected edits without forced README churn.
+- Deterministic OSS .md path allowlist (and retired docs/, todo/, TODO.md).
+- D5 dependency budget (zero package.json/lockfile/node_modules in root, ui/,
+  and plugins/*/ui/; Cargo.toml external-crate ceiling, audit set, wildcard/git
+  rejection, and direct non-workspace member dependency rejection).
+- Structural drift checks: ARCHITECTURE.md & plugins/README.md 1:1 workspace
+  crate inventory, stale kernel claims, dead host/src/ & retired docs//todo/
+  refs, broken specs/*.md/markdown-link/backticked in-repo paths, and D6
+  generated-doc / skill / budget / SameSite parity.
+"""
+
+import importlib.util
+import os
+import pathlib
+import runpy
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Any
+import unittest
+
+
+def _tmp_base() -> str:
+  base = (
+      os.environ.get("TEST_TMPDIR")
+      or os.environ.get("SWARM_TMP_ROOT")
+      or os.environ.get("TMPDIR")
+      or tempfile.gettempdir()
+  )
+  os.makedirs(base, exist_ok=True)
+  return base
+
+
+def _run_stdin_script() -> None:
+  """Executes a Python script supplied on stdin (emulates `python3 - ...`)."""
+  fd, tmp_path = tempfile.mkstemp(
+      prefix="py3_stdin_", suffix=".py", dir=_tmp_base()
+  )
+  try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+      fh.write(sys.stdin.read())
+    sys.argv = sys.argv[1:]
+    runpy.run_path(tmp_path, run_name="__main__")
+  finally:
+    try:
+      os.unlink(tmp_path)
+    except OSError:
+      pass
+
+
+if len(sys.argv) >= 2 and sys.argv[1] == "-":
+  _run_stdin_script()
+  sys.exit(0)
+
+
+_AUDITED_38 = (
+    "arc-swap",
+    "async-trait",
+    "axum",
+    "base64",
+    "boa_engine",
+    "chrono",
+    "clap",
+    "dirs",
+    "flate2",
+    "globset",
+    "grep-matcher",
+    "grep-regex",
+    "grep-searcher",
+    "hex",
+    "ignore",
+    "infer",
+    "json5",
+    "nix",
+    "notify",
+    "process-wrap",
+    "pulldown-cmark",
+    "reqwest",
+    "rusqlite",
+    "schemars",
+    "serde",
+    "serde_json",
+    "serde_yaml",
+    "sha2",
+    "shellexpand",
+    "shlex",
+    "subtle",
+    "tempfile",
+    "tokio",
+    "tokio-stream",
+    "tokio-util",
+    "toml",
+    "toml_edit",
+    "walkdir",
+)
+
+_PLUGIN_SYMS = (
+    "Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker "
+    "Skills Console Telemetry Tracing Tape"
+)
+
+
+def _write(path: pathlib.Path, content: str) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(content, encoding="utf-8")
+
+
+def _write_exec(path: pathlib.Path, content: str) -> None:
+  _write(path, content)
+  path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _load_path_guards_module(path: pathlib.Path) -> Any:
+  """Loads `_path_guards.py` from `path` without writing `__pycache__`."""
+  spec = importlib.util.spec_from_file_location(
+      "impromptu_path_guards", str(path)
+  )
+  if spec is None or spec.loader is None:
+    raise RuntimeError(f"failed to load {path}")
+  mod = importlib.util.module_from_spec(spec)
+  prev = sys.dont_write_bytecode
+  sys.dont_write_bytecode = True
+  try:
+    spec.loader.exec_module(mod)
+  finally:
+    sys.dont_write_bytecode = prev
+  return mod
+
+
+class DoctorGatesTest(unittest.TestCase):
+
+  @classmethod
+  def setUpClass(cls) -> None:
+    super().setUpClass()
+    cls.script_dir = pathlib.Path(__file__).parent
+    cls.doctor_sh = cls.script_dir / "doctor.sh"
+    if not cls.doctor_sh.is_file():
+      raise AssertionError(f"missing doctor.sh at {cls.doctor_sh}")
+    cls.shared_tmp = pathlib.Path(
+        tempfile.mkdtemp(prefix="doctor_gates_cls_", dir=_tmp_base())
+    )
+    cls.stub_bin = cls.shared_tmp / "bin"
+    _write_exec(cls.stub_bin / "cargo", "#!/usr/bin/env bash\nexit 0\n")
+    # Provide a standalone executable python3 shim that works both under
+    # hermetic single-file test launchers and direct `python3 <file>` runs.
+    argv0 = os.path.abspath(sys.argv[0])
+    if os.access(argv0, os.X_OK) and not argv0.endswith(".py"):
+      cls.python_bin = argv0
+    else:
+      cls.python_bin = sys.executable
+
+    # Minimal verifier dir so doctor.sh finds all 5 required stage files and
+    # _js_minify.py without depending on unrelated scripts.
+    cls.vdir = cls.shared_tmp / "verifiers"
+    cls.vdir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(cls.doctor_sh, cls.vdir / "doctor.sh")
+    shutil.copy2(cls.script_dir / "_js_minify.py", cls.vdir / "_js_minify.py")
+    shutil.copy2(
+        cls.script_dir / "_path_guards.py", cls.vdir / "_path_guards.py"
+    )
+    (cls.vdir / "doctor.sh").chmod(0o755)
+    for name in ("README.md", "compile.sh", "test.sh", "mutants.sh"):
+      _write(cls.vdir / name, "# stub\n")
+
+  @classmethod
+  def tearDownClass(cls) -> None:
+    shutil.rmtree(cls.shared_tmp, ignore_errors=True)
+    super().tearDownClass()
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.tmp = pathlib.Path(
+        tempfile.mkdtemp(prefix="doctor_gates_", dir=_tmp_base())
+    )
+    self.ws = self.tmp / "ws"
+    self._make_fixture(self.ws)
+
+  def tearDown(self) -> None:
+    shutil.rmtree(self.tmp, ignore_errors=True)
+    super().tearDown()
+
+  def _make_fixture(self, ws: pathlib.Path) -> None:
+    deps = "\n".join(f'{c} = "1.0"' for c in _AUDITED_38)
+    _write(
+        ws / "Cargo.toml",
+        (
+            "[workspace]\n"
+            'resolver = "2"\n'
+            'members = ["core", "imp", "plugins/*"]\n\n'
+            "[workspace.dependencies]\n"
+            'impromptu_core = { path = "core" }\n'
+            f"{deps}\n"
+        ),
+    )
+    _write(
+        ws / "core/Cargo.toml",
+        '[package]\nname = "impromptu_core"\nversion = "0.1.0"\nedition ='
+        ' "2021"\n',
+    )
+    _write(ws / "core/src/lib.rs", "pub fn ok() {}\n")
+    _write(
+        ws / "core/src/plugin/protocol.rs",
+        "pub struct ToolDecl;\npub struct EmitMsg;\n",
+    )
+    _write(
+        ws / "core/README.md",
+        "# core\nSee plugins/README.md, imp/README.md, src/lib.rs\n",
+    )
+    _write(
+        ws / "imp/Cargo.toml",
+        '[package]\nname = "impromptu"\nversion = "0.1.0"\nedition = "2021"\n',
+    )
+    _write(ws / "imp/src/lib.rs", "pub fn run() {}\n")
+    _write(
+        ws / "imp/README.md",
+        "# imp\ncore/README.md plugins/README.md imp/src/lib.rs "
+        "imp/src/lifecycle.rs imp/src/bin/imp.rs\n",
+    )
+    _write(
+        ws / "plugins/store/Cargo.toml",
+        (
+            '[package]\nname = "impromptu_store"\nversion = "0.1.0"\n'
+            'edition = "2021"\n\n'
+            "[features]\ndefault = []\n\n"
+            "[dependencies]\nserde = { workspace = true }\n"
+        ),
+    )
+    _write(ws / "plugins/store/src/lib.rs", "pub fn store_ok() {}\n")
+    _write(ws / "plugins/store/tests/smoke_test.rs", "#[test]\nfn ok() {}\n")
+    _write(ws / "plugins/store/README.md", "# store\n")
+    _write(
+        ws / "plugins/README.md",
+        (
+            "# plugins\n\n"
+            "Context Event Func Source emit Plugin core::child\n"
+            f"{_PLUGIN_SYMS}\n\n"
+            "## 4. Current Plugin Catalog\n\n"
+            "-   **`store`** (`plugins/store/`): Fixture store plugin.\n"
+        ),
+    )
+    _write(
+        ws / "ARCHITECTURE.md",
+        (
+            "# Architecture\n\n"
+            "### Crate Inventory & Direct Workspace Dependencies\n\n"
+            "-   `core/` (`impromptu_core`): Kernel.\n"
+            "-   `imp/` (`impromptu`): CLI.\n"
+            "-   `plugins/store/` (`impromptu_store`): Store.\n"
+        ),
+    )
+    _write(ws / "README.md", "# Fixture\nSee `specs/README.md`.\n")
+    _write(
+        ws / "AGENTS.md",
+        (
+            "# AGENTS\n"
+            "Context Event Func Source emit Plugin Node Edge StoreEvent\n"
+            "`core/` `imp/` `plugins/store/` `verifiers/`\n"
+            "IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store "
+            "*Plugin\n"
+            "plugins/flywheel/skills/flywheel/SKILL.md "
+            "verifiers/doctor.sh verifiers/pre_push_audit.sh\n"
+        ),
+    )
+    _write(
+        ws / "plugins/flywheel/skills/flywheel/SKILL.md",
+        (
+            "---\nname: flywheel\ndescription: Fixture skill.\n---\n"
+            "Context Event Func Source emit Plugin Node Edge StoreEvent\n"
+            "`core/` `imp/` `plugins/store/` `verifiers/`\n"
+        ),
+    )
+    _write(
+        ws / "plugins/flywheel/skills/flywheel/references/ui-architecture.md",
+        "# UI Architecture\n",
+    )
+    _write(
+        ws / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md",
+        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/"
+        " ui/skills/\n",
+    )
+    _write(
+        ws / "specs/sample.md",
+        (
+            "---\ntitle: Sample\nstatus: draft\n"
+            "summary: Minimal fixture spec.\nupdated: 2026-12-22\n---\n\n"
+            "# Sample\n"
+        ),
+    )
+    _write(
+        ws / "specs/README.md",
+        (
+            "# Specs\n\n## Index\n\n### `draft`\n\n| Spec | Summary | Updated"
+            " |\n|---|---|---|\n| [`sample.md`](sample.md) | Minimal fixture"
+            " spec. | 2026-12-22 |\n\n### `review`\n\n*None.*\n\n###"
+            " `active`\n\n*None.*\n\n### `landed`\n\n*None.*\n"
+        ),
+    )
+    _write(
+        ws / "ui/tests/common.rs",
+        "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
+    )
+    _write(ws / "verifiers/README.md", "# Verifiers\n")
+
+  def _run_doctor(
+      self,
+      root: pathlib.Path | None = None,
+      extra_args: tuple[str, ...] = (),
+      extra_env: dict[str, str] | None = None,
+      path_override: str | None = None,
+  ) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    for key in (
+        "IMPROMPTU_OWNER_APPROVED_CORE",
+        "IMPROMPTU_UI_INVARIANT_CHANGE",
+        "IMPROMPTU_UI_INVARIANT_REASON",
+        "IMP_CHANGED_FILES",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "NODE_BIN",
+        "TSC_BIN",
+    ):
+      env.pop(key, None)
+    env["PYTHON3_BIN"] = self.python_bin
+    env["PATH"] = (
+        path_override
+        if path_override is not None
+        else f"{self.stub_bin}:{env.get('PATH', '')}"
+    )
+    if extra_env:
+      env.update(extra_env)
+    return subprocess.run(
+        [
+            "bash",
+            str(self.vdir / "doctor.sh"),
+            "--root",
+            str(root or self.ws),
+            "--strict",
+            "--skip-build-fe",
+            *extra_args,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+  def _assert_pass(self, res: subprocess.CompletedProcess[str]) -> None:
+    self.assertEqual(
+        res.returncode,
+        0,
+        f"expected doctor.sh pass, got rc={res.returncode}:\n"
+        f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+    )
+
+  def _assert_fail(
+      self, res: subprocess.CompletedProcess[str], needle: str
+  ) -> None:
+    out = f"{res.stdout}\n{res.stderr}"
+    self.assertNotEqual(
+        res.returncode, 0, f"expected failure containing {needle!r}:\n{out}"
+    )
+    self.assertIn(needle, out, f"missing {needle!r} in output:\n{out}")
+
+  def _minimal_path_without(
+      self, *excluded: str, extra_dir: pathlib.Path | None = None
+  ) -> str:
+    bdir = self.tmp / f"minbin_{'_'.join(excluded)}_{id(extra_dir)}"
+    bdir.mkdir(parents=True, exist_ok=True)
+    for tool in (
+        "bash",
+        "sh",
+        "grep",
+        "dirname",
+        "pwd",
+        "cat",
+        "sed",
+        "tr",
+        "env",
+    ):
+      if tool in excluded:
+        continue
+      found = shutil.which(tool)
+      if found:
+        dst = bdir / tool
+        if not dst.exists():
+          os.symlink(found, dst)
+    parts = []
+    if extra_dir is not None:
+      parts.append(str(extra_dir))
+    parts.extend([str(self.stub_bin), str(bdir)])
+    return ":".join(parts)
+
+  def test_path_encoded_hot_and_render_guards(self) -> None:
+    hot_rs = self.ws / "ui/src/sample_hot.rs"
+    render_ts = self.ws / "ui/components/sample_render.ts"
+    # Clean files: comments, literals, pure std::net::IpAddr, bounded queries,
+    # and strictly test-only #[cfg(test)] / #[cfg(all(test, unix))] pass.
+    _write(
+        hot_rs,
+        (
+            "// std::process::Command::new std::fs::read"
+            " events_since(0, None)\n"
+            "/* std::thread::sleep /* nested std::net::TcpStream */ */\n"
+            "use std::net::{IpAddr, SocketAddr};\n"
+            "pub fn ok(ip: IpAddr, sa: SocketAddr, cur: u64)"
+            " -> &'static str {\n"
+            "    let _ = (ip, sa);\n"
+            '    let _s = "std::fs::read_to_string Command::new";\n'
+            '    let _r = r#"events_since(0, None) thread::sleep"#;\n'
+            "    let _q = NodeQuery { tags: vec![], limit: Some(50),"
+            " ..Default::default() };\n"
+            "    let _e = StoreRead::EventsSince { since_seq: cur,"
+            " limit: Some(100) };\n"
+            "    let _t = TableQuery::new().limit(25);\n"
+            '    "ok"\n'
+            "}\n"
+            "#[cfg(test)]\n"
+            "use std::fs::{self, read_to_string};\n"
+            "#[cfg(all(test, unix))]\n"
+            "mod tests {\n"
+            "    fn t() {\n"
+            '        let _ = std::process::Command::new("echo");\n'
+            '        let _ = std::fs::read("x");\n'
+            "        std::thread::sleep(std::time::Duration::from_millis(1));\n"
+            "        let _ = store.events_since(0, None);\n"
+            "    }\n"
+            "}\n"
+        ),
+    )
+    _write(
+        render_ts,
+        (
+            "// fetch('/x') localStorage innerHTML setInterval offsetWidth\n"
+            "/* getBoundingClientRect() setTimeout(() => {}, 0) */\n"
+            "export function render(el: HTMLElement): string {\n"
+            "  const msg = \"fetch() el['innerHTML'] localStorage\";\n"
+            "  const re = /fetch|innerHTML|offsetHeight/g;\n"
+            "  el.textContent = `${msg} ${re.source}`;\n"
+            "  return msg;\n"
+            "}\n"
+        ),
+    )
+    # Test-dir *_hot.rs and *_render.ts are exempt.
+    _write(
+        self.ws / "ui/tests/fixture_hot.rs",
+        'fn t() { let _ = std::fs::read("x"); }\n',
+    )
+    _write(
+        self.ws / "ui/tests/fixture_render.ts",
+        "export const x = () => fetch('/x');\n",
+    )
+    self._assert_pass(self._run_doctor())
+
+    # Load shared scanner directly from the staged verifier data file for a fast
+    # exhaustive case matrix (keeping imports OSS-pure and compatible with
+    # build-system static type checks), then verify end-to-end fail-closed
+    # behavior through doctor.sh (full & ui-only).
+    pg = _load_path_guards_module(self.vdir / "_path_guards.py")
+
+    bad_rust = [
+        ("cmd", 'fn f() { std::process::Command::new("ls"); }\n'),
+        ("tokio_cmd", "use tokio::process::Command as C;\n"),
+        ("grouped_fs", "use std::{io, fs as f};\n"),
+        ("std_alias", "use std as s;\n"),
+        ("extern_alias", "extern crate std as s;\n"),
+        ("walkdir", "use walkdir::WalkDir;\n"),
+        ("path_probe", "fn f(p: &Path) { let _ = p.is_file(); }\n"),
+        ("load_cfg", "fn f(p: &Path) { let _ = load_config_json(p); }\n"),
+        ("std_net_tcp", "use std::net::TcpStream;\n"),
+        ("std_net_mod", "use std::net as n;\n"),
+        ("unix_net", "use std::os::unix::net::UnixStream;\n"),
+        ("reqwest_blk", "use reqwest::blocking::Client;\n"),
+        ("sleep", "fn f() { std::thread::sleep(d); }\n"),
+        ("sleep_alias", "use std::thread as th;\nfn f() { th::sleep(d); }\n"),
+        ("sleep_use", "use std::thread::sleep as nap;\n"),
+        ("block_on", "fn f() { rt.block_on(fut); }\n"),
+        ("nq_default", "fn f() { let _ = NodeQuery::default(); }\n"),
+        ("nq_no_limit", "fn f() { NodeQuery { ..Default::default() }; }\n"),
+        (
+            "nq_none",
+            "fn f() { NodeQuery { limit: None, ..Default::default() }; }\n",
+        ),
+        (
+            "nq_alias",
+            "use s::NodeQuery as NQ;\nfn f() { NQ { limit: None }; }\n",
+        ),
+        ("ev_zero", "fn f() { store.events_since(0, Some(10)); }\n"),
+        ("ev_zero_u64", "fn f() { store.events_since(0u64, Some(10)); }\n"),
+        ("ev_none", "fn f() { store.events_since(cur, None); }\n"),
+        (
+            "ev_struct_zero",
+            (
+                "fn f() { StoreRead::EventsSince"
+                " { since_seq: 0, limit: Some(5) }; }\n"
+            ),
+        ),
+        (
+            "ev_loop",
+            "fn f() { while c < h { store.events_since(c, Some(10)); } }\n",
+        ),
+        (
+            "edges_all",
+            (
+                "fn f() { StoreRead::Edges"
+                " { src: None, dst: None, kind: None }; }\n"
+            ),
+        ),
+        ("table_unbounded", "fn f() { TableQuery::new(); }\n"),
+        ("load_all", "fn f() { load_all_bindings(s); }\n"),
+        (
+            "cfg_not_test",
+            '#[cfg(not(test))]\nfn f() { let _ = std::fs::read("x"); }\n',
+        ),
+        (
+            "cfg_any_test",
+            '#[cfg(any(test, unix))]\nfn f() { let _ = std::fs::read("x"); }\n',
+        ),
+        (
+            "after_cfg_test",
+            '#[cfg(test)] fn a() {} fn b() { let _ = std::fs::read("x"); }\n',
+        ),
+    ]
+    for name, src in bad_rust:
+      with self.subTest(rust=name):
+        hits = pg.scan_rust_hot("ui/src/sample_hot.rs", src)
+        self.assertTrue(hits, f"expected hot-path-guard hit for {name}: {src}")
+
+    bad_ts = [
+        ("fetch_call", "fetch('/x');\n"),
+        ("client_fetch", "client.fetch('/x');\n"),
+        ("fetch_alias", "const { fetch: f } = globalThis;\n"),
+        ("fetch_bracket", "globalThis['fetch']('/x');\n"),
+        ("fetch_tpl", "const s = `${fetch('/x')}`;\n"),
+        ("sse", "new EventSource('/e');\n"),
+        ("ws", "new WebSocket('ws://x');\n"),
+        ("xhr", "new XMLHttpRequest();\n"),
+        (
+            "client_import",
+            "import { getDefaultImpClient } from '@imp/core/client';\n",
+        ),
+        ("idb_import", "import '@imp/core/idb';\n"),
+        ("local_storage", "localStorage.getItem('k');\n"),
+        ("session_storage", "window['sessionStorage'].clear();\n"),
+        ("indexed_db", "indexedDB.open('d');\n"),
+        ("cookie", "const c = document.cookie;\n"),
+        ("inner_html", "el.innerHTML = '';\n"),
+        ("inner_html_bracket", "el['innerHTML'] = '';\n"),
+        ("insert_adj", "el.insertAdjacentHTML('beforeend', 'x');\n"),
+        ("set_interval", "setInterval(fn, 100);\n"),
+        ("set_timeout", "setTimeout(fn, 0);\n"),
+        ("raf", "requestAnimationFrame(fn);\n"),
+        ("worker", "new Worker('/w.js');\n"),
+        ("eval", "eval('1');\n"),
+        ("bcr", "el.getBoundingClientRect();\n"),
+        ("gcs", "getComputedStyle(el);\n"),
+        ("offset_w", "const w = el.offsetWidth;\n"),
+        ("client_h", "const h = el['clientHeight'];\n"),
+        ("scroll_top", "const y = el.scrollTop;\n"),
+        ("inner_text", "const t = el.innerText;\n"),
+        ("unclosed_slash", "const x = a++ / el.offsetWidth;\n"),
+    ]
+    for name, src in bad_ts:
+      with self.subTest(ts=name):
+        hits = pg.scan_ts_render("ui/components/sample_render.ts", src)
+        self.assertTrue(
+            hits, f"expected sync-render-guard hit for {name}: {src}"
+        )
+
+    _write(
+        hot_rs,
+        '#[cfg(not(test))]\nfn f() { let _ = std::fs::read("x"); }\n',
+    )
+    self._assert_fail(self._run_doctor(), "[hot-path-guard]")
+    # --ui-only skips Rust *_hot.rs but still fails closed on *_render.ts.
+    self._assert_pass(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    )
+    _write(
+        render_ts,
+        "export function bad(el: HTMLElement) { return el.offsetWidth; }\n",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe")),
+        "[sync-render-guard]",
+    )
+
+  def test_clean_fixture_passes(self) -> None:
+    self._assert_pass(self._run_doctor())
+
+  def test_doctor_writes_zero_pycache_and_exports_no_bytecode(self) -> None:
+    fresh_vdir = self.tmp / "fresh_verifiers"
+    shutil.copytree(self.vdir, fresh_vdir)
+    # Record the import-time env and sys.dont_write_bytecode flag inside the
+    # copied _js_minify.py so we prove the module was actually imported cleanly.
+    minify_copy = fresh_vdir / "_js_minify.py"
+    minify_copy.chmod(0o644)
+    with minify_copy.open("a", encoding="utf-8") as fh:
+      fh.write(
+          "\nimport os as _os, pathlib as _pl, sys as _sys\n"
+          "_probe = _os.environ.get('DOCTOR_BYTECODE_PROBE')\n"
+          "if _probe:\n"
+          "  _pl.Path(_probe).write_text(\n"
+          "      f\"{_os.environ.get('PYTHONDONTWRITEBYTECODE', '')}|"
+          "{int(_sys.dont_write_bytecode)}\\n\",\n"
+          "      encoding='utf-8',\n"
+          "  )\n"
+      )
+    env_probe = self.tmp / "env_probe.txt"
+    import_probe = self.tmp / "import_probe.txt"
+    py_shim = self.tmp / "py_shim.sh"
+    _write_exec(
+        py_shim,
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "${PYTHONDONTWRITEBYTECODE-<unset>}"'
+        ' > "${DOCTOR_ENV_PROBE}"\n'
+        'exec "${DOCTOR_REAL_PYTHON}" "$@"\n',
+    )
+
+    for extra_args, caller_val in (
+        ((), None),
+        (("--ui-only",), None),
+        (("--ui-only",), ""),
+    ):
+      with self.subTest(extra_args=extra_args, caller_val=caller_val):
+        env_probe.unlink(missing_ok=True)
+        import_probe.unlink(missing_ok=True)
+        env = dict(os.environ)
+        for key in (
+            "IMPROMPTU_OWNER_APPROVED_CORE",
+            "IMPROMPTU_UI_INVARIANT_CHANGE",
+            "IMPROMPTU_UI_INVARIANT_REASON",
+            "IMP_CHANGED_FILES",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "NODE_BIN",
+            "TSC_BIN",
+            "PYTHONDONTWRITEBYTECODE",
+        ):
+          env.pop(key, None)
+        if caller_val is not None:
+          env["PYTHONDONTWRITEBYTECODE"] = caller_val
+        env["PYTHON3_BIN"] = str(py_shim)
+        env["DOCTOR_REAL_PYTHON"] = self.python_bin
+        env["DOCTOR_ENV_PROBE"] = str(env_probe)
+        env["DOCTOR_BYTECODE_PROBE"] = str(import_probe)
+        env["PATH"] = f"{self.stub_bin}:{env.get('PATH', '')}"
+        res = subprocess.run(
+            [
+                "bash",
+                str(fresh_vdir / "doctor.sh"),
+                "--root",
+                str(self.ws),
+                "--strict",
+                "--skip-build-fe",
+                *extra_args,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self._assert_pass(res)
+        self.assertEqual(env_probe.read_text(encoding="utf-8"), "1\n")
+        self.assertEqual(import_probe.read_text(encoding="utf-8"), "1|1\n")
+        for tree in (fresh_vdir, self.ws):
+          self.assertEqual(list(tree.rglob("__pycache__")), [])
+          self.assertEqual(list(tree.rglob("*.pyc")), [])
+
+  def test_jj_protected_roots_stub_ancestor_rename_and_fail_closed(
+      self,
+  ) -> None:
+    # Non-colocated ancestor .jj workspace (no .git anywhere).
+    nested = self.tmp / "mono" / "sub" / "repo"
+    self._make_fixture(nested)
+    (self.tmp / "mono" / ".jj").mkdir(parents=True)
+
+    # Missing jj binary fails closed for both protected roots and UI invariants
+    # unless each gate's explicit override is set.
+    no_jj_path = self._minimal_path_without("jj", "git")
+    self._assert_fail(
+        self._run_doctor(root=nested, path_override=no_jj_path),
+        "Protected paths gate (fail-closed)",
+    )
+    self._assert_fail(
+        self._run_doctor(
+            root=nested,
+            path_override=no_jj_path,
+            extra_env={"IMPROMPTU_OWNER_APPROVED_CORE": "1"},
+        ),
+        "ui-invariant-protected",
+    )
+    self._assert_pass(
+        self._run_doctor(
+            root=nested,
+            path_override=no_jj_path,
+            extra_env={
+                "IMPROMPTU_OWNER_APPROVED_CORE": "1",
+                "IMPROMPTU_UI_INVARIANT_CHANGE": "1",
+                "IMPROMPTU_UI_INVARIANT_REASON": "hermetic no-jj test",
+            },
+        )
+    )
+
+    # Fake jj exercising modified, repo-prefixed, rename, and failing exits.
+    fake_bin = self.tmp / "fake_jj"
+    _write_exec(
+        fake_bin / "jj",
+        (
+            "#!/usr/bin/env bash\n"
+            'if [[ "${FAKE_JJ_RC:-0}" != "0" ]]; then\n'
+            '  echo "simulated jj failure" >&2\n'
+            '  exit "${FAKE_JJ_RC}"\n'
+            "fi\n"
+            'printf "%b" "${FAKE_JJ_OUT:-}"\n'
+        ),
+    )
+    jj_path = self._minimal_path_without("jj", "git", extra_dir=fake_bin)
+
+    self._assert_pass(self._run_doctor(root=nested, path_override=jj_path))
+    self._assert_fail(
+        self._run_doctor(
+            root=nested,
+            path_override=jj_path,
+            extra_env={"FAKE_JJ_OUT": "M core/src/lib.rs\\n"},
+        ),
+        "Protected paths gate: unapproved pending edits (jj) in core",
+    )
+    self._assert_fail(
+        self._run_doctor(
+            root=nested,
+            path_override=jj_path,
+            extra_env={
+                "FAKE_JJ_OUT": (
+                    "R sub/repo/{imp/src/old.rs => plugins/store/src/new.rs}\\n"
+                )
+            },
+        ),
+        "Protected paths gate: unapproved pending edits (jj) in imp",
+    )
+    self._assert_pass(
+        self._run_doctor(
+            root=nested,
+            path_override=jj_path,
+            extra_env={
+                "FAKE_JJ_OUT": "M core/src/lib.rs\\n",
+                "IMPROMPTU_OWNER_APPROVED_CORE": "1",
+            },
+        )
+    )
+    self._assert_fail(
+        self._run_doctor(
+            root=nested,
+            path_override=jj_path,
+            extra_env={"FAKE_JJ_RC": "1"},
+        ),
+        "simulated jj failure",
+    )
+    # Non-protected plugin edit passes without forcing README.md edits.
+    self._assert_pass(
+        self._run_doctor(
+            root=nested,
+            path_override=jj_path,
+            extra_env={"FAKE_JJ_OUT": "M plugins/store/src/lib.rs\\n"},
+        )
+    )
+
+  def test_real_non_colocated_jj_protected_roots(self) -> None:
+    jj = shutil.which("jj")
+    if not jj:
+      self.skipTest("jj not installed in sandbox")
+    cfg = [
+        "--config=user.name=Test",
+        "--config=user.email=test@example.com",
+        "--no-pager",
+    ]
+    init = subprocess.run(
+        [jj, *cfg, "git", "init", "--no-colocate", str(self.ws)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if init.returncode != 0:
+      self.skipTest(f"jj git init unavailable: {init.stderr.strip()}")
+    self.assertTrue((self.ws / ".jj").is_dir())
+    self.assertFalse((self.ws / ".git").exists())
+
+    subprocess.run(
+        [jj, *cfg, "commit", "-m", "base"],
+        cwd=self.ws,
+        check=True,
+        capture_output=True,
+    )
+    base_id = subprocess.run(
+        [jj, *cfg, "log", "-r", "@-", "--no-graph", "-T", "commit_id"],
+        cwd=self.ws,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    # Clean working copy passes even when only root() is immutable.
+    self._assert_pass(self._run_doctor())
+
+    # Plugin edit passes without touching plugins/ or plugins/store/ README.md.
+    _write(
+        self.ws / "plugins/store/src/lib.rs", "pub fn store_ok() -> u8 { 1 }\n"
+    )
+    self._assert_pass(self._run_doctor())
+
+    # Unapproved core/ edit fails closed; owner approval unlocks it.
+    _write(self.ws / "core/src/lib.rs", "pub fn ok() -> u8 { 2 }\n")
+    self._assert_fail(
+        self._run_doctor(),
+        "Protected paths gate: unapproved pending edits (jj) in core",
+    )
+    self._assert_pass(
+        self._run_doctor(extra_env={"IMPROMPTU_OWNER_APPROVED_CORE": "1"})
+    )
+
+    # Stacked mutable commit (core/ edited in @-, empty @) above an immutable
+    # base commit is still caught fail-closed.
+    subprocess.run(
+        [
+            jj,
+            *cfg,
+            "config",
+            "set",
+            "--repo",
+            'revset-aliases."immutable_heads()"',
+            base_id,
+        ],
+        cwd=self.ws,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [jj, *cfg, "commit", "-m", "touch core"],
+        cwd=self.ws,
+        check=True,
+        capture_output=True,
+    )
+    self._assert_fail(
+        self._run_doctor(),
+        "Protected paths gate: unapproved pending edits (jj) in core",
+    )
+
+  def test_real_git_protected_roots_and_no_readme_churn(self) -> None:
+    git = shutil.which("git")
+    if not git:
+      self.skipTest("git not installed in sandbox")
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    env.pop("GIT_DIR", None)
+    env.pop("GIT_WORK_TREE", None)
+    subprocess.run(
+        [git, "init", str(self.ws)], env=env, check=True, capture_output=True
+    )
+    subprocess.run(
+        [git, "-C", str(self.ws), "add", "."],
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [git, "-C", str(self.ws), "commit", "-m", "base"],
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+
+    _write(
+        self.ws / "plugins/store/src/lib.rs", "pub fn store_ok() -> u8 { 1 }\n"
+    )
+    self._assert_pass(self._run_doctor())
+
+    _write(self.ws / "imp/src/lib.rs", "pub fn run() -> u8 { 2 }\n")
+    self._assert_fail(
+        self._run_doctor(),
+        "Protected paths gate: unapproved pending edits (git) in imp",
+    )
+    self._assert_pass(
+        self._run_doctor(extra_env={"IMPROMPTU_OWNER_APPROVED_CORE": "1"})
+    )
+
+  def test_md_path_allowlist_and_retired_roots(self) -> None:
+    _write(self.ws / "specs/adr/0001-init.md", "# ADR\n")
+    _write(
+        self.ws / "agents/cos/AGENT.md",
+        "---\nname: cos\ndescription: Fixture agent.\n---\n# Agent\n",
+    )
+    _write(
+        self.ws / "skills/demo/SKILL.md",
+        "---\nname: demo\ndescription: Fixture skill.\n---\n# Skill\n",
+    )
+    _write(self.ws / "skills/demo/references/guide.md", "# Guide\n")
+    _write(self.ws / "skills/README.md", "# Skills\n\n- `demo/`: Demo.\n")
+    _write(self.ws / "plugins/store/SPEC.md", "# Store Spec\n")
+    _write(
+        self.ws / "mobile/README.md",
+        "# Mobile\n\nOutputs: `mobile/dist/` and `mobile/www/`.\n",
+    )
+    _write(self.ws / "mobile/ios/README.md", "# Mobile iOS\n")
+    self._assert_pass(self._run_doctor())
+
+    for bad in (
+        "NOTES.md",
+        "plugins/store/NOTES.md",
+        "specs/Bad_Name.md",
+        "ui/scratch.markdown",
+        "mobile/NOTES.md",
+        "mobile/ios/NOTES.md",
+    ):
+      p = self.ws / bad
+      _write(p, "# Unsolicited\n")
+      self._assert_fail(self._run_doctor(), "[md-path-allowlist]")
+      p.unlink()
+
+    _write(self.ws / "TODO.md", "# Retired\n")
+    self._assert_fail(self._run_doctor(), "TODO.md")
+    (self.ws / "TODO.md").unlink()
+
+    (self.ws / "docs").mkdir()
+    self._assert_fail(self._run_doctor(), "docs")
+    (self.ws / "docs").rmdir()
+
+  def test_dep_budget_npm_and_cargo(self) -> None:
+    for npm_rel in (
+        "package.json",
+        "ui/package.json",
+        "plugins/store/ui/package.json",
+        "ui/pnpm-lock.yaml",
+    ):
+      p = self.ws / npm_rel
+      _write(p, "{}\n")
+      self._assert_fail(self._run_doctor(), "[dep-budget]")
+      self._assert_fail(
+          self._run_doctor(extra_args=("--ui-only",)), "[dep-budget]"
+      )
+      p.unlink()
+    shutil.rmtree(self.ws / "plugins/store/ui", ignore_errors=True)
+
+    nm = self.ws / "ui/node_modules"
+    nm.mkdir(parents=True)
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only",)), "[dep-budget]"
+    )
+    nm.rmdir()
+
+    orig_cargo = (self.ws / "Cargo.toml").read_text(encoding="utf-8")
+    _write(self.ws / "Cargo.toml", orig_cargo + 'leftpad = "0.1"\n')
+    res = self._run_doctor()
+    self._assert_fail(res, "exceeds ceiling 38")
+    self._assert_fail(res, "unaudited external crate(s)")
+
+    _write(
+        self.ws / "Cargo.toml",
+        orig_cargo.replace('serde = "1.0"', 'serde = "*"'),
+    )
+    self._assert_fail(self._run_doctor(), "wildcard version")
+
+    _write(
+        self.ws / "Cargo.toml",
+        orig_cargo.replace(
+            'serde = "1.0"', 'serde = { git = "https://example.com/serde" }'
+        ),
+    )
+    self._assert_fail(self._run_doctor(), "`git` source")
+    _write(self.ws / "Cargo.toml", orig_cargo)
+
+    orig_store = (self.ws / "plugins/store/Cargo.toml").read_text(
+        encoding="utf-8"
+    )
+    _write(self.ws / "plugins/store/Cargo.toml", orig_store + 'rand = "0.8"\n')
+    self._assert_fail(
+        self._run_doctor(), "unaudited direct non-workspace dependency `rand`"
+    )
+    _write(self.ws / "plugins/store/Cargo.toml", orig_store)
+
+  def test_raw_native_select_forbidden_outside_imp_select(self) -> None:
+    fmap = (
+        self.ws
+        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+    )
+    _write(fmap, fmap.read_text(encoding="utf-8") + "plugins/store/ui/\n")
+    # Allowed: <imp-select>, comments mentioning <select>, and test files.
+    _write(
+        self.ws / "plugins/store/ui/ok.ts",
+        "// never use <select>\n/* createElement('select') */\n"
+        "export type Option = { value: string };\n"
+        "export type Opts = Array<Option>;\n"
+        "export const mk = (d: Document) => d.createElement('imp-select');\n",
+    )
+    _write(
+        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        "export const s = document.createElement('select');\n",
+    )
+    self._assert_pass(self._run_doctor())
+
+    for rel, snippet in (
+        (
+            "plugins/store/ui/bad.ts",
+            "export const s = doc.createElement('select');\n",
+        ),
+        (
+            "plugins/store/ui/bad.ts",
+            "export const o = doc.createElement('option');\n",
+        ),
+        (
+            "plugins/store/ui/bad.ts",
+            "export const s = el(doc, 'select', 'cls');\n",
+        ),
+        ("plugins/store/ui/bad.ts", "export const o = new Option('A', 'a');\n"),
+        (
+            "ui/components/bad.ts",
+            'export const h = `<select name="x"></select>`;\n',
+        ),
+        (
+            "plugins/store/ui/bad.html",
+            "<div><select><option>A</option></select></div>\n",
+        ),
+    ):
+      target = self.ws / rel
+      _write(target, snippet)
+      try:
+        self._assert_fail(
+            self._run_doctor(),
+            "raw native `<select>`/`<option>`/`<optgroup>` forbidden",
+        )
+      finally:
+        target.unlink()
+
+  def test_crate_inventory_dead_paths_and_generated_parity(self) -> None:
+    orig_arch = (self.ws / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    _write(
+        self.ws / "ARCHITECTURE.md",
+        orig_arch + "-   `plugins/ghost/` (`impromptu_ghost`): Stale.\n",
+    )
+    self._assert_fail(
+        self._run_doctor(), "stale crate inventory entry `plugins/ghost/`"
+    )
+    _write(
+        self.ws / "ARCHITECTURE.md",
+        orig_arch.replace(
+            "-   `plugins/store/` (`impromptu_store`): Store.\n", ""
+        ),
+    )
+    self._assert_fail(
+        self._run_doctor(), "missing workspace crate `plugins/store/`"
+    )
+    _write(self.ws / "ARCHITECTURE.md", orig_arch)
+
+    orig_prm = (self.ws / "plugins/README.md").read_text(encoding="utf-8")
+    _write(
+        self.ws / "plugins/README.md",
+        orig_prm + "-   **`ghost`** (`plugins/ghost/`): Stale.\n",
+    )
+    self._assert_fail(self._run_doctor(), "stale plugin crate `plugins/ghost/`")
+    _write(
+        self.ws / "plugins/README.md",
+        orig_prm.replace(
+            "-   **`store`** (`plugins/store/`): Fixture store plugin.\n",
+            "Mentions plugins/store/ in prose only.\n",
+        ),
+    )
+    self._assert_fail(
+        self._run_doctor(), "missing plugin crate `plugins/store/`"
+    )
+    _write(self.ws / "plugins/README.md", orig_prm + "\nUses 4 primitives.\n")
+    self._assert_fail(self._run_doctor(), "stale kernel claim")
+    _write(self.ws / "plugins/README.md", orig_prm)
+
+    _write(
+        self.ws / "plugins/store/src/lib.rs",
+        "// See host/src/plugin/manifest\npub fn store_ok() {}\n",
+    )
+    self._assert_fail(
+        self._run_doctor(), "dead reference to deleted `host/src/`"
+    )
+    _write(
+        self.ws / "plugins/store/src/lib.rs",
+        "// See todo/OLD.md\npub fn store_ok() {}\n",
+    )
+    self._assert_fail(
+        self._run_doctor(), "reference to retired path `todo/OLD.md`"
+    )
+    _write(
+        self.ws / "plugins/store/src/lib.rs",
+        "// See specs/nope.md\npub fn store_ok() {}\n",
+    )
+    self._assert_fail(
+        self._run_doctor(), "broken spec reference `specs/nope.md`"
+    )
+    _write(self.ws / "plugins/store/src/lib.rs", "pub fn store_ok() {}\n")
+
+    _write(
+        self.ws / "README.md",
+        "# Fixture\nSee `plugins/store/src/missing.rs`.\n",
+    )
+    self._assert_fail(self._run_doctor(), "does not exist on disk")
+    _write(self.ws / "README.md", "# Fixture\nSee [bad](missing.md).\n")
+    self._assert_fail(self._run_doctor(), "broken markdown link `missing.md`")
+    _write(self.ws / "README.md", "# Fixture\nSee `specs/README.md`.\n")
+
+    # D6: duplicate llms.txt, budget, SameSite, and UI skill count drift.
+    _write(self.ws / "ui/llms.txt", "duplicate\n")
+    self._assert_fail(
+        self._run_doctor(), "duplicate `llms.txt` outside `ui/dist/`"
+    )
+    (self.ws / "ui/llms.txt").unlink()
+
+    _write(
+        self.ws / "specs/sample.md",
+        (self.ws / "specs/sample.md").read_text()
+        + "CORE_TOTAL_BUDGET_GZ = 104 KiB\n",
+    )
+    self._assert_fail(self._run_doctor(), "CORE_TOTAL_BUDGET_GZ = 104 KiB")
+
+    _write(
+        self.ws / "ui/src/auth.rs",
+        'pub const COOKIE: &str = "HttpOnly; SameSite=Lax";\n',
+    )
+    _write(self.ws / "ui/SPEC.md", "# UI Spec\n`SameSite=Strict; HttpOnly`\n")
+    self._assert_fail(self._run_doctor(), "cookie SameSite=")
+
+    _write(
+        self.ws / "ui/skills/alpha/SKILL.md",
+        "---\nname: alpha\ndescription: A.\n---\n",
+    )
+    _write(
+        self.ws / "ui/skills/beta/SKILL.md",
+        "---\nname: beta\ndescription: B.\n---\n",
+    )
+    _write(
+        self.ws / "skills/README.md",
+        "# Skills\nSee the 1 bundled UI skills (`alpha`).\n",
+    )
+    res = self._run_doctor()
+    self._assert_fail(res, "claims 1 bundled UI skills, expected 2")
+    self._assert_fail(res, "missing bundled UI skill `beta`")
+
+  def test_mobile_boundary_no_npm_and_no_cdn(self) -> None:
+    _write(self.ws / "mobile/src/ok.ts", "export const ok = true;\n")
+    self._assert_pass(self._run_doctor())
+
+    _write(self.ws / "mobile/package.json", "{}\n")
+    self._assert_fail(self._run_doctor(), "[dep-budget]")
+    (self.ws / "mobile/package.json").unlink()
+
+    _write(
+        self.ws / "mobile/src/cdn.ts",
+        "import x from 'https://cdn.example.com/x.js';\nexport { x };\n",
+    )
+    self._assert_fail(self._run_doctor(), "[bundle-and-supply-chain]")
+    (self.ws / "mobile/src/cdn.ts").unlink()
+
+    for rel, body in (
+        (
+            "ui/core/leak.ts",
+            "import { ok } from '../../mobile/src/ok';\nexport { ok };\n",
+        ),
+        (
+            "plugins/store/ui/leak.ts",
+            "import { ok } from '../../../mobile/src/ok';\nexport { ok };\n",
+        ),
+        (
+            "core/src/leak.rs",
+            'pub const X: &str = include_str!("../../mobile/src/ok.ts");\n',
+        ),
+        ("imp/src/leak.rs", "use impromptu_mobile::boot;\n"),
+    ):
+      p = self.ws / rel
+      _write(p, body)
+      self._assert_fail(self._run_doctor(), "[mobile-boundary]")
+      p.unlink()
+
+
+if __name__ == "__main__":
+  unittest.main()

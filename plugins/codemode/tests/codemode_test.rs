@@ -1064,11 +1064,25 @@ fn disabled_inproc_invalid_config_and_opt_in_manifest_default() {
     let pdir = tmp.path().join("codemode");
     std::fs::create_dir_all(&pdir).unwrap();
     std::fs::write(pdir.join("plugin.toml"), CODEMODE_PLUGIN_TOML).unwrap();
-    let loaded = ExecPlugins::load_with_roots(None, &[tmp.path().to_path_buf()]).unwrap();
+    let loaded = ExecPlugins::load_with_roots(None, std::slice::from_ref(&pdir)).unwrap();
     assert!(
-        loaded.specs().iter().all(|s| s.name != PLUGIN_NAME),
-        "default_enabled = false plugin must not auto-load without opt-in: {:?}",
+        loaded.specs().iter().any(|s| s.name == PLUGIN_NAME),
+        "default_enabled = true plugin must auto-load by default: {:?}",
         loaded.specs().iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    let opt_out_cfg = tmp.path().join("opt_out.toml");
+    std::fs::write(
+        &opt_out_cfg,
+        format!(
+            "[plugins]\npaths = [\"{}\"]\n\n[plugins.codemode]\nenabled = false\n",
+            pdir.join("plugin.toml").display()
+        ),
+    )
+    .unwrap();
+    let disabled = ExecPlugins::load_from_config(Some(&opt_out_cfg)).unwrap();
+    assert!(
+        disabled.specs().iter().all(|s| s.name != PLUGIN_NAME),
+        "explicit [plugins.codemode] enabled = false must disable codemode"
     );
 }
 
@@ -1221,4 +1235,51 @@ async fn oop_exec_plugins_e2e_chaining_search_rbac_recursion_and_cap_gate() {
         "expected forbidden error for tool_search without tools.invoke, got {search_denied}"
     );
     oop_unpriv.shutdown().await;
+}
+
+#[tokio::test]
+async fn deferred_tools_hidden_from_model_specs_but_discoverable_and_callable_via_codemode() {
+    let policy = ToolPolicy::default().with_defer_tools(["get_item_*"]);
+    let mut ctx = Context::default().with_tool_policy(policy);
+    let (_lh, dh) = register_catalog_tools(&mut ctx);
+    ctx.install(&CodeMode::default()).unwrap();
+    ctx.apply_tool_policy_now();
+
+    // `visible_tool_names()` excludes deferred `get_item_detail`, keeping `list_items` + codemode.
+    let visible = ctx.visible_tool_names().unwrap();
+    assert!(visible.iter().any(|n| n == "list_items"));
+    assert!(visible.iter().any(|n| n == TOOL_SEARCH));
+    assert!(visible.iter().any(|n| n == TOOL_EXECUTE));
+    assert!(!visible.iter().any(|n| n == "get_item_detail"));
+
+    // `turn_state().tool_specs` omits `get_item_detail` and is sorted deterministically.
+    let spec_names: Vec<String> = ctx
+        .turn_state()
+        .tool_specs
+        .iter()
+        .filter_map(|s| s["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(!spec_names.iter().any(|n| n == "get_item_detail"));
+    let mut sorted = spec_names.clone();
+    sorted.sort();
+    assert_eq!(spec_names, sorted, "tool_specs must remain sorted by name");
+
+    // `tool_search` discovers the deferred tool and returns its schema.
+    let found_raw = invoke(&mut ctx, TOOL_SEARCH, json!({ "query": "get_item_detail" }))
+        .await
+        .unwrap();
+    let found: ToolSearchResult = serde_json::from_str(&found_raw).unwrap();
+    assert!(found.tools.iter().any(|t| t.name == "get_item_detail"));
+
+    // `tool_execute` invokes the deferred tool through the normal authorized tool bus.
+    let exec_raw = invoke(
+        &mut ctx,
+        TOOL_EXECUTE,
+        json!({ "code": "return call('get_item_detail', { id: 7 });" }),
+    )
+    .await
+    .unwrap();
+    let exec_res: ToolExecuteResult = serde_json::from_str(&exec_raw).unwrap();
+    assert_eq!(dh.load(Ordering::SeqCst), 1);
+    assert_eq!(exec_res.result.unwrap()["id"], json!(7));
 }

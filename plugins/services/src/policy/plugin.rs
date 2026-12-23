@@ -181,11 +181,19 @@ async fn handle_tool_call(
     if check_tool_elevation(policy, state, inp, name, &tc, app.tainted).await? {
         return Ok(Output::default());
     }
-    // Avoid double interactive confirmation when `ToolAuthorizer` is also installed on the live `Context`.
+    // Avoid double interactive confirmation or judge calls when `ToolAuthorizer` is also installed
+    // on the live `Context` (`authorize_and_prepare_tool` already runs `ToolAuthorizer::check_call`).
     let mut check_policy = policy.clone();
-    if inp.ctx().is_some() && check_policy.confirm_one_way.is_some() {
+    if inp.ctx().is_some_and(|c| {
+        c.extensions
+            .get::<std::sync::Arc<dyn impromptu_turn::ToolAuthorizer>>()
+            .is_some()
+    }) || (inp.ctx().is_some() && check_policy.confirm_one_way.is_some())
+    {
         check_policy.require_one_way_confirmation = false;
         check_policy.confirm_one_way = None;
+        check_policy.auto_mode.enabled = false;
+        check_policy.auto_mode_judge = None;
     }
     check_policy.check_call_with_door(&app, &tc, door).await?;
     Ok(Output::default())

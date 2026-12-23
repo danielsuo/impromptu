@@ -769,75 +769,6 @@ async fn compaction_limit_latches_rotation_and_emits_limit_reached_event() {
     assert_eq!(evs[0]["compaction_limit"], 1);
 }
 
-#[tokio::test] // allow_core_test
-async fn parse_btw_command_and_run_btw_are_ephemeral_and_read_only() {
-    use impromptu_compaction::{build_btw_model_request, parse_btw_command, run_btw, BtwRequest};
-
-    assert!(parse_btw_command("normal message").is_none());
-    assert!(parse_btw_command("/btwfoo bar").is_none());
-    assert!(parse_btw_command("/btw   ").unwrap().is_err());
-    let req = parse_btw_command("  /btw what port is configured?  ").unwrap().unwrap();
-    assert_eq!(
-        req,
-        BtwRequest { question: "what port is configured?".into(), max_context_tokens: None }
-    );
-
-    let tmp = tempfile::tempdir().unwrap();
-    let hist = tmp.path().join("btw.jsonl");
-    let mut m = vec![Message { role: "system".into(), content: "base-sys".into(), ..Default::default() }];
-    for i in 0..8 {
-        m.extend(tp(i, 2500));
-    }
-    let mut st = impromptu_turn::TurnState {
-        system_prompt: "base-sys".into(),
-        messages: Arc::new(m.clone()),
-        tool_specs: vec![json!({"name": "run_shell_command"})],
-        ..Default::default()
-    };
-    st.plugin_state.insert("compaction".into(), json!({"compaction_count": 0}));
-    let snap_plugin_state = st.plugin_state.clone();
-
-    let cfg = CompactionConfig {
-        model: Some("btw-m".into()),
-        threshold_tokens: Some(600),
-        local_history_path: Some(hist),
-        write_segments: true,
-        ..Default::default()
-    };
-    let prepared = build_btw_model_request(&st, &cfg, &req).unwrap();
-    assert!(prepared.tools.is_empty(), "btw must never forward tool schemas");
-    assert!(prepared.system_prompt.contains("ephemeral /btw side-question"));
-    assert!(prepared.compacted_snapshot);
-    assert_eq!(prepared.messages[0].role, "system");
-    assert!(prepared.messages[0].content.contains("ephemeral /btw side-question"));
-    assert_eq!(prepared.messages.last().unwrap().content, "what port is configured?");
-
-    let seen_msgs = Arc::new(Mutex::new(Vec::<Vec<Message>>::new()));
-    let seen_c = Arc::clone(&seen_msgs);
-    let model = MockModel::dynamic(move |msgs| {
-        seen_c.lock().unwrap().push(msgs.to_vec());
-        let mut meta = serde_json::Map::new();
-        meta.insert("tokens_in".into(), json!(42));
-        meta.insert("tokens_out".into(), json!(7));
-        Ok(ModelReply { text: "ephemeral-answer".into(), meta, ..Default::default() })
-    });
-    let reply = run_btw(&st, &cfg, &req, &model, Context::default().cancel).await.unwrap();
-
-    assert_eq!(reply.answer, "ephemeral-answer");
-    assert_eq!(reply.tokens_in, 42);
-    assert_eq!(reply.tokens_out, 7);
-    assert!(reply.compacted_snapshot);
-    assert_eq!(
-        seen_msgs.lock().unwrap()[0].last().unwrap().content,
-        "what port is configured?"
-    );
-
-    // State and segment archive remain completely untouched.
-    assert_eq!(*st.messages, m);
-    assert_eq!(st.plugin_state, snap_plugin_state);
-    assert!(!tmp.path().join("btw.segments.jsonl").exists());
-}
-
 #[test]
 fn compaction_strategies_benchmark_and_cache_preserving_tool_boundaries() {
     use impromptu_compaction::{
@@ -1101,7 +1032,7 @@ fn default_cache_preserving_retains_high_kv_prefix_hit_across_multi_turn_compact
     let mut locked_prefix_len: Option<usize> = None;
     let mut locked_prefix_snapshot: Option<Vec<Message>> = None;
 
-    for turn in 0..40 {
+    for turn in 0..55 {
         msgs.extend(tp(turn, 420));
         st.messages = Arc::new(msgs.clone());
         let pre_len = st.messages.len();
@@ -1162,7 +1093,7 @@ fn default_cache_preserving_retains_high_kv_prefix_hit_across_multi_turn_compact
 
     assert!(
         compaction_hit_rates.len() >= 2,
-        "expected >= 2 compaction cycles in 40-turn run, got {}",
+        "expected >= 2 compaction cycles in 55-turn run, got {}",
         compaction_hit_rates.len()
     );
     let avg_all = hit_rates.iter().sum::<f64>() / hit_rates.len() as f64;
@@ -1552,7 +1483,7 @@ fn meta_mode_thinking_signatures_and_read_heavy_turns_avoid_false_thrash_guard()
     //    Pre-fix: `pre_est` blew up to 451.7k (step 24) and 410.1k (step 31) and tripped the
     //    3-compaction thrash guard while real `tokens_in` was only 185.5k / 193.1k.
     let rt = CompactionRuntime::from_config(CompactionConfig {
-        threshold_tokens: Some(DEFAULT_COMPACT_TOKENS),
+        threshold_tokens: Some(256_000),
         strategy: CompactionStrategy::CachePreserving,
         ..Default::default()
     });
@@ -1714,7 +1645,7 @@ fn meta_mode_thinking_signatures_and_read_heavy_turns_avoid_false_thrash_guard()
         });
     }
     let cfg = CompactionConfig {
-        threshold_tokens: Some(DEFAULT_COMPACT_TOKENS),
+        threshold_tokens: Some(256_000),
         strategy: CompactionStrategy::CachePreserving,
         ..Default::default()
     };
@@ -1722,7 +1653,7 @@ fn meta_mode_thinking_signatures_and_read_heavy_turns_avoid_false_thrash_guard()
         4_096,
         &heavy,
         283_000,
-        DEFAULT_COMPACT_TOKENS as u32,
+        256_000,
         false,
         &cfg,
         0,
@@ -1821,20 +1752,21 @@ fn cache_preserving_tier2_does_not_fold_only_prior_marker_and_preserves_summary(
         [call_msg, res_msg]
     };
 
-    // Mirrors worker-task-21 compaction #4: raw_cut lands on msgs[5] (ToolResult), so
-    // backward alignment previously stepped back to pinned + 1 (folding ONLY msgs[3], the
-    // prior marker, and wiping its checkpoint summary to `tool_calls: 0`).
+    // Mirrors worker-task-21 compaction #4 (sized for the 40% proactive target / 12.5%
+    // post-prefix cap): raw_cut lands on msgs[5] (ToolResult), so backward alignment previously
+    // stepped back to pinned + 1 (folding ONLY msgs[3], the prior marker, and wiping its
+    // checkpoint summary to `tool_calls: 0`).
     let mut msgs = vec![
-        Message::user("p".repeat(12_000)),
+        Message::user("p".repeat(7_500)),
         m_msg("q".repeat(1_000)),
         Message::user("r".repeat(1_000)),
         Message::user(prior_marker),
     ];
-    msgs.extend(read_pair("c0", "ui/src/server.rs", "t".repeat(4_000), "s".repeat(1_000)));
-    msgs.extend(read_pair("c1", "ui/src/auth.rs", String::new(), "a".repeat(20_000)));
+    msgs.extend(read_pair("c0", "ui/src/server.rs", "t".repeat(4_000), "s".repeat(500)));
+    msgs.extend(read_pair("c1", "ui/src/auth.rs", String::new(), "a".repeat(28_000)));
     // 4-message tail preserved verbatim.
-    msgs.extend(read_pair("c2", "ui/src/tail1.rs", String::new(), "x".repeat(1_800)));
-    msgs.extend(read_pair("c3", "ui/src/tail2.rs", String::new(), "y".repeat(1_800)));
+    msgs.extend(read_pair("c2", "ui/src/tail1.rs", String::new(), "x".repeat(300)));
+    msgs.extend(read_pair("c3", "ui/src/tail2.rs", String::new(), "y".repeat(300)));
 
     let cfg = CompactionConfig {
         threshold_tokens: Some(10_000),
@@ -1851,7 +1783,7 @@ fn cache_preserving_tier2_does_not_fold_only_prior_marker_and_preserves_summary(
         msgs.len(),
         out.len()
     );
-    assert!(after <= 6_500, "expected proactive headroom near 60%, got {after}");
+    assert!(after <= 4_500, "expected proactive headroom near 40%, got {after}");
     let marker = &out[3].content;
     assert!(!marker.contains("Folded 1 middle messages"), "marker-only fold: {marker}");
     assert!(!marker.contains("tool_calls: 0"), "wiped tool calls: {marker}");
@@ -1939,4 +1871,604 @@ fn cache_preserving_tier2_folds_to_max_cut_and_shrinks_prefix_when_headroom_star
     assert!(freed_b > 0 && tool_pairing_is_valid(&out_b));
     assert!(pinned_b < 3, "expected oversized locked prefix to shrink, got {pinned_b}");
     assert!(after_b <= 6_500, "expected shrunk prefix to restore headroom, got {after_b}");
+}
+
+#[test]
+fn multi_hundred_turn_lead_trunk_is_append_only_with_wide_hysteresis_and_high_cache_hit() {
+    use impromptu_compaction::{
+        handle_step_done, handle_step_start_for_role, tool_pairing_is_valid, COMPACTION_STATE_KEY,
+    };
+    use impromptu_turn::TurnState as State;
+    use std::collections::BTreeMap;
+
+    // Simulate a standing `lead` trunk with ~20k-token fixed system+tools floor and 512k
+    // role threshold across 300 realistic turns (~2.2k tokens appended per turn => ~660k total).
+    let sys_content = format!("Role: lead.\n{}", "S".repeat(40_000));
+    let tool_specs = vec![json!({
+        "name": "node_get",
+        "description": "T".repeat(40_000),
+        "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}
+    })];
+    let tools_bytes = serde_json::to_vec(&tool_specs).unwrap().len();
+    let cfg = CompactionConfig {
+        role_thresholds: BTreeMap::from([("lead".to_string(), 512_000)]),
+        ..Default::default()
+    };
+
+    let mut st = State {
+        system_prompt: sys_content.clone(),
+        tool_specs: tool_specs.clone(),
+        ..Default::default()
+    };
+    let mut msgs = vec![
+        Message { role: "system".into(), content: sys_content.clone(), ..Default::default() },
+        Message::user("Initial standing lead bootstrap"),
+    ];
+    let mut prev_sent: Option<Vec<Message>> = None;
+    let mut prev_tools = tool_specs.clone();
+    let mut compaction_turns = Vec::new();
+    let mut total_in_bytes: u128 = 0;
+    let mut total_cached_bytes: u128 = 0;
+    let mut locked_prefix: Option<Vec<Message>> = None;
+
+    for turn in 0..300usize {
+        msgs.push(Message::user(format!("wake {turn}: {}", "w".repeat(1_200))));
+        msgs.extend(tp(turn, 6_000));
+        st.messages = Arc::new(msgs.clone());
+        st.turns = (turn + 1) as u64;
+
+        let patch_opt = handle_step_start_for_role(&cfg, &json!({}), &st, Some("lead")).unwrap();
+        let compacted = patch_opt.as_ref().is_some_and(|p| p.replace_messages.is_some());
+        if let Some(patch) = patch_opt {
+            st.apply_patch(patch);
+        }
+        let cur = (*st.messages).clone();
+        assert!(tool_pairing_is_valid(&cur), "turn {turn} broke tool pairing");
+        assert_eq!(st.tool_specs, prev_tools, "tool_specs mutated on turn {turn}");
+        assert_eq!(cur[0].content, sys_content, "system prompt mutated on turn {turn}");
+
+        let cur_bytes: usize =
+            tools_bytes + cur.iter().map(|m| serde_json::to_vec(m).unwrap().len()).sum::<usize>();
+        if let Some(prev) = &prev_sent {
+            let shared_msgs = prev.iter().zip(cur.iter()).take_while(|(a, b)| a == b).count();
+            if !compacted {
+                assert_eq!(
+                    shared_msgs,
+                    prev.len(),
+                    "non-compaction turn {turn} mutated historical prefix at index {shared_msgs}"
+                );
+            }
+            let shared_bytes: usize = tools_bytes
+                + cur[..shared_msgs]
+                    .iter()
+                    .map(|m| serde_json::to_vec(m).unwrap().len())
+                    .sum::<usize>();
+            total_in_bytes += cur_bytes as u128;
+            total_cached_bytes += shared_bytes as u128;
+        }
+        prev_sent = Some(cur.clone());
+        prev_tools = st.tool_specs.clone();
+
+        if compacted {
+            compaction_turns.push(turn);
+            let after_tok = cur_bytes / 4;
+            assert!(
+                after_tok <= 230_000,
+                "expected deep ~40% drop below 512k on turn {turn}, got ~{after_tok} tok"
+            );
+            let anchor_len = st.plugin_state[COMPACTION_STATE_KEY]["prefix_anchor"][0]
+                .as_u64()
+                .unwrap_or(0) as usize;
+            assert!(anchor_len >= 5, "expected preserved prefix, got {anchor_len}");
+            let snap = cur[1..1 + anchor_len].to_vec();
+            if let Some(ref prev_snap) = locked_prefix {
+                assert_eq!(&snap, prev_snap, "pinned prefix mutated across compactions");
+            } else {
+                locked_prefix = Some(snap);
+            }
+        }
+
+        // Append assistant reply before `step.done` (matching turn engine semantics).
+        let tokens_in = (cur_bytes / 4) as u64;
+        msgs = cur;
+        msgs.push(m_msg(format!("ack {turn}: {}", "r".repeat(600))));
+        st.messages = Arc::new(msgs.clone());
+        if let Some(dp) = handle_step_done(&json!({"tokens_in": tokens_in}), &st) {
+            st.apply_patch(dp);
+        }
+    }
+
+    assert_eq!(
+        compaction_turns.len(),
+        1,
+        "expected exactly 1 rare compaction across 300 turns, got {compaction_turns:?}"
+    );
+    assert!(
+        compaction_turns[0] >= 180,
+        "expected >= 180 append-only turns before first compaction, got {compaction_turns:?}"
+    );
+    let hit_rate = total_cached_bytes as f64 / total_in_bytes as f64;
+    assert!(
+        hit_rate >= 0.97,
+        "expected >= 97% byte-level prefix cache hit rate on lead trunk, got {:.4}",
+        hit_rate
+    );
+}
+
+#[test]
+fn wide_hysteresis_prevents_190k_215k_oscillation_and_bounds_small_pinned_suffix() {
+    use impromptu_compaction::{
+        compact_slice_with_strategy_and_pinned, handle_step_done, handle_step_start,
+        tool_pairing_is_valid, CompactionStrategy, COMPACTION_STATE_KEY,
+    };
+    use impromptu_turn::TurnState as State;
+
+    // 1. All four strategies must drop deeply (~40% of 200k) instead of trimming 215k -> 189k.
+    for strategy in CompactionStrategy::ALL {
+        let cfg = CompactionConfig {
+            threshold_tokens: Some(200_000),
+            strategy,
+            ..Default::default()
+        };
+        let mut msgs = vec![
+            Message { role: "system".into(), content: "S".repeat(32_000), ..Default::default() },
+            Message::user("start"),
+        ];
+        // ~188k of non-elidable conversation turns + 8k sys + 12k tools = ~208k > 200k.
+        for i in 0..94 {
+            msgs.push(m_msg(format!("m{i} {}", "a".repeat(4_000))));
+            msgs.push(Message::user(format!("u{i} {}", "b".repeat(4_000))));
+        }
+        let mut st = State {
+            tool_specs: vec![json!({"name": "t", "description": "D".repeat(48_000)})],
+            messages: Arc::new(msgs),
+            ..Default::default()
+        };
+        let p = handle_step_start(&cfg, &json!({}), &st)
+            .unwrap()
+            .expect("expected compaction above 200k");
+        assert!(p.replace_messages.is_some(), "{strategy:?} must compact");
+        st.apply_patch(p);
+        let after_tok = (48_000 + serde_json::to_vec(&*st.messages).unwrap().len()) / 4;
+        assert!(
+            after_tok <= 90_000,
+            "{strategy:?} left narrow hysteresis: {after_tok} tok (expected <= 90k for 200k thresh)"
+        );
+        assert!(tool_pairing_is_valid(&st.messages));
+
+        // Adding another ~26k tokens (mirroring 189k -> 215k) must stay strictly append-only.
+        let mut next_msgs = (*st.messages).clone();
+        next_msgs.push(m_msg("reply"));
+        st.messages = Arc::new(next_msgs.clone());
+        if let Some(dp) = handle_step_done(&json!({"tokens_in": after_tok}), &st) {
+            st.apply_patch(dp);
+        }
+        if strategy != CompactionStrategy::CachePreserving {
+            // `handle_step_done` must NOT re-lock a 4-msg prefix after a marker-at-0 compaction.
+            assert!(
+                st.plugin_state[COMPACTION_STATE_KEY]["prefix_anchor"].is_null(),
+                "{strategy:?} must not re-lock prefix_anchor after compaction_count > 0"
+            );
+        }
+        for i in 0..13 {
+            next_msgs.push(Message::user(format!("f{i} {}", "c".repeat(4_000))));
+            next_msgs.push(m_msg(format!("g{i} {}", "d".repeat(4_000))));
+        }
+        st.messages = Arc::new(next_msgs);
+        let p2 = handle_step_start(&cfg, &json!({}), &st).unwrap();
+        assert!(
+            p2.as_ref().is_none_or(|sp| sp.replace_messages.is_none()),
+            "{strategy:?} re-compacted immediately after +26k tokens"
+        );
+    }
+
+    // 2. When `pinned_prefix` is already small (e.g. 5 msgs / ~5k tok on a 200k threshold),
+    // CachePreserving caps the uncached post-prefix span to ~thresh/8 (25k) instead of leaving
+    // 100k+ uncached messages behind the middle marker.
+    let cfg = CompactionConfig { threshold_tokens: Some(200_000), ..Default::default() };
+    let mut small_pin_msgs = vec![Message::user("root")];
+    for i in 0..100 {
+        small_pin_msgs.push(m_msg(format!("m{i} {}", "a".repeat(4_000))));
+        small_pin_msgs.push(Message::user(format!("u{i} {}", "b".repeat(4_000))));
+    }
+    let (out, freed, after, used_pinned) = compact_slice_with_strategy_and_pinned(
+        40_000,
+        &small_pin_msgs,
+        215_000,
+        200_000,
+        false,
+        &cfg,
+        5,
+    );
+    assert!(freed > 0 && tool_pairing_is_valid(&out));
+    assert_eq!(used_pinned, 5);
+    assert_eq!(&out[..5], &small_pin_msgs[..5]);
+    assert!(
+        after <= 45_000,
+        "expected small-pinned compaction to cap uncached post-prefix span, got {after}"
+    );
+}
+
+#[test]
+fn oversized_tail_tool_output_elides_without_collapsing_prefix_or_breaking_pairing() {
+    use impromptu_compaction::{
+        compact_slice_with_strategy_and_pinned, handle_model_error, tool_pairing_is_valid,
+    };
+    use impromptu_turn::TurnState as State;
+
+    let cfg = CompactionConfig { threshold_tokens: Some(200_000), ..Default::default() };
+    // Build a 10-msg (~60k tok) locked prefix, a ~100k middle, and a 4-msg tail containing two
+    // 280 KB (~70k tok) tool outputs (one already seen, one trailing unseen).
+    let mut msgs = vec![Message::user("root")];
+    for i in 0..9 {
+        if i % 2 == 0 {
+            msgs.push(m_msg("p".repeat(26_000)));
+        } else {
+            msgs.push(Message::user("q".repeat(26_000)));
+        }
+    }
+    for i in 0..20 {
+        msgs.push(Message::user(format!("mid{i} {}", "m".repeat(10_000))));
+        msgs.push(m_msg(format!("ans{i} {}", "n".repeat(10_000))));
+    }
+    msgs.extend(tp(100, 280_000)); // already-seen oversized tail output
+    msgs.extend(tp(101, 280_000)); // trailing unseen tail output
+    let prefix_snap = msgs[..10].to_vec();
+
+    let (out, freed, after, used_pinned) =
+        compact_slice_with_strategy_and_pinned(0, &msgs, 300_000, 200_000, false, &cfg, 10);
+    assert!(freed > 0 && tool_pairing_is_valid(&out));
+    assert_eq!(used_pinned, 10, "oversized seen tail output must not collapse pinned prefix");
+    assert_eq!(&out[..10], prefix_snap.as_slice());
+    assert!(after <= 160_000, "expected result under 80% ceiling, got {after}");
+    let r100 = out.iter().flat_map(|m| &m.results).find(|r| r.id == "c100").unwrap();
+    let r101 = out.iter().flat_map(|m| &m.results).find(|r| r.id == "c101").unwrap();
+    assert!(r100.output.as_ref().unwrap().starts_with("[elided "));
+    assert_eq!(r101.output.as_ref().unwrap().len(), 280_000, "unseen result fits after shedding seen");
+
+    // Emergency overflow from a single gigantic trailing tool output (1.2 MB) still recovers and
+    // preserves tool-call/tool-response pairing.
+    let mut emerg_msgs = vec![
+        Message { role: "system".into(), content: "sys".into(), ..Default::default() },
+        Message::user("fetch huge"),
+    ];
+    emerg_msgs.extend(tp(200, 1_200_000));
+    let st = State { messages: Arc::new(emerg_msgs), ..Default::default() };
+    let (patch, retry) = handle_model_error(
+        &cfg,
+        &json!({"model": "m-200k", "error": "prompt is too long: 300000 tokens > 200000 maximum"}),
+        &st,
+    )
+    .unwrap();
+    assert!(retry, "expected reactive retry after eliding gigantic trailing tool output");
+    let replaced = patch.unwrap().replace_messages.unwrap();
+    assert!(tool_pairing_is_valid(&replaced));
+    assert!(serde_json::to_vec(&replaced).unwrap().len() < 16_000);
+
+    // Starved single huge message at index 0 (cannot shrink pinned=1) falls back cleanly.
+    let mut huge_head = vec![Message::user("h".repeat(36_000))];
+    for i in 0..8 {
+        huge_head.push(if i % 2 == 0 { m_msg("m".repeat(500)) } else { Message::user("u".repeat(500)) });
+    }
+    let small_cfg = CompactionConfig { threshold_tokens: Some(10_000), ..Default::default() };
+    let (fb_out, fb_freed, fb_after, fb_pinned) =
+        compact_slice_with_strategy_and_pinned(0, &huge_head, 10_500, 10_000, false, &small_cfg, 1);
+    assert!(fb_freed > 0 && tool_pairing_is_valid(&fb_out));
+    assert_eq!(fb_pinned, 0, "starved index-0 pinned prefix must fall back to full drop");
+    assert!(fb_after <= 4_000, "expected deep fallback drop, got {fb_after}");
+}
+
+#[test]
+fn default_compact_threshold_is_512k_and_clamps_to_model_context_window() {
+    use impromptu_compaction::{handle_step_start, COMPACTION_STATE_KEY};
+    use impromptu_turn::TurnState as State;
+
+    assert_eq!(DEFAULT_COMPACT_TOKENS, 512_000);
+
+    let cfg = CompactionConfig::default();
+    let mut msgs = vec![
+        Message { role: "system".into(), content: "S".repeat(16_000), ..Default::default() },
+        Message::user("start"),
+    ];
+    for i in 0..16 {
+        msgs.extend(tp(i, 40_000)); // ~16 * 10.5k = ~170k tokens
+    }
+    let mut st = State { messages: Arc::new(msgs), ..Default::default() };
+
+    // 1. Default (512k) and 1M-context model stay uncompacted at ~175k.
+    let p_def = handle_step_start(&cfg, &json!({}), &st).unwrap();
+    assert!(p_def.as_ref().is_none_or(|p| p.replace_messages.is_none()));
+    assert_eq!(
+        p_def.unwrap().plugin_state_patch[COMPACTION_STATE_KEY]["last_thresh"].as_u64(),
+        Some(512_000)
+    );
+
+    st.plugin_state.insert(
+        "models.active".into(),
+        json!({"model": "m-1m", "context_tokens": 1_000_000}),
+    );
+    let p_1m = handle_step_start(&cfg, &json!({"model": "m-1m"}), &st).unwrap();
+    assert!(p_1m.as_ref().is_none_or(|p| p.replace_messages.is_none()));
+    assert_eq!(
+        p_1m.unwrap().plugin_state_patch[COMPACTION_STATE_KEY]["last_thresh"].as_u64(),
+        Some(512_000)
+    );
+
+    // 2. Smaller-context model (128k) clamps 512k -> 0.55 * 128k = 70_400 and triggers compaction.
+    st.plugin_state.insert(
+        "models.active".into(),
+        json!({"model": "m-128k", "context_tokens": 128_000}),
+    );
+    let p_128k = handle_step_start(&cfg, &json!({"model": "m-128k"}), &st).unwrap().unwrap();
+    assert!(p_128k.replace_messages.is_some(), "128k model must clamp 512k and compact");
+    assert_eq!(
+        p_128k.plugin_state_patch[COMPACTION_STATE_KEY]["last_thresh"].as_u64(),
+        Some(70_400)
+    );
+
+    // 3. model_hint.context_window also clamps cleanly without exceeding window.
+    st.plugin_state.remove("models.active");
+    st.plugin_state.insert(
+        "model_hint".into(),
+        json!({"model": "m-200k", "context_window": 200_000}),
+    );
+    let p_200k = handle_step_start(&cfg, &json!({"model": "m-200k"}), &st).unwrap().unwrap();
+    assert!(p_200k.replace_messages.is_some(), "200k context_window must clamp 512k -> 110k");
+    assert_eq!(
+        p_200k.plugin_state_patch[COMPACTION_STATE_KEY]["last_thresh"].as_u64(),
+        Some(110_000)
+    );
+}
+
+#[test]
+fn choose_cache_preserving_prefix_preserves_75pct_and_advances_marker_across_compactions() {
+    use impromptu_compaction::{
+        compact_slice_with_strategy_and_pinned, handle_step_done, handle_step_start,
+        tool_pairing_is_valid, COMPACTION_STATE_KEY,
+    };
+    use impromptu_turn::TurnState as State;
+
+    // 1. Bloated seen-tool tail (~100k across multiple 40KB tool outputs) behind a ~410k cached
+    //    prefix at 512k must NOT collapse prefix to index 1 (23.9k); it must preserve >=75% of
+    //    post-compaction tokens as the byte-identical prefix.
+    let cfg = CompactionConfig::default();
+    let sys_bytes = 96_000usize; // ~24k tokens (matches empirical system+tools floor)
+    let mut msgs = vec![Message::user("start worker task")];
+    for i in 0..38 {
+        msgs.extend(tp(i, 40_000)); // ~10.3k tokens per turn * 38 = ~391k tokens
+    }
+    // Bloated seen tail (last 4 msgs: 2 tool pairs of 40KB + 8KB each = ~25k; add large assistant prose
+    // so tail exceeds 40KB + 40KB + 30KB = ~110k bytes in last 4 msgs).
+    for i in 38..40 {
+        msgs.push(Message {
+            role: "model".into(),
+            content: "x".repeat(40_000),
+            calls: vec![impromptu_turn::ToolCall {
+                id: format!("c{i}"),
+                name: "run_shell_command".into(),
+                args: json!({"command": "cat"}),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        msgs.push(Message {
+            role: "user".into(),
+            results: vec![ToolResult {
+                id: format!("c{i}"),
+                name: "run_shell_command".into(),
+                output: Ok("y".repeat(48_000)),
+                parts: vec![],
+            }],
+            ..Default::default()
+        });
+    }
+    let pre_tok = (sys_bytes + serde_json::to_vec(&msgs).unwrap().len()) / 4;
+    let (out, freed, after, used_pinned) =
+        compact_slice_with_strategy_and_pinned(sys_bytes, &msgs, pre_tok as u32, 512_000, false, &cfg, 0);
+    assert!(freed > 0 && tool_pairing_is_valid(&out));
+    assert!(used_pinned >= 10, "expected large pinned prefix, got {used_pinned}");
+    assert_eq!(&out[..used_pinned], &msgs[..used_pinned]);
+    let pinned_bytes = sys_bytes + serde_json::to_vec(&out[..used_pinned]).unwrap().len();
+    let total_after_bytes = sys_bytes + serde_json::to_vec(&out).unwrap().len();
+    let preserved_frac = pinned_bytes as f64 / total_after_bytes as f64;
+    assert!(
+        preserved_frac >= 0.75,
+        "expected >=75% of post-compaction prompt preserved ({pinned_bytes}/{total_after_bytes} = {preserved_frac:.3}, after={after})"
+    );
+
+    // 2. Multi-compaction tape starting with an earlier `[Compacted history]` marker at index 1
+    //    (e.g., from a tiny legacy anchor) + 350k+ of new cached turns must advance `first_marker`
+    //    forward instead of locking at index 1 across repeated compactions.
+    let mut multi_msgs = vec![
+        Message { role: "system".into(), content: "S".repeat(sys_bytes), ..Default::default() },
+        Message::user("initial prompt"),
+        Message::user("[Compacted history] Folded 40 older messages after 1-msg prefix.\n\n<checkpoint_summary>\nprior\n</checkpoint_summary>"),
+    ];
+    for i in 0..52 {
+        multi_msgs.extend(tp(i, 42_000)); // ~546k tokens after the index-1 marker (> 512k threshold)
+    }
+    let mut st = State {
+        system_prompt: "S".repeat(sys_bytes),
+        messages: Arc::new(multi_msgs),
+        plugin_state: std::collections::BTreeMap::from([(
+            COMPACTION_STATE_KEY.into(),
+            json!({"compaction_count": 1, "prefix_anchor": [1, 12345]}),
+        )]),
+        ..Default::default()
+    };
+    let p2 = handle_step_start(&cfg, &json!({}), &st).unwrap().unwrap();
+    assert!(p2.replace_messages.is_some());
+    st.apply_patch(p2);
+    let anchor2 = st.plugin_state[COMPACTION_STATE_KEY]["prefix_anchor"][0].as_u64().unwrap() as usize;
+    assert!(
+        anchor2 > 10,
+        "compaction #2 must advance prefix_anchor past index-1 first_marker, got {anchor2}"
+    );
+    let ns2 = &st.messages[1..];
+    let marker2_pos = ns2
+        .iter()
+        .rposition(|m| m.content.starts_with("[Compacted history]"))
+        .expect("expected new compaction marker");
+    assert!(marker2_pos > 1, "marker must advance past index 1, got {marker2_pos}");
+    let p2_bytes = sys_bytes + serde_json::to_vec(&ns2[..anchor2]).unwrap().len();
+    let total2_bytes = sys_bytes + serde_json::to_vec(ns2).unwrap().len();
+    assert!(
+        p2_bytes as f64 / total2_bytes as f64 >= 0.75,
+        "multi-compaction tape must preserve >=75% prefix ({p2_bytes}/{total2_bytes})"
+    );
+    assert!(handle_step_done(&json!({"tokens_in": 200_000}), &st).is_some());
+}
+
+#[test]
+fn meta_step_start_and_commands_clamp_model_context_window() {
+    use impromptu_compaction::commands::{compact_with_focus, context_breakdown};
+    use impromptu_compaction::{CompactionRuntime, COMPACTION_STATE_KEY};
+    use impromptu_core::plugin::StateView;
+    use impromptu_turn::plugin::build_callback_event_params;
+    use impromptu_turn::TurnState as State;
+
+    let mut msgs = vec![Message::user("start")];
+    for i in 0..70 {
+        msgs.extend(tp(i, 10_000)); // ~181k tokens
+    }
+    let mut st = State {
+        system_prompt: "SYS".into(),
+        messages: Arc::new(msgs),
+        ..Default::default()
+    };
+
+    // 1. Live `models.active` + mirrored `model_hint.context_tokens = 128_000` (plugins/models/src/policy.rs):
+    //    `StateView::Meta` must forward `models.active`, clamp 128k -> 70_400 (`0.55 * 128k`),
+    //    and arm `compact = true` so host re-invokes `step.start` with `StateView::Full`.
+    st.plugin_state.insert(
+        "models.active".into(),
+        json!({"model": "m-128k", "context_tokens": 128_000}),
+    );
+    st.plugin_state.insert(
+        "model_hint".into(),
+        json!({"model": "m-128k", "context_tokens": 128_000}),
+    );
+    let pl = json!({"step": 1});
+    let params = build_callback_event_params(
+        "compaction",
+        StateView::Meta,
+        "step.start",
+        1,
+        &pl,
+        &st,
+        None,
+    );
+    assert!(
+        params.state.as_ref().unwrap()["plugin_state"].get("models.active").is_some(),
+        "StateView::Meta must forward models.active for context_window clamping"
+    );
+    let rt = CompactionRuntime::from_config(CompactionConfig::default());
+    let res = rt
+        .handle_event_with_meta(
+            "step.start",
+            params.payload,
+            params.state,
+            params.state_meta.as_ref(),
+        )
+        .unwrap();
+    assert!(res.compact, "128k Meta gate (~175k tok > 70.4k) must arm compact=true");
+    // Host `StateView::Full` follow-up compacts and latches `last_thresh = 70_400`.
+    let full_params = build_callback_event_params(
+        "compaction",
+        StateView::Full,
+        "step.start",
+        1,
+        &pl,
+        &st,
+        None,
+    );
+    let full_res = rt
+        .handle_event_with_meta(
+            "step.start",
+            full_params.payload,
+            full_params.state,
+            full_params.state_meta.as_ref(),
+        )
+        .unwrap();
+    let full_patch = full_res.patch.expect("full step.start must compact 128k overflow");
+    assert!(full_patch.replace_messages.is_some());
+    assert_eq!(
+        full_patch.plugin_state_patch[COMPACTION_STATE_KEY]["last_thresh"].as_u64(),
+        Some(70_400)
+    );
+
+    // `/context` and `/compact` also clamp to 70_400 instead of 512_000 / 128_000.
+    let cfg = CompactionConfig::default();
+    let bd = context_breakdown(&cfg, &st).unwrap();
+    assert_eq!(bd.threshold_tokens, 70_400);
+    let compact_res = compact_with_focus(&cfg, &st, None, None).unwrap();
+    let compact_patch = compact_res.patch.expect("manual /compact must succeed");
+    assert_eq!(
+        compact_patch.plugin_state_patch[COMPACTION_STATE_KEY]["last_thresh"].as_u64(),
+        Some(70_400)
+    );
+
+    // 2. `model_hint.context_window = 200_000` (without `models.active`) clamps to 110_000 on `StateView::Meta`.
+    let mut st_200k = State {
+        system_prompt: st.system_prompt.clone(),
+        messages: Arc::clone(&st.messages),
+        ..Default::default()
+    };
+    st_200k.plugin_state.insert(
+        "model_hint".into(),
+        json!({"model": "m-200k", "context_window": 200_000}),
+    );
+    let params_200k = build_callback_event_params(
+        "compaction",
+        StateView::Meta,
+        "step.start",
+        1,
+        &pl,
+        &st_200k,
+        None,
+    );
+    let res_200k = rt
+        .handle_event_with_meta(
+            "step.start",
+            params_200k.payload,
+            params_200k.state,
+            params_200k.state_meta.as_ref(),
+        )
+        .unwrap();
+    assert!(res_200k.compact, "200k Meta gate (~175k tok > 110k) must arm compact=true");
+    assert_eq!(context_breakdown(&cfg, &st_200k).unwrap().threshold_tokens, 110_000);
+
+    // 3. Standalone CLI `model_hint = {"context_tokens": 18_000}` (no `models.active`, no `context_window`)
+    //    must remain unclamped at 18_000 in both `StateView::Meta` and `/context`.
+    let mut st_cli = State {
+        system_prompt: "SYS".into(),
+        messages: Arc::new(vec![Message::user("short")]),
+        ..Default::default()
+    };
+    st_cli
+        .plugin_state
+        .insert("model_hint".into(), json!({"context_tokens": 18_000}));
+    let params_cli = build_callback_event_params(
+        "compaction",
+        StateView::Meta,
+        "step.start",
+        1,
+        &pl,
+        &st_cli,
+        None,
+    );
+    let res_cli = rt
+        .handle_event_with_meta(
+            "step.start",
+            params_cli.payload,
+            params_cli.state,
+            params_cli.state_meta.as_ref(),
+        )
+        .unwrap();
+    assert!(!res_cli.compact);
+    assert_eq!(
+        res_cli.patch.unwrap().plugin_state_patch[COMPACTION_STATE_KEY]["last_thresh"].as_u64(),
+        Some(18_000)
+    );
+    assert_eq!(context_breakdown(&cfg, &st_cli).unwrap().threshold_tokens, 18_000);
 }

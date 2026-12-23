@@ -21,7 +21,7 @@ import {
   summarizeGuardrailEnforcement,
 } from './quota_model';
 import { sortSharedSlotBuckets } from './quota_query';
-import type { UsageRowInput } from './quota_schema';
+import { WINDOW_MS, posTimestamp, type UsageRowInput } from './quota_schema';
 
 /** Collects active blocks, model cooldowns, and recent guardrail transitions / 429 events across shared-slot buckets. */
 export function collectGuardrailTransitions(
@@ -231,6 +231,89 @@ const SLOT_WIN_TABS = Object.freeze([
   { id: '24h', label: '24h' },
   { id: '7d', label: '7d' },
 ]);
+
+const MAX_DATE_MS = 8_640_000_000_000_000;
+const SHORT_SPAN_MS = 31 * 86_400_000;
+const RANGE_OPTS: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' };
+const COMPACT_RANGE_OPTS: Intl.DateTimeFormatOptions = {
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+};
+let compactRangeFmt: Intl.DateTimeFormat | null = null;
+let fullRangeFmt: Intl.DateTimeFormat | null = null;
+
+// Drops date/time commas and padding around the range dash (thin spaces take a full cell in monospace themes).
+const tightenRangeLabel = (raw: string): string =>
+  raw.replace(/,\s*/g, ' ').replace(/[\s\u2009\u202f]*([–—~～])[\s\u2009\u202f]*/g, '$1').trim();
+
+const validTs = (v: unknown): number | null => {
+  const n = posTimestamp(v);
+  return n !== null && n <= MAX_DATE_MS ? n : null;
+};
+const maxTs = (a: number | null, b: number | null): number | null => (b === null ? a : a === null || b > a ? b : a);
+
+/** Resolves the `[startMs, endMs]` span covered by the active window's slot telemetry, or `null` if unavailable. */
+export function resolveSlotWindowRange(
+  buckets: readonly ProjectedBucket[],
+  windowId: QuotaWindowId,
+): { readonly startMs: number; readonly endMs: number } | null {
+  const spanMs = WINDOW_MS[windowId];
+  if (!Number.isFinite(spanMs) || spanMs <= 0) return null;
+  const wk = `w${windowId}` as const;
+  let exactEnd: number | null = null;
+  let fallbackEnd: number | null = null;
+  for (const b of buckets) {
+    const d = b.slotDetail;
+    const gr = b.guardrail;
+    const wr = d?.windowsRich[wk] ?? null;
+    if (windowId === '5m') {
+      const mEnd = b.metrics5m.reduce<number | null>((acc, m) => maxTs(acc, validTs(m.tsMs)), null);
+      const sEnd = mEnd ?? validTs(gr?.sampleTsMs) ?? validTs(wr?.tsMs) ?? validTs(d?.sampleTsMs) ?? validTs(d?.series5m.at(-1)?.tsMs);
+      if (sEnd !== null) exactEnd = maxTs(exactEnd, sEnd);
+      else if (b.metrics5m.length > 0 || gr || wr) fallbackEnd = maxTs(fallbackEnd, validTs(gr?.updatedMs) ?? validTs(b.updatedMs));
+      continue;
+    }
+    const s1hLast = validTs(d?.series1h.at(-1)?.tsMs);
+    if (wr && wr.durationSeconds > 0) {
+      const wEnd = validTs(wr.tsMs) ?? s1hLast;
+      if (wEnd !== null) exactEnd = maxTs(exactEnd, wEnd);
+      else fallbackEnd = maxTs(fallbackEnd, validTs(gr?.updatedMs) ?? validTs(b.updatedMs) ?? validTs(gr?.sampleTsMs) ?? validTs(d?.sampleTsMs));
+    } else {
+      exactEnd = maxTs(exactEnd, windowId === '7d' ? s1hLast : validTs(d?.series5m.at(-1)?.tsMs));
+    }
+  }
+  const endMs = exactEnd !== null && (fallbackEnd === null || fallbackEnd - exactEnd <= WINDOW_MS['5m']) ? exactEnd : fallbackEnd;
+  if (endMs === null || endMs - spanMs < -MAX_DATE_MS) return null;
+  return { startMs: endMs - spanMs, endMs };
+}
+
+/** Formats a `[startMs, endMs]` telemetry span in local time (compact label + full timezone-qualified title). */
+export function formatSlotWindowRange(
+  startMs: number,
+  endMs: number,
+): { readonly label: string; readonly title: string } | null {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || Math.abs(startMs) > MAX_DATE_MS || Math.abs(endMs) > MAX_DATE_MS || startMs > endMs) {
+    return null;
+  }
+  try {
+    compactRangeFmt ??= new Intl.DateTimeFormat(undefined, COMPACT_RANGE_OPTS);
+    fullRangeFmt ??= new Intl.DateTimeFormat(undefined, { ...RANGE_OPTS, year: 'numeric', second: '2-digit', timeZoneName: 'short' });
+    // Avoid `formatRange` inserting 4-digit years on short cross-year windows (e.g. Dec 31–Jan 1); `title` keeps them.
+    const crossYearShort =
+      endMs - startMs <= SHORT_SPAN_MS && new Date(startMs).getFullYear() !== new Date(endMs).getFullYear();
+    const rawLabel = crossYearShort
+      ? `${compactRangeFmt.format(startMs)}–${compactRangeFmt.format(endMs)}`
+      : compactRangeFmt.formatRange(startMs, endMs);
+    const label = tightenRangeLabel(rawLabel);
+    const title = fullRangeFmt.formatRange(startMs, endMs);
+    return !label || label.includes('Invalid Date') || label.includes('NaN') ? null : { label, title };
+  } catch {
+    return null;
+  }
+}
 
 function makeBadge(
   doc: Document,
@@ -540,7 +623,7 @@ function renderCompactSlotCard(
   for (const [lbl, tip] of [
     ['Metric', 'Monitored throughput or rate metric'],
     ['Total', 'Total pool rate (req/s or tok/s)'],
-    ['Thr', 'Per-user threshold: max(min floor, share × total)'],
+    ['Thr', 'Per-user threshold: max(min floor, share × total); * = min floor active'],
     ['Mine', 'Your usage rate (req/s or tok/s)'],
     ['My %', 'Your usage as % of threshold'],
   ] as const) {
@@ -680,7 +763,7 @@ export function renderSlotGuardrailsPanel(doc: Document, opts: RenderSlotGuardra
     }
   }
 
-  // Compact header bar above the slot cards: window switcher + optional floor footnote.
+  // Compact header bar above the slot cards: window switcher + active data date/time range.
   const winTabs = doc.createElement('imp-tabs') as ImpTabs;
   winTabs.variant = 'pill';
   winTabs.tabs = SLOT_WIN_TABS;
@@ -694,8 +777,14 @@ export function renderSlotGuardrailsPanel(doc: Document, opts: RenderSlotGuardra
 
   const topBar = el(doc, 'div', 'slot-panel-bar');
   topBar.append(winTabs);
-  if (entries.some((e) => e.evals.some((ev) => ev.floorDominates))) {
-    topBar.append(el(doc, 'span', 'slot-compact-note', '*min floor'));
+  const range = resolveSlotWindowRange(slots, opts.window);
+  const rangeText = range ? formatSlotWindowRange(range.startMs, range.endMs) : null;
+  if (rangeText) {
+    const hasFloor = entries.some((e) => e.evals.some((ev) => ev.floorDominates));
+    const rangeEl = el(doc, 'span', 'slot-window-range', rangeText.label);
+    rangeEl.title = `${opts.window} data range: ${rangeText.title}${hasFloor ? ' · * = min floor active' : ''}`;
+    rangeEl.setAttribute('aria-label', `${opts.window} data range: ${rangeText.title}`);
+    topBar.append(rangeEl);
   }
   wrap.append(topBar);
 

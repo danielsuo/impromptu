@@ -1,11 +1,19 @@
+import { type ImpClient, getDefaultImpClient } from '@imp/core/client';
 import { type CommandSpec, type Dispatcher } from '@imp/core/dispatch';
 import { attachPress } from '@imp/core/press';
 import { type ReadonlySignal, effect } from '@imp/core/reactive';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
-import type { ImpOmnibox, OmniboxInputElement } from '@imp/components/omnibox';
+import type { ImpOmnibox } from '@imp/components/omnibox';
+import {
+  type DictationInputElement,
+  type DictationTarget,
+  observeDictationTargets,
+} from '@imp/components/omnibox_helpers';
 import { toast } from '@imp/components/toast';
 import {
+  type DictationEnv,
   type DictationUiState,
+  type Speech2TextConfig,
   type Speech2TextController,
   type TextInputSurface,
   createSpeech2TextController,
@@ -15,6 +23,7 @@ import {
 export * from './dictation';
 
 export interface Speech2TextWorkbenchLike {
+  readonly client?: ImpClient;
   readonly omnibox: {
     readonly element?: ImpOmnibox;
     readonly root?: HTMLElement;
@@ -41,39 +50,73 @@ export interface Speech2TextMountHandle {
   destroy(): void;
 }
 
-function makeSurface(inp: OmniboxInputElement): TextInputSurface {
+export interface Speech2TextSurfaceOptions {
+  readonly client?: ImpClient;
+  readonly initialConfig: Speech2TextConfig;
+  readonly env?: DictationEnv;
+  readonly statusFallback?: HTMLElement;
+  readonly onError?: (message: string) => void;
+  readonly onBeforeStart?: () => void;
+}
+
+export interface Speech2TextSurfaceHandle extends Speech2TextMountHandle {
+  readonly root: HTMLElement;
+  getUiState(): DictationUiState;
+  toggleAndFocus(): boolean;
+  cancelActive(): boolean;
+}
+
+function makeSurface(getInput: () => DictationInputElement): TextInputSurface {
   return {
-    getValue: () => inp.value,
+    getValue: () => getInput().value,
     setValue: (next: string, cursorPos: number) => {
+      const inp = getInput();
       inp.value = next;
-      const clamped = Math.max(0, Math.min(next.length, cursorPos));
+      const clamped = Math.max(0, Math.min(inp.value.length, cursorPos));
       try {
         inp.setSelectionRange(clamped, clamped);
       } catch {}
       inp.dispatchEvent(new Event('input', { bubbles: true }));
     },
-    getSelection: () => ({
-      start: inp.selectionStart ?? inp.value.length,
-      end: inp.selectionEnd ?? inp.value.length,
-    }),
+    getSelection: () => {
+      const inp = getInput();
+      return {
+        start: inp.selectionStart ?? inp.value.length,
+        end: inp.selectionEnd ?? inp.value.length,
+      };
+    },
     focus: () => {
-      inp.focus({ preventScroll: true });
+      getInput().focus({ preventScroll: true });
     },
   };
 }
 
-export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMountHandle | null {
-  const box = wb.omnibox.element;
-  if (!box) return null;
-  const wrap = wb.omnibox.root ?? box.closest<HTMLElement>('.imp-wb-omnibox') ?? box.parentElement ?? box;
-  const inp = box.inputElement;
-  const bar = box.querySelector<HTMLElement>('[data-part="bar"]');
-  const sendBtn = box.querySelector<HTMLButtonElement>('[data-part="send"]');
-  if (!inp || !bar || !sendBtn) return null;
+/** Attaches the shared microphone button, status indicator, and dictation controller to one composer target. */
+export function attachSpeech2TextSurface(
+  target: DictationTarget,
+  opts: Speech2TextSurfaceOptions,
+): Speech2TextSurfaceHandle | null {
+  const firstInput = target.inputs[0];
+  const actions = target.insertBefore.parentElement;
+  if (!firstInput || !actions) return null;
 
   defineIcon();
-  const doc = box.ownerDocument;
+  const { root, inputs } = target;
+  const doc = root.ownerDocument;
   const ac = new AbortController();
+  let activeInput: DictationInputElement =
+    inputs.find((el) => doc.activeElement === el) ?? firstInput;
+  let controller: Speech2TextController | null = null;
+  const syncActiveInput = (candidate: Element | null = doc.activeElement): DictationInputElement => {
+    if (candidate && candidate !== activeInput) {
+      const match = inputs.find((el) => el === candidate);
+      if (match) {
+        activeInput = match;
+        controller?.syncExternalChange(true);
+      }
+    }
+    return activeInput;
+  };
 
   const micBtn = doc.createElement('button');
   micBtn.type = 'button';
@@ -86,22 +129,16 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
   micIcon.name = 'mic';
   micIcon.size = 'md';
   micBtn.appendChild(micIcon);
+  actions.insertBefore(micBtn, target.insertBefore);
 
-  const actions = sendBtn.parentElement ?? bar;
-  actions.insertBefore(micBtn, sendBtn);
-
-  const metaEl = wrap.querySelector<HTMLElement>('.imp-wb-omnibox-meta');
+  const metaEl = target.statusContainer ?? null;
   const statusEl = doc.createElement('span');
   statusEl.className = 'imp-s2t-status';
   statusEl.dataset['part'] = 'speech-status';
   statusEl.setAttribute('role', 'status');
   statusEl.setAttribute('aria-live', 'polite');
   statusEl.hidden = true;
-  if (metaEl) {
-    metaEl.appendChild(statusEl);
-  } else {
-    wrap.appendChild(statusEl);
-  }
+  (metaEl ?? opts.statusFallback ?? root).appendChild(statusEl);
 
   const syncMetaVisibility = (): void => {
     if (!metaEl) return;
@@ -123,25 +160,16 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
     errorId: 0,
   };
   let lastToastErrorId = 0;
-
-  const notifyError = (message: string): void => {
-    if (!message) return;
-    if (wb.toast) {
-      wb.toast({ title: message, tone: 'danger', durationMs: 4200 });
-      return;
-    }
-    try {
-      toast({ title: message, tone: 'danger', durationMs: 4200, document: doc });
-    } catch {}
-  };
+  let lastActive = false;
 
   const applyUiState = (st: DictationUiState): void => {
     lastUi = st;
     const isRec = st.phase === 'recording';
     const isBusy = st.phase === 'transcribing';
     const isErr = st.phase === 'error';
+    const isActive = st.enabled && (isRec || isBusy);
     micBtn.hidden = !st.enabled;
-    box.toggleAttribute('data-dictating', st.enabled && (isRec || isBusy));
+    root.toggleAttribute('data-dictating', isActive);
     micBtn.disabled = !st.enabled || (!st.supported && !isRec) || isBusy;
     micBtn.dataset['recording'] = isRec ? 'true' : 'false';
     micBtn.dataset['busy'] = isBusy ? 'true' : 'false';
@@ -163,7 +191,7 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
 
     if (isErr && st.errorId > lastToastErrorId) {
       lastToastErrorId = st.errorId;
-      notifyError(st.message);
+      opts.onError?.(st.message);
     }
 
     const statusText = isErr ? '' : st.message;
@@ -171,86 +199,224 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
     statusEl.hidden = !st.enabled || statusText.length === 0;
     statusEl.dataset['tone'] = isRec ? 'recording' : isErr ? 'error' : 'idle';
     syncMetaVisibility();
+
+    if (isActive !== lastActive) {
+      lastActive = isActive;
+      target.onActiveChange?.(isActive);
+    }
   };
 
-  const controller = createSpeech2TextController({
-    surface: makeSurface(inp),
-    initialConfig: readSpeech2TextConfig(
-      wb.settingsSnapshot.peek(),
-      wb.disabledPlugins?.peek(),
-    ),
+  const ctrl = createSpeech2TextController({
+    surface: makeSurface(() => syncActiveInput()),
+    ...(opts.client ? { client: opts.client } : {}),
+    ...(opts.env ? { env: opts.env } : {}),
+    initialConfig: opts.initialConfig,
     onStateChange: applyUiState,
   });
-  applyUiState(controller.getState());
+  controller = ctrl;
+  applyUiState(ctrl.getState());
 
+  const toggleAndFocus = (): boolean => {
+    if (!lastUi.enabled || (!lastUi.supported && lastUi.phase !== 'recording')) return false;
+    const inp = syncActiveInput();
+    if (!ctrl.isActive()) opts.onBeforeStart?.();
+    ctrl.toggle();
+    inp.focus({ preventScroll: true });
+    return true;
+  };
+
+  const cancelActive = (): boolean => {
+    if (!ctrl.isActive()) return false;
+    ctrl.cancel();
+    return true;
+  };
+
+  micBtn.addEventListener('pointerdown', () => { syncActiveInput(); }, { passive: true, signal: ac.signal });
   attachPress(micBtn, {
     signal: ac.signal,
     disabled: () => micBtn.disabled,
     onPress: () => {
-      controller.toggle();
-      inp.focus({ preventScroll: true });
+      toggleAndFocus();
     },
   });
 
-  // Track user edits and cursor repositioning without clobbering ongoing streaming speech.
-  inp.addEventListener('input', () => controller.syncExternalChange(), { signal: ac.signal });
-  inp.addEventListener('keyup', () => controller.syncExternalChange(), { signal: ac.signal });
-  inp.addEventListener('pointerup', () => controller.syncExternalChange(), { signal: ac.signal });
-  inp.addEventListener('select', () => controller.syncExternalChange(), { signal: ac.signal });
+  // Track active-field switches, user edits, and cursor moves without clobbering streaming speech.
+  for (const inp of inputs) {
+    inp.addEventListener('focus', () => { syncActiveInput(inp); }, { signal: ac.signal });
+    const onExternal = (): void => {
+      if (syncActiveInput() === inp) ctrl.syncExternalChange();
+    };
+    inp.addEventListener('input', onExternal, { signal: ac.signal });
+    inp.addEventListener('keyup', onExternal, { signal: ac.signal });
+    inp.addEventListener('pointerup', onExternal, { signal: ac.signal });
+    inp.addEventListener('select', onExternal, { signal: ac.signal });
+  }
   doc.addEventListener(
     'selectionchange',
     () => {
-      if (doc.activeElement === inp) {
-        controller.syncExternalChange();
+      if (doc.activeElement === syncActiveInput()) {
+        ctrl.syncExternalChange();
       }
     },
     { signal: ac.signal },
   );
 
-  // Esc cancels active dictation before focus-scope preemptors or omnibox clear-step wipe text.
+  // Esc cancels active dictation before focus-scope preemptors or clear-step wipe text,
+  // unless the host owns Escape ordering and invokes cancelActive() directly.
   const win = doc.defaultView;
-  const onEscapeKeydown = (ev: KeyboardEvent): void => {
-    if (
-      ev.key !== 'Escape' ||
-      ev.defaultPrevented ||
-      ev.isComposing ||
-      ev.keyCode === 229 ||
-      ev.ctrlKey ||
-      ev.metaKey ||
-      ev.altKey ||
-      ev.shiftKey ||
-      !controller.isActive()
-    ) {
-      return;
-    }
-    const ae = doc.activeElement;
-    const inOmnibox = ae === inp || (ae !== null && box.contains(ae));
-    if (!inOmnibox) return;
-    ev.preventDefault();
-    ev.stopImmediatePropagation();
-    controller.cancel();
-  };
-  if (win) {
-    win.addEventListener('keydown', onEscapeKeydown, { capture: true, signal: ac.signal });
-    win.addEventListener('pagehide', () => controller.stopOnSend(), { signal: ac.signal });
-  } else {
-    doc.addEventListener('keydown', onEscapeKeydown, { capture: true, signal: ac.signal });
+  if (target.handleEscape !== false) {
+    const onEscapeKeydown = (ev: KeyboardEvent): void => {
+      if (
+        ev.key !== 'Escape' ||
+        ev.defaultPrevented ||
+        ev.isComposing ||
+        ev.keyCode === 229 ||
+        ev.ctrlKey ||
+        ev.metaKey ||
+        ev.altKey ||
+        ev.shiftKey ||
+        !ctrl.isActive()
+      ) {
+        return;
+      }
+      const ae = doc.activeElement;
+      const inRoot = ae === syncActiveInput() || (ae !== null && root.contains(ae));
+      if (!inRoot) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      ctrl.cancel();
+    };
+    (win ?? doc).addEventListener('keydown', onEscapeKeydown as EventListener, {
+      capture: true,
+      signal: ac.signal,
+    });
   }
+  win?.addEventListener('pagehide', () => ctrl.stopOnSend(), { signal: ac.signal });
 
-  // Stop-on-Send / Command / Close: capture synchronously before draft clears or route switches.
-  box.addEventListener(
+  // Stop-on-Send / Command / Close: capture synchronously on the target root itself
+  // (ignoring nested popovers/buttons) before draft clears or route switches.
+  root.addEventListener(
     'imp-action',
     (ev: Event) => {
+      if (ev.target !== root) return;
       const detail = (ev as CustomEvent<{ readonly id?: string }>).detail;
       if (detail?.id === 'submit' || detail?.id === 'command') {
-        controller.stopOnSend();
+        ctrl.stopOnSend();
       }
     },
     { capture: true, signal: ac.signal },
   );
+  root.addEventListener(
+    'imp-before-submit',
+    (ev: Event) => {
+      if (ev.target === root) ctrl.stopOnSend();
+    },
+    { capture: true, signal: ac.signal },
+  );
+  root.addEventListener(
+    'imp-close',
+    (ev: Event) => {
+      if (ev.target === root) ctrl.cancel();
+    },
+    { capture: true, signal: ac.signal },
+  );
+
+  let destroyed = false;
+  const destroy = (): void => {
+    if (destroyed) return;
+    destroyed = true;
+    ac.abort();
+    ctrl.destroy();
+    root.removeAttribute('data-dictating');
+    micBtn.remove();
+    statusEl.remove();
+    syncMetaVisibility();
+    if (lastActive) {
+      lastActive = false;
+      target.onActiveChange?.(false);
+    }
+  };
+
+  return {
+    root,
+    controller: ctrl,
+    micButton: micBtn,
+    statusEl,
+    getUiState: () => lastUi,
+    toggleAndFocus,
+    cancelActive,
+    destroy,
+  };
+}
+
+export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMountHandle | null {
+  const box = wb.omnibox.element;
+  if (!box) return null;
+  const wrap = wb.omnibox.root ?? box.closest<HTMLElement>('.imp-wb-omnibox') ?? box.parentElement ?? box;
+  const inp = box.inputElement;
+  const bar = box.querySelector<HTMLElement>('[data-part="bar"]');
+  const sendBtn = box.querySelector<HTMLButtonElement>('[data-part="send"]');
+  if (!inp || !bar || !sendBtn) return null;
+
+  const doc = box.ownerDocument;
+  const ac = new AbortController();
+  const client = wb.client ?? getDefaultImpClient();
+  const surfaces = new Set<Speech2TextSurfaceHandle>();
+
+  const notifyError = (message: string): void => {
+    if (!message) return;
+    if (wb.toast) {
+      wb.toast({ title: message, tone: 'danger', durationMs: 4200 });
+      return;
+    }
+    try {
+      toast({ title: message, tone: 'danger', durationMs: 4200, document: doc });
+    } catch {}
+  };
+
+  const readCfg = (): Speech2TextConfig =>
+    readSpeech2TextConfig(wb.settingsSnapshot.peek(), wb.disabledPlugins?.peek());
+
+  const mountSurface = (
+    target: DictationTarget,
+    statusFallback?: HTMLElement,
+  ): Speech2TextSurfaceHandle | null => {
+    let handle: Speech2TextSurfaceHandle | null = null;
+    handle = attachSpeech2TextSurface(target, {
+      client,
+      initialConfig: readCfg(),
+      ...(statusFallback ? { statusFallback } : {}),
+      onError: notifyError,
+      onBeforeStart: () => {
+        for (const other of surfaces) {
+          if (other !== handle && other.controller.isActive()) {
+            other.controller.stopOnSend();
+          }
+        }
+      },
+    });
+    if (handle) surfaces.add(handle);
+    return handle;
+  };
+
+  const primary = mountSurface(
+    {
+      root: box,
+      insertBefore: sendBtn,
+      statusContainer: wrap.querySelector<HTMLElement>('.imp-wb-omnibox-meta'),
+      inputs: [inp],
+    },
+    wrap,
+  );
+  if (!primary) {
+    ac.abort();
+    return null;
+  }
+
   box.addEventListener(
     'imp-select',
     (ev: Event) => {
+      if (ev.target !== box) return;
       const detail = (
         ev as CustomEvent<{
           readonly trigger?: string;
@@ -259,43 +425,47 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
       ).detail;
       if (detail?.item?.commandId === 'speech2text.toggle') return;
       if (detail?.trigger === '/' || detail?.item?.commandId || detail?.item?.onSelect) {
-        controller.stopOnSend();
+        primary.controller.stopOnSend();
       }
     },
     { capture: true, signal: ac.signal },
   );
-  box.addEventListener(
-    'imp-before-submit',
-    () => {
-      controller.stopOnSend();
+
+  // Attach the same shared mic control to any other registered composer surface (e.g. modal dialogs).
+  const stopObserving = observeDictationTargets(
+    doc,
+    (target) => {
+      if (target.root === box) return null;
+      const handle = mountSurface(target);
+      if (!handle) return null;
+      return {
+        cancelActive: () => handle.cancelActive(),
+        destroy: () => {
+          surfaces.delete(handle);
+          handle.destroy();
+        },
+      };
     },
-    { capture: true, signal: ac.signal },
-  );
-  box.addEventListener(
-    'imp-close',
-    () => {
-      controller.stopOnSend();
-    },
-    { capture: true, signal: ac.signal },
+    ac.signal,
   );
 
-  // Stop active dictation when switching thread target so speech does not cross-bleed.
+  // Stop active omnibox dictation when switching thread target so speech does not cross-bleed.
   let prevThread = wb.thread.peek();
   const stopThreadEffect = effect(() => {
     const nextThread = wb.thread.value;
     if (nextThread !== prevThread) {
       prevThread = nextThread;
-      controller.stopOnSend();
+      primary.controller.stopOnSend();
     }
   });
 
-  // Hot-reload settings changes from [plugins.speech2text] and disabledPlugins.
+  // Hot-reload settings changes from [plugins.speech2text] and disabledPlugins across all surfaces.
   const stopConfigEffect = effect(() => {
     const cfg = readSpeech2TextConfig(
       wb.settingsSnapshot.value,
       wb.disabledPlugins?.value,
     );
-    controller.updateConfig(cfg);
+    for (const s of surfaces) s.controller.updateConfig(cfg);
   });
 
   const unregisterPlugin = wb.registerPlugin({
@@ -310,30 +480,41 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
         capabilities: ['ui.read', 'state.read:config'],
         icon: 'mic',
         run: () => {
-          if (!lastUi.enabled || !lastUi.supported) return { value: { ok: false } };
-          controller.toggle();
-          inp.focus({ preventScroll: true });
-          return { value: { ok: true } };
+          const ae = doc.activeElement;
+          const activeSurface =
+            (ae ? Array.from(surfaces).reverse().find((s) => s.root.contains(ae)) : undefined) ??
+            primary;
+          const st = activeSurface.getUiState();
+          if (!st.enabled || !st.supported) return { value: { ok: false } };
+          return { value: { ok: activeSurface.toggleAndFocus() } };
         },
       },
     ],
   });
 
   const destroy = (): void => {
+    stopObserving();
     ac.abort();
     stopThreadEffect();
     stopConfigEffect();
     unregisterPlugin();
-    controller.destroy();
-    box.removeAttribute('data-dictating');
-    micBtn.remove();
-    statusEl.remove();
-    syncMetaVisibility();
+    surfaces.delete(primary);
+    primary.destroy();
+    for (const s of Array.from(surfaces)) {
+      surfaces.delete(s);
+      s.destroy();
+    }
   };
 
-  return { controller, micButton: micBtn, statusEl, destroy };
+  return {
+    controller: primary.controller,
+    micButton: primary.micButton,
+    statusEl: primary.statusEl,
+    destroy,
+  };
 }
 
-export function registerWorkbenchPlugin(wb: Speech2TextWorkbenchLike): Speech2TextMountHandle | null {
-  return mountSpeech2Text(wb);
+export function registerWorkbenchPlugin(wb: Speech2TextWorkbenchLike): (() => void) | null {
+  const handle = mountSpeech2Text(wb);
+  return handle ? () => handle.destroy() : null;
 }

@@ -14,7 +14,7 @@ import {
   type QuotaSourceLink,
   type QuotaTone,
   type QuotaWindowId,
-  type SlotWindowKey,
+  type QuotaWindowKey,
   boolOf,
   cleanNonNegCount,
   cleanPercent,
@@ -214,7 +214,7 @@ export interface SlotTelemetryDetail {
   readonly peak24h: GuardrailPeak24h | null;
   readonly frequency24h: GuardrailFrequency24h | null;
   readonly labels: SlotTelemetryLabels | null;
-  readonly windowsRich: Readonly<Partial<Record<SlotWindowKey, SlotWindowRich>>>;
+  readonly windowsRich: Readonly<Partial<Record<QuotaWindowKey, SlotWindowRich>>>;
   readonly series5m: readonly SlotSeries5mPoint[];
   readonly series1h: readonly SlotSeriesHourPoint[];
 }
@@ -300,6 +300,8 @@ function cleanShare(v: unknown): number | null {
 function parsePolicyBounds(raw: unknown, fallbackShare: number | null): GuardrailPolicyBounds | null {
   if (!isRecord(raw)) {
     if (fallbackShare === null) return null;
+    const perMetric: Partial<Record<SlotMetricKey, MetricBoundRule>> = {};
+    for (const k of SLOT_METRIC_KEYS) perMetric[k] = { minFloor: 0, shareFraction: fallbackShare };
     return {
       windowSeconds: 300,
       minEndpointQps: null,
@@ -308,35 +310,34 @@ function parsePolicyBounds(raw: unknown, fallbackShare: number | null): Guardrai
       minUserRequestsInWindow: null,
       clampHours: null,
       defaultShareFraction: fallbackShare,
-      perMetric: {
-        qps: { minFloor: 0, shareFraction: fallbackShare },
-        input_tps: { minFloor: 0, shareFraction: fallbackShare },
-        uncached_input_tps: { minFloor: 0, shareFraction: fallbackShare },
-        output_tps: { minFloor: 0, shareFraction: fallbackShare },
-        total_tps: { minFloor: 0, shareFraction: fallbackShare },
-      },
+      perMetric,
     };
   }
+  const pNum = (c: string, s: string): number | null => nonNegNum(pick(raw, c, s));
+  const pSh = (c: string, s: string): number | null => cleanShare(pick(raw, c, s));
   const winSec = cleanNonNegCount(pick(raw, 'windowSeconds', 'window_seconds')) ?? 300;
-  const qpsFloor = nonNegNum(pick(raw, 'maxQps', 'max_qps'));
-  const qpsShare = cleanShare(pick(raw, 'maxQpsShare', 'max_qps_share')) ?? fallbackShare;
-  const inFloor = nonNegNum(pick(raw, 'maxInputTps', 'max_input_tps'));
-  const inShare = cleanShare(pick(raw, 'maxInputTpsShare', 'max_input_tps_share')) ?? fallbackShare;
-  const uncFloor = nonNegNum(pick(raw, 'maxUncachedInputTps', 'max_uncached_input_tps')) ?? inFloor;
-  const uncShare = cleanShare(pick(raw, 'maxUncachedInputTpsShare', 'max_uncached_input_tps_share')) ?? inShare;
-  const outFloor = nonNegNum(pick(raw, 'maxOutputTps', 'max_output_tps'));
-  const outShare = cleanShare(pick(raw, 'maxOutputTpsShare', 'max_output_tps_share')) ?? fallbackShare;
-  const totFloorRaw = nonNegNum(pick(raw, 'maxTotalTps', 'max_total_tps'));
-  const totFloor = totFloorRaw ?? (inFloor !== null && outFloor !== null ? inFloor + outFloor : null);
+  const qpsFloor = pNum('maxQps', 'max_qps');
+  const qpsShare = pSh('maxQpsShare', 'max_qps_share') ?? fallbackShare;
+  const inFloor = pNum('maxInputTps', 'max_input_tps');
+  const inShare = pSh('maxInputTpsShare', 'max_input_tps_share') ?? fallbackShare;
+  const uncFloor = pNum('maxUncachedInputTps', 'max_uncached_input_tps') ?? inFloor;
+  const uncShare = pSh('maxUncachedInputTpsShare', 'max_uncached_input_tps_share') ?? inShare;
+  const outFloor = pNum('maxOutputTps', 'max_output_tps');
+  const outShare = pSh('maxOutputTpsShare', 'max_output_tps_share') ?? fallbackShare;
+  const totFloor = pNum('maxTotalTps', 'max_total_tps') ?? (inFloor !== null && outFloor !== null ? inFloor + outFloor : null);
   const totShare =
-    cleanShare(pick(raw, 'maxTotalTpsShare', 'max_total_tps_share')) ??
+    pSh('maxTotalTpsShare', 'max_total_tps_share') ??
     (inShare !== null && outShare !== null && Math.abs(inShare - outShare) < 1e-6 ? inShare : null);
   const perMetric: Partial<Record<SlotMetricKey, MetricBoundRule>> = {};
-  if (qpsShare !== null) perMetric.qps = { minFloor: qpsFloor ?? 0, shareFraction: qpsShare };
-  if (inShare !== null) perMetric.input_tps = { minFloor: inFloor ?? 0, shareFraction: inShare };
-  if (uncShare !== null) perMetric.uncached_input_tps = { minFloor: uncFloor ?? 0, shareFraction: uncShare };
-  if (outShare !== null) perMetric.output_tps = { minFloor: outFloor ?? 0, shareFraction: outShare };
-  if (totShare !== null) perMetric.total_tps = { minFloor: totFloor ?? 0, shareFraction: totShare };
+  for (const [k, f, sh] of [
+    ['qps', qpsFloor, qpsShare],
+    ['input_tps', inFloor, inShare],
+    ['uncached_input_tps', uncFloor, uncShare],
+    ['output_tps', outFloor, outShare],
+    ['total_tps', totFloor, totShare],
+  ] as const) {
+    if (sh !== null) perMetric[k] = { minFloor: f ?? 0, shareFraction: sh };
+  }
   const shares = Object.values(perMetric).map((r) => r.shareFraction);
   const defaultShareFraction = shares.length > 0 ? Math.min(...shares) : fallbackShare;
   return {
@@ -357,11 +358,10 @@ function parsePolicyBounds(raw: unknown, fallbackShare: number | null): Guardrai
 
 function parsePeak24h(raw: unknown): GuardrailPeak24h | null {
   if (!isRecord(raw)) return null;
-  const bucketCount = cleanNonNegCount(pick(raw, 'bucketCount', 'bucket_count')) ?? 0;
   return {
-    bucketCount,
-    overloadedBuckets: cleanNonNegCount(pick(raw, 'overloadedBuckets', 'overloaded_buckets')) ?? 0,
-    triggeredBuckets: cleanNonNegCount(pick(raw, 'triggeredBuckets', 'triggered_buckets')) ?? 0,
+    bucketCount: pickCount(raw, 'bucketCount', 'bucket_count'),
+    overloadedBuckets: pickCount(raw, 'overloadedBuckets', 'overloaded_buckets'),
+    triggeredBuckets: pickCount(raw, 'triggeredBuckets', 'triggered_buckets'),
     maxEndpointQps: nonNegNum(pick(raw, 'maxEndpointQps', 'max_endpoint_qps')),
     maxOverloadErrorRate: cleanUnitFraction(pick(raw, 'maxOverloadErrorRate', 'max_overload_error_rate')),
     maxMineRequests: cleanNonNegCount(pick(raw, 'maxMineRequests', 'max_mine_requests')),
@@ -373,30 +373,56 @@ function parsePeak24h(raw: unknown): GuardrailPeak24h | null {
 
 function parseFrequency24h(raw: unknown): GuardrailFrequency24h | null {
   if (!isRecord(raw)) return null;
-  const windowCount = cleanNonNegCount(pick(raw, 'windowCount', 'window_count')) ?? 0;
+  const windowCount = pickCount(raw, 'windowCount', 'window_count');
   if (windowCount <= 0) return null;
+  const baseCounts = (d: Readonly<Record<string, unknown>>) => ({
+    aboveFloorWindows: pickCount(d, 'aboveFloorWindows', 'above_floor_windows'),
+    aboveShareWindows: pickCount(d, 'aboveShareWindows', 'above_share_windows'),
+    aboveBothWindows: pickCount(d, 'aboveBothWindows', 'above_both_windows'),
+    trippedWindows: pickCount(d, 'trippedWindows', 'tripped_windows'),
+  });
   const perMetric: Partial<Record<SlotMetricKey, GuardrailFreqDim>> = {};
   for (const key of SLOT_METRIC_KEYS) {
     const d = raw[key];
     if (!isRecord(d)) continue;
     perMetric[key] = {
-      aboveFloorWindows: cleanNonNegCount(pick(d, 'aboveFloorWindows', 'above_floor_windows')) ?? 0,
-      aboveShareWindows: cleanNonNegCount(pick(d, 'aboveShareWindows', 'above_share_windows')) ?? 0,
-      aboveBothWindows: cleanNonNegCount(pick(d, 'aboveBothWindows', 'above_both_windows')) ?? 0,
-      trippedWindows: cleanNonNegCount(pick(d, 'trippedWindows', 'tripped_windows')) ?? 0,
+      ...baseCounts(d),
       closestProximity: nonNegNum(pick(d, 'closestProximity', 'closest_proximity')),
       closestTsMs: posTimestamp(pick(d, 'closestTsMs', 'closest_ts_ms')),
     };
   }
   return {
     windowCount,
-    overloadedWindows: cleanNonNegCount(pick(raw, 'overloadedWindows', 'overloaded_windows')) ?? 0,
-    volumeFloorWindows: cleanNonNegCount(pick(raw, 'volumeFloorWindows', 'volume_floor_windows')) ?? 0,
-    aboveFloorWindows: cleanNonNegCount(pick(raw, 'aboveFloorWindows', 'above_floor_windows')) ?? 0,
-    aboveShareWindows: cleanNonNegCount(pick(raw, 'aboveShareWindows', 'above_share_windows')) ?? 0,
-    aboveBothWindows: cleanNonNegCount(pick(raw, 'aboveBothWindows', 'above_both_windows')) ?? 0,
-    trippedWindows: cleanNonNegCount(pick(raw, 'trippedWindows', 'tripped_windows')) ?? 0,
+    overloadedWindows: pickCount(raw, 'overloadedWindows', 'overloaded_windows'),
+    volumeFloorWindows: pickCount(raw, 'volumeFloorWindows', 'volume_floor_windows'),
+    ...baseCounts(raw),
     perMetric,
+  };
+}
+
+function parsePoint5m(
+  entry: Readonly<Record<string, unknown>>,
+  tsMs: number,
+  userOk: boolean,
+  poolOk: boolean,
+): SlotSeries5mPoint {
+  const u = (v: unknown): number | null => (userOk ? nonNegNum(v) : null);
+  const p = (v: unknown): number | null => (poolOk ? nonNegNum(v) : null);
+  return {
+    tsMs,
+    mineQps: u(pick(entry, 'mineQps', 'mine_qps')),
+    poolQps: p(entry['poolQps'] ?? entry['endpoint_qps'] ?? entry['pool_qps']),
+    mineInTps: u(entry['mineInTps'] ?? entry['mine_input_tps'] ?? entry['mine_in_tps']),
+    poolInTps: p(entry['poolInTps'] ?? entry['endpoint_input_tps'] ?? entry['pool_in_tps']),
+    mineUncachedInTps: u(entry['mineUncachedInTps'] ?? entry['mine_uncached_input_tps']),
+    poolUncachedInTps: p(entry['poolUncachedInTps'] ?? entry['endpoint_uncached_input_tps']),
+    mineOutTps: u(entry['mineOutTps'] ?? entry['mine_output_tps'] ?? entry['mine_out_tps']),
+    poolOutTps: p(entry['poolOutTps'] ?? entry['endpoint_output_tps'] ?? entry['pool_out_tps']),
+    overloadErrorRate: cleanUnitFraction(pick(entry, 'overloadErrorRate', 'overload_error_rate')),
+    endpointOverloaded: boolOf(pick(entry, 'endpointOverloaded', 'endpoint_overloaded')) === true,
+    mineRequests: userOk ? cleanNonNegCount(pick(entry, 'mineRequests', 'mine_requests')) : null,
+    volumeFloorMet: boolOf(pick(entry, 'volumeFloorMet', 'volume_floor_met')) === true,
+    wouldTrigger: boolOf(pick(entry, 'wouldTrigger', 'would_trigger')) === true,
   };
 }
 
@@ -406,27 +432,7 @@ function parseSeries5m(raw: unknown, userOk: boolean, poolOk: boolean): readonly
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
     const tsMs = posTimestamp(pick(entry, 'tsMs', 'ts_ms'));
-    if (tsMs === null) continue;
-    out.push({
-      tsMs,
-      mineQps: userOk ? nonNegNum(pick(entry, 'mineQps', 'mine_qps')) : null,
-      poolQps: poolOk ? nonNegNum(entry['poolQps'] ?? entry['endpoint_qps'] ?? entry['pool_qps']) : null,
-      mineInTps: userOk ? nonNegNum(entry['mineInTps'] ?? entry['mine_input_tps'] ?? entry['mine_in_tps']) : null,
-      poolInTps: poolOk ? nonNegNum(entry['poolInTps'] ?? entry['endpoint_input_tps'] ?? entry['pool_in_tps']) : null,
-      mineUncachedInTps: userOk
-        ? nonNegNum(entry['mineUncachedInTps'] ?? entry['mine_uncached_input_tps'])
-        : null,
-      poolUncachedInTps: poolOk
-        ? nonNegNum(entry['poolUncachedInTps'] ?? entry['endpoint_uncached_input_tps'])
-        : null,
-      mineOutTps: userOk ? nonNegNum(entry['mineOutTps'] ?? entry['mine_output_tps'] ?? entry['mine_out_tps']) : null,
-      poolOutTps: poolOk ? nonNegNum(entry['poolOutTps'] ?? entry['endpoint_output_tps'] ?? entry['pool_out_tps']) : null,
-      overloadErrorRate: cleanUnitFraction(pick(entry, 'overloadErrorRate', 'overload_error_rate')),
-      endpointOverloaded: boolOf(pick(entry, 'endpointOverloaded', 'endpoint_overloaded')) === true,
-      mineRequests: userOk ? cleanNonNegCount(pick(entry, 'mineRequests', 'mine_requests')) : null,
-      volumeFloorMet: boolOf(pick(entry, 'volumeFloorMet', 'volume_floor_met')) === true,
-      wouldTrigger: boolOf(pick(entry, 'wouldTrigger', 'would_trigger')) === true,
-    });
+    if (tsMs !== null) out.push(parsePoint5m(entry, tsMs, userOk, poolOk));
   }
   out.sort((a, b) => a.tsMs - b.tsMs);
   return out;
@@ -442,18 +448,15 @@ function parseSeries1h(raw: unknown, userOk: boolean, poolOk: boolean): readonly
     const uNum = (v: unknown): number | null => (userOk ? nonNegNum(v) : null);
     const pNum = (v: unknown): number | null => (poolOk ? nonNegNum(v) : null);
     const uIn = uNum(entry['mineTokensIn'] ?? entry['user_tokens_in']);
-    const uCached = uNum(entry['mineTokensCached'] ?? entry['user_tokens_cached']);
     const pIn = pNum(entry['poolTokensIn'] ?? entry['pool_tokens_in']);
-    const pOrig = pNum(entry['poolOrigPrefillTokens'] ?? entry['pool_orig_prefill_tokens']);
-    const pHit = pNum(entry['poolCacheHitTokens'] ?? entry['pool_cache_hit_tokens']);
     const pHitPct = poolOk ? cleanPercent(entry['poolCacheHitPct'] ?? entry['pool_cache_hit_pct']) : null;
     const pUncached =
       pNum(entry['poolUncachedIn'] ?? entry['pool_uncached_in']) ??
-      (pOrig !== null && pHit !== null
-        ? Math.max(0, pOrig - pHit)
-        : pHitPct !== null && pIn !== null && pIn > 0
-          ? Math.max(0, pIn * (1 - pHitPct / 100))
-          : null);
+      uncFromCached(
+        pNum(entry['poolOrigPrefillTokens'] ?? entry['pool_orig_prefill_tokens']),
+        pNum(entry['poolCacheHitTokens'] ?? entry['pool_cache_hit_tokens']),
+      ) ??
+      (pIn !== null && pIn > 0 ? uncFromCacheHit(pIn, pHitPct) : null);
     out.push({
       tsMs,
       mineRequests: uNum(entry['mineRequests'] ?? entry['user_requests']),
@@ -462,8 +465,8 @@ function parseSeries1h(raw: unknown, userOk: boolean, poolOk: boolean): readonly
       poolErrors429: pNum(entry['poolErrors429'] ?? entry['pool_denied_429']),
       mineTokensIn: uIn,
       mineUncachedIn:
-        uNum(entry['mineUncachedIn'] ?? entry['user_uncached_in']) ??
-        (uIn !== null && uCached !== null ? Math.max(0, uIn - uCached) : null),
+        uNum(entry['mineUncachedIn'] ?? entry['user_tokens_uncached_in'] ?? entry['user_uncached_in']) ??
+        uncFromCached(uIn, uNum(entry['mineTokensCached'] ?? entry['user_tokens_cached'])),
       poolTokensIn: pIn,
       poolUncachedIn: pUncached,
       mineTokensOut: uNum(entry['mineTokensOut'] ?? entry['user_tokens_out']),
@@ -479,13 +482,28 @@ function parseSeries1h(raw: unknown, userOk: boolean, poolOk: boolean): readonly
   return out;
 }
 
-const TEL_WIN_SPECS: ReadonlyArray<{ readonly key: SlotWindowKey; readonly alt: string; readonly defaultHours: number }> = [
+const TEL_WIN_SPECS: ReadonlyArray<{ readonly key: QuotaWindowKey; readonly alt: string; readonly defaultHours: number }> = [
   { key: 'w1h', alt: 'w1h', defaultHours: 1 },
   { key: 'w6h', alt: 'w6h', defaultHours: 6 },
   { key: 'w24h', alt: 'w24h', defaultHours: 24 },
   { key: 'w7d', alt: 'w7d', defaultHours: 168 },
   { key: 'peak_hour', alt: 'peakHour', defaultHours: 1 },
 ];
+
+const cacheHitFromUnc = (tot: number | null, unc: number | null): number | null =>
+  tot !== null && tot > 0 && unc !== null ? round2(Math.max(0, Math.min(100, (1 - unc / tot) * 100))) : null;
+
+const uncFromCacheHit = (tot: number | null, pct: number | null): number | null =>
+  tot !== null && pct !== null ? Math.max(0, tot * (1 - pct / 100)) : null;
+
+const uncFromCached = (tot: number | null, cached: number | null): number | null =>
+  tot !== null && cached !== null ? Math.max(0, tot - cached) : null;
+
+const winRate = (w: SlotWindowRich | null | undefined, v: number | null | undefined): number | null =>
+  w && w.durationSeconds > 0 && v != null ? v / w.durationSeconds : null;
+
+const pickCount = (r: Readonly<Record<string, unknown>>, c: string, s: string): number =>
+  cleanNonNegCount(pick(r, c, s)) ?? 0;
 
 function parseTelemetryWindow(raw: unknown, defaultHours: number): SlotWindowRich | null {
   if (!isRecord(raw)) return null;
@@ -499,47 +517,42 @@ function parseTelemetryWindow(raw: unknown, defaultHours: number): SlotWindowRic
   if (user || pool) {
     const userKnown = user !== null && (userObs === null || userObs > 0 || (nonNegNum(user['requests']) ?? 0) > 0);
     const poolKnown = pool !== null && (poolObs === null || poolObs > 0 || (nonNegNum(pool['requests']) ?? 0) > 0);
-    const mIn = userKnown ? nonNegNum(user['tokens_in'] ?? user['tokensIn']) : null;
-    const mCached = userKnown ? nonNegNum(user['tokens_cached'] ?? user['tokensCached']) : null;
-    const pIn = poolKnown ? nonNegNum(pool['tokens_in'] ?? pool['tokensIn']) : null;
+    const uN = (s: string, c?: string): number | null => (userKnown ? nonNegNum(user[s] ?? (c ? user[c] : undefined)) : null);
+    const pN = (s: string, c?: string): number | null => (poolKnown ? nonNegNum(pool[s] ?? (c ? pool[c] : undefined)) : null);
+    const mIn = uN('tokens_in', 'tokensIn');
+    const pIn = pN('tokens_in', 'tokensIn');
     const pCachePct = poolKnown ? cleanPercent(pool['cache_hit_pct'] ?? pool['cacheHitPct']) : null;
-    const pUncached =
-      poolKnown
-        ? nonNegNum(pool['tokens_uncached_in'] ?? pool['tokensUncachedIn']) ??
-          (pIn !== null && pCachePct !== null ? Math.max(0, pIn * (1 - pCachePct / 100)) : null)
-        : null;
     return {
       durationSeconds: effHours * 3600,
       tsMs: posTimestamp(pick(raw, 'tsMs', 'ts_ms')),
       observedHours: obs,
       totalHours,
-      mineRequests: userKnown ? nonNegNum(user['requests']) : null,
-      poolRequests: poolKnown ? nonNegNum(pool['requests']) : null,
-      mineErrors429: userKnown ? nonNegNum(user['errors_429'] ?? user['errors429']) : null,
-      poolErrors429: poolKnown ? nonNegNum(pool['denied_429'] ?? pool['errors429']) : null,
+      mineRequests: uN('requests'),
+      poolRequests: pN('requests'),
+      mineErrors429: uN('errors_429', 'errors429'),
+      poolErrors429: pN('denied_429', 'errors429'),
       mineTokensIn: mIn,
       poolTokensIn: pIn,
-      mineUncachedIn: userKnown
-        ? nonNegNum(user['tokens_uncached_in'] ?? user['tokensUncachedIn']) ??
-          (mIn !== null && mCached !== null ? Math.max(0, mIn - mCached) : null)
-        : null,
-      poolUncachedIn: pUncached,
-      mineTokensOut: userKnown ? nonNegNum(user['tokens_out'] ?? user['tokensOut']) : null,
-      poolTokensOut: poolKnown ? nonNegNum(pool['tokens_out'] ?? pool['tokensOut']) : null,
-      mineTokensThought: userKnown ? nonNegNum(user['tokens_thought'] ?? user['tokensThought']) : null,
-      poolTokensThought: poolKnown ? nonNegNum(pool['tokens_thought'] ?? pool['tokensThought']) : null,
+      mineUncachedIn: uN('tokens_uncached_in', 'tokensUncachedIn') ?? uncFromCached(mIn, uN('tokens_cached', 'tokensCached')),
+      poolUncachedIn: pN('tokens_uncached_in', 'tokensUncachedIn') ?? uncFromCacheHit(pIn, pCachePct),
+      mineTokensOut: uN('tokens_out', 'tokensOut'),
+      poolTokensOut: pN('tokens_out', 'tokensOut'),
+      mineTokensThought: uN('tokens_thought', 'tokensThought'),
+      poolTokensThought: pN('tokens_thought', 'tokensThought'),
       userCacheHitPct: userKnown ? cleanPercent(user['cache_hit_pct'] ?? user['cacheHitPct']) : null,
       poolCacheHitPct: pCachePct,
       poolDeniedPct: poolKnown ? cleanPercent(pool['denied_pct'] ?? pool['deniedPct']) : null,
-      ttftP50Ms: poolKnown ? nonNegNum(pool['ttft_p50_ms'] ?? pool['ttftP50Ms']) : null,
-      ttftMeanMs: poolKnown ? nonNegNum(pool['ttft_mean_ms'] ?? pool['ttftMeanMs']) : null,
+      ttftP50Ms: pN('ttft_p50_ms', 'ttftP50Ms'),
+      ttftMeanMs: pN('ttft_mean_ms', 'ttftMeanMs'),
       decodeUtilPct: poolKnown ? cleanPercent(pool['decode_slot_util_pct'] ?? pool['decodeUtilPct']) : null,
-      smearedCompute: poolKnown ? nonNegNum(pool['smeared_compute_units'] ?? pool['smearedCompute']) : null,
-      admittedCompute: poolKnown ? nonNegNum(pool['admitted_compute_units'] ?? pool['admittedCompute']) : null,
-      backendGenTokens: poolKnown ? nonNegNum(pool['backend_generated_tokens'] ?? pool['backendGenTokens']) : null,
-      gatewayGenTokens: poolKnown ? nonNegNum(pool['gateway_generated_tokens'] ?? pool['gatewayGenTokens']) : null,
+      smearedCompute: pN('smeared_compute_units', 'smearedCompute'),
+      admittedCompute: pN('admitted_compute_units', 'admittedCompute'),
+      backendGenTokens: pN('backend_generated_tokens', 'backendGenTokens'),
+      gatewayGenTokens: pN('gateway_generated_tokens', 'gatewayGenTokens'),
     };
   }
+  const mIn = nonNegNum(raw['mineTokensIn']);
+  const mUnc = nonNegNum(raw['mineUncachedIn']) ?? uncFromCached(mIn, nonNegNum(raw['mineTokensCached']));
   const pIn = nonNegNum(raw['poolTokensIn']);
   const pCachePct = cleanPercent(raw['cacheHitPct'] ?? raw['poolCacheHitPct']);
   return {
@@ -551,17 +564,15 @@ function parseTelemetryWindow(raw: unknown, defaultHours: number): SlotWindowRic
     poolRequests: nonNegNum(raw['poolRequests']),
     mineErrors429: nonNegNum(raw['mineErrors429']),
     poolErrors429: nonNegNum(raw['poolErrors429']),
-    mineTokensIn: nonNegNum(raw['mineTokensIn']),
+    mineTokensIn: mIn,
     poolTokensIn: pIn,
-    mineUncachedIn: nonNegNum(raw['mineUncachedIn']),
-    poolUncachedIn:
-      nonNegNum(raw['poolUncachedIn']) ??
-      (pIn !== null && pCachePct !== null ? Math.max(0, pIn * (1 - pCachePct / 100)) : null),
+    mineUncachedIn: mUnc,
+    poolUncachedIn: nonNegNum(raw['poolUncachedIn']) ?? uncFromCacheHit(pIn, pCachePct),
     mineTokensOut: nonNegNum(raw['mineTokensOut']),
     poolTokensOut: nonNegNum(raw['poolTokensOut']),
     mineTokensThought: nonNegNum(raw['mineTokensThought']),
     poolTokensThought: nonNegNum(raw['poolTokensThought']),
-    userCacheHitPct: cleanPercent(raw['userCacheHitPct']),
+    userCacheHitPct: cleanPercent(raw['userCacheHitPct']) ?? cacheHitFromUnc(mIn, mUnc),
     poolCacheHitPct: pCachePct,
     poolDeniedPct: cleanPercent(raw['poolDeniedPct']),
     ttftP50Ms: nonNegNum(raw['ttftP50Ms']),
@@ -629,41 +640,30 @@ export function parseSlotTelemetryDetail(opts: {
 
   const latest = gb && isRecord(gb['latest']) ? gb['latest'] : sd && isRecord(sd['latest']) ? sd['latest'] : null;
   const winSec = bounds?.windowSeconds ?? 300;
-  const windowsRich: Partial<Record<SlotWindowKey, SlotWindowRich>> = {};
+  const windowsRich: Partial<Record<QuotaWindowKey, SlotWindowRich>> = {};
 
   if (latest) {
-    const mIn = userOk ? nonNegNum(latest['mine_input_tps'] ?? latest['mineInTps']) : null;
-    const pIn = poolOk ? nonNegNum(latest['endpoint_input_tps'] ?? latest['poolInTps']) : null;
-    const mUnc = userOk ? nonNegNum(latest['mine_uncached_input_tps'] ?? latest['mineUncachedInTps']) : null;
-    const pUnc = poolOk ? nonNegNum(latest['endpoint_uncached_input_tps'] ?? latest['poolUncachedInTps']) : null;
-    const mOut = userOk ? nonNegNum(latest['mine_output_tps'] ?? latest['mineOutTps']) : null;
-    const pOut = poolOk ? nonNegNum(latest['endpoint_output_tps'] ?? latest['poolOutTps']) : null;
-    const mQps = userOk ? nonNegNum(latest['mine_qps'] ?? latest['mineQps']) : null;
-    const pQps = poolOk ? nonNegNum(latest['endpoint_qps'] ?? latest['poolQps']) : null;
-    const mReq = userOk
-      ? cleanNonNegCount(latest['mine_requests'] ?? latest['mineRequests']) ?? (mQps !== null ? mQps * winSec : null)
-      : null;
+    const lp = parsePoint5m(latest, posTimestamp(latest['ts_ms'] ?? latest['tsMs']) ?? 0, userOk, poolOk);
+    const mul = (v: number | null): number | null => (v !== null ? v * winSec : null);
     windowsRich.w5m = {
       durationSeconds: winSec,
-      tsMs: posTimestamp(latest['ts_ms'] ?? latest['tsMs']),
+      tsMs: lp.tsMs > 0 ? lp.tsMs : null,
       observedHours: null,
       totalHours: null,
-      mineRequests: mReq,
-      poolRequests: pQps !== null ? pQps * winSec : null,
+      mineRequests: lp.mineRequests ?? mul(lp.mineQps),
+      poolRequests: mul(lp.poolQps),
       mineErrors429: null,
       poolErrors429: null,
-      mineTokensIn: mIn !== null ? mIn * winSec : null,
-      poolTokensIn: pIn !== null ? pIn * winSec : null,
-      mineUncachedIn: mUnc !== null ? mUnc * winSec : null,
-      poolUncachedIn: pUnc !== null ? pUnc * winSec : null,
-      mineTokensOut: mOut !== null ? mOut * winSec : null,
-      poolTokensOut: pOut !== null ? pOut * winSec : null,
+      mineTokensIn: mul(lp.mineInTps),
+      poolTokensIn: mul(lp.poolInTps),
+      mineUncachedIn: mul(lp.mineUncachedInTps),
+      poolUncachedIn: mul(lp.poolUncachedInTps),
+      mineTokensOut: mul(lp.mineOutTps),
+      poolTokensOut: mul(lp.poolOutTps),
       mineTokensThought: null,
       poolTokensThought: null,
-      userCacheHitPct:
-        mIn !== null && mIn > 0 && mUnc !== null ? round2(Math.max(0, Math.min(100, (1 - mUnc / mIn) * 100))) : null,
-      poolCacheHitPct:
-        pIn !== null && pIn > 0 && pUnc !== null ? round2(Math.max(0, Math.min(100, (1 - pUnc / pIn) * 100))) : null,
+      userCacheHitPct: cacheHitFromUnc(lp.mineInTps, lp.mineUncachedInTps),
+      poolCacheHitPct: cacheHitFromUnc(lp.poolInTps, lp.poolUncachedInTps),
       poolDeniedPct: null,
       ttftP50Ms: null,
       ttftMeanMs: null,
@@ -733,13 +733,12 @@ export function parseSlotTelemetryDetail(opts: {
     }
     return null;
   };
+  const pickStr = (a: Readonly<Record<string, unknown>> | null, c: string, s: string, fb?: string | null): string | null =>
+    firstStr(a ? pick(a, c, s) : null, sd ? pick(sd, c, s) : null, fb);
   const label = firstStr(opts.slotLabel, st?.['label'], sd?.['label']);
   const tier = firstStr(opts.slotTier, sd?.['tier']);
   const endpoint = firstStr(gb?.['endpoint'], st ? pick(st, 'servingPath', 'serving_path') : null, sd?.['endpoint']);
-  const endpointDisplay = firstStr(
-    gb ? pick(gb, 'endpointDisplay', 'endpoint_display') : null,
-    sd ? pick(sd, 'endpointDisplay', 'endpoint_display') : null,
-  );
+  const endpointDisplay = pickStr(gb, 'endpointDisplay', 'endpoint_display');
 
   return {
     slotId: opts.slotId,
@@ -747,39 +746,19 @@ export function parseSlotTelemetryDetail(opts: {
     tier,
     endpoint,
     endpointDisplay,
-    backingRecipe: firstStr(
-      st ? pick(st, 'backingRecipe', 'backing_recipe') : null,
-      sd ? pick(sd, 'backingRecipe', 'backing_recipe') : null,
-    ),
-    quotaPolicy: firstStr(
-      st ? pick(st, 'quotaPolicy', 'quota_policy') : null,
-      sd ? pick(sd, 'quotaPolicy', 'quota_policy') : null,
-    ),
+    backingRecipe: pickStr(st, 'backingRecipe', 'backing_recipe'),
+    quotaPolicy: pickStr(st, 'quotaPolicy', 'quota_policy'),
     fairShareFraction: fairShare ?? bounds?.defaultShareFraction ?? null,
     denyReasons,
     sourceStatus,
     telemetryStatus,
-    statusDetail: firstStr(
-      gb ? pick(gb, 'statusDetail', 'status_detail') : null,
-      sd ? pick(sd, 'statusDetail', 'status_detail') : null,
-    ),
-    fallbackReason: firstStr(
-      gb ? pick(gb, 'fallbackReason', 'fallback_reason') : null,
-      sd ? pick(sd, 'fallbackReason', 'fallback_reason') : null,
-    ),
+    statusDetail: pickStr(gb, 'statusDetail', 'status_detail'),
+    fallbackReason: pickStr(gb, 'fallbackReason', 'fallback_reason'),
     userSource,
-    userSourceLabel: firstStr(
-      gb ? pick(gb, 'userSourceLabel', 'user_source_label') : null,
-      sd ? pick(sd, 'userSourceLabel', 'user_source_label') : null,
-      userSource,
-    ),
+    userSourceLabel: pickStr(gb, 'userSourceLabel', 'user_source_label', userSource),
     userSourceAvailable: userOk,
     endpointSource,
-    endpointSourceLabel: firstStr(
-      gb ? pick(gb, 'endpointSourceLabel', 'endpoint_source_label') : null,
-      sd ? pick(sd, 'endpointSourceLabel', 'endpoint_source_label') : null,
-      endpointSource,
-    ),
+    endpointSourceLabel: pickStr(gb, 'endpointSourceLabel', 'endpoint_source_label', endpointSource),
     endpointSourceAvailable: poolOk,
     scopeNote: firstStr(
       gb ? pick(gb, 'agentScopeNote', 'agent_scope_note') : null,
@@ -796,12 +775,16 @@ export function parseSlotTelemetryDetail(opts: {
     mineRequests5m:
       (latest && userOk ? cleanNonNegCount(pick(latest, 'mineRequests', 'mine_requests')) : null) ??
       (sd && userOk ? cleanNonNegCount(pick(sd, 'mineRequests5m', 'mine_requests_5m')) : null),
-    latestUncachedMineTps:
-      (latest && userOk ? nonNegNum(latest['mine_uncached_input_tps'] ?? latest['mineUncachedInTps']) : null) ??
-      (sd && userOk ? nonNegNum(sd['latestUncachedMineTps']) : null),
-    latestUncachedPoolTps:
-      (latest && poolOk ? nonNegNum(latest['endpoint_uncached_input_tps'] ?? latest['poolUncachedInTps']) : null) ??
-      (sd && poolOk ? nonNegNum(sd['latestUncachedPoolTps']) : null),
+    latestUncachedMineTps: userOk
+      ? (latest ? nonNegNum(latest['mine_uncached_input_tps'] ?? latest['mineUncachedInTps']) : null) ??
+        (sd ? nonNegNum(sd['latestUncachedMineTps']) : null) ??
+        winRate(windowsRich.w5m, windowsRich.w5m?.mineUncachedIn)
+      : null,
+    latestUncachedPoolTps: poolOk
+      ? (latest ? nonNegNum(latest['endpoint_uncached_input_tps'] ?? latest['poolUncachedInTps']) : null) ??
+        (sd ? nonNegNum(sd['latestUncachedPoolTps']) : null) ??
+        winRate(windowsRich.w5m, windowsRich.w5m?.poolUncachedIn)
+      : null,
     bounds,
     peak24h: parsePeak24h((gb ? pick(gb, 'peak24h', 'peak_24h') : undefined) ?? (sd ? sd['peak24h'] : undefined)),
     frequency24h: parseFrequency24h(
@@ -1046,20 +1029,11 @@ export function collectModelSlotsAndSynthesizeBuckets(
     // Derive active 5m point: prefer peak fresh point in [nowMs - 5m, nowMs + 60s], else latest.
     const latestPt: SlotSeries5mPoint | null = latestRec
       ? {
-          tsMs: posTimestamp(pick(latestRec, 'tsMs', 'ts_ms')) ?? agg.updatedMs,
-          mineQps: userOk ? nonNegNum(pick(latestRec, 'mineQps', 'mine_qps')) : null,
-          poolQps: poolOk ? nonNegNum(latestRec['endpoint_qps'] ?? latestRec['poolQps']) : null,
-          mineInTps: userOk ? nonNegNum(latestRec['mine_input_tps'] ?? latestRec['mineInTps']) : null,
-          poolInTps: poolOk ? nonNegNum(latestRec['endpoint_input_tps'] ?? latestRec['poolInTps']) : null,
+          ...parsePoint5m(latestRec, posTimestamp(pick(latestRec, 'tsMs', 'ts_ms')) ?? agg.updatedMs, userOk, poolOk),
           mineUncachedInTps: detail.latestUncachedMineTps,
           poolUncachedInTps: detail.latestUncachedPoolTps,
-          mineOutTps: userOk ? nonNegNum(latestRec['mine_output_tps'] ?? latestRec['mineOutTps']) : null,
-          poolOutTps: poolOk ? nonNegNum(latestRec['endpoint_output_tps'] ?? latestRec['poolOutTps']) : null,
           overloadErrorRate: detail.overloadErrorRate,
-          endpointOverloaded: boolOf(pick(latestRec, 'endpointOverloaded', 'endpoint_overloaded')) === true,
           mineRequests: detail.mineRequests5m,
-          volumeFloorMet: boolOf(pick(latestRec, 'volumeFloorMet', 'volume_floor_met')) === true,
-          wouldTrigger: boolOf(pick(latestRec, 'wouldTrigger', 'would_trigger')) === true,
         }
       : detail.series5m.length > 0
         ? detail.series5m[detail.series5m.length - 1]!
@@ -1092,34 +1066,15 @@ export function collectModelSlotsAndSynthesizeBuckets(
     const uncRule = bounds?.perMetric.uncached_input_tps ?? inRule;
     const outRule = bounds?.perMetric.output_tps ?? fallbackRule;
 
-    const mQps = active ? active.mineQps : w1?.mineRequests != null ? w1.mineRequests / w1Sec : null;
-    const pQps = active ? active.poolQps : w1?.poolRequests != null ? w1.poolRequests / w1Sec : null;
-    const mIn = active ? active.mineInTps : w1?.mineTokensIn != null ? w1.mineTokensIn / w1Sec : null;
-    const pIn = active ? active.poolInTps : w1?.poolTokensIn != null ? w1.poolTokensIn / w1Sec : null;
-    const mUnc =
-      active
-        ? active.mineUncachedInTps ?? (latestPt && active.tsMs === latestPt.tsMs ? latestPt.mineUncachedInTps : null)
-        : w1?.mineUncachedIn != null
-          ? w1.mineUncachedIn / w1Sec
-          : null;
-    const pUnc =
-      active
-        ? active.poolUncachedInTps ?? (latestPt && active.tsMs === latestPt.tsMs ? latestPt.poolUncachedInTps : null)
-        : w1?.poolUncachedIn != null
-          ? w1.poolUncachedIn / w1Sec
-          : null;
-    const mOut =
-      active
-        ? active.mineOutTps
-        : w1?.mineTokensOut != null
-          ? (w1.mineTokensOut + (w1.mineTokensThought ?? 0)) / w1Sec
-          : null;
-    const pOut =
-      active
-        ? active.poolOutTps
-        : w1?.poolTokensOut != null
-          ? (w1.poolTokensOut + (w1.poolTokensThought ?? 0)) / w1Sec
-          : null;
+    const mQps = active ? active.mineQps : winRate(w1, w1?.mineRequests);
+    const pQps = active ? active.poolQps : winRate(w1, w1?.poolRequests);
+    const mIn = active ? active.mineInTps : winRate(w1, w1?.mineTokensIn);
+    const pIn = active ? active.poolInTps : winRate(w1, w1?.poolTokensIn);
+    const sameLat = active && latestPt && active.tsMs === latestPt.tsMs ? latestPt : null;
+    const mUnc = active ? active.mineUncachedInTps ?? sameLat?.mineUncachedInTps ?? null : winRate(w1, w1?.mineUncachedIn);
+    const pUnc = active ? active.poolUncachedInTps ?? sameLat?.poolUncachedInTps ?? null : winRate(w1, w1?.poolUncachedIn);
+    const mOut = active ? active.mineOutTps : w1?.mineTokensOut != null ? (w1.mineTokensOut + (w1.mineTokensThought ?? 0)) / w1Sec : null;
+    const pOut = active ? active.poolOutTps : w1?.poolTokensOut != null ? (w1.poolTokensOut + (w1.poolTokensThought ?? 0)) / w1Sec : null;
 
     const userKnown = isSlotUserTelemetryKnown(detail);
     const poolKnown = isSlotPoolTelemetryKnown(detail);
@@ -1127,22 +1082,17 @@ export function collectModelSlotsAndSynthesizeBuckets(
     // telemetry is unavailable/errored or no 5m bucket exists, and `pool/level: null` when pool
     // telemetry is missing) so `projectBucketMetrics5m` never backfills fabricated 0% from
     // `guardrail.dims`.
-    const m5Qps = active && userKnown ? mQps : null;
-    const p5Qps = active && poolKnown ? pQps : null;
-    const m5In = active && userKnown ? mIn : null;
-    const p5In = active && poolKnown ? pIn : null;
-    const m5Unc = active && userKnown ? mUnc : null;
-    const p5Unc = active && poolKnown ? pUnc : null;
-    const m5Out = active && userKnown ? mOut : null;
-    const p5Out = active && poolKnown ? pOut : null;
+    const g5 = (v: number | null, ok: boolean): number | null => (active && ok ? v : null);
+    const m5Unc = g5(mUnc, userKnown);
+    const p5Unc = g5(pUnc, poolKnown);
     const m5Ts = active ? sampleTsMs : userKnown ? null : sampleTsMs;
     const metrics5m: QuotaMetric5m[] = [];
-    if (qRule) metrics5m.push(buildShareMetric5m('qps', m5Qps, p5Qps, qRule, m5Ts));
-    if (inRule) metrics5m.push(buildShareMetric5m('input_tps', m5In, p5In, inRule, m5Ts));
+    if (qRule) metrics5m.push(buildShareMetric5m('qps', g5(mQps, userKnown), g5(pQps, poolKnown), qRule, m5Ts));
+    if (inRule) metrics5m.push(buildShareMetric5m('input_tps', g5(mIn, userKnown), g5(pIn, poolKnown), inRule, m5Ts));
     if (uncRule && active && (m5Unc !== null || p5Unc !== null)) {
       metrics5m.push(buildShareMetric5m('uncached_input_tps', m5Unc, p5Unc, uncRule, m5Ts));
     }
-    if (outRule) metrics5m.push(buildShareMetric5m('output_tps', m5Out, p5Out, outRule, m5Ts));
+    if (outRule) metrics5m.push(buildShareMetric5m('output_tps', g5(mOut, userKnown), g5(pOut, poolKnown), outRule, m5Ts));
 
     const windows: Record<string, unknown> = {};
     for (const key of ['w5m', 'w1h', 'w6h', 'w24h', 'w7d', 'peak_hour'] as const) {
@@ -1150,26 +1100,21 @@ export function collectModelSlotsAndSynthesizeBuckets(
       if (!wr || wr.mineRequests === null || wr.poolRequests === null) continue;
       const mTok = (wr.mineTokensIn ?? 0) + (wr.mineTokensOut ?? 0) + (wr.mineTokensThought ?? 0);
       const pTok = (wr.poolTokensIn ?? 0) + (wr.poolTokensOut ?? 0) + (wr.poolTokensThought ?? 0);
-      windows[key] = {
-        ...(wr.tsMs !== null ? { tsMs: wr.tsMs } : {}),
-        ...(wr.observedHours !== null ? { observedHours: wr.observedHours } : {}),
-        ...(wr.totalHours !== null ? { totalHours: wr.totalHours } : {}),
+      const wObj: Record<string, number> = {
         mineRequests: wr.mineRequests,
         poolRequests: wr.poolRequests,
-        ...(wr.mineErrors429 !== null ? { mineErrors429: wr.mineErrors429 } : {}),
-        ...(wr.poolErrors429 !== null ? { poolErrors429: wr.poolErrors429 } : {}),
         mineTokensIn: wr.mineTokensIn ?? 0,
         poolTokensIn: wr.poolTokensIn ?? 0,
         mineTokensOut: wr.mineTokensOut ?? 0,
         poolTokensOut: wr.poolTokensOut ?? 0,
-        ...(wr.mineTokensThought !== null ? { mineTokensThought: wr.mineTokensThought } : {}),
-        ...(wr.poolTokensThought !== null ? { poolTokensThought: wr.poolTokensThought } : {}),
-        ...(wr.poolRequests > 0 ? { requestSharePct: Math.min(100, (wr.mineRequests / wr.poolRequests) * 100) } : {}),
-        ...(pTok > 0 ? { tokenSharePct: Math.min(100, (mTok / pTok) * 100) } : {}),
-        ...(wr.poolCacheHitPct !== null ? { cacheHitPct: wr.poolCacheHitPct } : {}),
-        ...(wr.ttftP50Ms !== null ? { ttftP50Ms: wr.ttftP50Ms } : {}),
-        ...(wr.decodeUtilPct !== null ? { decodeUtilPct: wr.decodeUtilPct } : {}),
       };
+      for (const f of ['tsMs', 'observedHours', 'totalHours', 'mineErrors429', 'poolErrors429', 'mineUncachedIn', 'poolUncachedIn', 'mineTokensThought', 'poolTokensThought', 'ttftP50Ms', 'decodeUtilPct'] as const) {
+        if (wr[f] !== null) wObj[f] = wr[f]!;
+      }
+      if (wr.poolRequests > 0) wObj['requestSharePct'] = Math.min(100, (wr.mineRequests / wr.poolRequests) * 100);
+      if (pTok > 0) wObj['tokenSharePct'] = Math.min(100, (mTok / pTok) * 100);
+      if (wr.poolCacheHitPct !== null) wObj['cacheHitPct'] = wr.poolCacheHitPct;
+      windows[key] = wObj;
     }
 
     const hSrc = detail.windowsRich.w1h ?? detail.windowsRich.w6h ?? detail.windowsRich.w24h;
@@ -1203,6 +1148,8 @@ export function collectModelSlotsAndSynthesizeBuckets(
               poolQps: p.poolQps!,
               mineInTps: p.mineInTps!,
               poolInTps: p.poolInTps!,
+              ...(p.mineUncachedInTps !== null ? { mineUncachedInTps: p.mineUncachedInTps } : {}),
+              ...(p.poolUncachedInTps !== null ? { poolUncachedInTps: p.poolUncachedInTps } : {}),
               mineOutTps: p.mineOutTps!,
               poolOutTps: p.poolOutTps!,
             }))
@@ -1268,6 +1215,47 @@ export function collectModelSlotsAndSynthesizeBuckets(
   };
 }
 
+function mergeWindowsRich(
+  base: Readonly<Partial<Record<QuotaWindowKey, SlotWindowRich>>>,
+  next: Readonly<Partial<Record<QuotaWindowKey, SlotWindowRich>>>,
+): Readonly<Partial<Record<QuotaWindowKey, SlotWindowRich>>> {
+  const out: Partial<Record<QuotaWindowKey, SlotWindowRich>> = { ...base };
+  for (const [k, n] of Object.entries(next) as [QuotaWindowKey, SlotWindowRich | undefined][]) {
+    const b = base[k];
+    if (!n) continue;
+    const sm = b && n.mineTokensIn !== null && n.mineTokensIn === b.mineTokensIn;
+    const sp = b && n.poolTokensIn !== null && n.poolTokensIn === b.poolTokensIn;
+    out[k] = b
+      ? {
+          ...n,
+          mineUncachedIn: n.mineUncachedIn ?? (sm ? b.mineUncachedIn : null),
+          poolUncachedIn: n.poolUncachedIn ?? (sp ? b.poolUncachedIn : null),
+          userCacheHitPct: n.userCacheHitPct ?? (sm ? b.userCacheHitPct : null),
+        }
+      : n;
+  }
+  return out;
+}
+
+function mergeSeries5mUncached(
+  base: readonly SlotSeries5mPoint[],
+  next: readonly SlotSeries5mPoint[],
+): readonly SlotSeries5mPoint[] {
+  if (!next.length) return base;
+  if (!base.length) return next;
+  const byTs = new Map(base.map((p) => [p.tsMs, p]));
+  return next.map((p) => {
+    const b = byTs.get(p.tsMs);
+    return b
+      ? {
+          ...p,
+          mineUncachedInTps: p.mineUncachedInTps ?? (p.mineInTps === b.mineInTps ? b.mineUncachedInTps : null),
+          poolUncachedInTps: p.poolUncachedInTps ?? (p.poolInTps === b.poolInTps ? b.poolUncachedInTps : null),
+        }
+      : p;
+  });
+}
+
 /** Resolves `SlotTelemetryDetail` for a bucket from `meta.slotDetail` / `meta.guardrail_bounds` / `meta.slot_telemetry` + model fallback. */
 export function resolveBucketSlotDetail(
   metaRaw: Readonly<Record<string, unknown>>,
@@ -1292,12 +1280,16 @@ export function resolveBucketSlotDetail(
     // When an explicit `slot:*` row carries fresher guardrail telemetry than `models.meta`, prefer
     // its sample/windows/series while preserving rich model-attached source status, 7d series & bounds.
     if (grSample > mfSample && isSlotUserTelemetryKnown(modelFallback)) {
+      const windowsRich = mergeWindowsRich(modelFallback.windowsRich, fromGuardrail.windowsRich);
+      const w5 = windowsRich.w5m;
       return {
         ...modelFallback,
         sampleTsMs: fromGuardrail.sampleTsMs ?? modelFallback.sampleTsMs,
         bounds: modelFallback.bounds ?? fromGuardrail.bounds,
-        windowsRich: { ...modelFallback.windowsRich, ...fromGuardrail.windowsRich },
-        series5m: fromGuardrail.series5m.length > 0 ? fromGuardrail.series5m : modelFallback.series5m,
+        latestUncachedMineTps: fromGuardrail.latestUncachedMineTps ?? winRate(w5, w5?.mineUncachedIn),
+        latestUncachedPoolTps: fromGuardrail.latestUncachedPoolTps ?? winRate(w5, w5?.poolUncachedIn),
+        windowsRich,
+        series5m: mergeSeries5mUncached(modelFallback.series5m, fromGuardrail.series5m),
       };
     }
     return modelFallback;
@@ -1320,38 +1312,31 @@ export function resolveBucketSlotDetail(
   });
   if (!parsed) return modelFallback ?? null;
   if (!modelFallback) return parsed;
-  return {
+  const merged = {
     ...parsed,
-    label: parsed.label ?? modelFallback.label,
-    tier: parsed.tier ?? modelFallback.tier,
-    endpoint: parsed.endpoint ?? modelFallback.endpoint,
-    endpointDisplay: parsed.endpointDisplay ?? modelFallback.endpointDisplay,
-    backingRecipe: parsed.backingRecipe ?? modelFallback.backingRecipe,
-    quotaPolicy: parsed.quotaPolicy ?? modelFallback.quotaPolicy,
     denyReasons: parsed.denyReasons.length > 0 ? parsed.denyReasons : modelFallback.denyReasons,
-    bounds: parsed.bounds ?? modelFallback.bounds,
-    peak24h: parsed.peak24h ?? modelFallback.peak24h,
-    frequency24h: parsed.frequency24h ?? modelFallback.frequency24h,
-    labels: parsed.labels ?? modelFallback.labels,
-    windowsRich: { ...modelFallback.windowsRich, ...parsed.windowsRich },
-    series5m: parsed.series5m.length >= modelFallback.series5m.length ? parsed.series5m : modelFallback.series5m,
+    windowsRich: mergeWindowsRich(modelFallback.windowsRich, parsed.windowsRich),
+    series5m:
+      parsed.series5m.length >= modelFallback.series5m.length
+        ? mergeSeries5mUncached(modelFallback.series5m, parsed.series5m)
+        : modelFallback.series5m,
     series1h: parsed.series1h.length >= modelFallback.series1h.length ? parsed.series1h : modelFallback.series1h,
-  };
+  } as Record<string, unknown>;
+  for (const k of ['label', 'tier', 'endpoint', 'endpointDisplay', 'backingRecipe', 'quotaPolicy', 'bounds', 'peak24h', 'frequency24h', 'labels'] as const) {
+    merged[k] = parsed[k] ?? modelFallback[k];
+  }
+  return merged as unknown as SlotTelemetryDetail;
 }
 
+const fmtRate = (v: number | null): string =>
+  v === null ? MISSING_VALUE : v === 0 ? '0' : v < 1 ? formatNumber(v, { maxDecimals: 2 }) : formatSI(v);
+
 function formatRatePair(mine: number | null, pool: number | null, unit: string): string {
-  if (mine === null && pool === null) return MISSING_VALUE;
-  const fmt = (v: number): string =>
-    v === 0 ? '0' : v < 1 ? formatNumber(v, { maxDecimals: 2 }) : formatSI(v);
-  const mStr = mine !== null ? fmt(mine) : MISSING_VALUE;
-  const pStr = pool !== null ? fmt(pool) : MISSING_VALUE;
-  return `${mStr} / ${pStr} ${unit}`;
+  return mine === null && pool === null ? MISSING_VALUE : `${fmtRate(mine)} / ${fmtRate(pool)} ${unit}`;
 }
 
 function formatSingleRate(v: number | null, unit: string): string {
-  if (v === null) return MISSING_VALUE;
-  const num = v === 0 ? '0' : v < 1 ? formatNumber(v, { maxDecimals: 2 }) : formatSI(v);
-  return `${num} ${unit}`;
+  return v === null ? MISSING_VALUE : `${fmtRate(v)} ${unit}`;
 }
 
 function buildMetricEval(
@@ -1424,20 +1409,7 @@ function buildMetricEval(
   };
 }
 
-function windowToSlotKey(windowId: QuotaWindowId): SlotWindowKey {
-  switch (windowId) {
-    case '5m':
-      return 'w5m';
-    case '1h':
-      return 'w1h';
-    case '6h':
-      return 'w6h';
-    case '24h':
-      return 'w24h';
-    case '7d':
-      return 'w7d';
-  }
-}
+const WIN_SEC_MAP: Readonly<Record<QuotaWindowId, number>> = { '5m': 300, '1h': 3600, '6h': 21_600, '24h': 86_400, '7d': 604_800 };
 
 /** Evaluates all 5 shared-slot metrics (`qps`, `input_tps`, `uncached_input_tps`, `output_tps`, `total_tps`) for any window. */
 export function evaluateSlotMetrics(bucket: ProjectedBucket, windowId: QuotaWindowId): readonly SlotMetricEval[] {
@@ -1483,147 +1455,81 @@ export function evaluateSlotMetrics(bucket: ProjectedBucket, windowId: QuotaWind
     });
   }
 
+  const evalAll = (
+    mQ: number | null, pQ: number | null,
+    mI: number | null, pI: number | null,
+    mU: number | null, pU: number | null,
+    mO: number | null, pO: number | null,
+  ): readonly SlotMetricEval[] => {
+    const add = (a: number | null, b: number | null): number | null => (a !== null && b !== null ? a + b : null);
+    const ev = (k: SlotMetricKey, m: number | null, p: number | null): SlotMetricEval =>
+      buildMetricEval(k, m, p, ruleFor(k), bucket.isStale);
+    return [ev('qps', mQ, pQ), ev('input_tps', mI, pI), ev('uncached_input_tps', mU, pU), ev('output_tps', mO, pO), ev('total_tps', add(mI, mO), add(pI, pO))];
+  };
+
   if (windowId === '5m') {
     const byId = new Map(bucket.metrics5m.map((m) => [m.id, m]));
     if (byId.size > 0) {
       return SLOT_METRIC_KEYS.map((key) => {
         const m = byId.get(key);
         const rule = ruleFor(key);
-        if (m) {
-          const mine = m.usage;
-          const pool = m.pool ?? null;
-          return buildMetricEval(key, mine, pool, rule, bucket.isStale || m.state === 'stale');
+        if (m) return buildMetricEval(key, m.usage, m.pool ?? null, rule, bucket.isStale || m.state === 'stale');
+        const mIn = byId.get('input_tps');
+        if (key === 'uncached_input_tps') {
+          const w5 = detail?.windowsRich.w5m;
+          const refTs = mIn?.tsMs ?? null;
+          if (w5 && (refTs === null || w5.tsMs === null || w5.tsMs === refTs)) {
+            const mU = winRate(w5, w5.mineUncachedIn);
+            const pU = winRate(w5, w5.poolUncachedIn);
+            if (mU !== null || pU !== null) return buildMetricEval(key, mU, pU, rule, bucket.isStale || mIn?.state === 'stale');
+          }
         }
         if (key === 'total_tps') {
-          const mIn = byId.get('input_tps');
           const mOut = byId.get('output_tps');
           if (mIn && mOut && mIn.usage !== null && mOut.usage !== null) {
             const pTot = mIn.pool != null && mOut.pool != null ? mIn.pool + mOut.pool : null;
-            return buildMetricEval(
-              key,
-              mIn.usage + mOut.usage,
-              pTot,
-              rule,
-              bucket.isStale || mIn.state === 'stale' || mOut.state === 'stale',
-            );
+            return buildMetricEval(key, mIn.usage + mOut.usage, pTot, rule, bucket.isStale || mIn.state === 'stale' || mOut.state === 'stale');
           }
         }
         return buildMetricEval(key, null, null, rule, bucket.isStale);
       });
     }
     if (gr) {
-      const mUnc = detail?.latestUncachedMineTps ?? null;
-      const pUnc = detail?.latestUncachedPoolTps ?? null;
-      return [
-        buildMetricEval('qps', gr.dims.qps.mine, gr.dims.qps.pool, ruleFor('qps'), bucket.isStale),
-        buildMetricEval('input_tps', gr.dims.input_tps.mine, gr.dims.input_tps.pool, ruleFor('input_tps'), bucket.isStale),
-        buildMetricEval('uncached_input_tps', mUnc, pUnc, ruleFor('uncached_input_tps'), bucket.isStale),
-        buildMetricEval('output_tps', gr.dims.output_tps.mine, gr.dims.output_tps.pool, ruleFor('output_tps'), bucket.isStale),
-        buildMetricEval(
-          'total_tps',
-          gr.dims.input_tps.mine + gr.dims.output_tps.mine,
-          gr.dims.input_tps.pool + gr.dims.output_tps.pool,
-          ruleFor('total_tps'),
-          bucket.isStale,
-        ),
-      ];
+      const d = gr.dims;
+      return evalAll(d.qps.mine, d.qps.pool, d.input_tps.mine, d.input_tps.pool, detail?.latestUncachedMineTps ?? null, detail?.latestUncachedPoolTps ?? null, d.output_tps.mine, d.output_tps.pool);
     }
   }
 
-  // Multi-window (`1h`, `6h`, `24h`, `7d`, or `5m` fallback) from windowsRich or aggregated series5m.
-  const wk = windowToSlotKey(windowId);
-  const wr = detail?.windowsRich[wk] ?? null;
+  // Multi-window (`1h`, `6h`, `24h`, `7d`, or `5m` fallback) from windowsRich or aggregated series5m/series1h.
+  const wr = detail?.windowsRich[`w${windowId}` as QuotaWindowKey] ?? null;
   if (wr && wr.durationSeconds > 0) {
-    const sec = wr.durationSeconds;
-    const rate = (v: number | null): number | null => (v !== null ? v / sec : null);
-    const mIn = rate(wr.mineTokensIn);
-    const pIn = rate(wr.poolTokensIn);
-    const mOut =
-      wr.mineTokensOut !== null ? (wr.mineTokensOut + (wr.mineTokensThought ?? 0)) / sec : null;
-    const pOut =
-      wr.poolTokensOut !== null ? (wr.poolTokensOut + (wr.poolTokensThought ?? 0)) / sec : null;
-    const mTot = mIn !== null && mOut !== null ? mIn + mOut : null;
-    const pTot = pIn !== null && pOut !== null ? pIn + pOut : null;
-    return [
-      buildMetricEval('qps', rate(wr.mineRequests), rate(wr.poolRequests), ruleFor('qps'), bucket.isStale),
-      buildMetricEval('input_tps', mIn, pIn, ruleFor('input_tps'), bucket.isStale),
-      buildMetricEval('uncached_input_tps', rate(wr.mineUncachedIn), rate(wr.poolUncachedIn), ruleFor('uncached_input_tps'), bucket.isStale),
-      buildMetricEval('output_tps', mOut, pOut, ruleFor('output_tps'), bucket.isStale),
-      buildMetricEval('total_tps', mTot, pTot, ruleFor('total_tps'), bucket.isStale),
-    ];
+    const r = (v: number | null): number | null => winRate(wr, v);
+    const outSum = (o: number | null, t: number | null): number | null => (o !== null ? (o + (t ?? 0)) / wr.durationSeconds : null);
+    return evalAll(r(wr.mineRequests), r(wr.poolRequests), r(wr.mineTokensIn), r(wr.poolTokensIn), r(wr.mineUncachedIn), r(wr.poolUncachedIn), outSum(wr.mineTokensOut, wr.mineTokensThought), outSum(wr.poolTokensOut, wr.poolTokensThought));
   }
 
-  // Aggregate from 5m series when window summary is absent (e.g. 1h/6h/24h over series24h).
-  const winSecMap: Readonly<Record<QuotaWindowId, number>> = { '5m': 300, '1h': 3600, '6h': 21_600, '24h': 86_400, '7d': 604_800 };
+  const mean = <T,>(pts: readonly T[], fn: (p: T) => number | null, scale = 1): number | null => {
+    let sum = 0;
+    let n = 0;
+    for (const p of pts) {
+      const v = fn(p);
+      if (v !== null) { sum += v; n += 1; }
+    }
+    return n > 0 ? sum / (n * scale) : null;
+  };
   const s5 = detail?.series5m ?? [];
   if (s5.length > 0 && windowId !== '7d') {
-    const anchor = s5[s5.length - 1]!.tsMs;
-    const cutoff = anchor - winSecMap[windowId] * 1000;
+    const cutoff = s5[s5.length - 1]!.tsMs - WIN_SEC_MAP[windowId] * 1000;
     const pts = s5.filter((p) => p.tsMs >= cutoff);
     if (pts.length > 0) {
-      const avg = (fn: (p: SlotSeries5mPoint) => number | null): number | null => {
-        let sum = 0;
-        let n = 0;
-        for (const p of pts) {
-          const v = fn(p);
-          if (v !== null) {
-            sum += v;
-            n += 1;
-          }
-        }
-        return n > 0 ? sum / n : null;
-      };
-      const mIn = avg((p) => p.mineInTps);
-      const pIn = avg((p) => p.poolInTps);
-      const mOut = avg((p) => p.mineOutTps);
-      const pOut = avg((p) => p.poolOutTps);
-      return [
-        buildMetricEval('qps', avg((p) => p.mineQps), avg((p) => p.poolQps), ruleFor('qps'), bucket.isStale),
-        buildMetricEval('input_tps', mIn, pIn, ruleFor('input_tps'), bucket.isStale),
-        buildMetricEval('uncached_input_tps', avg((p) => p.mineUncachedInTps), avg((p) => p.poolUncachedInTps), ruleFor('uncached_input_tps'), bucket.isStale),
-        buildMetricEval('output_tps', mOut, pOut, ruleFor('output_tps'), bucket.isStale),
-        buildMetricEval(
-          'total_tps',
-          mIn !== null && mOut !== null ? mIn + mOut : null,
-          pIn !== null && pOut !== null ? pIn + pOut : null,
-          ruleFor('total_tps'),
-          bucket.isStale,
-        ),
-      ];
+      return evalAll(mean(pts, (p) => p.mineQps), mean(pts, (p) => p.poolQps), mean(pts, (p) => p.mineInTps), mean(pts, (p) => p.poolInTps), mean(pts, (p) => p.mineUncachedInTps), mean(pts, (p) => p.poolUncachedInTps), mean(pts, (p) => p.mineOutTps), mean(pts, (p) => p.poolOutTps));
     }
   }
 
   const s1h = detail?.series1h ?? [];
   if (s1h.length > 0 && windowId === '7d') {
-    const avg1h = (fn: (p: SlotSeriesHourPoint) => number | null): number | null => {
-      let sum = 0;
-      let n = 0;
-      for (const p of s1h) {
-        const v = fn(p);
-        if (v !== null) {
-          sum += v;
-          n += 1;
-        }
-      }
-      return n > 0 ? sum / (n * 3600) : null;
-    };
-    const mIn = avg1h((p) => p.mineTokensIn);
-    const pIn = avg1h((p) => p.poolTokensIn);
-    const mOut = avg1h((p) => (p.mineTokensOut !== null ? p.mineTokensOut + (p.mineTokensThought ?? 0) : null));
-    const pOut = avg1h((p) => (p.poolTokensOut !== null ? p.poolTokensOut + (p.poolTokensThought ?? 0) : null));
-    return [
-      buildMetricEval('qps', avg1h((p) => p.mineRequests), avg1h((p) => p.poolRequests), ruleFor('qps'), bucket.isStale),
-      buildMetricEval('input_tps', mIn, pIn, ruleFor('input_tps'), bucket.isStale),
-      buildMetricEval('uncached_input_tps', avg1h((p) => p.mineUncachedIn), avg1h((p) => p.poolUncachedIn), ruleFor('uncached_input_tps'), bucket.isStale),
-      buildMetricEval('output_tps', mOut, pOut, ruleFor('output_tps'), bucket.isStale),
-      buildMetricEval(
-        'total_tps',
-        mIn !== null && mOut !== null ? mIn + mOut : null,
-        pIn !== null && pOut !== null ? pIn + pOut : null,
-        ruleFor('total_tps'),
-        bucket.isStale,
-      ),
-    ];
+    const a = (fn: (p: SlotSeriesHourPoint) => number | null): number | null => mean(s1h, fn, 3600);
+    return evalAll(a((p) => p.mineRequests), a((p) => p.poolRequests), a((p) => p.mineTokensIn), a((p) => p.poolTokensIn), a((p) => p.mineUncachedIn), a((p) => p.poolUncachedIn), a((p) => (p.mineTokensOut !== null ? p.mineTokensOut + (p.mineTokensThought ?? 0) : null)), a((p) => (p.poolTokensOut !== null ? p.poolTokensOut + (p.poolTokensThought ?? 0) : null)));
   }
 
   return SLOT_METRIC_KEYS.map((key) => buildMetricEval(key, null, null, ruleFor(key), bucket.isStale));

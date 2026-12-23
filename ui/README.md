@@ -41,7 +41,7 @@ host (`ui/src/`):
     WebMCP bridge (`webmcp/{registry,browser,server}.ts`), declarative layout &
     widget registry (`mount.ts`, `layout.ts`, `widgets.ts`), `format.ts`,
     `plot_math.ts`, and opt-in service worker (`sw.ts`).
-3.  **`ui/components/` (`@imp/components`)**: 53 Light-DOM `<imp-*>` custom
+3.  **`ui/components/` (`@imp/components`)**: 55 Light-DOM `<imp-*>` custom
     elements with paired `@layer components` + `@scope (imp-*)` CSS sheets,
     auto-generated CEM `2.1.0` (`ui/dist/custom-elements.json` at
     `GET /custom-elements.json`) and `ui/dist/llms.txt` (`GET /llms.txt`,
@@ -103,10 +103,16 @@ or `--ui` / `--ui-port`.
 
 ```bash
 ./ui/scripts/build_frontend.sh --check
+node ui/tools/build_ui.mjs --check --json
 ./plugins/models/ui/build.sh --check
 ./verifiers/doctor.sh --strict
 ./verifiers/test.sh --ui
 ```
+
+`ui/tools/build_ui.mjs` wraps `ui/scripts/build_frontend.sh` (including
+`--no-check` fast emit and deterministic `dist/` SHA-256 verification), and
+`ui/scripts/cdp_capture.ts` provides the zero-dependency Node `>= 22` headless
+CDP screenshot and error-assertion runner used by `imp flywheel ui-fast`.
 
 All `ui/tests/` (`ui_cdp_{core,feedback,layout}_test`, `ui_unit_test`,
 `m1*..m4*`, `w6_motion_120hz.test.ts`) and `plugins/{workbench,models,swarm}/ui/tests/`

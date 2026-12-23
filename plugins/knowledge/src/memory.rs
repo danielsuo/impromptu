@@ -18,12 +18,25 @@ pub const MAX_NOTE_CHARS_INJECTED: usize = 1024;
 /// Hard `4 KiB` byte budget for `## Recent Notes` (`kind:note` + `scope:<agent>`).
 pub const MAX_NOTES_BUDGET_BYTES: usize = 4 * 1024;
 
-/// Hard `16 KiB` byte budget for fenced K4 Knowledge Base hydration on lead roles.
+/// Hard `16 KiB` byte budget for explicit full-body K4 Knowledge Base hydration on `Coordinator` / `lead`.
 pub const KB_BUDGET_LEAD_BYTES: usize = 16 * 1024;
-/// Hard `8 KiB` byte budget for fenced K4 Knowledge Base hydration on worker/reviewer/default roles.
+/// Hard `8 KiB` byte budget for explicit full-body K4 Knowledge Base hydration.
 pub const KB_BUDGET_DEFAULT_BYTES: usize = 8 * 1024;
+/// Strict `2 KiB` byte ceiling for always-on compact pointer/summary `kb:index` hydration.
+pub const KB_INDEX_MAX_BYTES: usize = 2048;
+/// Upper bound (`256 KiB`) accepted for explicit `[plugins.knowledge].kb_budget_bytes`.
+pub const MAX_KB_BUDGET_BYTES: usize = 256 * 1024;
+/// Default 30-day TTL (`2_592_000_000` ms) applied to provisional decisions and `kb:lessons`
+/// entries when `expires_at_ms` is not explicitly configured.
+pub const DEFAULT_PROVISIONAL_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 
 pub const OWNER_APPROVED_PROVENANCE_PREFIX: &str = "provenance:owner-approved:";
+pub const KB_CANDIDATE_TAG: &str = "kb:candidate";
+pub const EVIDENCE_TAG_PREFIX: &str = "evidence:";
+pub const APPLIES_WHEN_TAG_PREFIX: &str = "applies_when:";
+pub const DREAM_FP_TAG_PREFIX: &str = "dream:fp:";
+pub const DREAM_DISMISSED_TAG_PREFIX: &str = "dream:dismissed:";
+pub const MIN_LESSON_EVIDENCE_SESSIONS: usize = 2;
 pub const KB_PAGE_TAGS: &[&str] = &[
     "kb:map",
     "kb:runbook",
@@ -74,6 +87,126 @@ pub struct StartupMemoryState {
     pub skipped_at_startup: BTreeSet<String>,
 }
 
+/// Distinguishes a persisted `expires_at_ms` timestamp, an explicit JSON `null` (cleared or
+/// intentionally non-expiring), and an absent field on legacy pre-TTL Store records.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StoredExpiry {
+    #[default]
+    Absent,
+    Cleared,
+    At(i64),
+}
+
+impl StoredExpiry {
+    /// Parses `body.expires_at_ms`, failing closed (`At(0)`) on malformed non-integer, non-null
+    /// values so corrupted TTL metadata never grants indefinite auto-hydration.
+    pub fn from_body(body: &Value) -> Self {
+        match body.get("expires_at_ms") {
+            None => Self::Absent,
+            Some(Value::Null) => Self::Cleared,
+            Some(v) => Self::At(v.as_i64().unwrap_or(0)),
+        }
+    }
+}
+
+/// Explicit memory hydration profile (`[plugins.knowledge].hydration_profile` or
+/// `[roles.<role>.plugins.knowledge].hydration_profile`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HydrationProfile {
+    /// Full hydration prioritizing `kb:map`, `kb:lessons`, `kb:runbook`, `kb:decisions`, `kb:index`.
+    #[default]
+    Default,
+    /// Full hydration prioritizing `kb:decisions`, `kb:index`, `kb:runbook`, `kb:map`, `kb:lessons`.
+    Coordinator,
+    /// Full hydration prioritizing `kb:lessons`, `kb:decisions`, `kb:map`, `kb:runbook`, `kb:index`.
+    Review,
+    /// Pull-on-demand posture: `0`-byte K4 KB budget, no `## Recent Notes`, and no auto-injected
+    /// provisional decisions (Turn 1, Turn 2+ deltas, or `compaction.done`). Explicit
+    /// `knowledge_search`/`knowledge_read`, trusted provenance banners, and active unexpired
+    /// `provenance:owner-approved:<ref>` decisions remain active.
+    PullOnly,
+}
+
+impl HydrationProfile {
+    /// Default hydration profile derived solely from `role` when no explicit profile or agent tags
+    /// are provided.
+    pub fn default_for_role(role: Option<&str>) -> Self {
+        Self::default_for_agent(role, &[])
+    }
+
+    /// Default hydration profile for `(role, agent_tags)`:
+    /// - `lead` family -> [`Self::Coordinator`] (including `fork_of:*` prefix forks)
+    /// - `worker` / `reviewer` families -> [`Self::PullOnly`]
+    /// - other non-fork `ephemeral` agents -> [`Self::PullOnly`]
+    /// - `cos` and all other standing/unscoped agents -> [`Self::Default`]
+    pub fn default_for_agent(role: Option<&str>, agent_tags: &[String]) -> Self {
+        let r = canonical_role(role);
+        if is_lead_role(&r) {
+            Self::Coordinator
+        } else if is_pull_only_role(&r)
+            || is_ephemeral_non_fork_tags(agent_tags.iter().map(String::as_str))
+        {
+            Self::PullOnly
+        } else {
+            Self::Default
+        }
+    }
+
+    pub fn resolve(explicit: Option<Self>, role: Option<&str>) -> Self {
+        explicit.unwrap_or_else(|| Self::default_for_role(role))
+    }
+
+    pub fn resolve_for_agent(
+        explicit: Option<Self>,
+        role: Option<&str>,
+        agent_tags: &[String],
+    ) -> Self {
+        explicit.unwrap_or_else(|| Self::default_for_agent(role, agent_tags))
+    }
+
+    pub const fn is_pull_only(self) -> bool {
+        matches!(self, Self::PullOnly)
+    }
+
+    pub const fn default_kb_budget_bytes(self) -> usize {
+        match self {
+            Self::PullOnly => 0,
+            Self::Coordinator | Self::Default | Self::Review => KB_INDEX_MAX_BYTES,
+        }
+    }
+
+    pub fn page_rank(self, page_type: &str) -> u8 {
+        match self {
+            Self::Coordinator => match page_type {
+                "kb:decisions" => 0,
+                "kb:index" => 1,
+                "kb:runbook" => 2,
+                "kb:map" => 3,
+                "kb:lessons" => 4,
+                _ => 5,
+            },
+            Self::Review => match page_type {
+                "kb:lessons" => 0,
+                "kb:decisions" => 1,
+                "kb:map" => 2,
+                "kb:runbook" => 3,
+                "kb:index" => 4,
+                _ => 5,
+            },
+            Self::Default => match page_type {
+                "kb:map" => 0,
+                "kb:lessons" => 1,
+                "kb:runbook" => 2,
+                "kb:decisions" => 3,
+                "kb:index" => 4,
+                _ => 5,
+            },
+            Self::PullOnly => u8::MAX,
+        }
+    }
+}
+
 /// Resolved trusted hydration context supplied to pure memory renderers.
 pub struct MemoryContext<'a> {
     pub caller_principal: &'a str,
@@ -84,15 +217,42 @@ pub struct MemoryContext<'a> {
     pub owners: &'a [String],
     pub inject_shared_decisions: bool,
     pub max_decisions_injected: usize,
+    pub kb_budget_bytes: Option<usize>,
+    pub hydration_profile: Option<HydrationProfile>,
+    pub now_ms: i64,
 }
 
-/// Returns the K4 Knowledge Base byte budget for `role` (`16 KiB` lead, `8 KiB` worker/reviewer/other).
-pub fn kb_budget_for_role(role: Option<&str>) -> usize {
-    if is_lead_role(role) {
-        KB_BUDGET_LEAD_BYTES
-    } else {
-        KB_BUDGET_DEFAULT_BYTES
+impl MemoryContext<'_> {
+    pub fn effective_kb_budget_bytes(&self) -> usize {
+        resolve_kb_budget_for_profile(self.kb_budget_bytes, self.effective_hydration_profile())
     }
+
+    pub fn effective_hydration_profile(&self) -> HydrationProfile {
+        HydrationProfile::resolve_for_agent(self.hydration_profile, self.role, self.agent_tags)
+    }
+}
+
+/// Resolves the K4 Knowledge Base byte budget for an already-resolved [`HydrationProfile`].
+/// [`HydrationProfile::PullOnly`] always enforces `0`.
+pub fn resolve_kb_budget_for_profile(explicit: Option<usize>, profile: HydrationProfile) -> usize {
+    if profile.is_pull_only() {
+        0
+    } else {
+        explicit.unwrap_or_else(|| profile.default_kb_budget_bytes())
+    }
+}
+
+/// Resolves the K4 Knowledge Base byte budget, preferring explicit
+/// `[plugins.knowledge].kb_budget_bytes` on hydrating profiles and falling back to
+/// [`kb_budget_for_role`].
+pub fn resolve_kb_budget_bytes(explicit: Option<usize>, role: Option<&str>) -> usize {
+    resolve_kb_budget_for_profile(explicit, HydrationProfile::default_for_role(role))
+}
+
+/// Returns the default K4 Knowledge Base byte budget for `role` (`0` for `worker`/`reviewer`,
+/// `<= 2 KiB` compact `kb:index` diet for `lead`, `cos`, and other standing agent types).
+pub fn kb_budget_for_role(role: Option<&str>) -> usize {
+    HydrationProfile::default_for_role(role).default_kb_budget_bytes()
 }
 
 fn canonical_role(role: Option<&str>) -> String {
@@ -100,17 +260,158 @@ fn canonical_role(role: Option<&str>) -> String {
     raw.strip_prefix("role:").unwrap_or(&raw).trim().to_string()
 }
 
-fn is_lead_role(role: Option<&str>) -> bool {
-    let r = canonical_role(role);
+fn is_lead_role(r: &str) -> bool {
     r == "lead" || r == "host_lead" || r.starts_with("lead-") || r.starts_with("lead_")
+}
+
+fn is_pull_only_role(r: &str) -> bool {
+    r == "worker"
+        || r.starts_with("worker-")
+        || r.starts_with("worker_")
+        || r.starts_with("worker/")
+        || r == "reviewer"
+        || r.starts_with("reviewer-")
+        || r.starts_with("reviewer_")
+        || r.starts_with("reviewer/")
+}
+
+fn is_ephemeral_non_fork_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut ephemeral = false;
+    let mut is_fork = false;
+    let mut is_standing = false;
+    for raw in tags {
+        let t = raw.trim().to_ascii_lowercase();
+        if matches!(t.as_str(), "standing" | "lifecycle:standing") {
+            is_standing = true;
+        } else if t.strip_prefix("fork_of:").is_some_and(|rest| !rest.trim().is_empty()) {
+            is_fork = true;
+        } else if t == "ephemeral" || t.starts_with("ephemeral_for:") {
+            ephemeral = true;
+        }
+    }
+    ephemeral && !is_fork && !is_standing
+}
+
+/// Returns `true` when `tags` carries a non-empty `provenance:owner-approved:<ref>` tag.
+pub fn has_owner_approved_tag<'a>(tags: impl IntoIterator<Item = &'a str>) -> bool {
+    tags.into_iter().any(|raw| {
+        let t = raw.trim().to_ascii_lowercase();
+        t.strip_prefix(OWNER_APPROVED_PROVENANCE_PREFIX)
+            .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace))
+    })
 }
 
 /// Returns `true` when `doc` carries a non-empty `provenance:owner-approved:<ref>` tag.
 pub fn is_owner_approved_decision(doc: &IndexedKnowledge) -> bool {
-    all_tags(doc).any(|t| {
-        t.strip_prefix(OWNER_APPROVED_PROVENANCE_PREFIX)
-            .is_some_and(|rest| !rest.trim().is_empty())
-    })
+    has_owner_approved_tag(all_tags(doc))
+}
+
+/// Extracts normalized independent session/task evidence IDs from `evidence:<id>` tags.
+pub fn independent_evidence_ids<'a>(tags: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for raw in tags {
+        let t = raw.trim().to_ascii_lowercase();
+        if let Some(rest) = t.strip_prefix(EVIDENCE_TAG_PREFIX) {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                ids.insert(clean.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// Returns `true` when `tags` satisfies the two-evidence generalization gate (`>= 2`
+/// independent `evidence:<session>` tags OR explicit `provenance:owner-approved:<ref>`).
+pub fn has_generalized_lesson_evidence<'a>(tags: impl IntoIterator<Item = &'a str>) -> bool {
+    let collected: Vec<&str> = tags.into_iter().collect();
+    has_owner_approved_tag(collected.iter().copied())
+        || independent_evidence_ids(collected).len() >= MIN_LESSON_EVIDENCE_SESSIONS
+}
+
+/// Returns `true` when a `kb:lessons` entry satisfies the two-evidence generalization gate.
+pub fn is_lesson_generalized(doc: &IndexedKnowledge) -> bool {
+    has_generalized_lesson_evidence(all_tags(doc))
+}
+
+/// Returns `true` when an item of `(kind, user_facing, tags)` receives the default 30-day
+/// provisional TTL (and legacy fallback when `expires_at_ms` is absent).
+///
+/// Confirmed permanent items (`provenance:owner-approved:<ref>`, `permanent`, `status:permanent`)
+/// and durable `user_facing = true` `doc`/`report`/`runbook` items (excluding `kb:lessons` pages)
+/// are exempt unless an explicit `expires_at_ms` is set.
+pub fn uses_default_provisional_ttl<'a>(
+    kind: &str,
+    user_facing: bool,
+    tags: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let mut confirmed_permanent = false;
+    let mut is_kb_lessons = false;
+    let mut tagged_provisional = false;
+    for raw in tags {
+        let t = raw.trim().to_ascii_lowercase();
+        if t.strip_prefix(OWNER_APPROVED_PROVENANCE_PREFIX)
+            .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace))
+            || matches!(t.as_str(), "permanent" | "status:permanent")
+        {
+            confirmed_permanent = true;
+        } else if t == "kb:lessons" || t == KB_CANDIDATE_TAG {
+            is_kb_lessons = true;
+        } else if matches!(
+            t.as_str(),
+            "provisional" | "provenance:provisional" | "status:provisional"
+        ) {
+            tagged_provisional = true;
+        }
+    }
+    if confirmed_permanent {
+        return false;
+    }
+    let kind_low = kind.trim().to_ascii_lowercase();
+    if kind_low == "decision" {
+        return true;
+    }
+    if is_kb_lessons && kind_low != "report" {
+        return true;
+    }
+    if matches!(kind_low.as_str(), "doc" | "report" | "runbook") && user_facing {
+        return false;
+    }
+    tagged_provisional
+}
+
+/// Computes the effective `expires_at_ms` for an artifact, applying the deterministic
+/// `updated_ms + DEFAULT_PROVISIONAL_TTL_MS` fallback only when `stored` is
+/// [`StoredExpiry::Absent`] (legacy pre-TTL records) and [`uses_default_provisional_ttl`] holds.
+pub fn effective_expires_at_ms_for_parts<'a>(
+    stored: StoredExpiry,
+    kind: &str,
+    user_facing: bool,
+    updated_ms: i64,
+    tags: impl IntoIterator<Item = &'a str>,
+) -> Option<i64> {
+    match stored {
+        StoredExpiry::At(ms) => Some(ms),
+        StoredExpiry::Cleared => None,
+        StoredExpiry::Absent => uses_default_provisional_ttl(kind, user_facing, tags)
+            .then(|| updated_ms.saturating_add(DEFAULT_PROVISIONAL_TTL_MS)),
+    }
+}
+
+/// Computes the effective `expires_at_ms` for an indexed artifact.
+pub fn effective_expires_at_ms(doc: &IndexedKnowledge) -> Option<i64> {
+    effective_expires_at_ms_for_parts(
+        doc.stored_expiry,
+        &doc.kind,
+        doc.user_facing,
+        doc.updated_ms,
+        all_tags(doc),
+    )
+}
+
+/// Returns `true` when `doc` has an effective `expires_at_ms` and `now_ms >= expires_at_ms`.
+pub fn is_expired_at(doc: &IndexedKnowledge, now_ms: i64) -> bool {
+    effective_expires_at_ms(doc).is_some_and(|exp| now_ms >= exp)
 }
 
 /// Returns `true` when `doc` is marked superseded or retired.
@@ -119,9 +420,10 @@ pub fn is_superseded(doc: &IndexedKnowledge) -> bool {
     if title_low.starts_with("[superseded]") {
         return true;
     }
-    all_tags(doc).any(|t| {
+    all_tags(doc).any(|raw| {
+        let t = raw.trim().to_ascii_lowercase();
         matches!(
-            t,
+            t.as_str(),
             "superseded"
                 | "retired"
                 | "kb:superseded"
@@ -134,7 +436,8 @@ pub fn is_superseded(doc: &IndexedKnowledge) -> bool {
 }
 
 /// Returns the canonical K4 page tag (`kb:{map,runbook,decisions,lessons,index}`) if `doc` is an
-/// active, non-superseded, board-scoped KB document visible to the caller.
+/// active, non-superseded, board-scoped KB document visible to the caller and satisfying the
+/// two-evidence generalization gate for `kb:lessons`.
 pub fn kb_page_type(doc: &IndexedKnowledge, is_owner: bool) -> Option<&'static str> {
     if doc.owner_only && !is_owner {
         return None;
@@ -148,23 +451,33 @@ pub fn kb_page_type(doc: &IndexedKnowledge, is_owner: bool) -> Option<&'static s
     if is_superseded(doc) {
         return None;
     }
-    KB_PAGE_TAGS
+    let page = KB_PAGE_TAGS
         .iter()
         .copied()
-        .find(|&want| all_tags(doc).any(|t| t == want))
+        .find(|&want| all_tags(doc).any(|t| t == want))?;
+    if page == "kb:lessons"
+        && (all_tags(doc).any(|t| t.trim().eq_ignore_ascii_case(KB_CANDIDATE_TAG))
+            || !is_lesson_generalized(doc))
+    {
+        return None;
+    }
+    Some(page)
 }
 
 /// Computes the `turn.start` [`StatePatch`]:
-/// - Turn 1 (not yet hydrated): freezes provenance banner, approved vs provisional shared
-///   decisions (`4 KiB`), recent agent-scoped notes (`4 KiB`), and fenced tag-matched K4 KB
-///   (`16 KiB` lead / `8 KiB` other) into `append_system` once.
+/// - Turn 1 (not yet hydrated): freezes provenance banner, unexpired shared decisions (`4 KiB`;
+///   owner-approved only under [`HydrationProfile::PullOnly`]), and — for non-`PullOnly` profiles —
+///   unexpired recent agent-scoped notes (`4 KiB`) and fenced tag-matched K4 KB (`16 KiB`
+///   coordinator / `8 KiB` default & review) into `append_system` once.
 /// - Turn 2+ (already hydrated): never mutates the frozen `system_prompt` snapshot; emits newly
-///   created/updated shared decisions as a user-message tail delta (`append_messages`).
+///   created/updated unexpired shared decisions as a user-message tail delta (`append_messages`).
 pub fn build_turn_start_patch(
     docs: &[&IndexedKnowledge],
     ctx: &MemoryContext<'_>,
     own_state: &State,
 ) -> Result<StatePatch, String> {
+    let profile = ctx.effective_hydration_profile();
+    let include_provisional = !profile.is_pull_only();
     let already_injected = parse_injected_decisions(own_state);
     let prior_startup = own_state
         .plugin_state
@@ -194,8 +507,12 @@ pub fn build_turn_start_patch(
         if ctx.inject_shared_decisions && ctx.max_decisions_injected > 0 {
             if let Some((delta, new_markers)) = render_decisions_delta(
                 docs,
-                ctx.is_owner,
-                ctx.max_decisions_injected,
+                DecisionFilter {
+                    is_owner: ctx.is_owner,
+                    include_provisional,
+                    max_count: ctx.max_decisions_injected,
+                    now_ms: ctx.now_ms,
+                },
                 &already_injected,
                 &startup.skipped_at_startup,
             ) {
@@ -222,19 +539,36 @@ pub fn build_turn_start_patch(
         sections.push(render_provenance_banner(mode, ctx.owners));
     }
     if ctx.inject_shared_decisions && ctx.max_decisions_injected > 0 {
-        if let Some((block, chosen, skipped)) =
-            render_startup_decisions(docs, ctx.is_owner, ctx.max_decisions_injected)
-        {
+        if let Some((block, chosen, skipped)) = render_startup_decisions(
+            docs,
+            DecisionFilter {
+                is_owner: ctx.is_owner,
+                include_provisional,
+                max_count: ctx.max_decisions_injected,
+                now_ms: ctx.now_ms,
+            },
+        ) {
             sections.push(block);
             injected_markers = chosen;
             skipped_at_startup = skipped;
         }
     }
-    if let Some(notes) = render_recent_notes(docs, ctx.caller_principal, ctx.is_owner) {
-        sections.push(notes);
-    }
-    if let Some(kb) = render_kb_block(docs, ctx.role, ctx.agent_tags, ctx.is_owner) {
-        sections.push(kb);
+    if !profile.is_pull_only() {
+        if let Some(notes) =
+            render_recent_notes_at(docs, ctx.caller_principal, ctx.is_owner, Some(ctx.now_ms))
+        {
+            sections.push(notes);
+        }
+        if let Some(kb) = render_kb_block_with_profile_at(
+            docs,
+            resolve_kb_budget_for_profile(ctx.kb_budget_bytes, profile),
+            profile,
+            ctx.agent_tags,
+            ctx.is_owner,
+            Some(ctx.now_ms),
+        ) {
+            sections.push(kb);
+        }
     }
 
     let frozen_system = sections.join("\n\n");
@@ -263,7 +597,8 @@ pub fn build_turn_start_patch(
 }
 
 /// Computes the `compaction.done` [`StatePatch`]: appends a fresh fenced K4 KB block bounded to
-/// the caller's role cap without mutating `system_prompt`.
+/// the caller's profile cap without mutating `system_prompt` (empty under
+/// [`HydrationProfile::PullOnly`]).
 pub fn build_compaction_done_patch(
     docs: &[&IndexedKnowledge],
     ctx: &MemoryContext<'_>,
@@ -272,7 +607,15 @@ pub fn build_compaction_done_patch(
     if payload.get("freed_tokens").and_then(Value::as_u64) == Some(0) {
         return StatePatch::default();
     }
-    match render_kb_block(docs, ctx.role, ctx.agent_tags, ctx.is_owner) {
+    let profile = ctx.effective_hydration_profile();
+    match render_kb_block_with_profile_at(
+        docs,
+        resolve_kb_budget_for_profile(ctx.kb_budget_bytes, profile),
+        profile,
+        ctx.agent_tags,
+        ctx.is_owner,
+        Some(ctx.now_ms),
+    ) {
         Some(kb) => StatePatch {
             append_messages: vec![Message::user(kb)],
             ..StatePatch::default()
@@ -412,21 +755,34 @@ fn pack_decisions(
     Some((out, chosen))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DecisionFilter {
+    is_owner: bool,
+    include_provisional: bool,
+    max_count: usize,
+    now_ms: i64,
+}
+
 fn render_startup_decisions(
     docs: &[&IndexedKnowledge],
-    is_owner: bool,
-    max_count: usize,
+    filter: DecisionFilter,
 ) -> Option<(String, BTreeSet<String>, BTreeSet<String>)> {
-    let cap_count = max_count.min(MAX_DECISIONS_INJECTED);
-    let (approved, provisional) = collect_shared_decisions(docs, is_owner, |_, _| true);
+    let cap_count = filter.max_count.min(MAX_DECISIONS_INJECTED);
+    let (approved, provisional) =
+        collect_shared_decisions(docs, filter.is_owner, filter.now_ms, |_, _| true);
+    let provisional_slice = if filter.include_provisional {
+        provisional.as_slice()
+    } else {
+        &[]
+    };
     let all_markers: BTreeSet<String> = approved
         .iter()
-        .chain(provisional.iter())
+        .chain(provisional_slice.iter())
         .map(|d| decision_marker(d))
         .collect();
     let (out, chosen) = pack_decisions(
         &approved,
-        &provisional,
+        provisional_slice,
         cap_count,
         DecisionPackStyle {
             inner_cap: MAX_DECISIONS_BUDGET_BYTES,
@@ -441,20 +797,25 @@ fn render_startup_decisions(
 
 fn render_decisions_delta(
     docs: &[&IndexedKnowledge],
-    is_owner: bool,
-    max_count: usize,
+    filter: DecisionFilter,
     already_injected: &BTreeSet<String>,
     skipped_at_startup: &BTreeSet<String>,
 ) -> Option<(String, BTreeSet<String>)> {
-    let cap_count = max_count.min(MAX_DECISIONS_INJECTED);
-    let (approved, provisional) = collect_shared_decisions(docs, is_owner, |_, marker| {
-        !already_injected.contains(marker) && !skipped_at_startup.contains(marker)
-    });
+    let cap_count = filter.max_count.min(MAX_DECISIONS_INJECTED);
+    let (approved, provisional) =
+        collect_shared_decisions(docs, filter.is_owner, filter.now_ms, |_, marker| {
+            !already_injected.contains(marker) && !skipped_at_startup.contains(marker)
+        });
+    let provisional_slice = if filter.include_provisional {
+        provisional.as_slice()
+    } else {
+        &[]
+    };
     let envelope_bytes = DECISIONS_DELTA_OPEN.len() + 1 + 1 + DECISIONS_DELTA_CLOSE.len();
     let inner_cap = MAX_DECISIONS_BUDGET_BYTES.saturating_sub(envelope_bytes);
     let (inner, chosen) = pack_decisions(
         &approved,
-        &provisional,
+        provisional_slice,
         cap_count,
         DecisionPackStyle {
             inner_cap,
@@ -471,6 +832,7 @@ fn render_decisions_delta(
 fn collect_shared_decisions<'a>(
     docs: &[&'a IndexedKnowledge],
     is_owner: bool,
+    now_ms: i64,
     mut keep: impl FnMut(&IndexedKnowledge, &str) -> bool,
 ) -> (Vec<&'a IndexedKnowledge>, Vec<&'a IndexedKnowledge>) {
     let mut matching: Vec<&'a IndexedKnowledge> = docs
@@ -481,6 +843,7 @@ fn collect_shared_decisions<'a>(
                 && d.scope == "shared"
                 && (is_owner || !d.owner_only)
                 && !is_superseded(d)
+                && !is_expired_at(d, now_ms)
         })
         .filter(|d| {
             let m = decision_marker(d);
@@ -533,6 +896,17 @@ pub fn render_recent_notes(
     caller_principal: &str,
     is_owner: bool,
 ) -> Option<String> {
+    render_recent_notes_at(docs, caller_principal, is_owner, None)
+}
+
+/// Renders `## Recent Notes` for `caller_principal`, excluding items expired at `now_ms` when
+/// supplied (`now_ms >= expires_at_ms`).
+pub fn render_recent_notes_at(
+    docs: &[&IndexedKnowledge],
+    caller_principal: &str,
+    is_owner: bool,
+    now_ms: Option<i64>,
+) -> Option<String> {
     let label = note_scope_label(caller_principal)?;
     let mut notes: Vec<&IndexedKnowledge> = docs
         .iter()
@@ -541,6 +915,7 @@ pub fn render_recent_notes(
             d.kind == "note"
                 && (is_owner || !d.owner_only)
                 && note_matches_principal(&d.scope, caller_principal)
+                && !now_ms.is_some_and(|now| is_expired_at(d, now))
         })
         .collect();
     if notes.is_empty() {
@@ -627,7 +1002,42 @@ pub fn render_kb_block(
     agent_tags: &[String],
     is_owner: bool,
 ) -> Option<String> {
-    let budget = kb_budget_for_role(role);
+    let profile = HydrationProfile::default_for_agent(role, agent_tags);
+    render_kb_block_with_profile(
+        docs,
+        profile.default_kb_budget_bytes(),
+        profile,
+        agent_tags,
+        is_owner,
+    )
+}
+
+/// Renders a `<knowledge-base-data>`-fenced, reference-only, tag-matched `## Knowledge Base`
+/// block using an explicit byte `budget` and [`HydrationProfile`].
+pub fn render_kb_block_with_profile(
+    docs: &[&IndexedKnowledge],
+    budget: usize,
+    profile: HydrationProfile,
+    agent_tags: &[String],
+    is_owner: bool,
+) -> Option<String> {
+    render_kb_block_with_profile_at(docs, budget, profile, agent_tags, is_owner, None)
+}
+
+/// Renders a `<knowledge-base-data>`-fenced, reference-only, tag-matched `## Knowledge Base`
+/// block using an explicit byte `budget` and [`HydrationProfile`], excluding items expired at
+/// `now_ms` when supplied (`now_ms >= expires_at_ms`).
+pub fn render_kb_block_with_profile_at(
+    docs: &[&IndexedKnowledge],
+    budget: usize,
+    profile: HydrationProfile,
+    agent_tags: &[String],
+    is_owner: bool,
+    now_ms: Option<i64>,
+) -> Option<String> {
+    if budget == 0 || profile.is_pull_only() {
+        return None;
+    }
     let agent_topics = extract_topic_tags(agent_tags.iter().map(String::as_str));
 
     struct Candidate<'a> {
@@ -639,6 +1049,9 @@ pub fn render_kb_block(
 
     let mut cands: Vec<Candidate<'_>> = Vec::new();
     for &doc in docs {
+        if now_ms.is_some_and(|now| is_expired_at(doc, now)) {
+            continue;
+        }
         let Some(page_type) = kb_page_type(doc, is_owner) else {
             continue;
         };
@@ -659,7 +1072,7 @@ pub fn render_kb_block(
             doc,
             page_type,
             overlap,
-            rank: role_kb_rank(role, page_type),
+            rank: profile.page_rank(page_type),
         });
     }
     if cands.is_empty() {
@@ -671,12 +1084,18 @@ pub fn render_kb_block(
             .cmp(&a.overlap)
             .then_with(|| a.rank.cmp(&b.rank))
             .then_with(|| b.doc.updated_ms.cmp(&a.doc.updated_ms))
-            .then_with(|| b.doc.id.cmp(&a.doc.id))
+            .then_with(|| a.doc.id.cmp(&b.doc.id))
     });
 
+    let compact_index_mode = budget <= KB_INDEX_MAX_BYTES;
     let footer = format!("\n{KB_FENCE_CLOSE}");
-    let header =
-        format!("{KB_FENCE_OPEN}\n## Knowledge Base\n> **Provenance:** {KB_PROVENANCE_BANNER}");
+    let header = if compact_index_mode {
+        format!(
+            "{KB_FENCE_OPEN}\n## Knowledge Base\n> **Provenance:** {KB_PROVENANCE_BANNER} Use `knowledge_read` or `knowledge_search` for full entries."
+        )
+    } else {
+        format!("{KB_FENCE_OPEN}\n## Knowledge Base\n> **Provenance:** {KB_PROVENANCE_BANNER}")
+    };
     if header.len() + footer.len() >= budget {
         return None;
     }
@@ -685,6 +1104,24 @@ pub fn render_kb_block(
     let mut included = 0usize;
 
     for cand in &cands {
+        if compact_index_mode && cand.page_type != "kb:index" {
+            let line = format_compact_kb_pointer_line(cand.doc, cand.page_type);
+            let remaining = max_inner.saturating_sub(out.len());
+            if line.len() <= remaining {
+                out.push_str(&line);
+                included += 1;
+                continue;
+            }
+            if included == 0 && remaining > 40 {
+                let clipped = truncate_utf8_with_ellipsis(&line, remaining);
+                if !clipped.is_empty() {
+                    out.push_str(&clipped);
+                    included += 1;
+                }
+            }
+            break;
+        }
+
         let title = escape_kb_fence(&collapse_single_line(&cand.doc.title));
         let tags_joined = escape_kb_fence(&cand.doc.tags.join(", "));
         let item_hdr = format!(
@@ -730,35 +1167,103 @@ pub fn render_kb_block(
     Some(out)
 }
 
-fn role_kb_rank(role: Option<&str>, page_type: &str) -> u8 {
-    let r = canonical_role(role);
-    if is_lead_role(role) {
-        match page_type {
-            "kb:decisions" => 0,
-            "kb:index" => 1,
-            "kb:runbook" => 2,
-            "kb:map" => 3,
-            "kb:lessons" => 4,
-            _ => 5,
-        }
-    } else if r == "reviewer" || r.starts_with("reviewer-") || r.starts_with("reviewer_") {
-        match page_type {
-            "kb:lessons" => 0,
-            "kb:decisions" => 1,
-            "kb:map" => 2,
-            "kb:runbook" => 3,
-            "kb:index" => 4,
-            _ => 5,
-        }
+/// Renders a deterministic, `<= max_bytes.min(KB_INDEX_MAX_BYTES)` Markdown pointer/summary
+/// `kb:index` document across active board-scoped KB pages (`kb:map`, `kb:runbook`,
+/// `kb:decisions`, and generalized `kb:lessons`) for on-demand `knowledge_read` /
+/// `knowledge_search` recall.
+pub fn render_kb_index_markdown(docs: &[&IndexedKnowledge], max_bytes: usize) -> String {
+    let cap = max_bytes.min(KB_INDEX_MAX_BYTES);
+    if cap == 0 {
+        return String::new();
+    }
+    let mut entries: Vec<(&IndexedKnowledge, &'static str)> = docs
+        .iter()
+        .copied()
+        .filter_map(|doc| {
+            let page = kb_page_type(doc, false)?;
+            if page == "kb:index" {
+                return None;
+            }
+            Some((doc, page))
+        })
+        .collect();
+    entries.sort_by(|(a_doc, a_page), (b_doc, b_page)| {
+        HydrationProfile::Coordinator
+            .page_rank(a_page)
+            .cmp(&HydrationProfile::Coordinator.page_rank(b_page))
+            .then_with(|| b_doc.updated_ms.cmp(&a_doc.updated_ms))
+            .then_with(|| a_doc.id.cmp(&b_doc.id))
+    });
+
+    let header = "# Knowledge Index\nUse `knowledge_read` or `knowledge_search` for full entries.";
+    let mut out = if header.len() <= cap {
+        header.to_string()
     } else {
-        match page_type {
-            "kb:map" => 0,
-            "kb:lessons" => 1,
-            "kb:runbook" => 2,
-            "kb:decisions" => 3,
-            "kb:index" => 4,
-            _ => 5,
+        return truncate_utf8_with_ellipsis(header, cap);
+    };
+
+    for (doc, page_type) in entries {
+        let title = collapse_single_line(&doc.title);
+        let snippet = truncate_chars(&collapse_single_line(pointer_snippet_text(doc)), 120);
+        let applies = extract_applies_when_suffix(all_tags(doc));
+        let ver = if doc.version > 1 {
+            format!(" v{}", doc.version)
+        } else {
+            String::new()
+        };
+        let line = if snippet.is_empty() {
+            format!("\n- [{page_type}{ver}] **{title}** (`aux://{}`{applies})", doc.id)
+        } else {
+            format!(
+                "\n- [{page_type}{ver}] **{title}** (`aux://{}`{applies}) — {snippet}",
+                doc.id
+            )
+        };
+        if out.len() + line.len() > cap {
+            break;
         }
+        out.push_str(&line);
+    }
+    debug_assert!(out.len() <= cap);
+    out
+}
+
+fn format_compact_kb_pointer_line(doc: &IndexedKnowledge, page_type: &str) -> String {
+    let title = escape_kb_fence(&collapse_single_line(&doc.title));
+    let tags_joined = escape_kb_fence(&doc.tags.join(", "));
+    let applies = escape_kb_fence(&extract_applies_when_suffix(all_tags(doc)));
+    let snippet_raw = collapse_single_line(pointer_snippet_text(doc));
+    let snippet = escape_kb_fence(&truncate_chars(&snippet_raw, 160));
+    if snippet.is_empty() {
+        format!(
+            "\n> - **[{} v{}]** **{title}** (`aux://{}` | tags: [{tags_joined}]{applies})",
+            page_type, doc.version, doc.id
+        )
+    } else {
+        format!(
+            "\n> - **[{} v{}]** **{title}** (`aux://{}` | tags: [{tags_joined}]{applies}) — {snippet}",
+            page_type, doc.version, doc.id
+        )
+    }
+}
+
+fn extract_applies_when_suffix<'a>(tags: impl IntoIterator<Item = &'a str>) -> String {
+    let scopes: Vec<String> = tags
+        .into_iter()
+        .filter_map(|raw| {
+            raw.trim()
+                .strip_prefix(APPLIES_WHEN_TAG_PREFIX)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if scopes.is_empty() {
+        String::new()
+    } else {
+        format!(" | applies_when: {}", scopes.join(", "))
     }
 }
 
@@ -787,6 +1292,9 @@ fn is_non_topic_tag(t: &str) -> bool {
             | "pinned"
             | "kb"
             | "ephemeral"
+            | "standing"
+            | "provisional"
+            | "permanent"
             | "offline"
             | "starting"
             | "parked"
@@ -806,6 +1314,8 @@ fn is_non_topic_tag(t: &str) -> bool {
         "host:",
         "spawned_by:",
         "ephemeral_for:",
+        "fork_of:",
+        "lifecycle:",
         "parent:",
         "model:",
         "provider:",
@@ -825,6 +1335,12 @@ fn is_non_topic_tag(t: &str) -> bool {
         "cap:",
         "policy:",
         "elevation:",
+        "evidence:",
+        "applies_when:",
+        "dream:",
+        "defect:",
+        "session:",
+        "trace:",
     ]
     .iter()
     .any(|pfx| t.starts_with(pfx))
@@ -844,6 +1360,16 @@ fn primary_short_text(doc: &IndexedKnowledge) -> &str {
         &doc.body
     } else {
         &doc.title
+    }
+}
+
+fn pointer_snippet_text(doc: &IndexedKnowledge) -> &str {
+    if !doc.summary.trim().is_empty() {
+        &doc.summary
+    } else if !doc.body.trim().is_empty() {
+        &doc.body
+    } else {
+        ""
     }
 }
 

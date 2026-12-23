@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stage 2: Automated unit/integration tests, fail-closed headless Chrome CDP UI suites, & CLI contracts
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -283,6 +284,8 @@ run_cargo_test_for_pkg() {
       feat_flags=(--features sqlite)
     elif [[ "${pkg}" == "impromptu_swarm" ]]; then
       feat_flags=(--features store)
+    elif [[ "${pkg}" == "impromptu_ui" ]]; then
+      feat_flags=(--features bin-assets)
     fi
   fi
   cargo test "${OFFLINE_FLAG[@]}" -p "${pkg}" "${feat_flags[@]}" "${args[@]}"
@@ -298,13 +301,32 @@ collect_changed_files() {
     echo "${IMP_CHANGED_FILES}" | tr ',;' '\n\n' | sed '/^[[:space:]]*$/d'
     return 0
   fi
-  if command -v git >/dev/null 2>&1 && git -C "${ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [[ -e "${ROOT}/.git" ]] && command -v git >/dev/null 2>&1 && git -C "${ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     {
-      git -C "${ROOT}" diff --name-only HEAD 2>/dev/null || true
-      git -C "${ROOT}" diff --cached --name-only 2>/dev/null || true
+      git -C "${ROOT}" diff --no-renames --name-only HEAD 2>/dev/null || true
+      git -C "${ROOT}" diff --no-renames --cached --name-only 2>/dev/null || true
       git -C "${ROOT}" ls-files --others --exclude-standard 2>/dev/null || true
     } | sort -u | sed '/^[[:space:]]*$/d'
+    return 0
   fi
+  local probe="${ROOT}"
+  while true; do
+    if [[ -e "${probe}/.jj" ]] && command -v jj >/dev/null 2>&1; then
+      (cd "${ROOT}" && jj --no-pager diff --name-only --from 'heads(::@ & immutable())' --to @ . 2>/dev/null || true) \
+        | sed -e 's|^\./||' -e '/^[[:space:]]*$/d' | sort -u
+      return 0
+    fi
+    if [[ -e "${probe}/.git" ]] && command -v git >/dev/null 2>&1; then
+      {
+        git -C "${ROOT}" diff --no-renames --name-only HEAD 2>/dev/null || true
+        git -C "${ROOT}" diff --no-renames --cached --name-only 2>/dev/null || true
+        git -C "${ROOT}" ls-files --others --exclude-standard 2>/dev/null || true
+      } | sort -u | sed '/^[[:space:]]*$/d'
+      return 0
+    fi
+    [[ "${probe}" == "/" ]] && break
+    probe="$(dirname "${probe}")"
+  done
 }
 
 classify_ui_changes() {
@@ -368,8 +390,104 @@ print("feature:" + ",".join(targets))
 PY
 }
 
+resolve_node_bin() {
+  if [[ -n "${NODE_BIN:-}" ]]; then
+    [[ -x "${NODE_BIN}" ]] && { printf '%s\n' "${NODE_BIN}"; return 0; }
+    return 1
+  fi
+  if command -v node >/dev/null 2>&1; then
+    command -v node
+    return 0
+  fi
+  if [[ -n "${HOME:-}" && -x "${HOME}/.linuxbrew/bin/node" ]]; then
+    printf '%s\n' "${HOME}/.linuxbrew/bin/node"
+    return 0
+  fi
+  if [[ -n "${HOME:-}" && -d "${HOME}/.linuxbrew/Cellar/node" ]]; then
+    local cand="" best=""
+    for cand in "${HOME}"/.linuxbrew/Cellar/node/*/bin/node; do
+      [[ -x "${cand}" ]] && best="${cand}"
+    done
+    [[ -n "${best}" ]] && { printf '%s\n' "${best}"; return 0; }
+  fi
+  return 1
+}
+
+select_ui_cdp_invariant_pattern() {
+  local changed_list="$1"
+  python3 - "${changed_list}" <<'PY'
+import sys
+files = [l.strip().removeprefix("./") for l in sys.argv[1].splitlines() if l.strip()]
+tags = []
+def add(*ts):
+    for t in ts:
+        if t not in tags:
+            tags.append(t)
+def starts(f, prefixes):
+    return any(f.startswith(p) for p in prefixes)
+for f in files:
+    if f == "ui/tests/invariants_cdp.test.ts":
+        add("INV-SCROLL-01", "INV-FOCUS-02", "INV-COMPOSER-03", "INV-FEED-04", "INV-LAYOUT-05")
+    elif starts(f, ("ui/theme/",)) or f in ("ui/dist/boot.css", "ui/dist/theme.css"):
+        add("INV-SCROLL-01", "INV-LAYOUT-05")
+    elif starts(f, ("ui/core/gesture", "ui/core/dist/gesture")):
+        add("INV-SCROLL-01")
+    elif starts(f, (
+        "ui/core/focus", "ui/core/dist/focus",
+        *(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("nav_stack", "dialog", "drawer", "popover", "menu", "sheet", "select")),
+    )):
+        add("INV-FOCUS-02")
+    elif starts(f, tuple(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("scroll", "feed"))):
+        add("INV-SCROLL-01", "INV-FEED-04")
+    elif starts(f, tuple(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("shell", "pane"))):
+        add("INV-SCROLL-01", "INV-LAYOUT-05")
+    elif starts(f, (
+        *(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("omnibox", "composer")),
+        "plugins/workbench/ui/omnibox", "plugins/workbench/ui/dist/omnibox",
+    )):
+        add("INV-COMPOSER-03", "INV-FOCUS-02")
+    elif starts(f, tuple(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("message", "chip", "markdown"))):
+        add("INV-FEED-04", "INV-LAYOUT-05")
+    elif starts(f, tuple(f"plugins/workbench/ui/{d}{n}" for d in ("", "dist/") for n in ("shell", "topbar", "bottombar", "boot", "index"))):
+        add("INV-SCROLL-01", "INV-FOCUS-02", "INV-LAYOUT-05")
+    elif starts(f, tuple(f"plugins/swarm/ui/{d}{n}" for d in ("", "dist/") for n in ("feed", "thread"))):
+        add("INV-SCROLL-01", "INV-FOCUS-02", "INV-FEED-04", "INV-LAYOUT-05")
+    elif starts(f, tuple(f"plugins/swarm/ui/{d}{n}" for d in ("", "dist/") for n in ("bus", "channel_crud", "channels"))):
+        add("INV-FOCUS-02")
+    elif starts(f, tuple(f"plugins/swarm/ui/{d}{n}" for d in ("", "dist/") for n in ("graph", "tokens", "message_body", "message_status", "reactions"))):
+        add("INV-FEED-04", "INV-LAYOUT-05")
+print("|".join(tags))
+PY
+}
+
+run_ui_invariant_gate() {
+  local changed_list="${1:-}"
+  local node_bin=""
+  if ! node_bin="$(resolve_node_bin)"; then
+    echo "  ✗ node not found (set NODE_BIN to run ui/tests/invariants.test.ts)" >&2
+    return 1
+  fi
+  if [[ -f "${ROOT}/ui/tests/invariants.test.ts" ]]; then
+    echo "  ▶ Running UI static invariants (ui/tests/invariants.test.ts)"
+    (cd "${ROOT}" && "${node_bin}" --experimental-strip-types --no-warnings ui/tests/invariants.test.ts)
+  fi
+  if [[ -x "${SCRIPT_DIR}/doctor.sh" ]]; then
+    echo "  ▶ Running UI doctor gate (verifiers/doctor.sh --ui-only --skip-build-fe --strict)"
+    NODE_BIN="${node_bin}" "${SCRIPT_DIR}/doctor.sh" --root "${ROOT}" --ui-only --skip-build-fe --strict
+  fi
+  if [[ -n "${changed_list}" && -f "${ROOT}/ui/tests/invariants_cdp.test.ts" ]]; then
+    local pat=""
+    pat="$(select_ui_cdp_invariant_pattern "${changed_list}")"
+    if [[ -n "${pat}" ]]; then
+      echo "  ▶ Running targeted UI CDP invariants (${pat})"
+      (cd "${ROOT}" && "${node_bin}" --experimental-strip-types --no-warnings --test-name-pattern="${pat}" ui/tests/invariants_cdp.test.ts)
+    fi
+  fi
+}
+
 run_node_ui_suites() {
-  local node_bin="${NODE_BIN:-$(command -v node || true)}"
+  local node_bin=""
+  node_bin="$(resolve_node_bin || true)"
   if [[ -z "${node_bin}" ]]; then
     if [[ "${IMP_REQUIRE_CDP:-0}" == "1" ]]; then
       echo "  ✗ node not found in PATH while IMP_REQUIRE_CDP=1 (set NODE_BIN to run *.test.ts)" >&2
@@ -406,6 +524,7 @@ run_full_ui_cdp_suite() {
   warn_quarantined_targets
   echo "=== [Stage 2: Full-UI Headless Chrome CDP Suite] IMP_REQUIRE_CDP=1 across ${#active_targets[@]} active CDP target(s) ==="
   cd "${ROOT}"
+  run_ui_invariant_gate ""
   cargo build "${OFFLINE_FLAG[@]}" -p impromptu_store --features sqlite --bin impromptu-store
   cargo build "${OFFLINE_FLAG[@]}" -p impromptu_swarm --features store --bin impromptu-swarm
   cargo build "${OFFLINE_FLAG[@]}" -p impromptu_services --bin impromptu-rbac
@@ -436,6 +555,7 @@ run_feature_ui_cdp_suite() {
   local extra_args=("$@")
   export IMP_REQUIRE_CDP=1
   cd "${ROOT}"
+  run_ui_invariant_gate "${CHANGED_LIST:-}"
   cargo build "${OFFLINE_FLAG[@]}" -p impromptu_store --features sqlite --bin impromptu-store
   cargo build "${OFFLINE_FLAG[@]}" -p impromptu_swarm --features store --bin impromptu-swarm
   cargo build "${OFFLINE_FLAG[@]}" -p impromptu_services --bin impromptu-rbac
@@ -606,6 +726,11 @@ if [[ -n "${TARGET}" ]]; then
     echo "=== [Tier 0: Targeted test] Running cargo test ${TARGET} ${EXTRA_ARGS[*]} ==="
     cargo test "${OFFLINE_FLAG[@]}" "${TARGET}" "${EXTRA_ARGS[@]}"
   elif [[ -e "${ROOT}/${TARGET}" || -e "${TARGET}" ]]; then
+    TARGET_REL="${TARGET#${ROOT}/}"
+    TARGET_REL="${TARGET_REL#./}"
+    if [[ "${TARGET_REL}" == ui/* || "${TARGET_REL}" =~ ^plugins/[^/]+/ui/ ]]; then
+      run_ui_invariant_gate "${TARGET_REL}"
+    fi
     IFS='|' read -r OWNING_PKG TEST_TARGET CRATE_REL <<< "$(resolve_owning_crate_for_path "${TARGET}")"
     if [[ -n "${TEST_TARGET}" && -n "${OWNING_PKG}" ]]; then
       if [[ "${OWNING_PKG}" == "impromptu_ui" && "${TEST_TARGET}" != "ui_test" && "${TEST_TARGET}" != "health_probes_test" ]]; then
@@ -617,12 +742,12 @@ if [[ -n "${TARGET}" ]]; then
     elif [[ "${OWNING_PKG}" == "impromptu_ui" ]]; then
       if [[ "${FAST}" == "1" && "${REQUIRE_CDP_EXPLICIT}" != "1" ]]; then
         echo "=== [Tier 0 (--fast): Scoped UI unit/probe tests] Running cargo test -p impromptu_ui --lib --bins --test ui_test --test health_probes_test ${EXTRA_ARGS[*]} ==="
-        cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --lib --bins --test ui_test --test health_probes_test "${EXTRA_ARGS[@]}"
+        run_cargo_test_for_pkg impromptu_ui --lib --bins --test ui_test --test health_probes_test "${EXTRA_ARGS[@]}"
       else
         export IMP_REQUIRE_CDP=1
         maybe_build_store_bin_for_pkgs impromptu_ui
         echo "=== [Tier 0: Targeted crate] Running cargo test -p impromptu_ui ${EXTRA_ARGS[*]} ==="
-        cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui "${EXTRA_ARGS[@]}"
+        run_cargo_test_for_pkg impromptu_ui "${EXTRA_ARGS[@]}"
       fi
     elif [[ -n "${OWNING_PKG}" ]]; then
       maybe_build_store_bin_for_pkgs "${OWNING_PKG}"
@@ -641,12 +766,12 @@ sys.exit(0 if sys.argv[1] in names else 1)
     if [[ "${TARGET}" == "impromptu_ui" ]]; then
       if [[ "${FAST}" == "1" && "${REQUIRE_CDP_EXPLICIT}" != "1" ]]; then
         echo "=== [Tier 0 (--fast): Scoped UI unit/probe tests] Running cargo test -p impromptu_ui --lib --bins --test ui_test --test health_probes_test ${EXTRA_ARGS[*]} ==="
-        cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --lib --bins --test ui_test --test health_probes_test "${EXTRA_ARGS[@]}"
+        run_cargo_test_for_pkg impromptu_ui --lib --bins --test ui_test --test health_probes_test "${EXTRA_ARGS[@]}"
       else
         export IMP_REQUIRE_CDP=1
         maybe_build_store_bin_for_pkgs impromptu_ui
         echo "=== [Tier 0: Targeted package] Running cargo test -p ${TARGET} ${EXTRA_ARGS[*]} ==="
-        cargo test "${OFFLINE_FLAG[@]}" -p "${TARGET}" "${EXTRA_ARGS[@]}"
+        run_cargo_test_for_pkg "${TARGET}" "${EXTRA_ARGS[@]}"
       fi
     else
       maybe_build_store_bin_for_pkgs "${TARGET}"
@@ -704,11 +829,11 @@ if [[ "${FAST}" == "1" ]]; then
         run_full_ui_cdp_suite
       elif [[ "${UI_CLASS}" == feature:* ]]; then
         export IMP_REQUIRE_CDP=1
-        cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --lib --bins --test ui_test --test health_probes_test
+        cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --features bin-assets --lib --bins --test ui_test --test health_probes_test
         run_feature_ui_cdp_suite "${UI_CLASS#feature:}"
       else
-        echo "  [fast] Running cargo test -p impromptu_ui --lib --bins --test ui_test --test health_probes_test (CDP skipped: UI_CLASS=none)"
-        cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --lib --bins --test ui_test --test health_probes_test
+        echo "  [fast] Running cargo test -p impromptu_ui --features bin-assets --lib --bins --test ui_test --test health_probes_test (CDP skipped: UI_CLASS=none)"
+        cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --features bin-assets --lib --bins --test ui_test --test health_probes_test
       fi
     fi
     echo "  ✓ Stage 2 (--fast) passed (${#AFFECTED_PKGS[@]} affected crate(s))"
@@ -726,10 +851,10 @@ if [[ "${FAST}" == "1" ]]; then
     export IMP_REQUIRE_CDP=1
     run_full_ui_cdp_suite
   elif [[ "${UI_CLASS}" == feature:* ]]; then
-    cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --lib --bins --test ui_test --test health_probes_test
+    cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --features bin-assets --lib --bins --test ui_test --test health_probes_test
     run_feature_ui_cdp_suite "${UI_CLASS#feature:}"
   else
-    cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --lib --bins --test ui_test --test health_probes_test
+    cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --features bin-assets --lib --bins --test ui_test --test health_probes_test
   fi
   check_tmp_orphans "${TMP_BEFORE_SNAP}" /tmp
   echo "  ✓ Stage 2 (--fast) passed"
@@ -742,6 +867,7 @@ echo "  ✓ XDG_STATE_HOME isolated to ${XDG_STATE_HOME}"
 if [[ "${UI_CLASS}" != "none" ]]; then
   export IMP_REQUIRE_CDP=1
   echo "  ✓ UI change detected (${UI_CLASS}): enforcing IMP_REQUIRE_CDP=1"
+  run_ui_invariant_gate "${CHANGED_LIST}"
 elif [[ "${REQUIRE_CDP_EXPLICIT}" == "1" ]]; then
   export IMP_REQUIRE_CDP=1
   echo "  ✓ CDP explicitly required (IMP_REQUIRE_CDP=1)"
@@ -798,7 +924,7 @@ elif [[ "${UI_CLASS}" == "full" || "${REQUIRE_CDP_EXPLICIT}" == "1" ]]; then
   done
   warn_quarantined_targets
 fi
-cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui "${UI_STAGE_FLAGS[@]}" -- --test-threads=1
+cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --features bin-assets "${UI_STAGE_FLAGS[@]}" -- --test-threads=1
 echo "  ✓ workspace & single-pass UI tests passed"
 
 IMP_HELP="$(cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- --help)"
@@ -821,6 +947,17 @@ if ! echo "${COMPAT_OUT}" | python3 -c "import json, sys; d = json.load(sys.stdi
   exit 1
 fi
 echo "  ✓ imp CLI flags, subcommands, and plugin schema/compat contracts validated"
+
+CREATE_PLUGIN_TEST="${ROOT}/verifiers/test_create_plugin.py"
+if [[ -f "${CREATE_PLUGIN_TEST}" ]]; then
+  IMP_BUILT_BIN="${CARGO_TARGET_DIR:-${ROOT}/target}/debug/imp"
+  if [[ -x "${IMP_BUILT_BIN}" ]]; then
+    IMP_BIN="${IMP_BUILT_BIN}" REQUIRE_IMP=1 REQUIRE_CARGO=1 python3 "${CREATE_PLUGIN_TEST}"
+  else
+    REQUIRE_CARGO=1 python3 "${CREATE_PLUGIN_TEST}"
+  fi
+  echo "  ✓ create-plugin skill scaffold & drift tests passed"
+fi
 
 AUDIT_SH="${ROOT}/verifiers/pre_push_audit.sh"
 if [[ -x "${AUDIT_SH}" ]]; then

@@ -2158,6 +2158,7 @@ priority = 10
         .arg(&sock_path)
         .env("IMP_DIE_WITH_PARENT", "1")
         .env("IMP_CONFIG_PATH", &cfg_path)
+        .env("IMP_STORE_TARGET", &db_path)
         .env_remove("IMP_STORE_ADMIN_TOKEN")
         .env_remove("IMP_STORE_AUTH_TOKEN");
     let mut daemon = impromptu_core::child::ChildProcessGroup::spawn(daemon_cmd, true)
@@ -3004,7 +3005,8 @@ async fn r1_p0_armed_store_rejects_non_admin_open_config_path_override() {
 
     let secret = [0x5Au8; 32];
     let agent_tok = mint_store_auth_token(&secret, None, "agent:w1").unwrap();
-    let auth = StoreServerAuth::with_secret(secret, None);
+    let auth = StoreServerAuth::with_secret(secret, None)
+        .with_primary_target(db_path.to_string_lossy().into_owned());
     let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
     let shutdown = tokio_util::sync::CancellationToken::new();
     let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
@@ -3156,7 +3158,8 @@ async fn rpc_store_file_action_roundtrip_and_authz() {
         "store",
         Some("0.1.0"),
         opener2,
-        StoreServerAuth::with_secret(secret, Some("test-scope".into())),
+        StoreServerAuth::with_secret(secret, Some("test-scope".into()))
+            .with_primary_target(db_path.to_string_lossy().into_owned()),
         shutdown.clone(),
     )
     .unwrap();
@@ -3874,6 +3877,7 @@ fn r1_op_dedupe_builtin_table_isolation_domain_separation_and_atomic_sync_meta()
         .arg("--listen")
         .arg(&sock)
         .env("IMP_DIE_WITH_PARENT", "1")
+        .env("IMP_STORE_TARGET", &db)
         .env_remove("IMP_STORE_ADMIN_TOKEN")
         .env_remove("IMP_STORE_AUTH_TOKEN");
     let mut daemon = impromptu_core::child::ChildProcessGroup::spawn(daemon_cmd, true)
@@ -4261,5 +4265,1086 @@ fn store_hooks_drop_releases_backend_synchronously() {
     let wal = dir.path().join("sync_drop.db-wal");
     assert!(!wal.exists(), "expected SQLite WAL sidecar checkpointed and removed on drop");
 }
+
+#[tokio::test]
+async fn r1_armed_store_read_scoping_isolates_cross_agent_private_nodes_tables_events_files_and_siblings() {
+    use impromptu_core::plugin::{
+        HelloParams, HelloReply, ToolCallParams, METHOD_PLUGIN_HELLO, METHOD_TOOLS_CALL,
+    };
+    use impromptu_core::rpc::RpcErrorCode;
+    use impromptu_store::rpc::{
+        StoreFileActionParams, StoreIncomingTreeParams, StoreOpenParams, StoreOpenResult,
+        StoreOpenSiblingParams, StoreOpenSiblingResult, StoreReadParams, StoreTaggedPageParams,
+        StoreTryReadTableParams, StoreWatchEnded, StoreWatchParams, METHOD_STORE_FILE_ACTION,
+        METHOD_STORE_INCOMING_TREE, METHOD_STORE_OPEN, METHOD_STORE_OPEN_SIBLING,
+        METHOD_STORE_READ, METHOD_STORE_TAGGED_PAGE, METHOD_STORE_TRY_READ_TABLE,
+        METHOD_STORE_WATCH,
+    };
+    use impromptu_store::rpc_server::{
+        build_store_registry_with_auth, SharedStoreOpener, SqliteStoreOpener, StoreServerAuth,
+    };
+    use impromptu_store::{
+        mint_store_auth_token, open_sqlite_store, Caller, ColDef, ColSpec, ColType, CommitOp,
+        IncomingTreeQuery, NodePutReq, SqlVal, StoreFileAction, StoreRead, StoreReadResult,
+        TableQuery, TableSchema, TableSpec, TaggedPageQuery,
+    };
+    use serde_json::Value;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("main.db");
+    let other_db = tmp.path().join("other_secret.db");
+    let telemetry_db = tmp.path().join("telemetry.db");
+    let _ = open_sqlite_store(&other_db).unwrap();
+    let _ = open_sqlite_store(&telemetry_db).unwrap();
+
+    // Seed main store directly as admin/host before starting armed RPC server.
+    let seed = open_sqlite_store(&db_path).unwrap();
+    let alice = Caller::new("human:alice");
+    let w1 = Caller::new("agent:w1");
+    let w2 = Caller::new("agent:w2");
+    seed.node_put(
+        &alice,
+        NodePutReq {
+            id: Some("shared:note".into()),
+            tags: vec!["note".into(), "scope:shared".into()],
+            body: json!({"text": "shared-ok"}),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    seed.node_put(
+        &alice,
+        NodePutReq {
+            id: Some("owner:secret".into()),
+            tags: vec!["note".into(), "visibility:owner_only".into()],
+            body: json!({"text": "owner-secret-token"}),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    seed.node_put(
+        &w1,
+        NodePutReq {
+            id: Some("w1:private".into()),
+            tags: vec!["note".into(), "scope:w1".into(), "visibility:private".into()],
+            body: json!({"text": "w1-only"}),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    seed.node_put(
+        &w2,
+        NodePutReq {
+            id: Some("w2:private".into()),
+            tags: vec!["note".into(), "scope:w2".into(), "visibility:private".into()],
+            body: json!({"text": "w2-secret-xyz"}),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    seed.commit_as(
+        &w2,
+        &[],
+        &[CommitOp::EmitEvent {
+            kind: "agent.secret".into(),
+            target: "node:w2:private".into(),
+            actor: "agent:w2".into(),
+            payload: json!({"secret": "w2-event-leak"}),
+        }],
+    )
+    .unwrap();
+    seed.commit_as(
+        &alice,
+        &[],
+        &[CommitOp::EmitEvent {
+            kind: "channel.post".into(),
+            target: "node:shared:note".into(),
+            actor: "human:alice".into(),
+            payload: json!({"msg": "public-event"}),
+        }],
+    )
+    .unwrap();
+    static DEV_COLS: &[ColDef] = &[ColDef::new("id", ColType::Text), ColDef::new("secret", ColType::Text)];
+    static DEV_SCHEMA: TableSchema = TableSchema {
+        name: "devices",
+        primary_key: "id",
+        columns: DEV_COLS,
+        indexes: &[],
+        versioned: false,
+    };
+    static BN_COLS: &[ColDef] = &[ColDef::new("id", ColType::Text), ColDef::new("title", ColType::Text)];
+    static BN_SCHEMA: TableSchema = TableSchema {
+        name: "board_notes",
+        primary_key: "id",
+        columns: BN_COLS,
+        indexes: &[],
+        versioned: false,
+    };
+    seed.backend().ensure_table(&DEV_SCHEMA).unwrap();
+    seed.backend().ensure_table(&BN_SCHEMA).unwrap();
+    seed.commit_as(
+        &alice,
+        &[],
+        &[
+            CommitOp::TablePut {
+                table: "devices".into(),
+                pk: SqlVal::Text("dev-1".into()),
+                values: [("secret".into(), SqlVal::Text("auth-cred".into()))].into(),
+                actor: "human:alice".into(),
+                silent: false,
+            },
+            CommitOp::TablePut {
+                table: "board_notes".into(),
+                pk: SqlVal::Text("bn-1".into()),
+                values: [("title".into(), SqlVal::Text("hello".into()))].into(),
+                actor: "human:alice".into(),
+                silent: false,
+            },
+        ],
+    )
+    .unwrap();
+    seed.file_write("blobs/ok.txt", b"blob-ok", false).unwrap();
+    seed.file_write("secrets/host.key", b"super-secret-key", false).unwrap();
+    drop(seed);
+
+    let secret = [0x42u8; 32];
+    let scope = "read-iso-scope";
+    let auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
+        .with_primary_target(db_path.to_string_lossy().into_owned());
+    let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+    let shutdown = CancellationToken::new();
+
+    let connect_raw = |tok: Option<String>| {
+        let opener = opener.clone();
+        let auth = auth.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let (cr, cw) = tokio::io::split(c_io);
+            let (sr, sw) = tokio::io::split(s_io);
+            let reg = build_store_registry_with_auth(
+                "store-iso",
+                Some("0.1.0"),
+                opener,
+                auth,
+                shutdown,
+            )
+            .unwrap();
+            tokio::spawn(async move {
+                RpcPeer::serve(BufReader::new(sr), sw, reg, None).await;
+            });
+            let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+            let _: HelloReply = peer
+                .call_typed(
+                    METHOD_PLUGIN_HELLO,
+                    &HelloParams {
+                        rpc_version: impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION,
+                        agent_id: "iso-client".into(),
+                        auth_token: tok,
+                        ..Default::default()
+                    },
+                    Some(Duration::from_secs(5)),
+                    None,
+                )
+                .await
+                .unwrap();
+            peer
+        }
+    };
+
+    // 1. Unauthenticated client on armed server cannot read nodes, tables, tags, files, siblings, or tools.
+    let unauth_peer = connect_raw(None).await;
+    let opened_ro: StoreOpenResult = unauth_peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: db_path.to_string_lossy().into_owned(),
+                read_only: true,
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    // HeadSeq is allowed, every data-bearing read fails closed with Forbidden.
+    let head = unauth_peer
+        .call_typed::<_, StoreReadResult>(
+            METHOD_STORE_READ,
+            &StoreReadParams { store_id: opened_ro.store_id.clone(), req: StoreRead::HeadSeq },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(head, StoreReadResult::HeadSeq(_)));
+    for req in [
+        StoreRead::Node { id: "shared:note".into() },
+        StoreRead::Nodes {
+            owner: None,
+            tags: vec![],
+            any_tags: vec![],
+            exclude_tags: vec![],
+            limit: Some(10),
+        },
+        StoreRead::NodeTagEntries { id: None, tag: Some("note".into()), before_ts: None, before_id: None, limit: Some(10) },
+        StoreRead::EventsSince { since_seq: 0, limit: Some(10) },
+        StoreRead::TableQuery { table: "board_notes".into(), query: TableQuery::default() },
+    ] {
+        let err = unauth_peer
+            .call_typed::<_, StoreReadResult>(
+                METHOD_STORE_READ,
+                &StoreReadParams { store_id: opened_ro.store_id.clone(), req },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "got {err:?}");
+    }
+    assert_eq!(
+        unauth_peer
+            .call_typed::<_, Value>(
+                METHOD_STORE_TAGGED_PAGE,
+                &StoreTaggedPageParams {
+                    store_id: opened_ro.store_id.clone(),
+                    req: TaggedPageQuery { tag: "note".into(), ..Default::default() },
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Forbidden.code()
+    );
+    assert_eq!(
+        unauth_peer
+            .call_typed::<_, Value>(
+                METHOD_STORE_INCOMING_TREE,
+                &StoreIncomingTreeParams {
+                    store_id: opened_ro.store_id.clone(),
+                    req: IncomingTreeQuery { root_id: "shared:note".into(), ..Default::default() },
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Forbidden.code()
+    );
+    assert_eq!(
+        unauth_peer
+            .call_typed::<_, Value>(
+                METHOD_STORE_FILE_ACTION,
+                &StoreFileActionParams {
+                    store_id: opened_ro.store_id.clone(),
+                    path: "blobs/ok.txt".into(),
+                    action: StoreFileAction::Read,
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Forbidden.code()
+    );
+    assert_eq!(
+        unauth_peer
+            .call_typed::<_, Value>(
+                METHOD_TOOLS_CALL,
+                &ToolCallParams {
+                    name: "node_get".into(),
+                    args: json!({ "id": "shared:note" }),
+                    turn: 1,
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Forbidden.code()
+    );
+    let watch_err = unauth_peer
+        .stream_typed::<StoreWatchParams, StoreEvent, StoreWatchEnded, _>(
+            METHOD_STORE_WATCH,
+            &StoreWatchParams {
+                store_id: opened_ro.store_id.clone(),
+                handles: None,
+                since_seq: Some(0),
+                poll_ms: None,
+            },
+            Some(Duration::from_secs(2)),
+            None,
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(watch_err.code, RpcErrorCode::Forbidden.code());
+
+    // 2. Scoped `agent:w1` session: reads own & shared nodes/events/tables/blobs/telemetry.db,
+    //    cannot read `w2:private`, `owner:secret`, `devices`, `secrets/host.key`, `other_secret.db`.
+    let w1_tok = mint_store_auth_token(&secret, Some(scope), "agent:w1").unwrap();
+    let w1_peer = connect_raw(Some(w1_tok)).await;
+    let w1_open: StoreOpenResult = w1_peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams { target: db_path.to_string_lossy().into_owned(), ..Default::default() },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Direct node reads: shared + w1 allowed; w2 + owner_only forbidden.
+    assert!(matches!(
+        w1_peer
+            .call_typed::<_, StoreReadResult>(
+                METHOD_STORE_READ,
+                &StoreReadParams {
+                    store_id: w1_open.store_id.clone(),
+                    req: StoreRead::Node { id: "shared:note".into() },
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap(),
+        StoreReadResult::Node(Some(_))
+    ));
+    assert!(matches!(
+        w1_peer
+            .call_typed::<_, StoreReadResult>(
+                METHOD_STORE_READ,
+                &StoreReadParams {
+                    store_id: w1_open.store_id.clone(),
+                    req: StoreRead::Node { id: "w1:private".into() },
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap(),
+        StoreReadResult::Node(Some(_))
+    ));
+    for forbidden_id in ["w2:private", "owner:secret"] {
+        let err = w1_peer
+            .call_typed::<_, StoreReadResult>(
+                METHOD_STORE_READ,
+                &StoreReadParams {
+                    store_id: w1_open.store_id.clone(),
+                    req: StoreRead::Node { id: forbidden_id.into() },
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "id={forbidden_id}");
+    }
+
+    // List/TaggedPage/Events never leak `w2:private` or `owner:secret`.
+    let listed = match w1_peer
+        .call_typed::<_, StoreReadResult>(
+            METHOD_STORE_READ,
+            &StoreReadParams {
+                store_id: w1_open.store_id.clone(),
+                req: StoreRead::Nodes {
+                    owner: None,
+                    tags: vec![],
+                    any_tags: vec![],
+                    exclude_tags: vec![],
+                    limit: Some(50),
+                },
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap()
+    {
+        StoreReadResult::Nodes(ns) => ns,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let listed_ids: Vec<&str> = listed.iter().map(|n| n.id.as_str()).collect();
+    assert!(listed_ids.contains(&"shared:note"));
+    assert!(listed_ids.contains(&"w1:private"));
+    assert!(!listed_ids.contains(&"w2:private"));
+    assert!(!listed_ids.contains(&"owner:secret"));
+
+    let tagged: impromptu_store::TaggedPageResult = w1_peer
+        .call_typed(
+            METHOD_STORE_TAGGED_PAGE,
+            &StoreTaggedPageParams {
+                store_id: w1_open.store_id.clone(),
+                req: TaggedPageQuery { tag: "note".into(), ..Default::default() },
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let tagged_ids: Vec<&str> = tagged.items.iter().map(|i| i.node.id.as_str()).collect();
+    assert!(tagged_ids.contains(&"shared:note"));
+    assert!(tagged_ids.contains(&"w1:private"));
+    assert!(!tagged_ids.contains(&"w2:private"));
+    assert!(!tagged_ids.contains(&"owner:secret"));
+
+    let evs = match w1_peer
+        .call_typed::<_, StoreReadResult>(
+            METHOD_STORE_READ,
+            &StoreReadParams {
+                store_id: w1_open.store_id.clone(),
+                req: StoreRead::EventsSince { since_seq: 0, limit: Some(50) },
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap()
+    {
+        StoreReadResult::Events(es) => es,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(evs.iter().all(|e| e.target != "node:w2:private"), "events leaked w2 private event");
+
+    // Restricted tables blocked on both `store/read` and `store/try_read_table`; `board_notes` allowed.
+    assert_eq!(
+        w1_peer
+            .call_typed::<_, StoreReadResult>(
+                METHOD_STORE_READ,
+                &StoreReadParams {
+                    store_id: w1_open.store_id.clone(),
+                    req: StoreRead::TableQuery {
+                        table: "devices".into(),
+                        query: TableQuery::default(),
+                    },
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Forbidden.code()
+    );
+    assert_eq!(
+        w1_peer
+            .call_typed::<_, Value>(
+                METHOD_STORE_TRY_READ_TABLE,
+                &StoreTryReadTableParams {
+                    store_id: w1_open.store_id.clone(),
+                    spec: TableSpec {
+                        name: "devices".into(),
+                        primary_key: "id".into(),
+                        columns: vec![ColSpec::new("id", ColType::Text)],
+                        indexes: vec![],
+                        versioned: false,
+                    },
+                    req: StoreRead::TableQuery {
+                        table: "devices".into(),
+                        query: TableQuery::default(),
+                    },
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Forbidden.code()
+    );
+    assert!(matches!(
+        w1_peer
+            .call_typed::<_, StoreReadResult>(
+                METHOD_STORE_READ,
+                &StoreReadParams {
+                    store_id: w1_open.store_id.clone(),
+                    req: StoreRead::TableQuery {
+                        table: "board_notes".into(),
+                        query: TableQuery::default(),
+                    },
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap(),
+        StoreReadResult::TableRows(_)
+    ));
+
+    // Store tools (`node_get`) also enforce session read scoping!
+    let tool_err = w1_peer
+        .call_typed::<_, Value>(
+            METHOD_TOOLS_CALL,
+            &ToolCallParams {
+                name: "node_get".into(),
+                args: json!({ "id": "w2:private" }),
+                turn: 1,
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(tool_err.message.contains("permission denied"), "got {tool_err:?}");
+
+    // Store file reads: `blobs/ok.txt` allowed, `secrets/host.key` denied.
+    assert!(w1_peer
+        .call_typed::<_, Value>(
+            METHOD_STORE_FILE_ACTION,
+            &StoreFileActionParams {
+                store_id: w1_open.store_id.clone(),
+                path: "blobs/ok.txt".into(),
+                action: StoreFileAction::Read,
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .is_ok());
+    assert_eq!(
+        w1_peer
+            .call_typed::<_, Value>(
+                METHOD_STORE_FILE_ACTION,
+                &StoreFileActionParams {
+                    store_id: w1_open.store_id.clone(),
+                    path: "secrets/host.key".into(),
+                    action: StoreFileAction::Read,
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Forbidden.code()
+    );
+
+    // Sibling DB & cross-target open containment: `telemetry.db` allowed, `other_secret.db` denied!
+    assert!(w1_peer
+        .call_typed::<_, StoreOpenSiblingResult>(
+            METHOD_STORE_OPEN_SIBLING,
+            &StoreOpenSiblingParams {
+                store_id: w1_open.store_id.clone(),
+                filename: "telemetry.db".into(),
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .is_ok());
+    assert_eq!(
+        w1_peer
+            .call_typed::<_, StoreOpenSiblingResult>(
+                METHOD_STORE_OPEN_SIBLING,
+                &StoreOpenSiblingParams {
+                    store_id: w1_open.store_id.clone(),
+                    filename: "other_secret.db".into(),
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Forbidden.code()
+    );
+    assert_eq!(
+        w1_peer
+            .call_typed::<_, StoreOpenResult>(
+                METHOD_STORE_OPEN,
+                &StoreOpenParams {
+                    target: other_db.to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Forbidden.code()
+    );
+
+    // Watch stream drops `w2:private` events while delivering `shared:note` events.
+    let seen_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = seen_targets.clone();
+    let cancel_w = CancellationToken::new();
+    let cancel_wc = cancel_w.clone();
+    let w1_watch_peer = w1_peer.clone();
+    let w1_store_id = w1_open.store_id.clone();
+    let watch_task = tokio::spawn(async move {
+        w1_watch_peer
+            .stream_typed::<StoreWatchParams, StoreEvent, StoreWatchEnded, _>(
+                METHOD_STORE_WATCH,
+                &StoreWatchParams {
+                    store_id: w1_store_id,
+                    handles: None,
+                    since_seq: Some(0),
+                    poll_ms: None,
+                },
+                None,
+                Some(cancel_wc),
+                move |ev| {
+                    seen_c.lock().unwrap().push(ev.target);
+                    Ok(())
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while seen_targets.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel_w.cancel();
+    let _ = watch_task.await;
+    let targets = seen_targets.lock().unwrap().clone();
+    assert!(targets.iter().any(|t| t == "node:shared:note"), "{targets:?}");
+    assert!(!targets.iter().any(|t| t == "node:w2:private"), "{targets:?}");
+
+    // 3. `human:alice` session CAN read `visibility:owner_only` and `shared:note`.
+    let alice_tok = mint_store_auth_token(&secret, Some(scope), "human:alice").unwrap();
+    let alice_peer = connect_raw(Some(alice_tok)).await;
+    let alice_open: StoreOpenResult = alice_peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams { target: db_path.to_string_lossy().into_owned(), ..Default::default() },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice_peer
+            .call_typed::<_, StoreReadResult>(
+                METHOD_STORE_READ,
+                &StoreReadParams {
+                    store_id: alice_open.store_id.clone(),
+                    req: StoreRead::Node { id: "owner:secret".into() },
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap(),
+        StoreReadResult::Node(Some(_))
+    ));
+
+    shutdown.cancel();
+}
+
+#[test]
+fn shared_store_opener_default_store_reuses_cached_backend_and_hooks() {
+    use impromptu_store::rpc::StoreOpenParams;
+    use impromptu_store::rpc_server::{OpenedStore, SharedStoreOpener, StoreServerOpener};
+    use impromptu_store::MemoryBackend;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingDefaultOpener {
+        target: PathBuf,
+        opens: Arc<AtomicUsize>,
+    }
+    impl StoreServerOpener for CountingDefaultOpener {
+        fn open(
+            &self,
+            params: &StoreOpenParams,
+        ) -> Result<OpenedStore, impromptu_core::rpc::RpcError> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(OpenedStore {
+                backend: Arc::new(MemoryBackend::new()),
+                backend_name: "sqlite".into(),
+                path: Some(params.target.clone()),
+                shared_hooks: None,
+            })
+        }
+        fn default_store(&self) -> Result<Option<(String, OpenedStore)>, impromptu_core::rpc::RpcError> {
+            let opened = self.open(&StoreOpenParams {
+                target: self.target.to_string_lossy().into_owned(),
+                ..Default::default()
+            })?;
+            Ok(Some(("default".into(), opened)))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("store.db");
+    let opens = Arc::new(AtomicUsize::new(0));
+    let opener = SharedStoreOpener::new(CountingDefaultOpener {
+        target: db_path.clone(),
+        opens: Arc::clone(&opens),
+    });
+
+    // 1. default_store() -> default_store() -> open() all share one backend & one StoreHooks.
+    let (id1, d1) = opener.default_store().unwrap().unwrap();
+    assert_eq!(id1, "default");
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    let (id2, d2) = opener.default_store().unwrap().unwrap();
+    assert_eq!(id2, "default");
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert!(Arc::ptr_eq(&d1.backend, &d2.backend));
+    assert!(Arc::ptr_eq(d1.shared_hooks.as_ref().unwrap(), d2.shared_hooks.as_ref().unwrap()));
+    let o1 = opener
+        .open(&StoreOpenParams { target: db_path.to_string_lossy().into_owned(), ..Default::default() })
+        .unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert!(Arc::ptr_eq(&d1.backend, &o1.backend));
+    assert!(Arc::ptr_eq(d1.shared_hooks.as_ref().unwrap(), o1.shared_hooks.as_ref().unwrap()));
+
+    // 2. Dropping all refs evicts the cache, and open() -> default_store() shares the reopened pair.
+    drop((d1, d2, o1));
+    let o2 = opener
+        .open(&StoreOpenParams { target: db_path.to_string_lossy().into_owned(), ..Default::default() })
+        .unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+    let (_, d3) = opener.default_store().unwrap().unwrap();
+    assert!(Arc::ptr_eq(&o2.backend, &d3.backend));
+    assert!(Arc::ptr_eq(o2.shared_hooks.as_ref().unwrap(), d3.shared_hooks.as_ref().unwrap()));
+}
+
+#[tokio::test]
+async fn session_auth_denies_commit_and_tool_mutations_on_visibility_restricted_nodes() {
+    use impromptu_core::plugin::{HelloParams, HelloReply, METHOD_PLUGIN_HELLO, METHOD_TOOLS_CALL};
+    use impromptu_store::policy::mint_store_auth_token;
+    use impromptu_store::rpc::{StoreCommitParams, StoreOpenParams, StoreOpenResult, METHOD_STORE_COMMIT, METHOD_STORE_OPEN};
+    use impromptu_store::rpc_server::{build_store_registry_with_auth, SharedStoreOpener, SqliteStoreOpener};
+    use impromptu_store::{open_sqlite_store, Caller, CommitOp, NodePutReq, Precondition, StoreRead, StoreReadResult, StoreServerAuth};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("vis_commit.db");
+    let alice = Caller::raw("human:alice");
+    let seed = open_sqlite_store(&db_path).unwrap();
+    seed.node_put(
+        &alice,
+        NodePutReq {
+            id: Some("owner:secret".into()),
+            tags: vec!["note".into(), "visibility:owner_only".into()],
+            body: json!({"secret": "owner-tok"}),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    seed.node_put(
+        &alice,
+        NodePutReq {
+            id: Some("owner:body_secret".into()),
+            tags: vec!["note".into()],
+            body: json!({"visibility": "owner_only", "secret": "body-tok"}),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    seed.node_put(
+        &alice,
+        NodePutReq {
+            id: Some("alice:private".into()),
+            tags: vec!["note".into(), "visibility:private".into()],
+            body: json!({"secret": "alice-priv"}),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    seed.node_put(
+        &alice,
+        NodePutReq {
+            id: Some("alice:self".into()),
+            tags: vec!["note".into()],
+            body: json!({"visibility": "self", "secret": "alice-self"}),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+
+    // Direct in-process ProtectedWrites check on all 5 ops + NodeVersion precondition.
+    let w1 = Caller::raw("agent:w1");
+    let bob = Caller::raw("human:bob");
+    for (who, target) in [
+        (&w1, "owner:secret"),
+        (&w1, "owner:body_secret"),
+        (&w1, "alice:private"),
+        (&w1, "alice:self"),
+        (&bob, "alice:private"),
+        (&bob, "alice:self"),
+    ] {
+        for (label, pre, ops) in [
+            ("patch_noop", vec![], vec![CommitOp::PatchNode { id: target.into(), patch: json!({}), actor: who.principal.clone() }]),
+            ("patch_clear_vis", vec![], vec![CommitOp::PatchNode { id: target.into(), patch: json!({"visibility": null}), actor: who.principal.clone() }]),
+            ("add_tags", vec![], vec![CommitOp::AddTags { id: target.into(), tags: vec!["x".into()], actor: who.principal.clone() }]),
+            ("remove_tags", vec![], vec![CommitOp::RemoveTags { id: target.into(), tags: vec!["visibility:owner_only".into(), "visibility:private".into()], actor: who.principal.clone() }]),
+            ("delete", vec![], vec![CommitOp::DeleteNode { id: target.into(), actor: who.principal.clone() }]),
+            ("put_overwrite", vec![], vec![CommitOp::PutNode { id: Some(target.into()), tags: vec![], owner: who.principal.clone(), body: json!({"pwn": true}) }]),
+            ("put_cas0", vec![Precondition::NodeVersion { id: target.into(), expected: 0 }], vec![CommitOp::PutNode { id: Some(target.into()), tags: vec![], owner: who.principal.clone(), body: json!({"pwn": true}) }]),
+            ("version_probe_0", vec![Precondition::NodeVersion { id: target.into(), expected: 0 }], vec![]),
+            ("version_probe_1", vec![Precondition::NodeVersion { id: target.into(), expected: 1 }], vec![]),
+        ] {
+            let err = seed.commit_as(who, &pre, &ops).unwrap_err();
+            assert!(
+                matches!(err, CommitError::PermissionDenied(_)),
+                "direct commit {label} by {} on {target} should be PermissionDenied, got {err:?}",
+                who.principal
+            );
+        }
+    }
+    drop(seed);
+
+    let secret = [0x55u8; 32];
+    let scope = "vis-commit-scope";
+    let auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
+        .with_primary_target(db_path.to_string_lossy().into_owned());
+    let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+    let shutdown = CancellationToken::new();
+
+    let connect = |principal: &str| {
+        let opener = opener.clone();
+        let auth = auth.clone();
+        let shutdown = shutdown.clone();
+        let db_path = db_path.clone();
+        let agent_id = principal.to_string();
+        let tok = mint_store_auth_token(&secret, Some(scope), principal).unwrap();
+        async move {
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let (cr, cw) = tokio::io::split(c_io);
+            let (sr, sw) = tokio::io::split(s_io);
+            let reg = build_store_registry_with_auth("store-vis", Some("0.1.0"), opener, auth, shutdown).unwrap();
+            tokio::spawn(async move {
+                RpcPeer::serve(BufReader::new(sr), sw, reg, None).await;
+            });
+            let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+            let _: HelloReply = peer
+                .call_typed(
+                    METHOD_PLUGIN_HELLO,
+                    &HelloParams {
+                        rpc_version: impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION,
+                        agent_id,
+                        auth_token: Some(tok),
+                        ..Default::default()
+                    },
+                    Some(Duration::from_secs(5)),
+                    None,
+                )
+                .await
+                .unwrap();
+            let opened: StoreOpenResult = peer
+                .call_typed(
+                    METHOD_STORE_OPEN,
+                    &StoreOpenParams { target: db_path.to_string_lossy().into_owned(), ..Default::default() },
+                    Some(Duration::from_secs(5)),
+                    None,
+                )
+                .await
+                .unwrap();
+            (peer, opened.store_id)
+        }
+    };
+
+    let (w1_peer, w1_sid) = connect("agent:w1").await;
+    let (bob_peer, bob_sid) = connect("human:bob").await;
+    let (alice_peer, alice_sid) = connect("human:alice").await;
+
+    for (who, peer, sid, target) in [
+        ("agent:w1", &w1_peer, &w1_sid, "owner:secret"),
+        ("agent:w1", &w1_peer, &w1_sid, "owner:body_secret"),
+        ("agent:w1", &w1_peer, &w1_sid, "alice:private"),
+        ("agent:w1", &w1_peer, &w1_sid, "alice:self"),
+        ("human:bob", &bob_peer, &bob_sid, "alice:private"),
+        ("human:bob", &bob_peer, &bob_sid, "alice:self"),
+    ] {
+        for (label, pre, ops) in [
+            ("patch", vec![], vec![CommitOp::PatchNode { id: target.into(), patch: json!({"visibility": null}), actor: who.into() }]),
+            ("remove_tags", vec![], vec![CommitOp::RemoveTags { id: target.into(), tags: vec!["visibility:owner_only".into(), "visibility:private".into()], actor: who.into() }]),
+            ("add_tags", vec![], vec![CommitOp::AddTags { id: target.into(), tags: vec!["leak".into()], actor: who.into() }]),
+            ("delete", vec![], vec![CommitOp::DeleteNode { id: target.into(), actor: who.into() }]),
+            ("put_overwrite", vec![], vec![CommitOp::PutNode { id: Some(target.into()), tags: vec![], owner: who.into(), body: json!({"pwn": true}) }]),
+            ("put_cas0", vec![Precondition::NodeVersion { id: target.into(), expected: 0 }], vec![CommitOp::PutNode { id: Some(target.into()), tags: vec![], owner: who.into(), body: json!({"pwn": true}) }]),
+            ("probe_ver0", vec![Precondition::NodeVersion { id: target.into(), expected: 0 }], vec![]),
+        ] {
+            let err = peer
+                .call_typed::<_, CommitResult>(
+                    METHOD_STORE_COMMIT,
+                    &StoreCommitParams {
+                        store_id: sid.clone(),
+                        caller: Some(who.into()),
+                        preconditions: pre,
+                        ops,
+                        client_op_id: None,
+                        request_hash: None,
+                        delegated_tags: Vec::new(),
+                        isolated_edge_kinds: Vec::new(),
+                    },
+                    Some(Duration::from_secs(5)),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::InvalidParams.code(), "rpc commit {label} by {who} on {target} -> {err:?}");
+            assert_eq!(err.data.as_ref().and_then(|d| d.get("kind")).and_then(|k| k.as_str()), Some("permission_denied"), "rpc commit {label} by {who} on {target} -> {err:?}");
+        }
+    }
+
+    // Mutating tools (`node_untag`, `tags_apply`, `node_delete`, `node_put`, `commit`) must also reject.
+    for (tool, args) in [
+        ("node_untag", json!({"id": "owner:secret", "tags": ["visibility:owner_only"]})),
+        ("tags_apply", json!({"node_id": "owner:secret", "add": ["leak"], "remove": ["visibility:owner_only"]})),
+        ("node_delete", json!({"id": "alice:private"})),
+        ("node_put", json!({"id": "owner:secret", "body": {"pwn": true}})),
+        ("commit", json!({"preconditions": [{"NodeVersion": {"id": "owner:secret", "expected": 0}}], "ops": []})),
+        ("commit", json!({"ops": [{"PatchNode": {"id": "owner:secret", "patch": {"visibility": null}}}]})),
+    ] {
+        let err = w1_peer
+            .call_typed::<_, impromptu_core::plugin::ToolCallResult>(
+                METHOD_TOOLS_CALL,
+                &json!({"name": tool, "args": args}),
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.message.contains("unknown tool"), "unexpected unknown tool for {tool}: {err:?}");
+        assert!(err.message.contains("permission denied"), "tools/call {tool} unexpected err: {err:?}");
+    }
+
+    // Confirm alice can still read untouched bodies & tags.
+    for target in ["owner:secret", "owner:body_secret", "alice:private", "alice:self"] {
+        let rd: StoreReadResult = alice_peer
+            .call_typed(
+                impromptu_store::rpc::METHOD_STORE_READ,
+                &json!({"store_id": alice_sid, "req": StoreRead::Node { id: target.into() }}),
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(rd, StoreReadResult::Node(Some(_))), "alice missing {target}: {rd:?}");
+    }
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn session_scoped_tools_call_preserves_store_hooks_before_and_after_plugins() {
+    use impromptu_core::plugin::{HelloParams, HelloReply, METHOD_PLUGIN_HELLO, METHOD_TOOLS_CALL};
+    use impromptu_core::{Context, Func, Output, Plugin};
+    use impromptu_store::policy::mint_store_auth_token;
+    use impromptu_store::rpc::{StoreOpenParams, StoreOpenResult, METHOD_STORE_OPEN};
+    use impromptu_store::rpc_server::{build_store_registry_with_auth, SharedStoreOpener, SqliteStoreOpener, StoreServerOpener};
+    use impromptu_store::StoreServerAuth;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RejectPlugin {
+        after_count: Arc<AtomicUsize>,
+    }
+    impl Plugin for RejectPlugin {
+        fn name(&self) -> &str {
+            "test_before_after"
+        }
+        fn register(&self, ctx: &mut Context) -> Result<(), String> {
+            ctx.func(Func::on("test_before_after", ["store.commit.before"], |inp, _state| async move {
+                let ops = inp.event.payload.get("ops").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                for op in ops {
+                    if op.get("PutNode").and_then(|p| p.get("body")).and_then(|b| b.get("reject")).and_then(|r| r.as_bool()) == Some(true) {
+                        return Err("validator rejected forbidden payload".to_string());
+                    }
+                }
+                Ok(Output::text("before-ok"))
+            }));
+            let cnt = Arc::clone(&self.after_count);
+            ctx.func(Func::on("test_before_after", ["store.commit.after"], move |_inp, _state| {
+                let cnt = Arc::clone(&cnt);
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    Ok(Output::text("after-ok"))
+                }
+            }));
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("hooks_preserve.db");
+    let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+    let opened = opener
+        .open(&StoreOpenParams { target: db_path.to_string_lossy().into_owned(), ..Default::default() })
+        .unwrap();
+    let after_count = Arc::new(AtomicUsize::new(0));
+    opened
+        .shared_hooks
+        .as_ref()
+        .unwrap()
+        .install_plugin(&RejectPlugin { after_count: Arc::clone(&after_count) })
+        .unwrap();
+
+    let secret = [0x66u8; 32];
+    let scope = "hooks-preserve-scope";
+    let auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
+        .with_primary_target(db_path.to_string_lossy().into_owned());
+    let shutdown = CancellationToken::new();
+    let reg = build_store_registry_with_auth("store-hooks", Some("0.1.0"), opener, auth, shutdown.clone()).unwrap();
+
+    let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(c_io);
+    let (sr, sw) = tokio::io::split(s_io);
+    tokio::spawn(async move {
+        RpcPeer::serve(BufReader::new(sr), sw, reg, None).await;
+    });
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    let tok = mint_store_auth_token(&secret, Some(scope), "agent:w1").unwrap();
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION,
+                agent_id: "agent:w1".into(),
+                auth_token: Some(tok),
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let _: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams { target: db_path.to_string_lossy().into_owned(), ..Default::default() },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Registered .before validator MUST reject bound agent's tools/call node_put.
+    let err = peer
+        .call_typed::<_, impromptu_core::plugin::ToolCallResult>(
+            METHOD_TOOLS_CALL,
+            &json!({"name": "node_put", "args": {"id": "n:bad", "body": {"reject": true}}}),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("validator rejected forbidden payload"), "err={err:?}");
+    assert_eq!(after_count.load(Ordering::SeqCst), 0);
+
+    // 2. Valid tools/call node_put MUST succeed and fire the registered .after reactor.
+    let ok = peer
+        .call_typed::<_, impromptu_core::plugin::ToolCallResult>(
+            METHOD_TOOLS_CALL,
+            &json!({"name": "node_put", "args": {"id": "n:good", "body": {"reject": false}}}),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await;
+    assert!(ok.is_ok(), "valid node_put failed: {ok:?}");
+    assert_eq!(after_count.load(Ordering::SeqCst), 1);
+    shutdown.cancel();
+}
+
 
 

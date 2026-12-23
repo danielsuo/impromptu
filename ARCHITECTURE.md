@@ -38,6 +38,9 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         `core::contracts`, `core::plugin` + `RuntimeBridge`, `core::redact`,
         `core::rpc`, `core::stack`, `core::watch`). Zero LLM/model/tool-policy,
         store, or UI types live in `core/`.
+    -   `ui/embedded_assets/` (`impromptu_ui_assets`): Zero-dependency leaf
+        crate embedding built `ui/dist/` frontend assets via `include_bytes!` /
+        `include_str!`.
 - **Layer 1 (`core`)**
     -   `plugins/turn/` (`impromptu_turn`): Turn/model/tool contracts (`Model`,
         `ModelSlot`, `DoorClass`, `TurnState`, `StatePatch`, `ToolAuthorizer`),
@@ -51,27 +54,49 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
     `CostSnapshot`, `UsageAccumulator`, and `telemetry.jsonl` sink.
     - `plugins/compaction/` (`impromptu_compaction`): `CompactionRuntime`.
 -   **Layer 2 (`core` / `turn` / `+ store`)**
+    -   `plugins/codemode/` (`impromptu_codemode`): Opt-in `CodeMode` plugin
+        exposing `tool_search` and bounded `boa_engine` `tool_execute`.
     - `plugins/cron/` (`impromptu_cron`): Scheduled `Event` source (`[[cron]]`).
     -   `plugins/fs/` (`impromptu_fs`): Path-jailed `Fs` (`read_file`,
         `edit_file`, `glob`, `grep`), `SafeFs` policy, and `notify` watcher /
         `fs.changed` hot-reload.
+    -   `plugins/git/` (`impromptu_git`): Store-free local Git `DiffProvider`
+        (`Git`, `impromptu-git`, `diff_provider/*` RPCs, isolated snapshots,
+        and `exact`/`rebased_3way`/`patch_delta`/`fallback_raw` interdiffs).
+    -   `plugins/mcp/` (`impromptu_mcp`): Stateless MCP client plugin connecting
+        `stdio` and Streamable-HTTP servers with output-size guards.
     -   `plugins/shell/` (`impromptu_shell`): `Shell` (`run_shell_command`),
         `SafeShell`, `LoopBreaker`, declarative `[[tools]]` / `[[sources]]`,
         `remote`, `spill`, and `guard`.
     -   `plugins/net/` (`impromptu_net`): `Net` (`http(s)://` and `unix://`
         `/events` + `/spawn` transport) and `SafeNet` policy.
+    -   `plugins/speech2text/` (`impromptu_speech2text`): Streaming voice
+        dictation plugin and pluggable `TranscribeBackend` contract.
     -   `plugins/store/` (`impromptu_store`, `default = []` zero-SQLite leaf
         with opt-in `sqlite` feature): Tag-native `Node`/`Edge`/`StoreEvent`
         graph, CAS, typed ORM (`store_table!`), `StoreRouter`, `StoreWatcher`,
         and `ProtectedWrites`.
+    -   `plugins/workbench/` (`impromptu_workbench`): Canonical Workbench shell
+        plugin (`/`), Omnibox, sparse Settings, and embedded shell UI assets.
+    -   `plugins/workspace/` (`impromptu_workspace`): Isolated workspace
+        lifecycle plugin over `WorkspaceBackend` (`GitWorktree`, `TempDir`).
     -   `eval/` (`impromptu_eval`): Isolated sparse-grid
         `tasks x candidates x trials` evaluation runner.
+    -   `imp/tests/common/` (`agent_test_common`): Shared integration-test
+        helpers for `imp/` tests (depends on `impromptu_core`,
+        `impromptu_turn`).
 - **Layer 3 (`Store`-coupled plugins & shared runtime services)**
+    -   `plugins/feedback/` (`impromptu_feedback`): UI feedback persistence,
+        `UiBlob` validation, and idempotent task promotion/back-sync.
     -   `plugins/flywheel/` (`impromptu_flywheel`): Declarative `[flywheel]`
         config, fail-closed `LandingGate` (`store.commit.before`), automatic and
         on-demand `WorkspaceCleaner` (`store.commit.after`, `flywheel_cleanup`
         tool, `flywheel/cleanup` RPC), and unified bundled
         `plugins/flywheel/skills/flywheel/` development skill.
+    -   `plugins/github/` (`impromptu_github`): Opt-in incremental Store-backed
+        GitHub Issues/comment sync, commit landing checks, and leak guards.
+    -   `plugins/knowledge/` (`impromptu_knowledge`): Store-backed versioned
+        artifacts, hybrid fuzzy search, and shared-decision memory helpers.
     -   `plugins/models/` (`impromptu_models`): Store catalog/quota ORM
         (`models`, `quota_buckets` / `quota_samples`), typed `CatalogDelta`
         applier, and `impromptu-models` OOP server.
@@ -86,6 +111,9 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
     -   `plugins/swarm/` (`impromptu_swarm`, `default = []` store-free `Spawn` +
         opt-in `store` feature): Agent spawning, `ActorBridge`, and Store-scope
         coordination plugins.
+    -   `plugins/tasks/` (`impromptu_tasks`): Standalone Store-backed task
+        hierarchy & DAG (`TaskStatus`, `task_dag`, `task_*` tools, grouping, and
+        freshness sweeps).
 - **Layer 4 (Composition, UI & CLI)**
     -   `ui/` (`impromptu_ui`): Loopback-first `axum` HTTP+SSE inspector,
         `AgentServices`, `trace_rpc` queries to `impromptu-tape`,
@@ -119,7 +147,7 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
   `impromptu_store` library modules (the `store_cli` shutdown helper uses
   `tokio::signal`).
 - Keep plugin-specific UI views and telemetry rollups moving toward their
-  owning plugins rather than growing `ui/src/` and `ui/assets/`.
+  owning plugins rather than growing `ui/src/` and `ui/components/`.
 - Define typed constants on owning plugins for cross-crate `Event::kind` and
   `plugin_state` keys rather than adding new raw string literals.
 
@@ -153,30 +181,34 @@ Prefer declarative zero-Rust extensions before adding in-process Rust code:
 Rules enforced by automated checks are tagged `[enforced: ...]`; operational
 or structural rules without a dedicated gate today are tagged `[convention]`.
 
-1. **Touch any `.ts` / `.tsx` under `ui/` or `plugins/*/assets/`**
+1. **Touch any `.ts` / `.tsx` under `ui/` or `plugins/*/ui/`**
    `[enforced: doctor.sh, pre_push_audit.sh]`
    -> Run `./ui/scripts/build_frontend.sh` to regenerate `dist/*.js` (must keep
    the `Code generated by tsc` header; `--hot-reload` auto-builds in dev).
    Hand-authored `.js`/`.mjs`/`.cjs`/`.jsx` outside `dist/` is forbidden.
 2. **Touch crate dependencies, `.rs` file lists, or `include_str!` assets**
-   `[enforced: indirect via workspace build/test; no parity check]`
-   -> Update `Cargo.toml` and any sibling build manifest together so Cargo
-   and downstream builds stay in sync.
-3. **Add/rename/delete a plugin dir, README-linked `.rs` path, or listed
-   symbol** (`ShellTools`, `Cron`, `NetEvents`, `CatalogApplyStats`,
-   `CompactingModel`, `LoopBreaker`, `Skills`, `Console`, `Telemetry`,
-   `Tracing`, `Tape`) `[enforced: doctor.sh]`
-   -> Update `plugins/README.md` (or `plugins/<name>/README.md` when modifying
-   inside a plugin that has its own README), keeping `<= 80` cols, strict OSS
-   purity, and zero dead `.rs` path references.
+   `[enforced: doctor.sh dep-budget + workspace build/test]`
+   -> Update `Cargo.toml` and any sibling build manifest together; keep zero
+   `package.json`/npm deps and stay within the audited external-crate ceiling in
+   `verifiers/doctor.sh`.
+3. **Add/rename/delete a workspace crate, plugin dir, or listed symbol**
+   (`Shell`, `Fs`, `Turn`, `Cron`, `NetEvents`, `CompactionRuntime`,
+   `LoopBreaker`, `Skills`, `Console`, `Telemetry`, `Tracing`, `Tape`)
+   `[enforced: doctor.sh]`
+   -> Update `ARCHITECTURE.md` §1 and `plugins/README.md` §4 (1:1 crate
+   inventory), keeping `<= 80` cols, strict OSS purity, and zero dead in-repo
+   path references.
 4.  **Touch protected roots (`core/**`, `imp/**`, or downstream internal dirs)**
     `[enforced: doctor.sh, imp/tests/architecture_test.rs]` -> Obtain explicit
-    owner approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`), pass
-    `architecture_test`, and update the owning directory `README.md`.
-5.  **Touch any directory with an owning `README.md`** (`core/`, `imp/`,
-    `eval/`, `ui/`, `plugins/<name>/`, or root `Cargo.toml`)
-    `[enforced: doctor.sh]` -> Update the corresponding `README.md` in the same
-    change.
+    owner approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`, enforced in both `.git`
+    and `.jj` workspaces) and pass `architecture_test`.
+5.  **Add or edit Markdown docs, specs, or skills** `[enforced: doctor.sh]` ->
+    Stay inside the deterministic `.md` path allowlist (root canonical docs,
+    `specs/*.md`, `specs/adr/`, package `README.md`/`SPEC.md`,
+    `agents/**/AGENT.md`, `**/SKILL.md` + `references/`), keep `specs/README.md`
+    and `skills/README.md` synced 1:1, and keep generated-doc counts/tags and
+    in-repo links/paths valid (routine code edits do not require boilerplate
+    `README.md` churn).
 6.  **Touch `Store` ORM tables (`store_table!`) or schema** `[convention]` ->
     Update `ensure_*_tables` in the owning plugin,
     `AgentServices::ensure_store_tables` (`plugins/services/src/lib.rs`), `ui/`
@@ -191,7 +223,8 @@ or structural rules without a dedicated gate today are tagged `[convention]`.
     `core/src/stack.rs`, `plugins/skills/src/lib.rs`, and
     `core/src/plugin/discovery.rs`.
 9.  **Touch any OSS path (`core/`, `imp/`, `eval/`, `ui/`, `plugins/`,
-    `verifiers/`, root docs)** `[enforced: verifiers/pre_push_audit.sh]` -> Keep
+    `skills/`, `specs/`, `verifiers/`, root docs)**
+    `[enforced: verifiers/pre_push_audit.sh]` -> Keep
     zero internal paths, hosts, handles, or secrets anywhere in OSS files and
     verify with `./verifiers/pre_push_audit.sh`.
 10. **Land changes affecting installed agent or UI binaries** `[convention]` ->

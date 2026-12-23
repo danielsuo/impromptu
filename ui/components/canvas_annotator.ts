@@ -90,7 +90,7 @@ export class ImpCanvasAnnotator extends Host {
   private _textPos: AnnotatorPoint | null = null; private _skipBlur = false; private _refl = false;
   private _pal: Palette = paletteFromTheme(getResolvedTheme());
   private _ac: AbortController | null = null; private _dprAc: AbortController | null = null;
-  private _ro: ResizeObserver | null = null; private _drv: DrivableHandle | null = null;
+  private _ro: ResizeObserver | null = null; private _roRaf = 0; private _drv: DrivableHandle | null = null;
   private _stage: HTMLDivElement | null = null; private _canvas: HTMLCanvasElement | null = null;
   private _placeholder: HTMLDivElement | null = null; private _textInput: HTMLInputElement | null = null;
   private _undoBtn: HTMLButtonElement | null = null; private _redoBtn: HTMLButtonElement | null = null;
@@ -127,7 +127,7 @@ export class ImpCanvasAnnotator extends Host {
     onThemeChange((t) => { this._pal = paletteFromTheme(t); this._render(); }, { signal: ac.signal });
     registerEscapePreemptor(() => !isElementInert(this) && (this._textPos !== null || this._pointerId !== null) && (this._cancelActive(true), true), ac.signal);
     if (typeof ResizeObserver === 'function' && this._stage) {
-      this._ro?.disconnect(); this._ro = new ResizeObserver(() => this._render()); this._ro.observe(this._stage);
+      this._ro?.disconnect(); this._ro = new ResizeObserver(() => { const w = this.ownerDocument.defaultView; if (!w?.requestAnimationFrame) { this._render(); return; } if (!this._roRaf) this._roRaf = w.requestAnimationFrame(() => { this._roRaf = 0; if (this._ac) this._render(); }); }); this._ro.observe(this._stage);
     }
     this._watchDpr();
     this._drv = attachDrivable(this, {
@@ -147,7 +147,7 @@ export class ImpCanvasAnnotator extends Host {
     this._syncUi(); this._loadImage();
   }
   connectedMoveCallback(): void { /* preserve image and undo history across atomic moveBefore() */ }
-  disconnectedCallback(): void { this._cancelActive(); this._loadGen++; this._ro?.disconnect(); this._ro = null; this._dprAc?.abort(); this._dprAc = null; this._ac?.abort(); this._ac = null; this._drv = null; }
+  disconnectedCallback(): void { this._cancelActive(); this._loadGen++; if (this._roRaf) { this.ownerDocument.defaultView?.cancelAnimationFrame(this._roRaf); this._roRaf = 0; } this._ro?.disconnect(); this._ro = null; this._dprAc?.abort(); this._dprAc = null; this._ac?.abort(); this._ac = null; this._drv = null; }
   attributeChangedCallback(name: string, prev: string | null, next: string | null): void {
     if (prev === next || this._refl) return;
     if (name === 'src') { this._src = next ?? ''; if (this._ac) this._loadImage(); }
@@ -374,7 +374,7 @@ export class ImpCanvasAnnotator extends Host {
     const rs = fs ? Math.min(Math.max(dpr, v.w / cssW, v.h / cssH), Math.max(dpr, 2_560 / Math.max(cssW, cssH))) : dpr; const pxW = Math.max(1, Math.round(cssW * rs)); const pxH = Math.max(1, Math.round(cssH * rs));
     if (cv.width !== pxW) cv.width = pxW;
     if (cv.height !== pxH) cv.height = pxH;
-    cv.style.inlineSize = `${cssW}px`; cv.style.blockSize = `${cssH}px`;
+    const sw = `${cssW}px`, sh = `${cssH}px`; if (cv.style.inlineSize !== sw) cv.style.inlineSize = sw; if (cv.style.blockSize !== sh) cv.style.blockSize = sh;
     const ctx = cv.getContext('2d');
     if (ctx) this._paint(ctx, img, v, pxW, pxH, this._draft, false);
   }

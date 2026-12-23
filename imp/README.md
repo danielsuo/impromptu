@@ -25,6 +25,8 @@ config-loaded `plugin.toml` plugins + `impromptu_ui`.
     -   `imp inspect tool <name> [args]` & `imp inspect commit`:
         side-effect-free schema/policy dry-run and rolled-back `*scratch*` Store
         commit explorer.
+    -   `imp flywheel {diff-stat,ui-fast}`: zero-policy CLI pass-through
+        forwarded via `imp/src/builtins.rs` to `impromptu_flywheel::ui_fast`.
 -   **Composition & Lifecycle**: `imp/src/lib.rs` (`Agent`, `AgentCli`,
     `EngineCommand`), `imp/src/lifecycle.rs` (`wire_store_agent_lifecycle`
     ensuring a parent-bound shared `impromptu-store` peer via
@@ -35,7 +37,9 @@ config-loaded `plugin.toml` plugins + `impromptu_ui`.
     (`"blocked"` -> `"todo"` + single-owner `node.unblocked` wake, defaulting on
     for live-watching `lead` and configurable via `[roles.<role>].node_watch` /
     `[store].node_watch`), `imp/src/supervisor.rs` (`AgentSupervisor`),
-    `plugins/models/` (`EchoModel`, `wire_oss_models`), `imp/src/widgets.rs`
+    `plugins/models/` (`EchoModel`, `wire_oss_models`),
+    `imp/src/event_router.rs` (thin `EmitRouter` transport bridge;
+    `plugins/net` owns `emit_event` when mounted), `imp/src/widgets.rs`
     (detached `ensure_ui_daemon` probing `<store>.ui.json` + `/healthz`), and
     `imp/src/wiring.rs` (including periodic 30s `agent:<principal>` heartbeats
     in `imp/src/wiring/store_swarm.rs` for unwatched store-wired single-shot

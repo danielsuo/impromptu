@@ -61,6 +61,11 @@ pub struct SkillsSyncState {
     pub last_reload_error: Option<String>,
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub pending_bust_cache: bool,
+    /// Per-session fingerprints of `<skill_hint>` injections/path-hints already surfaced to the
+    /// model (`skill_name -> fingerprint`), preventing repeated prompt/tail-note re-injections on
+    /// turns 2..N until cache bust or compaction.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sent_turn_hints: BTreeMap<String, String>,
 }
 
 impl SkillsSyncState {
@@ -509,6 +514,7 @@ pub(crate) struct StateSyncInput<'a> {
     pub full_catalog: &'a [LoadedSkill],
     pub active: &'a [LoadedSkill],
     pub hints: Vec<String>,
+    pub newly_sent_hints: BTreeMap<String, String>,
     pub lock_session: bool,
     pub bust_cache: bool,
     pub rollback_error: Option<String>,
@@ -669,6 +675,7 @@ pub(crate) fn build_state_sync(inp: StateSyncInput<'_>) -> BuildStateOut {
         full_catalog,
         active,
         hints,
+        newly_sent_hints,
         lock_session,
         bust_cache,
         rollback_error,
@@ -717,7 +724,10 @@ pub(crate) fn build_state_sync(inp: StateSyncInput<'_>) -> BuildStateOut {
                         xml_attr_escape(&err)
                     )
                 });
-                let dirty = err_changed || (sync.pending_bust_cache != was_pending);
+                let hints_changed = !newly_sent_hints.is_empty();
+                sync.sent_turn_hints.extend(newly_sent_hints);
+                let dirty =
+                    err_changed || (sync.pending_bust_cache != was_pending) || hints_changed;
                 (Some(sync), dirty, note)
             } else if bust_cache {
                 // Explicit opt-in cache bust: refresh frozen <available_skills> index and
@@ -758,6 +768,7 @@ pub(crate) fn build_state_sync(inp: StateSyncInput<'_>) -> BuildStateOut {
                 sync.pending_bust_cache = false;
                 sync.rolled_back = false;
                 sync.last_reload_error = None;
+                sync.sent_turn_hints = newly_sent_hints;
                 st.reload_generation = sync.reload_generation;
                 st.rolled_back = false;
                 st.reload_error = None;
@@ -813,8 +824,12 @@ pub(crate) fn build_state_sync(inp: StateSyncInput<'_>) -> BuildStateOut {
                 } else if sync.reload_generation == 0 {
                     sync.reload_generation = 1;
                 }
-                let sync_dirty = dirty || needs_seed;
-                if sync_dirty {
+                let hints_dirty = !newly_sent_hints.is_empty();
+                let sync_dirty = dirty || needs_seed || hints_dirty;
+                if hints_dirty {
+                    sync.sent_turn_hints.extend(newly_sent_hints);
+                }
+                if dirty || needs_seed {
                     sync.last_sent_selection_digest = current_digest;
                     sync.last_sent_skills = current_map;
                     sync.catalog_digest = current_content_digest;
@@ -844,6 +859,7 @@ pub(crate) fn build_state_sync(inp: StateSyncInput<'_>) -> BuildStateOut {
                     reload_generation: 1,
                     rolled_back: false,
                     last_reload_error: None,
+                    sent_turn_hints: newly_sent_hints,
                     ..Default::default()
                 }
             });
@@ -860,13 +876,40 @@ pub(crate) fn build_state_sync(inp: StateSyncInput<'_>) -> BuildStateOut {
     }
 }
 
+fn skill_hint_fingerprint(
+    kind: &str,
+    ls: &LoadedSkill,
+    path: Option<&str>,
+    lock_note: &str,
+    body: Option<&str>,
+) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, bytes: &[u8], sep: u8| {
+        for &b in bytes {
+            *h = (*h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        *h = (*h ^ u64::from(sep)).wrapping_mul(0x0100_0000_01b3);
+    };
+    feed(&mut h, kind.as_bytes(), 0xff);
+    feed(&mut h, path.unwrap_or("").as_bytes(), 0xfe);
+    feed(&mut h, ls.content_hash.as_deref().unwrap_or("").as_bytes(), 0xfd);
+    feed(&mut h, lock_note.as_bytes(), 0xfc);
+    feed(&mut h, body.unwrap_or("").as_bytes(), 0xfb);
+    for ov in &ls.skill.overlay_paths {
+        feed(&mut h, ov.to_string_lossy().as_bytes(), 0xfa);
+    }
+    format!("{h:016x}")
+}
+
 pub(crate) fn build_skill_hints(
     matched: &[(&LoadedSkill, &'static str, String)],
     frozen_tools: Option<&[String]>,
-) -> (Vec<String>, Vec<SkillTurnUsage>) {
-    let (mut hints, mut usage) = (
+    already_sent: Option<&BTreeMap<String, String>>,
+) -> (Vec<String>, Vec<SkillTurnUsage>, BTreeMap<String, String>) {
+    let (mut hints, mut usage, mut newly_sent) = (
         Vec::with_capacity(matched.len()),
         Vec::with_capacity(matched.len()),
+        BTreeMap::new(),
     );
     for (ls, trigger, matched_tok) in matched {
         let s = &ls.skill;
@@ -884,33 +927,50 @@ pub(crate) fn build_skill_hints(
                 locked.join(", ")
             )
         };
+        let is_explicit_user = trigger.starts_with("user_");
         let mode = if let Some(ref p) = p_opt {
-            if let Some(ov_joined) = format_overlay_paths(&s.overlay_paths) {
-                hints.push(format!(
-                    "<skill_hint name=\"{}\" trigger=\"{trigger}\" path=\"{}\" overlays=\"{}\">Use read_file to read instructions and each overlay SKILL.md on demand.{lock_note}</skill_hint>",
-                    xml_attr_escape(&s.name),
-                    xml_attr_escape(p),
-                    xml_attr_escape(&ov_joined)
-                ));
+            let fp = skill_hint_fingerprint("hinted", ls, Some(p), &lock_note, None);
+            let same_turn_or_prior = newly_sent.get(&s.name) == Some(&fp)
+                || already_sent.and_then(|m| m.get(&s.name)) == Some(&fp);
+            if !is_explicit_user && same_turn_or_prior {
+                "deduped"
             } else {
-                hints.push(format!(
-                    "<skill_hint name=\"{}\" trigger=\"{trigger}\" path=\"{}\">Use read_file to read instructions on demand.{lock_note}</skill_hint>",
-                    xml_attr_escape(&s.name),
-                    xml_attr_escape(p)
-                ));
+                if let Some(ov_joined) = format_overlay_paths(&s.overlay_paths) {
+                    hints.push(format!(
+                        "<skill_hint name=\"{}\" trigger=\"{trigger}\" path=\"{}\" overlays=\"{}\">Use read_file to read instructions and each overlay SKILL.md on demand.{lock_note}</skill_hint>",
+                        xml_attr_escape(&s.name),
+                        xml_attr_escape(p),
+                        xml_attr_escape(&ov_joined)
+                    ));
+                } else {
+                    hints.push(format!(
+                        "<skill_hint name=\"{}\" trigger=\"{trigger}\" path=\"{}\">Use read_file to read instructions on demand.{lock_note}</skill_hint>",
+                        xml_attr_escape(&s.name),
+                        xml_attr_escape(p)
+                    ));
+                }
+                newly_sent.insert(s.name.clone(), fp);
+                "hinted"
             }
-            "hinted"
         } else if let Some(b) = s.body.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
             let body = if b.chars().count() > 16_000 {
                 format!("{}...\n[truncated]", trunc(b, 16_000))
             } else {
                 b.into()
             };
-            hints.push(format!(
-                "<skill_hint name=\"{}\" trigger=\"{trigger}\">\n{body}{lock_note}\n</skill_hint>",
-                xml_attr_escape(&s.name)
-            ));
-            "injected"
+            let fp = skill_hint_fingerprint("injected", ls, None, &lock_note, Some(&body));
+            let same_turn_or_prior = newly_sent.get(&s.name) == Some(&fp)
+                || already_sent.and_then(|m| m.get(&s.name)) == Some(&fp);
+            if !is_explicit_user && same_turn_or_prior {
+                "deduped"
+            } else {
+                hints.push(format!(
+                    "<skill_hint name=\"{}\" trigger=\"{trigger}\">\n{body}{lock_note}\n</skill_hint>",
+                    xml_attr_escape(&s.name)
+                ));
+                newly_sent.insert(s.name.clone(), fp);
+                "injected"
+            }
         } else {
             "matched"
         };
@@ -925,7 +985,7 @@ pub(crate) fn build_skill_hints(
             matched: Some(matched_tok.clone()),
         });
     }
-    (hints, usage)
+    (hints, usage, newly_sent)
 }
 
 fn xml_attr_escape(s: &str) -> String {

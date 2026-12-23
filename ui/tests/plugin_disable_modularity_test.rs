@@ -632,9 +632,11 @@ async fn all_embedded_plugin_ui_assets_cover_dist_and_relative_imports_and_serve
     let plugins_dir = plugins_root_dir();
     type AssetSlice = &'static [(&'static str, &'static [u8])];
     let packs: &[(&str, AssetSlice)] = &[
+        ("flywheel", impromptu_flywheel::EMBEDDED_UI_ASSETS),
         ("models", impromptu_models::EMBEDDED_UI_ASSETS),
         ("speech2text", impromptu_speech2text::EMBEDDED_UI_ASSETS),
         ("swarm", impromptu_swarm::EMBEDDED_UI_ASSETS),
+        ("tasks", impromptu_tasks::EMBEDDED_UI_ASSETS),
         ("workbench", impromptu_workbench::EMBEDDED_UI_ASSETS),
     ];
 

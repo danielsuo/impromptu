@@ -427,6 +427,7 @@ async fn oop_shell_multi_group_toggles_safe_shell_sandbox_prefixes_and_loop_brea
     let mut shell = Shell::in_dir(&ws).with_workspace_jail(true);
     if has_prlimit {
         shell = shell.with_sandbox(SandboxConfig {
+            network_namespace: false,
             max_open_files: Some(128),
             strict: true,
             ..Default::default()

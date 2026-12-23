@@ -31,5 +31,4 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
-impromptu_swarm = { workspace = true, features = ["store"] }
 tempfile.workspace = true

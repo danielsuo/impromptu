@@ -497,3 +497,135 @@ async fn tape_session_jsonl_detects_user_corrections_and_model_errors_without_du
     assert_eq!(corr.occurrences, 2, "{rep:?}");
     assert!(rep.signals.iter().any(|s| s.kind == SignalKind::ModelErrorBurst), "{rep:?}");
 }
+
+#[tokio::test] // allow_core_test
+async fn distill_dream_observations_respects_watermark_isolates_sessions_and_redacts_secrets() {
+    use impromptu_tape::{
+        distill_dream_observations, DreamDistillInput, DreamDistillReport,
+        METHOD_TAPE_DISTILL_DREAM,
+    };
+
+    let db = TraceDb::open_in_memory().unwrap();
+    // Session 1: 2 tool errors on `cargo` with a secret token in output -> must be redacted.
+    db.append(
+        "agent:s1",
+        1,
+        1,
+        "tool.done",
+        json!({"name": "shell", "ok": false, "ms": 12, "output": "Authorization: Bearer sk-super-secret-12345"}),
+    )
+    .unwrap();
+    db.append(
+        "agent:s1",
+        2,
+        1,
+        "tool.done",
+        json!({"name": "shell", "ok": false, "ms": 15, "output": "failed again"}),
+    )
+    .unwrap();
+    let seq1 = db.tail("agent:s1", 1).unwrap()[0].seq;
+
+    let d1 = distill_dream_observations(
+        Some(&db),
+        None,
+        &DreamDistillInput {
+            after_seq: 0,
+            limit: 100,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(d1.next_seq, seq1);
+    assert!(!d1.observations.is_empty());
+    let serialized = serde_json::to_string(&d1.observations).unwrap();
+    assert!(!serialized.contains("sk-super-secret-12345"), "secret leaked: {serialized}");
+    assert!(d1.observations.iter().all(|o| o.session_id == "agent_s1"));
+
+    // Idempotent rescan from `d1.next_seq` yields 0 observations.
+    let d_empty = distill_dream_observations(
+        Some(&db),
+        None,
+        &DreamDistillInput {
+            after_seq: d1.next_seq,
+            limit: 100,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(d_empty.observations.is_empty());
+    assert_eq!(d_empty.next_seq, d1.next_seq);
+
+    // Session 2: new error loop after watermark -> distilled independently under `agent:s2`.
+    db.append("agent:s2", 1, 1, "tool.done", json!({"name": "shell", "ok": false, "ms": 8, "output": "err"})).unwrap();
+    db.append("agent:s2", 2, 1, "tool.done", json!({"name": "shell", "ok": false, "ms": 9, "output": "err"})).unwrap();
+    let d2 = distill_dream_observations(
+        Some(&db),
+        None,
+        &DreamDistillInput {
+            after_seq: d1.next_seq,
+            limit: 100,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!d2.observations.is_empty());
+    assert!(d2.observations.iter().all(|o| o.session_id == "agent_s2"));
+
+    // Also verify `tape/distill_dream` plugin RPC over live in-memory duplex I/O + active traces.db.
+    let dir = td();
+    let store_path = dir.path().join("store.db");
+    let tdb = TraceDb::open(traces_db_path_for_store(&store_path)).unwrap();
+    tdb.append("agent:rpc1", 1, 1, "tool.done", json!({"name": "cargo", "ok": false, "ms": 4, "output": "fail"})).unwrap();
+    tdb.append("agent:rpc1", 2, 1, "tool.done", json!({"name": "cargo", "ok": false, "ms": 5, "output": "fail"})).unwrap();
+    let cfg = TapeEnvConfig {
+        store_path: Some(store_path),
+        principal: Some("agent:rpc1".into()),
+        state_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let (client_in, plugin_in) = tokio::io::duplex(64 * 1024);
+    let (plugin_out, client_out) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(async move { run_plugin_io(plugin_in, plugin_out, cfg).await });
+    let peer = RpcPeer::spawn(BufReader::new(client_out), client_in, RpcRegistry::new());
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: "agent:rpc1".into(),
+                runtime_id: 1,
+                granted: Vec::new(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let rpc_res: DreamDistillReport = peer
+        .call_typed(
+            METHOD_TAPE_DISTILL_DREAM,
+            &DreamDistillInput {
+                after_seq: 0,
+                limit: 50,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(rpc_res.next_seq >= 2);
+    assert!(!rpc_res.observations.is_empty());
+    assert!(rpc_res.observations.iter().all(|o| o.session_id == "agent_rpc1"));
+
+    peer.notify(
+        METHOD_PLUGIN_SHUTDOWN,
+        serde_json::to_value(ShutdownParams { reason: "test_done".into() }).unwrap(),
+    )
+    .await
+    .unwrap();
+    drop(peer);
+    task.await.unwrap().unwrap();
+}

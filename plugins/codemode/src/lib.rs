@@ -509,14 +509,14 @@ pub fn find_codemode_plugin_dir() -> Option<PathBuf> {
     find_builtin_plugin_dir(PLUGIN_NAME)
 }
 
-/// Builds an opt-in [`PluginSpec`] for the standalone `impromptu-codemode` binary.
+/// Builds a [`PluginSpec`] for the standalone `impromptu-codemode` binary.
 ///
-/// Returns `None` unless `[plugins.codemode] enabled = true` is explicitly configured (matching
-/// `default_enabled = false` in `plugin.toml`).
+/// Enabled by default (`default_enabled = true` in `plugin.toml`); returns `None` when explicitly
+/// disabled via `[plugins.codemode] enabled = false`.
 pub fn builtin_plugin_spec(cfg_path: Option<&Path>) -> Option<PluginSpec> {
     let bin = find_codemode_bin()?;
     let mut policy = policy_for_plugin(cfg_path, PLUGIN_NAME).ok()?;
-    if policy.enabled != Some(true) {
+    if policy.enabled == Some(false) {
         return None;
     }
     policy.grant_manifest = true;

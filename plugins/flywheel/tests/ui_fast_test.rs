@@ -1,0 +1,1230 @@
+//! Unit and integration tests for OSS-first `diff_stat`, `ui_assets`, and lock-free ephemeral
+//! `ui-fast` in `impromptu_flywheel`.
+
+use axum::routing::get;
+use axum::Router;
+use impromptu_flywheel::diff_stat::{
+    build_diff_stat_report_with_plugin_roots, collect_vcs_diff_stat, compute_snapshot_hash,
+    format_diff_stat_text, is_generated_frontend_output,
+    is_generated_frontend_output_with_plugin_roots, parse_git_diff_stats,
+    parse_jj_full_commit_line, summarize_diff_stat, DiffStatOutput, VcsDiffOptions, VcsKind,
+    MAX_FAST_TRACK_DIFF_LINE_BYTES, MAX_FAST_TRACK_GENERATED_LINE_BYTES,
+};
+use impromptu_flywheel::promote_train::{classify_batch_tier, BatchTier};
+use impromptu_flywheel::ui_assets::{
+    classify_docs_only_diff, classify_ui_only_diff, classify_ui_only_diff_with_plugin_roots,
+    clear_ui_assets_overlay, compute_asset_manifest_hash, compute_ui_assets_dir_sha256,
+    find_post_build_frontend_defect, find_stale_frontend_output, install_ui_assets_atomic,
+    is_non_runtime_doc_rel, is_ui_asset_rel, manifest_key_to_repo_rel, prune_ui_assets_releases,
+    rollback_ui_assets_overlay_if_sha, rollback_ui_assets_swap, stage_ui_assets_from_repo,
+    verify_asset_manifest, AssetManifestEntry, RepoChangedFile, UiDiffClassification,
+    ASSET_MANIFEST_REL, UI_ASSETS_LKG_LINK, UI_ASSETS_RELEASES_DIR,
+};
+use impromptu_flywheel::ui_fast::{
+    evaluate_capture_summary, format_ui_fast_receipt_text, parse_ui_fast_paths,
+    parse_ui_fast_viewports, run_cli_from_args, run_ui_fast, select_ui_cdp_invariant_tags,
+    select_ui_unit_tests, UiFastCaptureEntry, UiFastCaptureSummary, UiFastConfig,
+    UiFastStageStatus, UiViewport,
+};
+use impromptu_swarm::fast_track::{
+    evaluate_fast_track, DiffStatReport as SwarmDiffStatReport, FastTrackDecision,
+    ReviewFastTrackConfig,
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use tempfile::TempDir;
+
+fn write_file(path: &Path, body: impl AsRef<[u8]>) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, body).unwrap();
+}
+
+fn write_exec(path: &Path, body: &str) {
+    write_file(path, body);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn make_hunk(rel: &str, removed: &[&str], added: &[&str]) -> String {
+    let mut s = format!(
+        "diff --git a/{rel} b/{rel}\nindex 1111111..2222222 100644\n--- a/{rel}\n+++ b/{rel}\n@@ -1,{} +1,{} @@\n",
+        removed.len(),
+        added.len()
+    );
+    for r in removed {
+        s.push('-');
+        s.push_str(r);
+        s.push('\n');
+    }
+    for a in added {
+        s.push('+');
+        s.push_str(a);
+        s.push('\n');
+    }
+    s
+}
+
+fn write_valid_manifest_repo(root: &Path, boot_js: &str, theme_css: &str, tokens_css: &str) {
+    write_file(&root.join("ui/dist/boot.js"), boot_js);
+    write_file(&root.join("ui/dist/theme.css"), theme_css);
+    write_file(&root.join("ui/theme/tokens.css"), tokens_css);
+    write_file(&root.join("ui/core/dist/app.js"), "export const app = 1;\n");
+    write_file(&root.join("ui/dist/llms.txt"), "# docs\n");
+
+    let mk_entry = |bytes: &[u8], mime: &str| {
+        let sha = sha256_hex(bytes);
+        AssetManifestEntry {
+            bytes: bytes.len() as u64,
+            gzip_bytes: bytes.len() as u64,
+            mime: mime.to_string(),
+            sha16: sha[..16].to_string(),
+            sha256: sha,
+        }
+    };
+    let mut assets = BTreeMap::new();
+    assets.insert("ui/boot.js".to_string(), mk_entry(boot_js.as_bytes(), "text/javascript"));
+    assets.insert("ui/theme.css".to_string(), mk_entry(theme_css.as_bytes(), "text/css"));
+    assets.insert("ui/theme/tokens.css".to_string(), mk_entry(tokens_css.as_bytes(), "text/css"));
+    assets.insert(
+        "ui/core/app.js".to_string(),
+        mk_entry(b"export const app = 1;\n", "text/javascript"),
+    );
+    let mut generated_docs = BTreeMap::new();
+    generated_docs.insert("llms.txt".to_string(), mk_entry(b"# docs\n", "text/plain"));
+    let hash = compute_asset_manifest_hash(&assets);
+    let manifest = json!({
+        "schema_version": 1,
+        "asset_manifest_hash": hash,
+        "ui_version": hash,
+        "assets": assets,
+        "generated_docs": generated_docs,
+    });
+    write_file(&root.join(ASSET_MANIFEST_REL), serde_json::to_vec_pretty(&manifest).unwrap());
+}
+
+fn tool_available(name: &str) -> bool {
+    Command::new(name).arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn diff_stat_excludes_generated_dist_and_counts_orphan_dist_only() {
+    for yes in [
+        "ui/dist/boot.js",
+        "ui/dist/boot.css",
+        "ui/dist/theme.css",
+        "ui/dist/boot.js.map",
+        "ui/dist/asset_manifest.json",
+        "ui/dist/custom-elements.json",
+        "ui/dist/llms.txt",
+        "ui/core/dist/app.js",
+        "plugins/workbench/ui/dist/topbar.js",
+        "plugins/workbench/ui/dist/sub/panel.css",
+        "plugins/workbench/ui/asset_manifest.json",
+    ] {
+        assert!(is_generated_frontend_output(yes), "expected generated: {yes}");
+    }
+    for no in [
+        "ui/dist/embedded_assets.in",
+        "ui/dist/dist/boot.js",
+        "ui/dist/other.json",
+        "ui/core/app.js",
+        "ui/tools/build_ui.mjs",
+        "ui/scripts/dist/x.js",
+        "ui/src/dist/x.js",
+        "plugins/workbench/ui/tests/dist/x.js",
+        "vendor/plugins/foo/ui/dist/x.js",
+    ] {
+        assert!(!is_generated_frontend_output(no), "expected NOT generated: {no}");
+    }
+    // Custom downstream plugin roots work only when explicitly supplied.
+    assert!(is_generated_frontend_output_with_plugin_roots(
+        "vendor/plugins/foo/ui/dist/x.js",
+        &["plugins", "vendor/plugins"]
+    ));
+
+    // Normal UI diff with generated dist + manifest + test.
+    let big_boot = "b".repeat(16 * 1024);
+    let raw = format!(
+        "{}{}{}{}{}",
+        make_hunk("plugins/workbench/ui/topbar.ts", &["a"], &["b", "c"]),
+        make_hunk("plugins/workbench/ui/tests/topbar.test.ts", &[], &["t1", "t2"]),
+        make_hunk("plugins/workbench/ui/dist/topbar.js", &[], &["d1", "d2", "d3", "d4"]),
+        make_hunk("ui/dist/boot.js", &["old"], &[big_boot.as_str()]),
+        make_hunk("ui/dist/asset_manifest.json", &["{\"a\":1}"], &["{\"a\":2}"]),
+    );
+    let (files, canon) = parse_git_diff_stats(raw.as_bytes()).unwrap();
+    let snap = compute_snapshot_hash("42", &"a".repeat(40), "", &canon, raw.as_bytes());
+    let (report, summary) =
+        build_diff_stat_report_with_plugin_roots("42".into(), snap, files, &["plugins"]);
+    assert_eq!(summary.non_test_lines, 3);
+    assert_eq!(summary.test_lines, 2);
+    assert_eq!(summary.generated_dist_lines, 8);
+    assert_eq!(summary.total_lines, 5);
+    assert!(summary.ui_only);
+    assert!(!summary.orphan_dist_only);
+    assert_eq!(report.files.len(), 5, "all paths must stay in files for allowlist checks");
+
+    // Wire JSON stays strictly compatible with impromptu_swarm::fast_track::DiffStatReport
+    // (`#[serde(deny_unknown_fields)]`), and a single-scope UI diff with shared asset_manifest.json
+    // is eligible for fast-track while multi-scope diffs stay gated by fast_track.
+    let wire_json = serde_json::to_string(&report).unwrap();
+    let swarm_report: SwarmDiffStatReport = serde_json::from_str(&wire_json).unwrap();
+    assert_eq!(swarm_report.files.len(), 5);
+    let ft_cfg = ReviewFastTrackConfig {
+        enabled: true,
+        diff_cmd: Some(vec!["imp".into(), "flywheel".into(), "diff-stat".into(), "--wire".into()]),
+        ..ReviewFastTrackConfig::default()
+    };
+    let multi_decision = evaluate_fast_track(&ft_cfg, "42", &swarm_report, 1_000);
+    assert!(
+        matches!(&multi_decision, FastTrackDecision::Ineligible(r) if r.contains("multiple logical scopes")),
+        "got {multi_decision:?}"
+    );
+    let single_raw = format!(
+        "{}{}{}{}",
+        make_hunk("plugins/workbench/ui/topbar.ts", &["a"], &["b", "c"]),
+        make_hunk("plugins/workbench/ui/tests/topbar.test.ts", &[], &["t1", "t2"]),
+        make_hunk("plugins/workbench/ui/dist/topbar.js", &[], &["d1", "d2", "d3", "d4"]),
+        make_hunk("ui/dist/asset_manifest.json", &["{\"a\":1}"], &["{\"a\":2}"]),
+    );
+    let (sg_files, sg_canon) = parse_git_diff_stats(single_raw.as_bytes()).unwrap();
+    let sg_snap = compute_snapshot_hash("42", &"a".repeat(40), "", &sg_canon, single_raw.as_bytes());
+    let (sg_report, sg_summary) =
+        build_diff_stat_report_with_plugin_roots("42".into(), sg_snap, sg_files, &["plugins"]);
+    assert_eq!(sg_summary.non_test_lines, 3);
+    assert_eq!(sg_summary.generated_dist_lines, 6);
+    assert_eq!(sg_summary.total_lines, 5);
+    let sg_swarm: SwarmDiffStatReport =
+        serde_json::from_str(&serde_json::to_string(&sg_report).unwrap()).unwrap();
+    let decision = evaluate_fast_track(&ft_cfg, "42", &sg_swarm, 1_000);
+    assert!(matches!(decision, FastTrackDecision::Eligible(_)), "got {decision:?}");
+
+    // Expanded output exposes `generated_dist_lines` and `orphan_dist_only`.
+    let out = DiffStatOutput::from_parts(report.clone(), summary, Some("git"));
+    let out_val = serde_json::to_value(&out).unwrap();
+    assert_eq!(out_val["generated_dist_lines"], 8);
+    assert_eq!(out_val["non_test_lines"], 3);
+    assert_eq!(out_val["total_lines"], 5);
+    assert_eq!(out_val["orphan_dist_only"], false);
+    assert!(format_diff_stat_text(&report, &summary).contains("generated_dist_lines=8"));
+
+    // Orphan dist/-only diff (0 hand-authored source files) MUST count in non_test_lines and
+    // total_lines, remain un-zeroed in `files`, and be rejected by `evaluate_fast_track`.
+    let orphan_raw = format!(
+        "{}{}",
+        make_hunk("ui/dist/boot.js", &["x"], &["y", "z"]),
+        make_hunk("plugins/workbench/ui/dist/topbar.js", &[], &["p1", "p2"]),
+    );
+    let (ofiles, ocanon) = parse_git_diff_stats(orphan_raw.as_bytes()).unwrap();
+    let osnap = compute_snapshot_hash("43", &"b".repeat(40), "", &ocanon, orphan_raw.as_bytes());
+    let (oreport, osummary) =
+        build_diff_stat_report_with_plugin_roots("43".into(), osnap, ofiles, &["plugins"]);
+    assert!(osummary.orphan_dist_only);
+    assert_eq!(osummary.generated_dist_lines, 5);
+    assert_eq!(osummary.non_test_lines, 5);
+    assert_eq!(osummary.total_lines, 5);
+    assert_eq!(oreport.files.iter().map(|f| f.added + f.deleted).sum::<usize>(), 5);
+    let oswarm: SwarmDiffStatReport =
+        serde_json::from_str(&serde_json::to_string(&oreport).unwrap()).unwrap();
+    let odecision = evaluate_fast_track(&ft_cfg, "43", &oswarm, 1_000);
+    assert!(
+        matches!(&odecision, FastTrackDecision::Ineligible(r) if r.contains("non-test UI source")),
+        "got {odecision:?}"
+    );
+
+    // dist/ + test-only (still 0 hand-authored non-test UI source files) is also orphan.
+    let dist_plus_test = format!(
+        "{}{}",
+        make_hunk("ui/dist/asset_manifest.json", &["1"], &["2"]),
+        make_hunk("ui/tests/foo.test.ts", &[], &["t1", "t2", "t3"]),
+    );
+    let (dt_files, _) = parse_git_diff_stats(dist_plus_test.as_bytes()).unwrap();
+    let dt_sum = summarize_diff_stat(&dt_files);
+    assert!(dt_sum.orphan_dist_only);
+    assert_eq!(dt_sum.generated_dist_lines, 2);
+    assert_eq!(dt_sum.non_test_lines, 2);
+    assert_eq!(dt_sum.test_lines, 3);
+    assert_eq!(dt_sum.total_lines, 5);
+
+    // Line-length caps still reject oversized hand-authored and generated lines.
+    let bad_src = make_hunk("ui/core/app.ts", &[], &[&"x".repeat(MAX_FAST_TRACK_DIFF_LINE_BYTES + 1)]);
+    assert!(parse_git_diff_stats(bad_src.as_bytes()).is_err());
+    let bad_gen =
+        make_hunk("ui/dist/boot.js", &[], &[&"x".repeat(MAX_FAST_TRACK_GENERATED_LINE_BYTES + 1)]);
+    assert!(parse_git_diff_stats(bad_gen.as_bytes()).is_err());
+
+    // Payload lines starting with `diff --git` inside a hunk are not misread as headers.
+    let spoof = make_hunk("ui/core/app.ts", &[], &["diff --git a/evil.rs b/evil.rs", "+++ b/evil.rs"]);
+    let (sfiles, _) = parse_git_diff_stats(spoof.as_bytes()).unwrap();
+    assert_eq!(sfiles.len(), 1);
+    assert_eq!(sfiles[0].added, 2);
+
+    // Strict jj log line parsing.
+    let cid = "c".repeat(64);
+    assert_eq!(
+        parse_jj_full_commit_line(&format!("{cid}\tfalse\ttrue\n"), "@").unwrap(),
+        (cid, false, true)
+    );
+    assert!(parse_jj_full_commit_line("short\tfalse\tfalse\n", "@").is_err());
+
+    // `is_new` is populated accurately from git/jj diff headers and round-trips through
+    // `impromptu_swarm::fast_track::DiffStatReport` so pure-insertion edits to existing READMEs
+    // stay eligible while newly created, copied, renamed, or headerless `.md` files fail closed.
+    let existing_md_diff = make_hunk("README.md", &[], &["extra line"]);
+    let (em_files, em_canon) = parse_git_diff_stats(existing_md_diff.as_bytes()).unwrap();
+    assert_eq!(em_files[0].is_new, Some(false));
+    let em_snap =
+        compute_snapshot_hash("44", &"c".repeat(40), "", &em_canon, existing_md_diff.as_bytes());
+    let (em_rep, _) =
+        build_diff_stat_report_with_plugin_roots("44".into(), em_snap, em_files, &["plugins"]);
+    let em_swarm: SwarmDiffStatReport =
+        serde_json::from_str(&serde_json::to_string(&em_rep).unwrap()).unwrap();
+    assert!(matches!(
+        evaluate_fast_track(&ft_cfg, "44", &em_swarm, 1_000),
+        FastTrackDecision::Eligible(_)
+    ));
+
+    let new_md_diff = "diff --git a/NOTES.md b/NOTES.md\n\
+new file mode 100644\n\
+index 0000000..1111111\n\
+--- /dev/null\n\
++++ b/NOTES.md\n\
+@@ -0,0 +1 @@\n\
++hello\n";
+    let (nm_files, nm_canon) = parse_git_diff_stats(new_md_diff.as_bytes()).unwrap();
+    assert_eq!(nm_files[0].is_new, Some(true));
+    let nm_snap =
+        compute_snapshot_hash("45", &"d".repeat(40), "", &nm_canon, new_md_diff.as_bytes());
+    let (nm_rep, _) =
+        build_diff_stat_report_with_plugin_roots("45".into(), nm_snap, nm_files, &["plugins"]);
+    let nm_swarm: SwarmDiffStatReport =
+        serde_json::from_str(&serde_json::to_string(&nm_rep).unwrap()).unwrap();
+    assert!(matches!(
+        evaluate_fast_track(&ft_cfg, "45", &nm_swarm, 1_000),
+        FastTrackDecision::Ineligible(r) if r.contains("newly created markdown file")
+    ));
+
+    let status_cases = [
+        (
+            "diff --git a/EMPTY.md b/EMPTY.md\nnew file mode 100644\n",
+            Some(true),
+        ),
+        (
+            "diff --git a/NULL_OID.md b/NULL_OID.md\nindex 0000000000..01001956ee\n",
+            Some(true),
+        ),
+        (
+            "diff --git a/DEVNULL.md b/DEVNULL.md\n--- /dev/null\n+++ b/DEVNULL.md\n@@ -0,0 +1 @@\n+x\n",
+            Some(true),
+        ),
+        (
+            "diff --git a/README.md b/COPY.md\nsimilarity index 100%\ncopy from README.md\ncopy to COPY.md\n",
+            Some(true),
+        ),
+        (
+            "diff --git a/OLD.md b/NEW.md\nsimilarity index 100%\nrename from OLD.md\nrename to NEW.md\n",
+            Some(false),
+        ),
+        (
+            "diff --git a/GONE.md b/GONE.md\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/GONE.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n",
+            Some(false),
+        ),
+        (
+            "diff --git a/AMBIG.md b/AMBIG.md\n@@ -0,0 +1 @@\n+x\n",
+            None,
+        ),
+    ];
+    for (raw_case, expected_is_new) in status_cases {
+        let (parsed, _) = parse_git_diff_stats(raw_case.as_bytes()).unwrap();
+        assert_eq!(parsed[0].is_new, expected_is_new, "case: {raw_case}");
+    }
+}
+
+#[test]
+fn collect_vcs_diff_stat_supports_hermetic_jj_and_git_plus_real_git() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let repo = ws.join("sub/repo");
+    fs::create_dir_all(ws.join(".jj")).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    // Hermetic fake `jj` verifying monorepo prefix stripping, conflict rejection, and outside-repo rejection.
+    let cid = "d".repeat(64);
+    let diff_file = tmp.path().join("jj.diff");
+    let mode_file = tmp.path().join("jj.mode");
+    write_file(&mode_file, "ok");
+    write_file(
+        &diff_file,
+        format!(
+            "{}{}",
+            make_hunk("sub/repo/ui/theme/tokens.css", &["a"], &["b"]),
+            make_hunk("sub/repo/ui/dist/theme.css", &["x"], &["y", "z"]),
+        ),
+    );
+    let fake_jj = tmp.path().join("fake-jj");
+    write_exec(
+        &fake_jj,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             mode=$(cat '{mode}')\n\
+             case \"$*\" in\n\
+               *\" root\") printf '%s\\n' '{ws}' ;;\n\
+               *\" log \"*)\n\
+                 if [ \"$mode\" = \"conflict\" ]; then printf '{cid}\\tfalse\\ttrue\\n';\n\
+                 else printf '{cid}\\tfalse\\tfalse\\n'; fi ;;\n\
+               *\" diff \"*) cat '{diff}' ;;\n\
+               *) echo \"unexpected jj args: $*\" >&2; exit 2 ;;\n\
+             esac\n",
+            mode = mode_file.display(),
+            ws = ws.display(),
+            diff = diff_file.display(),
+        ),
+    );
+    let opts = VcsDiffOptions { vcs: VcsKind::Auto, vcs_bin: Some(fake_jj), ..Default::default() };
+    let collected = collect_vcs_diff_stat(&repo, &opts).unwrap();
+    assert_eq!(collected.vcs, VcsKind::Jj);
+    assert_eq!(collected.summary.non_test_lines, 2);
+    assert_eq!(collected.summary.generated_dist_lines, 3);
+    assert_eq!(collected.summary.total_lines, 2);
+    assert!(!collected.summary.orphan_dist_only);
+    assert_eq!(collected.report.files.len(), 2);
+    assert_eq!(collected.report.files[1].added, 0);
+
+    // Outside-prefix file fails closed.
+    write_file(&diff_file, make_hunk("other/file.rs", &[], &["fn x() {}"]));
+    assert!(collect_vcs_diff_stat(&repo, &opts).unwrap_err().contains("outside sub/repo/"));
+
+    // Conflict fails closed.
+    write_file(&mode_file, "conflict");
+    assert!(collect_vcs_diff_stat(&repo, &opts).unwrap_err().contains("merge conflict"));
+
+    // Hermetic fake `git` covering working-tree + untracked + commit revision + merge rejection.
+    let grepo = tmp.path().join("fake-git-repo");
+    fs::create_dir_all(grepo.join(".git")).unwrap();
+    write_file(&grepo.join("ui/tests/new.test.ts"), "line1\nline2\n");
+    let gcid = "e".repeat(40);
+    let gdiff = tmp.path().join("git.diff");
+    write_file(
+        &gdiff,
+        format!(
+            "{}{}",
+            make_hunk("ui/theme/tokens.css", &[], &["--x: 1;"]),
+            make_hunk("ui/dist/theme.css", &[], &["--x:1;", "--y:2;"]),
+        ),
+    );
+    let gmode = tmp.path().join("git.mode");
+    write_file(&gmode, "ok");
+    let fake_git = tmp.path().join("fake-git");
+    write_exec(
+        &fake_git,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             mode=$(cat '{gmode}')\n\
+             case \"$*\" in\n\
+               *\"--show-toplevel\"*) printf '%s\\n' '{grepo}' ;;\n\
+               *\"ls-files -u\"*) [ \"$mode\" = \"conflict\" ] && printf '100644 {gcid} 1\\ta\\n' || true ;;\n\
+               *\"rev-parse --verify\"*) printf '{gcid}\\n' ;;\n\
+               *\"rev-list --parents\"*)\n\
+                 if [ \"$mode\" = \"merge\" ]; then printf '{gcid} {gcid} {gcid}\\n';\n\
+                 else printf '{gcid} {gcid}\\n'; fi ;;\n\
+               *\"diff-tree\"*) cat '{gdiff}' ;;\n\
+               *\" diff -U0\"*) cat '{gdiff}' ;;\n\
+               *\"ls-files -z --others\"*) printf 'ui/tests/new.test.ts\\0' ;;\n\
+               *) echo \"unexpected git args: $*\" >&2; exit 2 ;;\n\
+             esac\n",
+            gmode = gmode.display(),
+            grepo = grepo.display(),
+            gdiff = gdiff.display(),
+        ),
+    );
+    let gopts =
+        VcsDiffOptions { vcs: VcsKind::Git, vcs_bin: Some(fake_git.clone()), ..Default::default() };
+    let gc = collect_vcs_diff_stat(&grepo, &gopts).unwrap();
+    assert_eq!(gc.vcs, VcsKind::Git);
+    assert_eq!(gc.summary.non_test_lines, 1);
+    assert_eq!(gc.summary.test_lines, 2);
+    assert_eq!(gc.summary.generated_dist_lines, 2);
+    assert_eq!(gc.summary.total_lines, 3);
+    assert_eq!(gc.report.files.len(), 3);
+    assert!(gc.report.change_id.ends_with("+worktree"));
+    assert_eq!(
+        gc.report.files.iter().find(|f| f.path.ends_with(".test.ts")).and_then(|f| f.is_new),
+        Some(true),
+        "untracked git files must report is_new = Some(true)"
+    );
+
+    let rev_opts = VcsDiffOptions { revision: Some("HEAD".into()), ..gopts.clone() };
+    let rc = collect_vcs_diff_stat(&grepo, &rev_opts).unwrap();
+    assert_eq!(rc.report.change_id, gcid);
+    assert_eq!(rc.summary.test_lines, 0);
+
+    write_file(&gmode, "merge");
+    assert!(collect_vcs_diff_stat(&grepo, &rev_opts).unwrap_err().contains("merge commit"));
+    write_file(&gmode, "conflict");
+    assert!(collect_vcs_diff_stat(&grepo, &gopts).unwrap_err().contains("merge conflict"));
+
+    // Real `git` integration test whenever `git` is installed in the test environment.
+    if tool_available("git") {
+        let real = tmp.path().join("real-git");
+        fs::create_dir_all(&real).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&real).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        write_file(&real.join("ui/theme/tokens.css"), ":root { --a: 1; }\n");
+        write_file(&real.join("ui/dist/theme.css"), ":root{--a:1}\n");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // Orphan dist-only edit.
+        write_file(&real.join("ui/dist/theme.css"), ":root{--a:2}\n:root{--b:3}\n");
+        let orphan = collect_vcs_diff_stat(&real, &VcsDiffOptions::default()).unwrap();
+        assert!(orphan.summary.orphan_dist_only);
+        assert_eq!(orphan.summary.generated_dist_lines, 3);
+        assert_eq!(orphan.summary.non_test_lines, 3);
+
+        // Add hand-authored edit + untracked test file -> dist excluded.
+        write_file(&real.join("ui/theme/tokens.css"), ":root { --a: 2; }\n");
+        write_file(&real.join("ui/tests/t.test.ts"), "export const ok = true;\n");
+        let wt = collect_vcs_diff_stat(&real, &VcsDiffOptions::default()).unwrap();
+        assert!(!wt.summary.orphan_dist_only);
+        assert_eq!(wt.summary.non_test_lines, 2);
+        assert_eq!(wt.summary.test_lines, 1);
+        assert_eq!(wt.summary.generated_dist_lines, 3);
+        assert_eq!(wt.summary.total_lines, 3);
+
+        // Commit and inspect `--rev HEAD`.
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "ui edit"]);
+        let committed = collect_vcs_diff_stat(
+            &real,
+            &VcsDiffOptions { revision: Some("HEAD".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(committed.summary, wt.summary);
+        assert_eq!(committed.report.files.len(), 3);
+    }
+}
+
+#[test]
+fn ui_assets_classifiers_manifest_atomic_swap_and_lkg_rollback() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    write_valid_manifest_repo(
+        &repo,
+        "export const boot = 1;\n",
+        ":root{--v:1}\n",
+        ":root { --v: 1; }\n",
+    );
+    write_file(&repo.join("ui/dist/embedded_assets.in"), "MUST_NOT_STAGE");
+    write_file(&repo.join("ui/core/app.ts"), "export const app = 1;\n");
+    write_file(&repo.join("ui/core/tsconfig.json"), "{}");
+    write_file(&repo.join("plugins/workbench/ui/dist/topbar.js"), "export const tb = 1;\n");
+    write_file(&repo.join("plugins/workbench/ui/tests/tb.test.ts"), "test");
+    write_file(&repo.join("docs/impromptu-guide.md"), "# Guide\n");
+    write_file(&repo.join("specs/offline.md"), "# Offline\n");
+    write_file(&repo.join("README.md"), "# Repo\n");
+
+    // Docs-only classifier allows non-runtime docs (incl. specs/*.md) and rejects
+    // skills/prompts/AGENT.md/AGENTS.md.
+    assert!(is_non_runtime_doc_rel("README.md"));
+    assert!(is_non_runtime_doc_rel("LICENSE-MIT.txt"));
+    assert!(is_non_runtime_doc_rel("specs/README.md"));
+    assert!(is_non_runtime_doc_rel("specs/offline.md"));
+    assert!(is_non_runtime_doc_rel("specs/adr/0001-impromptu-overview.md"));
+    assert!(is_non_runtime_doc_rel("docs/impromptu-guide.md"));
+    assert!(!is_non_runtime_doc_rel("LICENSE.rs"));
+    assert!(!is_non_runtime_doc_rel("AGENT.md"));
+    assert!(!is_non_runtime_doc_rel("AGENTS.md"));
+    assert!(!is_non_runtime_doc_rel("agents/cos/AGENT.md"));
+    assert!(!is_non_runtime_doc_rel("specs/AGENT.md"));
+    assert!(!is_non_runtime_doc_rel("specs/AGENTS.md"));
+    assert!(!is_non_runtime_doc_rel("specs/SKILL.md"));
+    assert!(!is_non_runtime_doc_rel("specs/skills/foo.md"));
+    assert!(!is_non_runtime_doc_rel("specs/system-prompt.md"));
+    assert!(!is_non_runtime_doc_rel("specs/my-template.md"));
+    assert!(!is_non_runtime_doc_rel("specs/data.json"));
+    assert!(!is_non_runtime_doc_rel("docs/AGENT.md"));
+    assert!(!is_non_runtime_doc_rel("docs/system-prompt.md"));
+    assert!(!is_non_runtime_doc_rel("docs/skills/foo.md"));
+    assert!(!is_non_runtime_doc_rel("docs/my-template.md"));
+    let docs = classify_docs_only_diff(
+        &repo,
+        &[
+            RepoChangedFile::new("docs/impromptu-guide.md", false),
+            RepoChangedFile::new("specs/offline.md", false),
+        ],
+    )
+    .unwrap();
+    assert_eq!(docs, vec!["docs/impromptu-guide.md", "specs/offline.md"]);
+
+    // UI-only classifier + freshness + post-build defect detection.
+    let stale = [RepoChangedFile::new("ui/theme/tokens.css", false)];
+    assert!(matches!(
+        classify_ui_only_diff(&repo, &stale, false),
+        UiDiffClassification::NeedsFrontendBuild { .. }
+    ));
+    assert!(find_stale_frontend_output(&repo, &stale, false).is_some());
+    assert!(find_post_build_frontend_defect(&repo, &stale).is_none());
+
+    let ready = [
+        RepoChangedFile::new("ui/theme/tokens.css", false),
+        RepoChangedFile::new("ui/dist/theme.css", false),
+        RepoChangedFile::new(ASSET_MANIFEST_REL, false),
+        RepoChangedFile::new("README.md", false),
+    ];
+    assert!(matches!(
+        classify_ui_only_diff(&repo, &ready, false),
+        UiDiffClassification::Ready { .. }
+    ));
+    assert!(matches!(
+        classify_ui_only_diff(
+            &repo,
+            &[RepoChangedFile::new("ui/dist/embedded_assets.in", false)],
+            false
+        ),
+        UiDiffClassification::RequiresBinaryBuild { .. }
+    ));
+    assert!(matches!(
+        classify_ui_only_diff(&repo, &[RepoChangedFile::new("ui/dist/theme.css", true)], false),
+        UiDiffClassification::RequiresBinaryBuild { .. }
+    ));
+    assert!(matches!(
+        classify_ui_only_diff_with_plugin_roots(
+            &repo,
+            &[RepoChangedFile::new("vendor/plugins/x/ui/a.css", false)],
+            false,
+            &["plugins", "vendor/plugins"]
+        ),
+        UiDiffClassification::Ready { .. }
+    ));
+
+    // Manifest verification succeeds on valid repo and rejects tampering.
+    let verified = verify_asset_manifest(&repo).unwrap();
+    assert_eq!(verified.asset_count, 4);
+    assert_eq!(verified.generated_doc_count, 1);
+    write_file(&repo.join("ui/dist/boot.js"), "export const boot = 999;\n");
+    assert!(verify_asset_manifest(&repo).unwrap_err().contains("drifted"));
+    write_file(&repo.join("ui/dist/boot.js"), "export const boot = 1;\n");
+
+    // Staging excludes embedded_assets.in, .ts, tsconfig.json, and tests.
+    let staged_dir = tmp.path().join("staged");
+    let staged = stage_ui_assets_from_repo(&repo, &staged_dir).unwrap();
+    assert!(!staged_dir.join("ui/dist/embedded_assets.in").exists());
+    assert!(!staged_dir.join("ui/core/app.ts").exists());
+    assert!(!staged_dir.join("ui/core/tsconfig.json").exists());
+    assert!(!staged_dir.join("plugins/workbench/ui/tests/tb.test.ts").exists());
+    assert_eq!(compute_ui_assets_dir_sha256(&staged_dir).unwrap(), staged.assets_sha256);
+
+    // Atomic symlink swap v1 -> v2 -> v3, idempotent no-op, .lkg rollback, clear, and prune.
+    let state = tmp.path().join("state");
+    let target = state.join("ui-assets");
+    let swap1 = install_ui_assets_atomic(&repo, &target).unwrap();
+    assert!(swap1.changed);
+    assert!(swap1.previous.is_none());
+    let sha1 = swap1.assets_sha256.clone().unwrap();
+
+    let noop = install_ui_assets_atomic(&repo, &target).unwrap();
+    assert!(!noop.changed);
+
+    write_valid_manifest_repo(
+        &repo,
+        "export const boot = 2;\n",
+        ":root{--v:2}\n",
+        ":root { --v: 2; }\n",
+    );
+    let swap2 = install_ui_assets_atomic(&repo, &target).unwrap();
+    assert!(swap2.changed);
+    let sha2 = swap2.assets_sha256.clone().unwrap();
+    assert_ne!(sha1, sha2);
+    assert_eq!(
+        fs::canonicalize(state.join(UI_ASSETS_LKG_LINK)).unwrap(),
+        swap1.release_dir.clone().unwrap()
+    );
+
+    // Rollback-if-sha ignores mismatched SHA, respects dry_run, and reverts matching SHA to .lkg.
+    assert!(!rollback_ui_assets_overlay_if_sha(&target, &sha1, false).unwrap());
+    assert!(rollback_ui_assets_overlay_if_sha(&target, &sha2, true).unwrap());
+    assert_eq!(compute_ui_assets_dir_sha256(&target).unwrap(), sha2);
+    assert!(rollback_ui_assets_overlay_if_sha(&target, &sha2, false).unwrap());
+    assert_eq!(compute_ui_assets_dir_sha256(&target).unwrap(), sha1);
+
+    // Install v2 again, then clear + rollback_ui_assets_swap restores v2, then prune.
+    let swap2b = install_ui_assets_atomic(&repo, &target).unwrap();
+    let cleared = clear_ui_assets_overlay(&target).unwrap().unwrap();
+    assert!(!target.exists());
+    rollback_ui_assets_swap(&cleared).unwrap();
+    assert_eq!(compute_ui_assets_dir_sha256(&target).unwrap(), sha2);
+    write_valid_manifest_repo(
+        &repo,
+        "export const boot = 3;\n",
+        ":root{--v:3}\n",
+        ":root { --v: 3; }\n",
+    );
+    let swap3 = install_ui_assets_atomic(&repo, &target).unwrap();
+    prune_ui_assets_releases(&target);
+    let remaining: BTreeSet<PathBuf> = fs::read_dir(state.join(UI_ASSETS_RELEASES_DIR))
+        .unwrap()
+        .map(|e| fs::canonicalize(e.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(
+        remaining,
+        BTreeSet::from([swap2b.release_dir.unwrap(), swap3.release_dir.unwrap()])
+    );
+
+    // Symlinked asset fails closed.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            repo.join("README.md"),
+            repo.join("ui/theme/evil.css"),
+        )
+        .unwrap();
+        assert!(stage_ui_assets_from_repo(&repo, &tmp.path().join("bad-stage"))
+            .unwrap_err()
+            .contains("symlink"));
+    }
+}
+
+#[test]
+fn ui_fast_parsers_selectors_and_capture_evaluation() {
+    assert_eq!(parse_ui_fast_paths("/, /settings").unwrap(), vec!["/", "/settings"]);
+    assert!(parse_ui_fast_paths("//evil.example").is_err());
+    assert!(parse_ui_fast_paths("relative").is_err());
+    let vps = parse_ui_fast_viewports("1440x900, 390X844").unwrap();
+    assert_eq!(vps.len(), 2);
+    assert!(!vps[0].is_mobile() && vps[1].is_mobile());
+    assert!(parse_ui_fast_viewports("100x900").is_err());
+
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp.path().join("ui/tests/invariants.test.ts"), "");
+    write_file(&tmp.path().join("ui/tests/m1a_core.test.ts"), "");
+    write_file(&tmp.path().join("ui/tests/m1a_core_cdp.test.ts"), "");
+    write_file(&tmp.path().join("ui/tests/core_runtime.test.ts"), "");
+    write_file(&tmp.path().join("plugins/workbench/ui/tests/topbar.test.ts"), "");
+    let selected = select_ui_unit_tests(
+        tmp.path(),
+        &[RepoChangedFile::new("plugins/workbench/ui/topbar.ts", false)],
+        &["plugins"],
+    );
+    let rels: Vec<String> = selected
+        .iter()
+        .map(|p| p.strip_prefix(tmp.path()).unwrap().display().to_string())
+        .collect();
+    assert_eq!(
+        rels,
+        vec!["plugins/workbench/ui/tests/topbar.test.ts", "ui/tests/invariants.test.ts"]
+    );
+    let tags = select_ui_cdp_invariant_tags(&[RepoChangedFile::new(
+        "plugins/workbench/ui/omnibox.ts",
+        false,
+    )]);
+    assert_eq!(tags, vec!["INV-COMPOSER-03", "INV-FOCUS-02"]);
+
+    // evaluate_capture_summary overrides a forged `passed: true` when errors or overflow exist.
+    let bad = UiFastCaptureSummary {
+        captures: vec![UiFastCaptureEntry {
+            path: "/".into(),
+            url: "http://127.0.0.1:1/".into(),
+            viewport: "390x844".into(),
+            width: 390,
+            height: 844,
+            mobile: true,
+            screenshot: PathBuf::from("01.png"),
+            screenshot_bytes: 12,
+            elapsed_ms: 5,
+            scroll_width: 420,
+            client_width: 390,
+            overflow_px: 0,
+            console_errors: vec!["boom".into()],
+            page_errors: vec!["uncaught".into()],
+            http_errors: vec!["HTTP 500 /api/x".into()],
+            network_failures: vec!["net::ERR_FAILED /y".into()],
+            passed: true,
+            failures: vec![],
+        }],
+        ..Default::default()
+    };
+    let (evaluated, fails) = evaluate_capture_summary(
+        bad,
+        &["/".into()],
+        &[UiViewport { width: 390, height: 844 }],
+    );
+    assert!(!evaluated.captures[0].passed);
+    assert_eq!(evaluated.captures[0].overflow_px, 30);
+    assert_eq!(evaluated.totals.console_errors, 1);
+    assert_eq!(evaluated.totals.page_errors, 1);
+    assert_eq!(evaluated.totals.http_errors, 1);
+    assert_eq!(evaluated.totals.network_failures, 1);
+    assert_eq!(evaluated.totals.overflow_violations, 1);
+    assert_eq!(fails.len(), 5);
+}
+
+#[tokio::test]
+async fn ui_fast_end_to_end_receipt_error_detection_and_no_stage_lock() {
+    // Serve a real loopback `/readyz` endpoint that our hermetic fake `imp` advertises via
+    // `<store>.ui.json` (no python3/node/chrome required in the sandbox).
+    let app = Router::new().route("/readyz", get(|| async { "ok" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ready_port = listener.local_addr().unwrap().port();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".jj")).unwrap();
+    write_valid_manifest_repo(
+        &repo,
+        "export const boot = 1;\n",
+        ":root{--v:1}\n",
+        ":root { --v: 1; }\n",
+    );
+    write_file(&repo.join("tsconfig.json"), "{}");
+    write_file(&repo.join("ui/tools/build_ui.mjs"), "// fake\n");
+    write_file(&repo.join("ui/scripts/cdp_capture.ts"), "// fake\n");
+    write_file(&repo.join("ui/tests/invariants.test.ts"), "// fake\n");
+    write_file(&repo.join("ui/tests/invariants_cdp.test.ts"), "// fake\n");
+    write_file(&repo.join("ui/dist/embedded_assets.in"), "v1\n");
+
+    let diff_file = tmp.path().join("diff.patch");
+    let cid = "f".repeat(64);
+    let fake_jj = tmp.path().join("fake-jj");
+    write_exec(
+        &fake_jj,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             case \"$*\" in\n\
+               *\" root\") printf '%s\\n' '{repo}' ;;\n\
+               *\" log \"*) printf '{cid}\\tfalse\\tfalse\\n' ;;\n\
+               *\" diff \"*) cat '{diff}' ;;\n\
+             esac\n",
+            repo = repo.display(),
+            diff = diff_file.display(),
+        ),
+    );
+
+    let mode_file = tmp.path().join("mode");
+    write_file(&mode_file, "ok");
+    let dist_sha_a = "1".repeat(64);
+    let dist_sha_b = "2".repeat(64);
+    let fake_node = tmp.path().join("fake-node");
+    write_exec(
+        &fake_node,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             mode=$(cat '{mode}')\n\
+             case \"$*\" in\n\
+               *\"build_ui.mjs\"*\"--check\"*)\n\
+                 if [ \"$mode\" = \"nondet\" ]; then\n\
+                   printf '{{\"ok\":true,\"dist_sha256\":\"{b}\",\"file_count\":4}}\\n'\n\
+                 else\n\
+                   printf '{{\"ok\":true,\"dist_sha256\":\"{a}\",\"file_count\":4}}\\n'\n\
+                 fi ;;\n\
+               *\"build_ui.mjs\"*)\n\
+                 if [ \"$mode\" = \"embedded\" ]; then\n\
+                   printf 'v2\\n' > '{repo}/ui/dist/embedded_assets.in'\n\
+                 fi\n\
+                 printf '{{\"ok\":true,\"dist_sha256\":\"{a}\",\"file_count\":4}}\\n' ;;\n\
+               *\"cdp_capture.ts\"*)\n\
+                 out=''\n\
+                 while [ $# -gt 0 ]; do\n\
+                   if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\n\
+                 done\n\
+                 printf 'PNG' > \"$out/01_root_1440x900.png\"\n\
+                 if [ \"$mode\" = \"cdp_err\" ]; then\n\
+                   printf '{{\"captures\":[{{\"path\":\"/\",\"url\":\"http://127.0.0.1:{port}/\",\"viewport\":\"1440x900\",\"width\":1440,\"height\":900,\"mobile\":false,\"screenshot\":\"%s/01_root_1440x900.png\",\"screenshot_bytes\":3,\"scroll_width\":1500,\"client_width\":1440,\"console_errors\":[\"bad console\"],\"page_errors\":[\"bad page\"],\"http_errors\":[\"HTTP 404 /x\"],\"network_failures\":[\"net::ERR_FAILED /y\"],\"passed\":false}}],\"chrome_launch_ms\":10}}\\n' \"$out\"\n\
+                   exit 1\n\
+                 fi\n\
+                 printf '{{\"captures\":[{{\"path\":\"/\",\"url\":\"http://127.0.0.1:{port}/\",\"viewport\":\"1440x900\",\"width\":1440,\"height\":900,\"mobile\":false,\"screenshot\":\"%s/01_root_1440x900.png\",\"screenshot_bytes\":3,\"scroll_width\":1440,\"client_width\":1440,\"console_errors\":[],\"page_errors\":[],\"http_errors\":[],\"network_failures\":[],\"passed\":true}}],\"chrome_launch_ms\":10}}\\n' \"$out\" ;;\n\
+               *\"--test \"*)\n\
+                 [ \"$mode\" = \"unit_fail\" ] && {{ echo 'unit boom' >&2; exit 1; }} || exit 0 ;;\n\
+               *\"invariants_cdp.test.ts\"*) exit 0 ;;\n\
+               *) echo \"unexpected node args: $*\" >&2; exit 2 ;;\n\
+             esac\n",
+            mode = mode_file.display(),
+            a = dist_sha_a,
+            b = dist_sha_b,
+            repo = repo.display(),
+            port = ready_port,
+        ),
+    );
+
+    let fake_tsc = tmp.path().join("fake-tsc");
+    write_exec(
+        &fake_tsc,
+        &format!(
+            "#!/bin/sh\n\
+             [ \"$(cat '{mode}')\" = \"tsc_fail\" ] && {{ echo 'TS2322' >&2; exit 2; }} || exit 0\n",
+            mode = mode_file.display()
+        ),
+    );
+
+    let imp_env_log = tmp.path().join("imp_assets_root.txt");
+    let fake_imp = tmp.path().join("fake-imp");
+    write_exec(
+        &fake_imp,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             store=''\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"--store\" ]; then store=\"$2\"; shift 2; else shift; fi\n\
+             done\n\
+             printf '%s' \"${{IMP_UI_ASSETS_ROOT:-}}\" > '{env_log}'\n\
+             printf '{{\"pid\":%d,\"port\":{port}}}\\n' \"$$\" > \"${{store}}.ui.json\"\n\
+             trap 'exit 0' TERM INT\n\
+             while :; do sleep 1; done\n",
+            env_log = imp_env_log.display(),
+            port = ready_port,
+        ),
+    );
+
+    let mk_cfg = |out: PathBuf| {
+        let mut cfg = UiFastConfig::new(&repo);
+        cfg.paths = vec!["/".into()];
+        cfg.viewports = vec![UiViewport { width: 1440, height: 900 }];
+        cfg.out_dir = Some(out);
+        cfg.vcs = VcsKind::Jj;
+        cfg.vcs_bin = Some(fake_jj.clone());
+        cfg.node_bin = Some(fake_node.clone());
+        cfg.test_node_bin = Some(fake_node.clone());
+        cfg.tsc_bin = Some(fake_tsc.clone());
+        cfg.imp_bin = Some(fake_imp.clone());
+        cfg.timeout = Duration::from_secs(15);
+        cfg
+    };
+
+    // 1. Rejects non-UI diff.
+    write_file(&diff_file, make_hunk("plugins/flywheel/src/lib.rs", &[], &["// rs"]));
+    let err = run_ui_fast(mk_cfg(tmp.path().join("o-rs"))).await.unwrap_err();
+    assert!(err.contains("pure UI-asset diff"), "got: {err}");
+
+    // 2. Rejects orphan dist/-only diff.
+    write_file(&diff_file, make_hunk("ui/dist/theme.css", &["a"], &["b"]));
+    let err = run_ui_fast(mk_cfg(tmp.path().join("o-orphan"))).await.unwrap_err();
+    assert!(err.contains("orphan dist/-only"), "got: {err}");
+
+    // 3. Pure UI diff passes end-to-end, sets IMP_UI_ASSETS_ROOT, uses no stage lock, and runs
+    //    invariants.test.ts + path-matched invariants_cdp.test.ts.
+    write_file(
+        &diff_file,
+        format!(
+            "{}{}",
+            make_hunk("ui/theme/tokens.css", &["a"], &["b"]),
+            make_hunk("ui/dist/theme.css", &["x"], &["y", "z"]),
+        ),
+    );
+    let ok = run_ui_fast(mk_cfg(tmp.path().join("o-ok"))).await.unwrap();
+    assert!(ok.passed, "unexpected failures: {:?}", ok.failures);
+    assert!(ok.deterministic_dist);
+    assert!(!ok.shared_stage_lock_used);
+    assert_eq!(ok.ephemeral_port, Some(ready_port));
+    assert_eq!(ok.diff.non_test_lines, 2);
+    assert_eq!(ok.diff.generated_dist_lines, 3);
+    assert_eq!(ok.unit_test_files, vec!["ui/tests/invariants.test.ts"]);
+    assert_eq!(ok.cdp_invariant_pattern.as_deref(), Some("INV-SCROLL-01|INV-LAYOUT-05"));
+    assert_eq!(
+        fs::read_to_string(&imp_env_log).unwrap(),
+        fs::canonicalize(&repo).unwrap().display().to_string()
+    );
+    assert!(format_ui_fast_receipt_text(&ok).contains("ui-fast OK:"));
+
+    // 4. Detects non-deterministic dist/.
+    write_file(&mode_file, "nondet");
+    let nd = run_ui_fast(mk_cfg(tmp.path().join("o-nd"))).await.unwrap();
+    assert!(!nd.passed && !nd.deterministic_dist);
+    assert_eq!(nd.stages.dist_check.status, UiFastStageStatus::Failed);
+
+    // 5. Detects tsc --noEmit failure.
+    write_file(&mode_file, "tsc_fail");
+    let tf = run_ui_fast(mk_cfg(tmp.path().join("o-tsc"))).await.unwrap();
+    assert!(!tf.passed);
+    assert_eq!(tf.stages.typecheck.status, UiFastStageStatus::Failed);
+
+    // 6. Detects console/page/HTTP>=400/network/overflow CDP errors.
+    write_file(&mode_file, "cdp_err");
+    let ce = run_ui_fast(mk_cfg(tmp.path().join("o-cdp"))).await.unwrap();
+    assert!(!ce.passed);
+    assert_eq!(ce.stages.capture.status, UiFastStageStatus::Failed);
+    let totals = ce.capture.unwrap().totals;
+    assert_eq!(
+        (
+            totals.console_errors,
+            totals.page_errors,
+            totals.http_errors,
+            totals.network_failures,
+            totals.overflow_violations
+        ),
+        (1, 1, 1, 1, 1)
+    );
+
+    // 7. Detects build modifying ui/dist/embedded_assets.in.
+    write_file(&mode_file, "embedded");
+    let emb = run_ui_fast(mk_cfg(tmp.path().join("o-emb"))).await.unwrap();
+    assert!(!emb.passed);
+    assert!(emb.failures.iter().any(|f| f.contains("embedded_assets.in")));
+
+    // 8. CLI help works cleanly.
+    run_cli_from_args(&["--help".into()], false).await.unwrap();
+    run_cli_from_args(&["ui-fast".into(), "--help".into()], false).await.unwrap();
+
+    server_handle.abort();
+}
+
+#[test]
+fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
+    for yes in ["ui/dist/shell.html", "ui/dist/shell_boot.js"] {
+        assert!(is_generated_frontend_output(yes), "expected generated: {yes}");
+        assert!(
+            is_generated_frontend_output_with_plugin_roots(yes, &["plugins", "vendor/plugins"]),
+            "expected generated with custom plugin roots: {yes}"
+        );
+        assert!(is_ui_asset_rel(yes), "expected UI asset: {yes}");
+    }
+    assert!(is_ui_asset_rel("ui/shell/shell_boot.ts"));
+    for not_generated in [
+        "ui/shell/shell_boot.ts",
+        "ui/shell/shell_boot.js",
+        "ui/shell/shell.html",
+        "ui/shell/tsconfig.json",
+        "ui/dist/index.html",
+        "ui/dist/SHELL.HTML",
+        "ui/dist/sub/shell.html",
+        "ui/dist/dist/shell.html",
+        "ui/dist/embedded_assets.in",
+        "plugins/workbench/ui/dist/shell.html",
+        "vendor/plugins/foo/ui/dist/shell.html",
+    ] {
+        assert!(
+            !is_generated_frontend_output_with_plugin_roots(
+                not_generated,
+                &["plugins", "vendor/plugins"]
+            ),
+            "expected NOT generated: {not_generated}"
+        );
+    }
+    for not_ui_asset in [
+        "ui/dist/index.html",
+        "ui/dist/sub/shell.html",
+        "ui/dist/embedded_assets.in",
+        "ui/shell/tsconfig.json",
+        "ui/shell/other.ts",
+        "ui/shell/shell.css",
+        "ui/shell/dist/shell_boot.js",
+    ] {
+        assert!(!is_ui_asset_rel(not_ui_asset), "expected NOT UI asset: {not_ui_asset}");
+    }
+
+    // Long minified generated lines in shell_boot.js and shell.html are accepted and excluded from
+    // non_test_lines when paired with hand-authored ui/shell/shell_boot.ts.
+    let long_shell_js = "x".repeat(MAX_FAST_TRACK_DIFF_LINE_BYTES + 1024);
+    let long_shell_html = format!("<!doctype html><!--{}-->", "h".repeat(MAX_FAST_TRACK_DIFF_LINE_BYTES + 512));
+    let paired_raw = format!(
+        "{}{}{}{}",
+        make_hunk("ui/shell/shell_boot.ts", &["const v = 1;"], &["const v = 2;"]),
+        make_hunk("ui/dist/shell_boot.js", &["old"], &[long_shell_js.as_str()]),
+        make_hunk("ui/dist/shell.html", &["<html>1</html>"], &[long_shell_html.as_str()]),
+        make_hunk(ASSET_MANIFEST_REL, &["{\"v\":1}"], &["{\"v\":2}"]),
+    );
+    let (files, canon) = parse_git_diff_stats(paired_raw.as_bytes()).unwrap();
+    let snap = compute_snapshot_hash("206", &"b".repeat(40), "", &canon, paired_raw.as_bytes());
+    let (report, summary) =
+        build_diff_stat_report_with_plugin_roots("206".into(), snap, files, &["plugins"]);
+    assert_eq!(summary.non_test_lines, 2);
+    assert_eq!(summary.generated_dist_lines, 6);
+    assert_eq!(summary.total_lines, 2);
+    assert!(summary.ui_only);
+    assert!(!summary.orphan_dist_only);
+    assert_eq!(report.files.len(), 4);
+    for f in &report.files {
+        if f.path == "ui/shell/shell_boot.ts" {
+            assert_eq!((f.added, f.deleted), (1, 1));
+        } else {
+            assert_eq!((f.added, f.deleted), (0, 0), "expected zeroed {}", f.path);
+        }
+    }
+
+    // Orphan shell.html / shell_boot.js diffs stay flagged and un-zeroed.
+    let orphan_raw = format!(
+        "{}{}",
+        make_hunk("ui/dist/shell.html", &["<html>1</html>"], &["<html>2</html>"]),
+        make_hunk("ui/dist/shell_boot.js", &[], &["console.log(1);"]),
+    );
+    let (o_files, o_canon) = parse_git_diff_stats(orphan_raw.as_bytes()).unwrap();
+    let o_snap = compute_snapshot_hash("207", &"c".repeat(40), "", &o_canon, orphan_raw.as_bytes());
+    let (o_report, o_summary) =
+        build_diff_stat_report_with_plugin_roots("207".into(), o_snap, o_files, &["plugins"]);
+    assert!(o_summary.orphan_dist_only);
+    assert_eq!(o_summary.generated_dist_lines, 3);
+    assert_eq!(o_summary.non_test_lines, 3);
+    assert_eq!(o_summary.total_lines, 3);
+    assert_eq!(
+        o_report.files.iter().map(|f| f.added + f.deleted).sum::<usize>(),
+        3
+    );
+
+    // Freshness, post-build defect detection, and BatchTier for ui/shell/shell_boot.ts ->
+    // ui/dist/shell_boot.js (never satisfied by ui/dist/boot.js, even before shell_boot.js exists).
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let boot_js = b"export const boot = 1;\n";
+    let theme_css = b":root{--v:1}\n";
+    let shell_boot_js = b"export const shellBoot = 1;\n";
+    let shell_html = b"<!doctype html><title>Impromptu</title>\n";
+    write_file(&repo.join("ui/dist/boot.js"), boot_js);
+    write_file(&repo.join("ui/dist/theme.css"), theme_css);
+    write_file(&repo.join("ui/shell/shell_boot.ts"), "export const shellBoot = 1;\n");
+    write_file(&repo.join("ui/shell/tsconfig.json"), "{}\n");
+    write_file(&repo.join("ui/dist/index.html"), "<!doctype html>nope\n");
+    write_file(&repo.join("ui/dist/embedded_assets.in"), "MUST_NOT_STAGE\n");
+
+    let wrong_bundle = [
+        RepoChangedFile::new("ui/shell/shell_boot.ts", false),
+        RepoChangedFile::new("ui/dist/boot.js", false),
+        RepoChangedFile::new(ASSET_MANIFEST_REL, false),
+    ];
+    assert!(matches!(
+        classify_ui_only_diff(&repo, &wrong_bundle, false),
+        UiDiffClassification::NeedsFrontendBuild { ref reason, .. }
+            if reason.contains("ui/dist/shell_boot.js")
+    ));
+    assert!(
+        find_post_build_frontend_defect(&repo, &[RepoChangedFile::new("ui/shell/shell_boot.ts", false)])
+            .unwrap()
+            .contains("ui/dist/shell_boot.js")
+    );
+    assert_eq!(classify_batch_tier(Some(&repo), &wrong_bundle, &["plugins"]), BatchTier::Binary);
+
+    // Write packed shell_boot.js, shell.html, and a manifest containing ui/shell_boot.js (not
+    // ui/shell.html).
+    write_file(&repo.join("ui/dist/shell_boot.js"), shell_boot_js);
+    write_file(&repo.join("ui/dist/shell.html"), shell_html);
+    let mk_entry = |bytes: &[u8], mime: &str| {
+        let sha = sha256_hex(bytes);
+        AssetManifestEntry {
+            bytes: bytes.len() as u64,
+            gzip_bytes: bytes.len() as u64,
+            mime: mime.to_string(),
+            sha16: sha[..16].to_string(),
+            sha256: sha,
+        }
+    };
+    let assets = BTreeMap::from([
+        ("ui/boot.js".to_string(), mk_entry(boot_js, "text/javascript; charset=utf-8")),
+        (
+            "ui/shell_boot.js".to_string(),
+            mk_entry(shell_boot_js, "text/javascript; charset=utf-8"),
+        ),
+        ("ui/theme.css".to_string(), mk_entry(theme_css, "text/css; charset=utf-8")),
+    ]);
+    let hash = compute_asset_manifest_hash(&assets);
+    write_file(
+        &repo.join(ASSET_MANIFEST_REL),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "asset_manifest_hash": hash,
+            "ui_version": hash,
+            "assets": assets,
+        }))
+        .unwrap(),
+    );
+
+    assert_eq!(manifest_key_to_repo_rel("ui/shell_boot.js").unwrap(), "ui/dist/shell_boot.js");
+    assert_eq!(manifest_key_to_repo_rel("ui/shell.html").unwrap(), "ui/shell.html");
+    assert_eq!(verify_asset_manifest(&repo).unwrap().asset_count, 3);
+
+    // With shell_boot.js on disk, missing it in the diff is still stale; post-build check passes.
+    assert!(find_stale_frontend_output(&repo, &wrong_bundle, false)
+        .unwrap()
+        .contains("ui/dist/shell_boot.js"));
+    assert!(find_post_build_frontend_defect(
+        &repo,
+        &[RepoChangedFile::new("ui/shell/shell_boot.ts", false)]
+    )
+    .is_none());
+    // Deleting ui/shell/shell_boot.ts while ui/dist/shell_boot.js remains is flagged as stale.
+    assert!(find_post_build_frontend_defect(
+        &repo,
+        &[RepoChangedFile::new("ui/shell/shell_boot.ts", true)]
+    )
+    .unwrap()
+    .contains("ui/dist/shell_boot.js"));
+
+    let ready_shell = [
+        RepoChangedFile::new("ui/shell/shell_boot.ts", false),
+        RepoChangedFile::new("ui/dist/shell_boot.js", false),
+        RepoChangedFile::new("ui/dist/shell.html", false),
+        RepoChangedFile::new(ASSET_MANIFEST_REL, false),
+    ];
+    assert_eq!(
+        classify_ui_only_diff(&repo, &ready_shell, false),
+        UiDiffClassification::Ready {
+            servable_files: vec![
+                ASSET_MANIFEST_REL.to_string(),
+                "ui/dist/shell.html".to_string(),
+                "ui/dist/shell_boot.js".to_string(),
+            ],
+        }
+    );
+    assert_eq!(classify_batch_tier(Some(&repo), &ready_shell, &["plugins"]), BatchTier::UiOnly);
+    assert_eq!(classify_batch_tier(None, &ready_shell, &["plugins"]), BatchTier::UiOnly);
+
+    // Deletions and non-allowlisted shell/html files fail closed to binary build.
+    for bad in [
+        RepoChangedFile::new("ui/dist/shell.html", true),
+        RepoChangedFile::new("ui/dist/shell_boot.js", true),
+        RepoChangedFile::new("ui/dist/index.html", false),
+        RepoChangedFile::new("ui/shell/tsconfig.json", false),
+        RepoChangedFile::new("ui/shell/other.ts", false),
+    ] {
+        assert!(
+            matches!(
+                classify_ui_only_diff(&repo, std::slice::from_ref(&bad), false),
+                UiDiffClassification::RequiresBinaryBuild { .. }
+            ),
+            "expected RequiresBinaryBuild for {bad:?}"
+        );
+    }
+
+    // Staging copies shell.html and shell_boot.js, passes manifest verification on the staged
+    // overlay itself, and excludes shell_boot.ts, tsconfig.json, index.html, and embedded_assets.in.
+    let staged_dir = tmp.path().join("staged");
+    let staged = stage_ui_assets_from_repo(&repo, &staged_dir).unwrap();
+    assert_eq!(fs::read(staged_dir.join("ui/dist/shell.html")).unwrap(), shell_html);
+    assert_eq!(fs::read(staged_dir.join("ui/dist/shell_boot.js")).unwrap(), shell_boot_js);
+    assert!(!staged_dir.join("ui/shell/shell_boot.ts").exists());
+    assert!(!staged_dir.join("ui/shell/tsconfig.json").exists());
+    assert!(!staged_dir.join("ui/dist/index.html").exists());
+    assert!(!staged_dir.join("ui/dist/embedded_assets.in").exists());
+    assert_eq!(verify_asset_manifest(&staged_dir).unwrap().asset_count, 3);
+    assert_eq!(compute_ui_assets_dir_sha256(&staged_dir).unwrap(), staged.assets_sha256);
+}

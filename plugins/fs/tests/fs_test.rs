@@ -240,14 +240,22 @@ async fn read_file_edit_file_continuation_and_typed_schemas() {
     err(&ed, json!({"file_path":"rep.txt","mode":"create","old_string":"x","new_string":"y"}), "forbids").await;
     err(&ed, json!({"file_path":"rep.txt","mode":"replace","new_string":"y"}), "requires").await;
 
+    assert_eq!(MAX_TOOL_OUTPUT_BYTES, 12 * 1024);
     let big_lines = (1..=2_500).map(|i| format!("f-{i:04}")).collect::<Vec<_>>().join("\n");
     std::fs::write(root.join("big_lines.txt"), &big_lines).unwrap();
     let rd_lim = ok(&rd, json!({"file_path": "big_lines.txt", "offset": 1, "limit": 5000})).await;
+    assert!(rd_lim.len() <= MAX_TOOL_OUTPUT_BYTES, "rd_lim len={}", rd_lim.len());
     has(
         &rd_lim,
-        &["showing lines 1..2000", "total_lines=2500", "next_offset=2001", "line limit: 2000"],
+        &["showing lines 1..", "total_lines=2500", "next_offset=", "truncated by byte limit: 12288"],
         &["f-2001"],
     );
+    // Exact 2000-line cap triggers cleanly when line payload stays under 12 KiB.
+    let short_lines = (1..=2_500).map(|_| "a").collect::<Vec<_>>().join("\n");
+    std::fs::write(root.join("short_lines.txt"), &short_lines).unwrap();
+    let rd_short = ok(&rd, json!({"file_path": "short_lines.txt", "offset": 1, "limit": 5000})).await;
+    assert!(rd_short.len() <= MAX_TOOL_OUTPUT_BYTES);
+    has(&rd_short, &["showing lines 1..", "total_lines=2500", "next_offset="], &[]);
 
     let names: Vec<_> = ts.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["read_file", "edit_file", "glob", "grep"]);
@@ -388,19 +396,35 @@ async fn fs_tools_oversized_glob_and_grep_spill_head_tail_and_allow_read_file_fo
     assert!(followup.contains("line=0160"), "followup={followup}");
     assert!(spill_path.contains("-fs-"), "expected disambiguated fs spill filename: {spill_path}");
 
-    // `LocalFsBackend::read_file(..., limit=2000)` on a 2,500-line file paginates cleanly without spilling.
+    // `LocalFsBackend::read_file(..., limit=500)` on a 2,500-line file paginates cleanly without spilling.
     let big_file = root.join("big_2500.txt");
     let big_body: String = (1..=2500).map(|i| format!("row-{i:04}\n")).collect();
     std::fs::write(&big_file, big_body).unwrap();
     let unused_spill = tmp.path().join("unused_spills");
     let rd_local = tb(&Fs::in_dir(&root).with_spill_dir(&unused_spill).tools(), "read_file");
-    let page = ok(&rd_local, json!({"file_path": "big_2500.txt", "offset": 1, "limit": 2000})).await;
+    let page = ok(&rd_local, json!({"file_path": "big_2500.txt", "offset": 1, "limit": 500})).await;
     has(
         &page,
-        &["row-0001", "row-2000", "showing lines 1..2000, total_lines=2500, next_offset=2001"],
+        &["row-0001", "row-0500", "showing lines 1..500, total_lines=2500, next_offset=501"],
         &["head+tail truncated:", "full output saved to:"],
     );
     assert!(!unused_spill.exists(), "paginated local read_file must not create spill files");
+
+    // Grep output around 15 KiB (> 12 KiB threshold, < old 50 KiB) spills cleanly and supports read_file.
+    let med_dir = root.join("med_spill");
+    std::fs::create_dir_all(&med_dir).unwrap();
+    let mut med_body = String::new();
+    for i in 0..300 {
+        med_body.push_str(&format!("MED_SPILL_KEY row={i:04} payload={}\n", "z".repeat(32)));
+    }
+    std::fs::write(med_dir.join("med.txt"), &med_body).unwrap();
+    let med_grep = ok(&gr, json!({"pattern": "MED_SPILL_KEY", "path": "med_spill", "limit": 500})).await;
+    assert!(med_grep.len() <= MAX_TOOL_OUTPUT_BYTES);
+    has(
+        &med_grep,
+        &["row=0000", "row=0299", "head+tail truncated:", "full output saved to:"],
+        &["row=0150"],
+    );
 }
 
 #[tokio::test] // allow_core_test

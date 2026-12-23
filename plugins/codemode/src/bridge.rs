@@ -281,7 +281,7 @@ impl HostToolClient for InprocToolClient {
         Box::pin(async move {
             let ctx = self.ctx.lock().await;
             let allowed = ctx.authorized_tool_names();
-            let tools = ctx
+            let ordered: std::collections::BTreeMap<String, ToolDescriptor> = ctx
                 .funcs
                 .iter()
                 .filter(|f| f.is_tool() && !f.name.is_empty() && !is_reserved_tool(&f.name))
@@ -290,8 +290,9 @@ impl HostToolClient for InprocToolClient {
                         .as_ref()
                         .is_none_or(|names| names.iter().any(|n| n == &f.name))
                 })
-                .map(descriptor_from_func)
+                .map(|f| (f.name.clone(), descriptor_from_func(f)))
                 .collect();
+            let tools = ordered.into_values().collect();
             Ok(tools)
         })
     }

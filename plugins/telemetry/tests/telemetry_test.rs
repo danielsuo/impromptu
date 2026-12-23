@@ -132,7 +132,7 @@ fn write_oop_telemetry_config(
     std::fs::write(
         &cfg,
         format!(
-            "[plugins]\npaths = [\"{}\"]\n\n[plugins.telemetry]\nallow = [\"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"io.stdout\"]\nread_tables = [\"models\"]\nwrite_tables = [\"usage\"]\n\n[plugins.telemetry.env]\nIMP_TELEMETRY_PATH = \"{}\"\nIMP_TELEMETRY_CONSOLE = \"{c_flag}\"\nIMP_TELEMETRY_PREFIX = \"test\"\nIMP_TELEMETRY_JSONL = \"{j_flag}\"\n",
+            "[plugins]\npaths = [\"{}\"]\n\n[plugins.telemetry]\nallow = [\"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"io.stdout\"]\nread_tables = [\"models\"]\nwrite_tables = [\"usage_events\", \"quota_profiles\", \"quota_snapshots\", \"usage_source_cursors\"]\n\n[plugins.telemetry.env]\nIMP_TELEMETRY_PATH = \"{}\"\nIMP_TELEMETRY_CONSOLE = \"{c_flag}\"\nIMP_TELEMETRY_PREFIX = \"test\"\nIMP_TELEMETRY_JSONL = \"{j_flag}\"\n",
             pdir.display(),
             tel_path.display()
         ),
@@ -363,13 +363,17 @@ async fn telemetry_ndjson_stdio_console_verbose_and_jsonl_output() {
     let stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     let emits: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let emit_notify = Arc::new(tokio::sync::Notify::new());
     let emits_cb = emits.clone();
+    let emit_notify_cb = emit_notify.clone();
     let mut reg = RpcRegistry::new();
     reg.register_notify(METHOD_EVENT_EMIT, move |msg: EmitMsg| {
         let emits_cb = emits_cb.clone();
+        let emit_notify_cb = emit_notify_cb.clone();
         async move {
             assert_eq!(msg.kind, "io.stdout");
             emits_cb.lock().unwrap().push(msg.payload);
+            emit_notify_cb.notify_one();
             Ok(())
         }
     })
@@ -415,17 +419,44 @@ async fn telemetry_ndjson_stdio_console_verbose_and_jsonl_output() {
         .await
         .unwrap();
     }
+    // Wait for the final turn.done console & JSONL emits before shutting down so
+    // slow/deprioritized hosts cannot truncate in-flight notifications on close.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let notified = emit_notify.notified();
+            let done = {
+                let guard = emits.lock().unwrap();
+                let has_console = guard.iter().any(|p| p["text"].as_str() == Some("[imp] #1: hi"));
+                let has_jsonl = guard.iter().any(|p| {
+                    p["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with('{') && t.contains("\"event\":\"turn.done\""))
+                });
+                has_console && has_jsonl
+            };
+            if done {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await;
     peer.notify(
         METHOD_PLUGIN_SHUTDOWN,
         serde_json::to_value(ShutdownParams { reason: "done".into() }).unwrap(),
     )
     .await
     .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    peer.close();
-    peer.wait_closed().await;
+    if tokio::time::timeout(std::time::Duration::from_secs(10), peer.wait_closed()).await.is_err() {
+        peer.close();
+        peer.wait_closed().await;
+    }
     drop(peer);
-    assert!(child.wait().await.unwrap().success());
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("telemetry child exited within 10s after shutdown")
+        .unwrap();
+    assert!(status.success());
     let emits = emits.lock().unwrap().clone();
 
     let texts: Vec<(String, bool)> = emits
@@ -473,6 +504,7 @@ fn telemetry_formatters_and_usage_accumulator_contracts() {
         tokens_cached: 60,
         tokens_cache_write_5m: 20,
         tokens_cache_write_1h: 10,
+        tokens_cache_write_other: 0,
         cost_usd: Some(0.025),
         cost_source: Some(CostSource::ProviderReported),
         model: Some("anthropic/claude-opus-4-6".into()),
@@ -568,7 +600,8 @@ fn telemetry_resolves_model_from_reply_and_tape_env_fallbacks() {
 }
 
 #[test]
-fn build_step_usage_record_handles_success_and_429_with_model_meta() {
+fn build_live_usage_event_handles_success_and_429_with_model_meta() {
+    use impromptu_telemetry::{build_live_usage_event, LiveEventContext, SourceKind};
     let model_row = json!({
         "id": "model-pro-high",
         "provider": "acme",
@@ -586,28 +619,35 @@ fn build_step_usage_record_handles_success_and_429_with_model_meta() {
         "cost_usd": 0.025,
         "cost_source": "provider_reported"
     });
-    let ok_rec = impromptu_telemetry::build_step_usage_record(
-        1_700_000_000_000,
-        "w-usage",
-        None,
-        Some(&model_row),
-        None,
+    let ok_ev = build_live_usage_event(
+        &LiveEventContext {
+            ts_ms: 1_700_000_000_000,
+            host: "local",
+            agent_id: "w-usage",
+            role: None,
+            session_id: Some("sess-1"),
+            task_id: None,
+            turn_seq: Some(1),
+            model_hint: None,
+            model_row: Some(&model_row),
+            agent_row: None,
+            is_error_event: false,
+        },
         &ok_payload,
-    )
-    .normalized()
-    .unwrap();
-    assert_eq!(ok_rec.provider, "acme");
-    assert_eq!(ok_rec.endpoint, "acme:prod");
-    assert_eq!(ok_rec.bucket_key, "acme:prod:daily");
-    assert_eq!(ok_rec.model, "model-pro-high");
-    assert_eq!(ok_rec.tokens_in, 1000);
-    assert_eq!(ok_rec.tokens_cached, 400);
-    assert_eq!(ok_rec.tokens_out, 250);
-    assert_eq!(ok_rec.tokens_thought, 50);
-    assert_eq!(ok_rec.latency_ms, Some(123));
-    assert_eq!(ok_rec.billed_usd, Some(0.025));
-    assert_eq!(ok_rec.errors_429, 0);
-    assert_eq!(ok_rec.source, "live");
+    );
+    assert_eq!(ok_ev.target.provider, "acme");
+    assert_eq!(ok_ev.target.endpoint, "acme:prod");
+    assert_eq!(ok_ev.target.bucket_key, "acme:prod:daily");
+    assert_eq!(ok_ev.target.model, "model-pro-high");
+    let toks = ok_ev.tokens.as_ref().unwrap();
+    assert_eq!(toks.input_uncached, Some(600));
+    assert_eq!(toks.cache_read, Some(400));
+    assert_eq!(toks.output_visible, Some(250));
+    assert_eq!(toks.output_thought, Some(50));
+    assert_eq!(ok_ev.outcome.latency_ms, Some(123));
+    assert_eq!(ok_ev.cost.as_ref().and_then(|c| c.billed_usd), Some(0.025));
+    assert_eq!(ok_ev.outcome.errors_429, 0);
+    assert_eq!(ok_ev.provenance.source_kind, SourceKind::LiveTurn);
 
     let err_payload = json!({
         "error": "HTTP 429 quota exhausted"
@@ -616,31 +656,52 @@ fn build_step_usage_record_handles_success_and_429_with_model_meta() {
         "spec": { "model": "model-pro-high" },
         "meta": {}
     });
-    let err_rec = impromptu_telemetry::build_step_usage_record(
-        1_700_000_001_000,
-        "w-usage",
-        None,
-        Some(&model_row),
-        Some(&agent_row),
+    let err_ev = build_live_usage_event(
+        &LiveEventContext {
+            ts_ms: 1_700_000_001_000,
+            host: "local",
+            agent_id: "w-usage",
+            role: None,
+            session_id: Some("sess-1"),
+            task_id: None,
+            turn_seq: Some(2),
+            model_hint: None,
+            model_row: Some(&model_row),
+            agent_row: Some(&agent_row),
+            is_error_event: true,
+        },
         &err_payload,
-    )
-    .normalized()
-    .unwrap();
-    assert_eq!(err_rec.model, "model-pro-high");
-    assert_eq!(err_rec.bucket_key, "acme:prod:daily");
-    assert_eq!(err_rec.http_status, Some(429));
-    assert_eq!(err_rec.errors_429, 1);
+    );
+    assert_eq!(err_ev.target.model, "model-pro-high");
+    assert_eq!(err_ev.target.bucket_key, "acme:prod:daily");
+    assert_eq!(err_ev.outcome.http_status, Some(429));
+    assert_eq!(err_ev.outcome.errors_429, 1);
 }
 
 #[tokio::test] // allow_core_test
 async fn oop_telemetry_step_done_persists_usage_and_429_via_rpc() {
-    use crate::common::run_turn;
     use impromptu_core::plugin::{load_plugins_from_config, Capability, CapabilitySet};
     use impromptu_turn::plugin::ExecPlugins;
-    use impromptu_models::{model_from_json, upsert_models_for_provider, ModelMeta};
     use impromptu_services::plugin_bridge::StorePluginBridge;
-    use impromptu_store::{open_store_path, Caller, NodePutReq};
-    use impromptu_telemetry::{query_usage_window, UsageQuery};
+    use impromptu_store::{open_store_path, store_table, Caller, NodePutReq};
+    use impromptu_telemetry::{query_usage_events_filtered, SourceKind, UsageEventQuery};
+
+    store_table! {
+        #[derive(Default, serde::Serialize, serde::Deserialize)]
+        #[serde(default)]
+        struct TestModelRow {
+            table: "models",
+            pk: id,
+            versioned: false,
+            columns: {
+                id: Text,
+                provider: Text,
+                surface: Option<Text>,
+                bucket_id: Option<Text>,
+                meta: Json,
+            },
+        }
+    }
 
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("usage_e2e.db");
@@ -653,7 +714,7 @@ async fn oop_telemetry_step_done_persists_usage_and_429_via_rpc() {
     std::fs::write(
         &cfg,
         format!(
-            "[store]\npath = \"{}\"\n\n[plugins]\npaths = [\"{}\"]\n\n[plugins.telemetry]\nallow = [\"events.blocking\", \"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"io.stdout\"]\nread_tables = [\"models\"]\nwrite_tables = [\"usage\"]\n\n[plugins.telemetry.env]\nIMP_TELEMETRY_PATH = \"{}\"\nIMP_TELEMETRY_CONSOLE = \"0\"\nIMP_TELEMETRY_JSONL = \"1\"\n",
+            "[store]\npath = \"{}\"\n\n[plugins]\npaths = [\"{}\"]\n\n[plugins.telemetry]\nallow = [\"events.blocking\", \"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"io.stdout\"]\nread_tables = [\"models\"]\nwrite_tables = [\"usage_events\", \"usage_source_cursors\"]\n\n[plugins.telemetry.env]\nIMP_TELEMETRY_PATH = \"{}\"\nIMP_TELEMETRY_CONSOLE = \"0\"\nIMP_TELEMETRY_JSONL = \"1\"\n",
             db.display(),
             pdir.display(),
             tel_path.display()
@@ -663,26 +724,21 @@ async fn oop_telemetry_step_done_persists_usage_and_429_via_rpc() {
 
     let store = open_store_path(&db).unwrap();
     let caller = Caller::new("human:owner");
-    impromptu_models::ensure_model_tables(&store).unwrap();
-    let mut m_meta = json!({});
-    ModelMeta {
-        bucket_key: Some("acme:prod:daily".into()),
-        surface: Some("acme:prod".into()),
-        in_config: true,
-        ..Default::default()
-    }
-    .merge_into(&mut m_meta);
-    let model = model_from_json(&json!({
-        "id": "model-pro-high",
-        "provider": "acme",
-        "surface": "acme:prod",
-        "bucket_id": "daily",
-        "status": "live",
-        "available": true,
-        "meta": m_meta,
-    }))
-    .unwrap();
-    upsert_models_for_provider(&store, &caller, "acme", &[model], store.now_ms()).unwrap();
+    store.ensure_record_table::<TestModelRow>().unwrap();
+    store
+        .table_put(
+            &caller,
+            &TestModelRow {
+                id: "model-pro-high".into(),
+                provider: "acme".into(),
+                surface: Some("acme:prod".into()),
+                bucket_id: Some("daily".into()),
+                meta: json!({ "bucket_key": "acme:prod:daily", "surface": "acme:prod", "in_config": true }),
+            },
+            None,
+            false,
+        )
+        .unwrap();
     store
         .node_put(
             &caller,
@@ -711,32 +767,40 @@ async fn oop_telemetry_step_done_persists_usage_and_429_via_rpc() {
     let layouts = exec.layout_descriptors();
     bridge.attach(&store, "w-usage", &tables, &widgets, &layouts).unwrap();
 
+    use impromptu_turn::Turn;
     let mut ctx = Context::with_model(Arc::new(MockModel::scripted(vec![
         Ok(mr(vec![], "ok", 123, 25, [1000, 250, 50, 400], 0.025)),
         Err("HTTP 429 quota exhausted".into()),
     ])));
+    Turn::default().register(&mut ctx);
     exec.register(&mut ctx);
+    let q = ctx
+        .event_queue
+        .get_or_insert_with(impromptu_core::EventQueue::default)
+        .clone();
+    q.push(Event::new("external", json!({"source": "user", "text": "hello"})));
+    q.push(Event::new("shutdown", serde_json::Value::Null));
+    let _ = impromptu_turn::run_turn_loop(&mut ctx).await;
 
-    let _ = run_turn(ctx, "hello").await;
-
-    let rows = query_usage_window(
+    let rows = query_usage_events_filtered(
         &store,
-        &UsageQuery { agent_id: Some("w-usage".into()), ..Default::default() },
+        &UsageEventQuery { agent_id: Some("w-usage".into()), ..Default::default() },
     )
     .unwrap();
-    assert_eq!(rows.len(), 1, "expected persisted usage row for step.done: {rows:?}");
-    assert_eq!(rows[0].provider, "acme");
-    assert_eq!(rows[0].endpoint, "acme:prod");
-    assert_eq!(rows[0].bucket_key, "acme:prod:daily");
-    assert_eq!(rows[0].model, "model-pro-high");
-    assert_eq!(rows[0].tokens_in, 1000);
-    assert_eq!(rows[0].tokens_cached, 400);
-    assert_eq!(rows[0].tokens_out, 250);
-    assert_eq!(rows[0].tokens_thought, 50);
-    assert_eq!(rows[0].latency_ms, Some(123));
-    assert_eq!(rows[0].billed_usd, Some(0.025));
-    assert_eq!(rows[0].errors_429, 0);
-    assert_eq!(rows[0].source, "live");
+    assert_eq!(rows.len(), 1, "expected persisted usage_events row for step.done: {rows:?}");
+    assert_eq!(rows[0].target.provider, "acme");
+    assert_eq!(rows[0].target.endpoint, "acme:prod");
+    assert_eq!(rows[0].target.bucket_key, "acme:prod:daily");
+    assert_eq!(rows[0].target.model, "model-pro-high");
+    let toks = rows[0].tokens.as_ref().unwrap();
+    assert_eq!(toks.input_uncached, Some(600));
+    assert_eq!(toks.cache_read, Some(400));
+    assert_eq!(toks.output_visible, Some(250));
+    assert_eq!(toks.output_thought, Some(50));
+    assert_eq!(rows[0].outcome.latency_ms, Some(123));
+    assert_eq!(rows[0].cost.as_ref().and_then(|c| c.billed_usd), Some(0.025));
+    assert_eq!(rows[0].outcome.errors_429, 0);
+    assert_eq!(rows[0].provenance.source_kind, SourceKind::LiveTurn);
 
     // Second turn failing with HTTP 429 also enriches model from agents table and records errors_429 = 1.
     let mut specs2 = load_plugins_from_config(Some(&cfg)).unwrap();
@@ -754,17 +818,562 @@ async fn oop_telemetry_step_done_persists_usage_and_429_via_rpc() {
     bridge2.attach(&store, "w-usage", &tables2, &[], &[]).unwrap();
     let mut ctx2 =
         Context::with_model(Arc::new(MockModel::scripted(vec![Err("HTTP 429 quota exhausted".into())])));
+    Turn::default().register(&mut ctx2);
     exec2.register(&mut ctx2);
-    let _ = run_turn(ctx2, "hit 429").await;
+    let q2 = ctx2
+        .event_queue
+        .get_or_insert_with(impromptu_core::EventQueue::default)
+        .clone();
+    q2.push(Event::new("external", json!({"source": "user", "text": "hit 429"})));
+    q2.push(Event::new("shutdown", serde_json::Value::Null));
+    let _ = impromptu_turn::run_turn_loop(&mut ctx2).await;
 
-    let rows2 = query_usage_window(
+    let rows2 = query_usage_events_filtered(
         &store,
-        &UsageQuery { agent_id: Some("w-usage".into()), ..Default::default() },
+        &UsageEventQuery { agent_id: Some("w-usage".into()), ..Default::default() },
     )
     .unwrap();
-    assert_eq!(rows2.len(), 2, "expected both success and 429 usage rows: {rows2:?}");
-    assert_eq!(rows2[1].model, "model-pro-high");
-    assert_eq!(rows2[1].bucket_key, "acme:prod:daily");
-    assert_eq!(rows2[1].http_status, Some(429));
-    assert_eq!(rows2[1].errors_429, 1);
+    assert_eq!(rows2.len(), 2, "expected both success and 429 usage_events rows: {rows2:?}");
+    assert_eq!(rows2[1].target.model, "model-pro-high");
+    assert_eq!(rows2[1].target.bucket_key, "acme:prod:daily");
+    assert_eq!(rows2[1].outcome.http_status, Some(429));
+    assert_eq!(rows2[1].outcome.errors_429, 1);
+}
+
+#[tokio::test] // allow_core_test
+async fn oop_telemetry_persists_retried_429_and_completed_turn_in_usage_events() {
+    use impromptu_core::plugin::{load_plugins_from_config, Capability, CapabilitySet};
+    use impromptu_services::plugin_bridge::StorePluginBridge;
+    use impromptu_store::{open_store_path, store_table, Caller, NodePutReq};
+    use impromptu_telemetry::query_usage_events;
+    use impromptu_turn::plugin::ExecPlugins;
+    use impromptu_turn::policy::TurnRetry;
+    use impromptu_turn::Turn;
+
+    store_table! {
+        #[derive(Default, serde::Serialize, serde::Deserialize)]
+        #[serde(default)]
+        struct TestModelRow {
+            table: "models",
+            pk: id,
+            versioned: false,
+            columns: {
+                id: Text,
+                provider: Text,
+                surface: Option<Text>,
+                bucket_id: Option<Text>,
+                meta: Json,
+            },
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("retry_e2e.db");
+    let tel_path = tmp.path().join("t_retry.jsonl");
+    let manifest_raw = std::fs::read_to_string(find_telemetry_plugin_toml()).unwrap();
+    let pdir = tmp.path().join("telemetry");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(pdir.join("plugin.toml"), manifest_raw).unwrap();
+    let cfg = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[store]\npath = \"{}\"\n\n[plugins]\npaths = [\"{}\"]\n\n[plugins.telemetry]\nallow = [\"events.blocking\", \"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"io.stdout\"]\nread_tables = [\"models\"]\nwrite_tables = [\"usage_events\", \"quota_profiles\", \"quota_snapshots\", \"usage_source_cursors\"]\n\n[plugins.telemetry.env]\nIMP_TELEMETRY_PATH = \"{}\"\nIMP_TELEMETRY_CONSOLE = \"0\"\nIMP_TELEMETRY_JSONL = \"1\"\n",
+            db.display(),
+            pdir.display(),
+            tel_path.display()
+        ),
+    )
+    .unwrap();
+
+    let store = open_store_path(&db).unwrap();
+    let caller = Caller::new("human:owner");
+    store.ensure_record_table::<TestModelRow>().unwrap();
+    store
+        .table_put(
+            &caller,
+            &TestModelRow {
+                id: "model-pro-high".into(),
+                provider: "acme".into(),
+                surface: Some("acme:prod".into()),
+                bucket_id: Some("daily".into()),
+                meta: json!({ "bucket_key": "acme:prod:daily", "surface": "acme:prod", "in_config": true }),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    store
+        .node_put(
+            &caller,
+            NodePutReq {
+                id: Some("agent:w-retry".into()),
+                tags: vec!["actor".into(), "agent".into()],
+                body: json!({"spec": {"model": "model-pro-high"}, "meta": {}}),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let mut specs = load_plugins_from_config(Some(&cfg)).unwrap();
+    specs[0].allowed = CapabilitySet(
+        [Capability::EventsBlocking, Capability::EventsObserve, Capability::EventsEmit, Capability::Tables]
+            .into_iter()
+            .collect(),
+    );
+    let bridge = std::sync::Arc::new(StorePluginBridge::default());
+    let mut exec = ExecPlugins::from_specs(specs)
+        .with_agent_id("w-retry")
+        .with_store_bridge(bridge.clone());
+    exec.prepare().await.unwrap();
+    let tables = exec.declared_tables_by_plugin();
+    bridge.attach(&store, "w-retry", &tables, &[], &[]).unwrap();
+
+    // First attempt returns HTTP 429 (retried by TurnRetry), second attempt succeeds!
+    // Then a second turn returns HTTP 503 (retried) and succeeds, exercising errors_other +
+    // requests_429_tracked == 1 on both 429 and 503 attempts and on completed turns.
+    let mut ctx = Context::with_model(Arc::new(MockModel::scripted(vec![
+        Err("[model_error status=429 kind=rate_limit retryable=true] HTTP 429 rate limit exceeded".into()),
+        Ok(mr(vec![], "recovered ok", 80, 15, [500, 100, 20, 200], 0.015)),
+        Err("[model_error status=503 kind=server_error retryable=true] HTTP 503 unavailable".into()),
+        Ok(mr(vec![], "ok after 503", 60, 10, [100, 20, 0, 0], 0.005)),
+    ])));
+    Turn::default().register(&mut ctx);
+    TurnRetry {
+        max_model_retries: 2,
+        retry_base_delay_ms: 1,
+        retry_max_delay_ms: 2,
+        ..Default::default()
+    }
+    .register(&mut ctx);
+    exec.register(&mut ctx);
+
+    let q = ctx
+        .event_queue
+        .get_or_insert_with(impromptu_core::EventQueue::default)
+        .clone();
+    q.push(impromptu_core::Event::new(
+        "external",
+        json!({"source": "cli", "text": "retry test"}),
+    ));
+    q.push(impromptu_core::Event::new(
+        "external",
+        json!({"source": "cli", "text": "retry 503 test"}),
+    ));
+    q.push(impromptu_core::Event::new("shutdown", serde_json::Value::Null));
+    let out = impromptu_turn::run_turn_loop(&mut ctx).await.unwrap();
+    assert_eq!(out.value.as_str(), Some("ok after 503"));
+
+    let events = query_usage_events(&store, 0, None, None, 20).unwrap();
+    assert_eq!(events.len(), 4, "expected 429 + ok + 503 + ok in usage_events: {events:?}");
+    let err_ev = events.iter().find(|e| e.outcome.errors_429 == 1).expect("retried 429 event");
+    let err_503 = events.iter().find(|e| e.outcome.errors_other == 1).expect("retried 503 event");
+    let ok_ev = events
+        .iter()
+        .find(|e| e.outcome.completed_turns == 1 && e.provenance.turn_seq == Some(1))
+        .expect("completed turn 1 event");
+    assert_eq!(err_ev.outcome.http_attempts, 1);
+    assert_eq!(err_ev.outcome.completed_turns, 0);
+    assert_eq!(err_ev.outcome.requests_429_tracked, 1);
+    assert_eq!(err_ev.outcome.http_status, Some(429));
+    assert_eq!(err_ev.provenance.attempt_seq, 0);
+    assert!(err_ev.tokens.is_none());
+    assert!(err_ev.dedup_key.is_none());
+    assert_eq!(err_503.outcome.http_attempts, 1);
+    assert_eq!(err_503.outcome.completed_turns, 0);
+    assert_eq!(err_503.outcome.errors_429, 0);
+    assert_eq!(err_503.outcome.errors_other, 1);
+    assert_eq!(err_503.outcome.requests_429_tracked, 1);
+    assert_eq!(err_503.outcome.http_status, Some(503));
+    assert_eq!(ok_ev.provenance.attempt_seq, 1);
+    assert_eq!(ok_ev.outcome.http_attempts, 1);
+    assert_eq!(ok_ev.outcome.requests_429_tracked, 1);
+    assert!(ok_ev.outcome.is_retry);
+    assert_eq!(ok_ev.outcome.http_status, None);
+    assert_eq!(ok_ev.target.context_tier, impromptu_telemetry::ContextTier::Unknown);
+    assert_eq!(ok_ev.target.tier_cutoff_tokens, None);
+    let toks = ok_ev.tokens.as_ref().unwrap();
+    assert_eq!(toks.input_uncached, Some(300));
+    assert_eq!(toks.cache_read, Some(200));
+    assert_eq!(toks.output_visible, Some(100));
+    assert_eq!(toks.output_thought, Some(20));
+
+    // Also verify `build_live_usage_event` preserves split cache_write buckets and ttft_ms without double-counting.
+    let cw_ev = impromptu_telemetry::build_live_usage_event(
+        &impromptu_telemetry::LiveEventContext {
+            ts_ms: 1_760_000_000_000,
+            host: "local",
+            agent_id: "w-retry",
+            role: None,
+            session_id: None,
+            task_id: None,
+            turn_seq: None,
+            model_hint: Some("anthropic:claude-4-sonnet"),
+            model_row: None,
+            agent_row: None,
+            is_error_event: false,
+        },
+        &serde_json::json!({
+            "tokens_in": 1000,
+            "tokens_cache_write": 250,
+            "tokens_cache_write_5m": 120,
+            "tokens_cache_write_1h": 80,
+            "tokens_cache_write_other": 50,
+            "tokens_out": 40,
+            "ttft_ms": 95,
+        }),
+    );
+    let cw_toks = cw_ev.tokens.as_ref().unwrap();
+    assert_eq!(cw_toks.cache_write_5m, Some(120));
+    assert_eq!(cw_toks.cache_write_1h, Some(80));
+    assert_eq!(cw_toks.cache_write_other, Some(50));
+    assert_eq!(cw_ev.outcome.ttft_ms, Some(95));
+    assert_eq!(cw_ev.outcome.latency_ms, None);
+}
+
+#[tokio::test]
+async fn oop_telemetry_ingest_usage_and_quota_via_store_bridge_rpc() {
+    use impromptu_core::plugin::{load_plugins_from_config, Capability, CapabilitySet};
+    use impromptu_services::plugin_bridge::StorePluginBridge;
+    use impromptu_store::open_store_path;
+    use impromptu_telemetry::contract::{
+        IngestQuotaParams, IngestQuotaResult, IngestUsageParams, IngestUsageResult,
+        METHOD_TELEMETRY_INGEST_QUOTA, METHOD_TELEMETRY_INGEST_USAGE,
+    };
+    use impromptu_telemetry::{
+        harness_transcript_event_id, live_turn_event_id, query_quota_profiles,
+        query_quota_snapshots, query_usage_events, CallOutcome, ContextTier, ModelTargetRef,
+        ObservationProvenance, QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaSnapshot,
+        SharingScope, SourceKind, TokenUsage, UsageEvent,
+    };
+    use impromptu_turn::plugin::ExecPlugins;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("bridge_e2e.db");
+    let manifest_raw = std::fs::read_to_string(find_telemetry_plugin_toml()).unwrap();
+    let pdir = tmp.path().join("telemetry");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(pdir.join("plugin.toml"), manifest_raw).unwrap();
+    let cfg = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[store]\npath = \"{}\"\n\n[plugins]\npaths = [\"{}\"]\n\n[plugins.telemetry]\nallow = [\"events.blocking\", \"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"io.stdout\"]\nread_tables = [\"models\"]\nwrite_tables = [\"usage\", \"usage_events\", \"quota_profiles\", \"quota_snapshots\", \"usage_source_cursors\"]\n",
+            db.display(),
+            pdir.display()
+        ),
+    )
+    .unwrap();
+
+    let store = open_store_path(&db).unwrap();
+    let mut specs = load_plugins_from_config(Some(&cfg)).unwrap();
+    specs[0].allowed = CapabilitySet(
+        [
+            Capability::EventsBlocking,
+            Capability::EventsObserve,
+            Capability::EventsEmit,
+            Capability::Tables,
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let bridge = std::sync::Arc::new(StorePluginBridge::default());
+    let mut exec = ExecPlugins::from_specs(specs)
+        .with_agent_id("w-bridge")
+        .with_store_bridge(bridge.clone());
+    exec.prepare().await.unwrap();
+    let tables = exec.declared_tables_by_plugin();
+    let widgets = exec.widget_descriptors();
+    let layouts = exec.layout_descriptors();
+    bridge.attach(&store, "w-bridge", &tables, &widgets, &layouts).unwrap();
+
+    let proxy = exec.plugin_proxy("telemetry").expect("telemetry plugin proxy");
+    let ts = 1_760_000_000_000i64;
+    let transcript = UsageEvent {
+        event_id: harness_transcript_event_id("h1", "ws-a", "/tmp/t.jsonl", 5),
+        dedup_key: Some("bridge-dk-1".into()),
+        ts_ms: ts,
+        provenance: ObservationProvenance {
+            source_kind: SourceKind::HarnessTranscript,
+            source_id: "h1".into(),
+            precedence: 2,
+            host: "ws-a".into(),
+            agent_id: "w-bridge".into(),
+            file_path_or_id: Some("/tmp/t.jsonl".into()),
+            line_or_offset: Some(5),
+            ..Default::default()
+        },
+        target: ModelTargetRef {
+            provider: "anthropic".into(),
+            endpoint: "anthropic-direct".into(),
+            bucket_key: "anthropic:sonnet".into(),
+            model: "claude-sonnet-4".into(),
+            context_tier: ContextTier::Standard,
+            ..Default::default()
+        },
+        tokens: Some(TokenUsage::from_anthropic(Some(10), Some(50), None, None, None, Some(20))),
+        cost: None,
+        outcome: CallOutcome {
+            http_attempts: 1,
+            completed_turns: 1,
+            ..Default::default()
+        },
+    };
+    let r1: IngestUsageResult = serde_json::from_value(
+        proxy
+            .call_rpc(
+                METHOD_TELEMETRY_INGEST_USAGE,
+                serde_json::to_value(IngestUsageParams {
+                    events: vec![transcript],
+                })
+                .unwrap(),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r1, IngestUsageResult { inserted: 1, upgraded: 0, deduped: 0 });
+
+    // Higher-precedence LiveTurn with same `dedup_key` replaces transcript row via `StorePluginBridge`.
+    let live = UsageEvent {
+        event_id: live_turn_event_id("ws-a", "sess-b", 1, 0),
+        dedup_key: Some("bridge-dk-1".into()),
+        ts_ms: ts,
+        provenance: ObservationProvenance {
+            source_kind: SourceKind::LiveTurn,
+            source_id: "live".into(),
+            precedence: 3,
+            host: "ws-a".into(),
+            agent_id: "w-bridge".into(),
+            session_id: Some("sess-b".into()),
+            turn_seq: Some(1),
+            attempt_seq: 0,
+            ..Default::default()
+        },
+        target: ModelTargetRef {
+            provider: "anthropic".into(),
+            endpoint: "anthropic-direct".into(),
+            bucket_key: "anthropic:sonnet".into(),
+            model: "claude-sonnet-4".into(),
+            context_tier: ContextTier::Standard,
+            ..Default::default()
+        },
+        tokens: Some(TokenUsage::from_anthropic(Some(12), Some(50), None, None, None, Some(22))),
+        cost: None,
+        outcome: CallOutcome {
+            http_attempts: 1,
+            completed_turns: 1,
+            latency_ms: Some(150),
+            ..Default::default()
+        },
+    };
+    let r2: IngestUsageResult = serde_json::from_value(
+        proxy
+            .call_rpc(
+                METHOD_TELEMETRY_INGEST_USAGE,
+                serde_json::to_value(IngestUsageParams { events: vec![live] }).unwrap(),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r2, IngestUsageResult { inserted: 0, upgraded: 1, deduped: 0 });
+
+    let q_res: IngestQuotaResult = serde_json::from_value(
+        proxy
+            .call_rpc(
+                METHOD_TELEMETRY_INGEST_QUOTA,
+                serde_json::to_value(IngestQuotaParams {
+                    profiles: vec![QuotaProfile {
+                        bucket_key: "anthropic:sonnet".into(),
+                        display_name: "Sonnet".into(),
+                        pool_kind: QuotaPoolKind::Model,
+                        sharing_scope: SharingScope::SharedUser,
+                        stale_after_ms: 900_000,
+                        updated_ms: ts,
+                        constraints: vec![QuotaConstraint::RollingBudget {
+                            id: "5h".into(),
+                            window_ms: 18_000_000,
+                            unit: "pct".into(),
+                            remaining_fraction: Some(0.9),
+                            remaining_units: None,
+                            limit_units: None,
+                            reset_at_ms: Some(ts + 18_000_000),
+                            burn_pct_per_hr: None,
+                            eta_to_exhaust_ms: None,
+                            scopes_sharing_cap: vec![],
+                        }],
+                        ..Default::default()
+                    }],
+                    snapshots: vec![QuotaSnapshot {
+                        id: String::new(),
+                        bucket_key: "anthropic:sonnet".into(),
+                        constraint_id: "5h".into(),
+                        ts_ms: ts,
+                        remaining_fraction: Some(0.9),
+                        ..Default::default()
+                    }],
+                })
+                .unwrap(),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        q_res,
+        IngestQuotaResult {
+            profiles_upserted: 1,
+            snapshots_upserted: 1,
+        }
+    );
+
+    let stored_events = query_usage_events(&store, ts, Some(ts), None, 10).unwrap();
+    assert_eq!(stored_events.len(), 1);
+    assert_eq!(stored_events[0].provenance.source_kind, SourceKind::LiveTurn);
+    assert_eq!(query_quota_profiles(&store).unwrap().len(), 1);
+    assert_eq!(query_quota_snapshots(&store, Some("anthropic:sonnet"), ts, 10).unwrap().len(), 1);
+
+    // Also test `hello.host.store_target` local SQLite fast-path upgrading row #5,010 via RPC.
+    let db2 = tmp.path().join("host_target_5k.db");
+    let store2 = open_store_path(&db2).unwrap();
+    let mut specs2 = load_plugins_from_config(Some(&cfg)).unwrap();
+    specs2[0].allowed = CapabilitySet(
+        [
+            Capability::EventsBlocking,
+            Capability::EventsObserve,
+            Capability::EventsEmit,
+            Capability::Tables,
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let bridge2 = std::sync::Arc::new(StorePluginBridge::default());
+    let mut exec2 = ExecPlugins::from_specs(specs2)
+        .with_agent_id("w-host-target")
+        .with_store_bridge(bridge2.clone());
+    exec2.apply_host_context(&impromptu_core::plugin::HostContext {
+        store_target: Some(db2.to_string_lossy().into_owned()),
+        ..Default::default()
+    });
+    exec2.prepare().await.unwrap();
+    let tables2 = exec2.declared_tables_by_plugin();
+    bridge2.attach(&store2, "w-host-target", &tables2, &[], &[]).unwrap();
+    let proxy2 = exec2.plugin_proxy("telemetry").expect("telemetry plugin2 proxy");
+
+    let mut bulk = Vec::with_capacity(5_015);
+    for idx in 0..5_015u64 {
+        bulk.push(UsageEvent {
+            event_id: harness_transcript_event_id("h5k", "ws-a", "/tmp/5k.jsonl", idx),
+            dedup_key: Some(format!("dk-5k-{idx}")),
+            ts_ms: ts + 10_000 + idx as i64,
+            provenance: ObservationProvenance {
+                source_kind: SourceKind::HarnessTranscript,
+                source_id: "h5k".into(),
+                precedence: 2,
+                host: "ws-a".into(),
+                agent_id: "w-host-target".into(),
+                file_path_or_id: Some("/tmp/5k.jsonl".into()),
+                line_or_offset: Some(idx),
+                ..Default::default()
+            },
+            target: ModelTargetRef {
+                provider: "anthropic".into(),
+                endpoint: "anthropic-direct".into(),
+                bucket_key: "anthropic:sonnet".into(),
+                model: "claude-sonnet-4".into(),
+                context_tier: ContextTier::Unknown,
+                ..Default::default()
+            },
+            tokens: Some(TokenUsage::from_anthropic(Some(5), Some(0), None, None, None, Some(2))),
+            cost: None,
+            outcome: CallOutcome {
+                http_attempts: 1,
+                completed_turns: 1,
+                ..Default::default()
+            },
+        });
+    }
+    let b_res: IngestUsageResult = serde_json::from_value(
+        proxy2
+            .call_rpc(
+                METHOD_TELEMETRY_INGEST_USAGE,
+                serde_json::to_value(IngestUsageParams { events: bulk }).unwrap(),
+                Some(Duration::from_secs(60)),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(b_res.inserted, 5_015);
+
+    let live_5010 = UsageEvent {
+        event_id: live_turn_event_id("ws-a", "sess-5k", 5010, 0),
+        dedup_key: Some("dk-5k-5010".into()),
+        ts_ms: ts + 15_010,
+        provenance: ObservationProvenance {
+            source_kind: SourceKind::LiveTurn,
+            source_id: "live".into(),
+            precedence: 3,
+            host: "ws-a".into(),
+            agent_id: "w-host-target".into(),
+            session_id: Some("sess-5k".into()),
+            turn_seq: Some(5010),
+            attempt_seq: 0,
+            ..Default::default()
+        },
+        target: ModelTargetRef {
+            provider: "anthropic".into(),
+            endpoint: "anthropic-direct".into(),
+            bucket_key: "anthropic:sonnet".into(),
+            model: "claude-sonnet-4".into(),
+            context_tier: ContextTier::Unknown,
+            ..Default::default()
+        },
+        tokens: Some(TokenUsage::from_anthropic(Some(9), Some(0), None, None, None, Some(3))),
+        cost: None,
+        outcome: CallOutcome {
+            http_attempts: 1,
+            completed_turns: 1,
+            requests_429_tracked: 1,
+            ..Default::default()
+        },
+    };
+    let u_res: IngestUsageResult = serde_json::from_value(
+        proxy2
+            .call_rpc(
+                METHOD_TELEMETRY_INGEST_USAGE,
+                serde_json::to_value(IngestUsageParams {
+                    events: vec![live_5010],
+                })
+                .unwrap(),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(u_res, IngestUsageResult { inserted: 0, upgraded: 1, deduped: 0 });
+    let upgraded_row = query_usage_events(&store2, ts + 15_010, Some(ts + 15_010), None, 10).unwrap();
+    assert_eq!(upgraded_row.len(), 1);
+    assert_eq!(upgraded_row[0].provenance.source_kind, SourceKind::LiveTurn);
+
+    // `tokens_cache_write_other` round-trips through `Usage`, `write_usage_meta`, and `usage_from_map`.
+    let other_u = Usage {
+        tokens_in: 1250,
+        tokens_out: 50,
+        tokens_cached: 800,
+        tokens_cache_write_5m: 200,
+        tokens_cache_write_1h: 100,
+        tokens_cache_write_other: 50,
+        ..Default::default()
+    };
+    let mut rep = ModelReply { text: "ok".into(), ..Default::default() };
+    set_reply_usage(&mut rep, &other_u);
+    assert_eq!(reply_usage(&rep), other_u);
+    assert_eq!(rep.meta["tokens_cache_write_other"], json!(50));
 }

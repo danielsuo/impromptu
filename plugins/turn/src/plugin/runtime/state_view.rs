@@ -88,7 +88,7 @@ fn own_plugin_state(plugin_name: &str, state: &State, include_model_hint: bool) 
         .filter(|(k, _)| {
             *k == plugin_name
                 || k.starts_with(&prefix)
-                || (include_model_hint && *k == "model_hint")
+                || (include_model_hint && (*k == "model_hint" || *k == "models.active"))
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()

@@ -6,11 +6,17 @@ use serde::{Deserialize, Serialize};
 use std::process::Command;
 use std::sync::OnceLock;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct SandboxConfig {
     pub pid_namespace: bool,
+    #[serde(default = "default_true")]
     pub network_namespace: bool,
+    pub require_network_namespace: bool,
     pub mount_namespace: bool,
     pub max_open_files: Option<u64>,
     pub max_processes: Option<u64>,
@@ -19,7 +25,29 @@ pub struct SandboxConfig {
     pub strict: bool,
 }
 
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            pid_namespace: false,
+            network_namespace: true,
+            require_network_namespace: false,
+            mount_namespace: false,
+            max_open_files: None,
+            max_processes: None,
+            max_memory_bytes: None,
+            max_cpu_secs: None,
+            strict: false,
+        }
+    }
+}
+
 impl SandboxConfig {
+    /// Returns a completely unconfined [`SandboxConfig`] (including `network_namespace = false`)
+    /// for callers that explicitly opted out or run without [`crate::SafeShell`].
+    pub fn unconfined() -> Self {
+        Self { network_namespace: false, ..Self::default() }
+    }
+
     pub fn wants_namespace(&self) -> bool {
         self.pid_namespace || self.network_namespace || self.mount_namespace
     }
@@ -32,7 +60,7 @@ impl SandboxConfig {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.wants_namespace() && !self.wants_rlimits()
+        !self.wants_namespace() && !self.wants_rlimits() && !self.require_network_namespace
     }
 }
 
@@ -130,6 +158,20 @@ pub fn cached_sandbox_capabilities() -> &'static SandboxCapabilities {
     CAPS.get_or_init(probe_sandbox_capabilities)
 }
 
+pub(crate) const RING3B_NETNS_DIAG_PREFIX: &str = "Ring 3b network_namespace unavailable";
+
+/// Emits a single structured warning per process when Ring 3b `network_namespace` isolation falls
+/// back gracefully in restricted containers or Forge sandboxes.
+pub fn warn_ring3b_fallback_once(detail: &str) {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    WARNED.get_or_init(|| {
+        let escaped = serde_json::to_string(detail).unwrap_or_else(|_| format!("{detail:?}"));
+        eprintln!(
+            "[sandbox] {{\"event\":\"ring3b_network_namespace_fallback\",\"status\":\"degraded\",\"detail\":{escaped}}}"
+        );
+    });
+}
+
 /// Builds a sandboxed `(program, argv, diagnostics)` tuple by stacking `unshare` and `prlimit`
 /// directly over `program` + `args` via `argv` (zero shell-string interpolation).
 pub fn wrap_command_in_sandbox(
@@ -138,6 +180,12 @@ pub fn wrap_command_in_sandbox(
     sandbox: &SandboxConfig,
     caps: &SandboxCapabilities,
 ) -> Result<(String, Vec<String>, Vec<String>), String> {
+    if sandbox.require_network_namespace && !sandbox.network_namespace {
+        return Err(
+            "sandbox config conflict: require_network_namespace=true requires network_namespace=true"
+                .into(),
+        );
+    }
     if sandbox.is_empty() {
         return Ok((
             program.to_string(),
@@ -150,46 +198,61 @@ pub fn wrap_command_in_sandbox(
     let mut diagnostics: Vec<String> = Vec::new();
 
     if sandbox.wants_namespace() {
-        let mut unsupported = Vec::new();
+        let reason = caps
+            .unshare_detail
+            .as_deref()
+            .unwrap_or("unprivileged user/network/PID namespace unavailable");
+
+        let mut unsupported_other = Vec::new();
         if sandbox.pid_namespace && !caps.pid_namespace_ok {
-            unsupported.push("pid_namespace");
-        }
-        if sandbox.network_namespace && !caps.network_namespace_ok {
-            unsupported.push("network_namespace");
+            unsupported_other.push("pid_namespace");
         }
         if sandbox.mount_namespace && !caps.mount_namespace_ok {
-            unsupported.push("mount_namespace");
+            unsupported_other.push("mount_namespace");
         }
-        if !unsupported.is_empty() {
-            let reason = caps
-                .unshare_detail
-                .as_deref()
-                .unwrap_or("unprivileged user/PID namespace unavailable");
+        if !unsupported_other.is_empty() {
             let msg = format!(
                 "sandbox namespace(s) [{}] unavailable: {reason}",
-                unsupported.join(", ")
+                unsupported_other.join(", ")
             );
             if sandbox.strict {
                 return Err(msg);
             }
             diagnostics.push(msg);
-        } else if let Some(unshare) = &caps.unshare_bin {
-            argv.push(unshare.clone());
-            argv.push("--user".into());
-            if caps.unshare_map_current_user {
-                argv.push("--map-current-user".into());
+        }
+
+        if sandbox.network_namespace && !caps.network_namespace_ok {
+            let msg = format!(
+                "{RING3B_NETNS_DIAG_PREFIX}: {reason}; continuing without CLONE_NEWNET isolation"
+            );
+            if sandbox.require_network_namespace || sandbox.strict {
+                return Err(format!("sandbox namespace(s) [network_namespace] unavailable: {reason}"));
             }
-            if sandbox.pid_namespace {
-                argv.push("--pid".into());
-                argv.push("--fork".into());
+            diagnostics.push(msg);
+        }
+
+        let apply_pid = sandbox.pid_namespace && caps.pid_namespace_ok;
+        let apply_net = sandbox.network_namespace && caps.network_namespace_ok;
+        let apply_mount = sandbox.mount_namespace && caps.mount_namespace_ok;
+        if apply_pid || apply_net || apply_mount {
+            if let Some(unshare) = &caps.unshare_bin {
+                argv.push(unshare.clone());
+                argv.push("--user".into());
+                if caps.unshare_map_current_user {
+                    argv.push("--map-current-user".into());
+                }
+                if apply_pid {
+                    argv.push("--pid".into());
+                    argv.push("--fork".into());
+                }
+                if apply_net {
+                    argv.push("--net".into());
+                }
+                if apply_mount {
+                    argv.push("--mount".into());
+                }
+                argv.push("--".into());
             }
-            if sandbox.network_namespace {
-                argv.push("--net".into());
-            }
-            if sandbox.mount_namespace {
-                argv.push("--mount".into());
-            }
-            argv.push("--".into());
         }
     }
 

@@ -1,5 +1,5 @@
 //! Vendor-neutral `quota_buckets` (`QuotaBucketMeta`) normalization & rollup projection
-//! (`todo/WORKBENCH.md` §§4.2–4.3).
+//! (`specs/workbench.md` §§4.2–4.3).
 //!
 //! Keeps `impromptu_telemetry` free of any `impromptu_models` runtime dependency while enforcing
 //! identical field types, camelCase `QuotaBucketMeta` semantics, reset-window expiry, staleness,
@@ -108,9 +108,9 @@ fn infer_regime(b: &Value, meta: Option<&Map<String, Value>>, has_guardrail: boo
 }
 
 /// Projects normalized `quota_buckets` Store rows (with typed `QuotaBucketMeta`) and optional
-/// `summarize_store_usage` output into capability-driven bucket rollup views.
+/// `query_usage_summary` / `query_usage_series` output into capability-driven bucket rollup views.
 ///
-/// Signal-to-noise invariants (`todo/WORKBENCH.md` §§4.2–4.3):
+/// Signal-to-noise invariants (`specs/workbench.md` §§4.2–4.3):
 /// - `unmetered` (`no_limit == true`) and `unknown` buckets preserve `remainingFraction: null`
 ///   and never coerce omitted/null fractions into fake `0%`.
 /// - `errors429Tracked == false` clears `userQuota429Count1h` and `userQuota429Pct1h` to `null`;
@@ -205,9 +205,8 @@ pub fn project_quota_bucket_rollups(
             });
 
         // Verified 1h user-quota 429s are emitted strictly when `errors429Tracked == Some(true)`.
-        // `UsageAccum::add_record` counts every `UsageRecord` (including 429 rows) in `requests`,
-        // so the 1h rate denominator is `c.requests.max(c.errors_429)` (never double-counting
-        // 429s), and explicit count vs `store_w1h` rate sources are never mixed.
+        // Only `requests_429_tracked` contributes to the 1h rate denominator (never untracked
+        // legacy/import rows), and explicit count vs `store_w1h` rate sources are never mixed.
         let (user_429_count_1h, user_429_pct_1h) = match errors_429_tracked {
             Some(true) => {
                 let explicit_cnt =
@@ -219,13 +218,15 @@ pub fn project_quota_bucket_rollups(
                     Some(_) => None,
                     None => {
                         let c = store_w1h.as_ref()?;
-                        let denom = c.requests.max(c.errors_429);
+                        let denom = c.requests_429_tracked.max(c.errors_429);
                         if denom > 0 {
                             Some(round2(
                                 ((c.errors_429 as f64 / denom as f64) * 100.0).clamp(0.0, 100.0),
                             ))
-                        } else {
+                        } else if c.requests == 0 {
                             Some(0.0)
+                        } else {
+                            None
                         }
                     }
                 });

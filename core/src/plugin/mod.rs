@@ -219,37 +219,25 @@ pub struct DefaultRuntimeBridge;
 
 impl RuntimeBridge for DefaultRuntimeBridge {}
 
-/// Format OSS `--build-info` JSON metadata from package, version, and optional CL/SHA stamps.
+/// Format OSS `--build-info` JSON metadata from package, version, and optional revision/SHA stamps.
 pub fn format_build_info_json(
     package: &str,
     version: &str,
-    cl_raw: Option<&str>,
+    rev_raw: Option<&str>,
     sha_raw: Option<&str>,
     exe_path: Option<&str>,
 ) -> Value {
-    let parse_cl = |raw: Option<&str>| -> Option<u64> {
-        let s = raw.map(str::trim).filter(|s| !s.is_empty())?;
-        let s = s.strip_prefix("cl/").or_else(|| s.strip_prefix('@')).unwrap_or(s);
-        (s.len() >= 6 && s.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| s.parse::<u64>().ok())
-            .flatten()
+    let normalize = |raw: Option<&str>| -> Option<String> {
+        raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
     };
-    let current_cl =
-        parse_cl(cl_raw).or_else(|| parse_cl(std::env::var("IMP_BUILD_CL").ok().as_deref()));
-    let git_sha = sha_raw
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var("IMP_BUILD_SHA")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+    let build_rev = normalize(rev_raw)
+        .or_else(|| normalize(std::env::var("IMP_BUILD_REV").ok().as_deref()));
+    let git_sha = normalize(sha_raw)
+        .or_else(|| normalize(std::env::var("IMP_BUILD_SHA").ok().as_deref()));
     json!({
         "package": package,
         "version": version,
-        "current_cl": current_cl,
+        "build_rev": build_rev,
         "git_sha": git_sha,
         "exe_path": exe_path,
     })
@@ -264,7 +252,7 @@ pub fn maybe_handle_build_info_flag(package: &str, version: &str) -> bool {
     let val = format_build_info_json(
         package,
         version,
-        option_env!("IMP_BUILD_CL"),
+        option_env!("IMP_BUILD_REV"),
         option_env!("IMP_BUILD_SHA"),
         exe.as_deref(),
     );

@@ -17,7 +17,8 @@ use impromptu_core::contracts::{
 use impromptu_core::plugin::{load_spec_from_path_with_default_grant, PluginSpec};
 use impromptu_core::{annotate_contract, annotate_contract_with_lifecycle};
 use impromptu_services::{
-    ContractFindingKind, ContractGraph, ContractSeverity, PluginGroupContract, ToggleCheckError,
+    is_graph_state_key, ContractFindingKind, ContractGraph, ContractSeverity, PluginGroupContract,
+    ToggleCheckError,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -325,6 +326,44 @@ fn check5_state_keys_dangling_orphan_incomplete_pair_glob_and_graph_skip() {
 }
 
 #[test]
+fn check5_graph_state_keys_include_head_seq_without_dangling_findings() {
+    for key in ["nodes", "edges", "events", "head_seq", " head_seq "] {
+        assert!(is_graph_state_key(key), "expected graph state key: {key:?}");
+    }
+    for key in ["", "head_seq:1", "head_seq?since=0", "head_seq_cursor", "swarm.head_seq"] {
+        assert!(!is_graph_state_key(key), "expected non-graph state key: {key:?}");
+    }
+
+    let mut reader = group("store_reader", EntityScope::Store);
+    reader.state_reads = vec![
+        "nodes".into(),
+        "edges".into(),
+        "events".into(),
+        "head_seq".into(),
+        " head_seq ".into(),
+        "head_seq_cursor".into(),
+    ];
+
+    let mut g = ContractGraph::new();
+    g.groups = vec![reader];
+    let rep = g.check();
+
+    let dangling: Vec<&str> = rep
+        .findings
+        .iter()
+        .filter(|f| f.kind == ContractFindingKind::DanglingStateKey)
+        .map(|f| f.subject.as_str())
+        .collect();
+    assert_eq!(
+        dangling,
+        vec!["head_seq_cursor"],
+        "exact Store graph keys (including head_seq) must not dangle: {:?}",
+        rep.findings
+    );
+    assert_eq!(rep.findings.len(), 1, "unexpected extra findings: {:?}", rep.findings);
+}
+
+#[test]
 fn check6_event_schema_compatibility_catches_type_required_and_enum_drift() {
     let mut prod = group("producer", EntityScope::Store);
     prod.emits = vec!["job.finished".into(), "job.progress".into()];
@@ -424,7 +463,8 @@ fn workspace_manifests_pass_strict_and_simulate_toggle_computes_exact_closures()
         })
     );
 
-    // Disabling `wake_router` computes the exact 4-group coordination closure.
+    // Disabling `wake_router` computes the exact 3-group coordination closure (`tasks::task_dag`
+    // uses `lifecycle_emits = ["task.unblocked", ...]` so it stays enabled in solo mode).
     let wake_impact = g
         .simulate_group_toggle(EntityScope::Store, "wake_router", false)
         .expect("simulate wake_router off");
@@ -434,10 +474,10 @@ fn workspace_manifests_pass_strict_and_simulate_toggle_computes_exact_closures()
     assert_eq!(wake_impact.dangling_on.len(), 1);
     assert_eq!(wake_impact.dangling_on[0].plugin, "attention_cap");
     assert_eq!(wake_impact.dangling_on[0].subject, "wake.dispatch");
-    assert_eq!(wake_impact.orphan_emits.len(), 3);
+    assert_eq!(wake_impact.orphan_emits.len(), 2);
     assert_eq!(
         wake_impact.connected_group,
-        vec!["wake_router", "attention_cap", "review_gate", "task_dag"]
+        vec!["wake_router", "attention_cap", "review_gate"]
     );
 
     // Applying the full connected_group disable leaves the Store scope 100% clean (0 errors, 0 warnings),
@@ -455,7 +495,7 @@ fn workspace_manifests_pass_strict_and_simulate_toggle_computes_exact_closures()
         .expect("simulate wake_router on");
     assert_eq!(
         reenable.connected_group,
-        vec!["wake_router", "attention_cap", "review_gate", "task_dag"]
+        vec!["wake_router", "attention_cap", "review_gate"]
     );
     for name in &reenable.connected_group {
         g.group_mut(EntityScope::Store, name).unwrap().enabled = true;
@@ -478,7 +518,6 @@ fn workspace_manifests_pass_strict_and_simulate_toggle_computes_exact_closures()
         (EntityScope::Agent, "safe_fs"),
         (EntityScope::Agent, "safe_net"),
         (EntityScope::Store, "path_locks"),
-        (EntityScope::Store, "pool_caps"),
     ] {
         let imp = g.simulate_group_toggle(scope, leaf, false).unwrap();
         assert!(

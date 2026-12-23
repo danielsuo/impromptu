@@ -57,41 +57,57 @@
   }
 
   #pane-feed,
-  #pane-agents {
+  #pane-tasks,
+  #flywheel,
+  #quota,
+  #agents,
+  #settings {
     background: var(--imp-surface-2);
   }
 
-  #pane-thread {
+  #pane-thread,
+  #pane-task-detail {
     background: var(--imp-surface-1);
   }
 
-  .imp-wb-chat-split > imp-pane[data-thread-hidden='true'] {
+  .imp-wb-chat-split > imp-pane[data-thread-hidden='true'],
+  .imp-wb-tasks-split > imp-pane[data-task-hidden='true'] {
     display: none;
   }
 
   .imp-wb-chat-split[data-thread-hidden='true'] > [data-part='separator'],
-  .imp-wb-chat-split[data-thread-hidden='true'] > [data-part='peek-edge'] {
+  .imp-wb-chat-split[data-thread-hidden='true'] > [data-part='peek-edge'],
+  .imp-wb-tasks-split[data-task-hidden='true'] > [data-part='separator'] {
     display: none;
   }
 
-  .imp-wb-chat-split[data-mobile-thread='true'] {
+  .imp-wb-chat-split[data-mobile-thread='true'],
+  .imp-wb-tasks-split[data-mobile-task='true'] {
     display: flex;
   }
 
   .imp-wb-chat-split[data-mobile-thread='true'] > #pane-feed,
-  .imp-wb-chat-split[data-mobile-thread='true'] > [data-part='separator'] {
+  .imp-wb-chat-split[data-mobile-thread='true'] > [data-part='separator'],
+  .imp-wb-tasks-split[data-mobile-task='true'] > #pane-tasks,
+  .imp-wb-tasks-split[data-mobile-task='true'] > [data-part='separator'] {
     display: none;
   }
 
-  .imp-wb-chat-split[data-mobile-thread='true'] > #pane-thread {
+  .imp-wb-chat-split[data-mobile-thread='true'] > #pane-thread,
+  .imp-wb-tasks-split[data-mobile-task='true'] > #pane-task-detail {
     flex: 1 1 auto;
     grid-column: 1 / -1;
     inline-size: 100%;
     min-inline-size: 0;
     max-inline-size: 100%;
     block-size: 100%;
+    background: var(--imp-surface-2);
     visibility: visible;
     pointer-events: auto;
+  }
+
+  .imp-wb-chat-split[data-mobile-thread='true'] > #pane-thread > .imp-wb-slot > * {
+    background: var(--imp-surface-2);
   }
 
   @keyframes imp-wb-peek-enter {
@@ -145,23 +161,27 @@
   }
 
   .imp-wb-chat-split[data-drawer-thread='true'],
-  .imp-wb-chat-split[data-floating='true'] {
+  .imp-wb-chat-split[data-floating='true'],
+  .imp-wb-tasks-split[data-drawer-task='true'] {
     display: flex;
   }
 
   .imp-wb-chat-split[data-drawer-thread='true'] > #pane-feed,
-  .imp-wb-chat-split[data-floating='true'] > #pane-feed {
+  .imp-wb-chat-split[data-floating='true'] > #pane-feed,
+  .imp-wb-tasks-split[data-drawer-task='true'] > #pane-tasks {
     flex: 1 1 auto;
     inline-size: 100%;
     min-inline-size: 0;
   }
 
   .imp-wb-chat-split[data-drawer-thread='true'] > [data-part='separator'],
-  .imp-wb-chat-split[data-floating='true'] > [data-part='separator'] {
+  .imp-wb-chat-split[data-floating='true'] > [data-part='separator'],
+  .imp-wb-tasks-split[data-drawer-task='true'] > [data-part='separator'] {
     display: none;
   }
 
-  .imp-wb-chat-split > #pane-thread[data-wb-peeking='true'] {
+  .imp-wb-chat-split > #pane-thread[data-wb-peeking='true'],
+  .imp-wb-tasks-split > #pane-task-detail[data-wb-peeking='true'] {
     position: absolute;
     inset-block: 0;
     inset-inline-end: 0;
@@ -210,7 +230,7 @@
     }
   }
 
-  #pane-thread .imp-wb-slot > * {
+  .imp-wb-views .imp-wb-slot > * {
     flex: 1 1 auto;
     inline-size: 100%;
     max-inline-size: 100%;
@@ -219,15 +239,9 @@
     min-block-size: 0;
   }
 
-  #pane-feed .imp-wb-slot > *,
-  #quota .imp-wb-slot > *,
-  #agents .imp-wb-slot > * {
-    flex: 1 1 auto;
-    inline-size: 100%;
-    max-inline-size: 100%;
-    block-size: 100%;
-    min-inline-size: 0;
-    min-block-size: 0;
+  /* <imp-split>'s separator (and peek/float pane frames) already draw the single divider. */
+  #pane-thread .imp-wb-slot > * {
+    border-inline-start: 0;
   }
 
   .imp-wb-solo-scroll {
@@ -329,6 +343,8 @@
   }
 
   .imp-wb-solo-thread-title {
+    flex: 1 1 auto;
+    min-inline-size: 0;
     font-size: var(--imp-fs-xs);
     font-weight: var(--imp-fw-medium);
     color: var(--imp-fg-muted);
@@ -336,5 +352,17 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* Hold plugin-populated chrome clusters invisible until the atomic plugin registration batch
+   * settles so nav columns, omnibox actions, and topbar actions appear at final positions (0 CLS). */
+  imp-shell[data-widget='workbench.shell'][data-plugins-pending='true']
+    :is(.imp-wb-nav, .imp-wb-topbar-right, .imp-omnibox-actions) {
+    visibility: hidden;
+  }
+
+  /* Suppress slide-in entrance when a thread is already open on initial page load. */
+  #pane-thread[data-boot-thread='true'] > .imp-wb-slot > * {
+    animation: none;
   }
 }

@@ -173,18 +173,18 @@ Capabilities (tools, models, transports, storage, turn mechanics) and policies
 write authorization) are **separate `core::Plugin`s** inside the owning domain
 crate — never bundled together:
 
-Crate               | Capability `Plugin` (`kind = "capability"`)                                                                                                             | Decoupled Default-On Policy `Plugin`(s) (`kind = "policy"`)                                                                     | Scope & Policy Contract
-------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | -----------------------
-`plugins/fs/`       | `Fs` (`fs`: `read_file`, `edit_file`, `glob`, `grep`, `fs_watch`, `fs_unwatch`, `fs_list_watches`; emits `fs.changed`)                                  | `SafeFs` (`safe_fs`, `plugins/fs/src/policy.rs`)                                                                                | `agent` · `on = [tool.call, tool.done]`, r/w `fs.read_set` (path/read-before-edit guards)
-`plugins/shell/`    | `Shell` (`shell`: `run_shell_command`, `shell_dry_run`)                                                                                                 | `SafeShell` (`safe_shell`, `plugins/shell/src/policy.rs`) + `LoopBreaker` (`loop_breaker`, `plugins/shell/src/loop_breaker.rs`) | `agent` · `SafeShell` on `tool.call` + supplies `ShellSandbox` only when `safe_shell` is enabled; `LoopBreaker` on `tool.{call,done}`, `step.start`, `turn.{start,done}`, r/w `shell.loop_breaker`, emits `loop_breaker.escalate`
-`plugins/net/`      | `Net` (`net`: emits `external`, `net.request.before`)                                                                                                   | `SafeNet` (`safe_net`, `plugins/net/src/policy.rs`)                                                                             | `agent` · `on = [tool.call, net.request.before]` (egress/host guard)
-`plugins/models/`   | `Models` (`models`: providers, virtual routing, `advisor`, `catalog.delta` / usage sync) · `Gemini` (`gemini`: `gemini/*` provider + `gemini_discover`) | `QuotaGuard` (`quota_guard`, decoupled in `plugins/models/src/policy.rs`)                                                       | `agent` · `on = [model.call, model.error, model.done, quota.cleared, store.event]`, r/w `quota.mark.*`, `quota.cleared.*`, `quota.budget`, `model_hint`, emits `trace.quota_{cooldown,warning}`
-`plugins/turn/`     | `Turn` (`turn`: `RunDriver` step loop)                                                                                                                  | `TurnRetry` (`turn_retry`, `plugins/turn/src/policy.rs`)                                                                        | `agent` · `on = [turn.start, model.error, turn.done, turn.error]`, r/w `turn.error_guard` (transient retry & error cooldown)
-`plugins/tape/`     | `Tape` (`tape`: append-only JSONL trajectory, `TraceDb`, replay, `trace/*` RPC)                                                                         | `Lightbulb` (`lightbulb`, `plugins/tape/src/lightbulb.rs`)                                                                      | `agent` · `on = [turn.done, tool.done, turn.error]`, r/w `lightbulb.signals`, emits `trace.idea_proposed`, silent `idea` `Node`s (never mutates prompt/messages)
-`plugins/skills/`   | `Skills` (`skills`: `SKILL.md` discovery & `turn.start` delta sync, writes `skills.loaded`)                                                             | `SkillGuards` (`skill_guards`, `plugins/skills/src/guards.rs`)                                                                  | `agent` · `on = [turn.start, tool.call, tool.done]`, reads `skills.loaded`, r/w `skills.guard`
-`plugins/services/` | Shared `PluginHost`, `AgentServices` / `StorePluginBridge`, and tool dispatch                                                                           | `ToolPolicy` (`tool_policy`, `plugins/services/src/policy/mod.rs`) · `Rbac` (`rbac`, `plugins/services/src/rbac.rs`)            | `ToolPolicy` (`agent`): `on = [turn.start, tool.call, tool.done]`, `policy.taint` · `Rbac` (`store`): `on = [store.commit.before]`, reads `node:*`
-`plugins/store/`    | `Store` (`store`: graph/ORM/CAS, `StateFn`, `store://`, `StoreWatcher`)                                                                                 | `ProtectedWrites` (`protected_writes`, `plugins/store/src/policy.rs`)                                                           | `store` · `on = [store.commit.before]` (priority `-100`), reads `node:*`, `tag_entries:*`
-`plugins/swarm/`    | `Spawn` (`spawn`: child lifecycle + `agent://`)                                                                                                         | `SpawnLimits` (`spawn_limits`, `agent`) + 7 Store-scope groups (`references/swarm.md` §4)                                       | `SpawnLimits` (`agent`): `on = [spawn.{before,started,exited}]`, r/w `spawn.counts`, `spawn.restart.*`, emits `trace.spawn_circuit_open`
+Crate | Capability `Plugin` (`kind = "capability"`) | Decoupled Default-On Policy `Plugin`(s) (`kind = "policy"`) | Scope & Policy Contract
+--- | --- | --- | ---
+`plugins/fs/` | `Fs` (`fs`: `read_file`, `edit_file`, `glob`, `grep`, `fs_watch`, `fs_unwatch`, `fs_list_watches`; emits `fs.changed`) | `SafeFs` (`safe_fs`, `plugins/fs/src/policy.rs`) | `agent` · `on = [tool.call, tool.done]`, r/w `fs.read_set` (path/read-before-edit guards)
+`plugins/shell/` | `Shell` (`shell`: `run_shell_command`, `shell_dry_run`) | `SafeShell` (`safe_shell`, `plugins/shell/src/policy.rs`) + `LoopBreaker` (`loop_breaker`, `plugins/shell/src/loop_breaker.rs`) | `agent` · `SafeShell` on `tool.call` + `ShellSandbox` when enabled; `LoopBreaker` on `tool.{call,done}`, `step.start`, `turn.{start,done}`, r/w `shell.loop_breaker`, emits `loop_breaker.escalate`
+`plugins/net/` | `Net` (`net`: emits `external`, `net.request.before`) | `SafeNet` (`safe_net`, `plugins/net/src/policy.rs`) | `agent` · `on = [tool.call, net.request.before]` (egress/host guard)
+`plugins/models/` | `Models` (`models`: providers, virtual routing, `advisor`, `catalog.delta` / usage sync) · `Gemini` (`gemini`: `gemini/*` + `gemini_discover`) | `QuotaGuard` (`quota_guard`, `plugins/models/src/policy.rs`) | `agent` · `on = [model.call, model.error, model.done, quota.cleared, store.event]`, r/w `quota.mark.*`, `quota.cleared.*`, `quota.budget`, `model_hint`, emits `trace.quota_{cooldown,warning}`
+`plugins/turn/` | `Turn` (`turn`: `RunDriver` step loop) | `TurnRetry` (`turn_retry`, `plugins/turn/src/policy.rs`) | `agent` · `on = [turn.start, model.error, turn.done, turn.error]`, r/w `turn.error_guard`
+`plugins/tape/` | `Tape` (`tape`: JSONL trajectory, `TraceDb`, replay, `trace/*` RPC) | `Lightbulb` (`lightbulb`, `plugins/tape/src/lightbulb.rs`) | `agent` · `on = [turn.done, tool.done, turn.error]`, r/w `lightbulb.signals`, emits `trace.idea_proposed`, silent `idea` `Node`s (never mutates prompt/messages)
+`plugins/skills/` | `Skills` (`skills`: `SKILL.md` discovery & `turn.start` delta sync, `skills.loaded`) | `SkillGuards` (`skill_guards`, `plugins/skills/src/guards.rs`) | `agent` · `on = [turn.start, tool.call, tool.done]`, reads `skills.loaded`, r/w `skills.guard`
+`plugins/services/` | Shared `PluginHost`, `AgentServices` / `StorePluginBridge`, tool dispatch | `ToolPolicy` (`tool_policy`, `plugins/services/src/policy/mod.rs`) · `Rbac` (`rbac`, `plugins/services/src/rbac.rs`) | `ToolPolicy` (`agent`): `on = [turn.start, tool.call, tool.done]`, `policy.taint` · `Rbac` (`store`): `on = [store.commit.before]`, reads `node:*`
+`plugins/store/` | `Store` (`store`: graph/ORM/CAS, `StateFn`, `store://`, `StoreWatcher`) | `ProtectedWrites` (`protected_writes`, `plugins/store/src/policy.rs`) | `store` · `on = [store.commit.before]` (priority `-100`), reads `node:*`, `tag_entries:*`
+`plugins/swarm/` | `Spawn` (`spawn`: child lifecycle + `agent://`) | `SpawnLimits` (`spawn_limits`, `agent`) + 7 Store-scope groups (`references/swarm.md` §4) | `SpawnLimits` (`agent`): `on = [spawn.{before,started,exited}]`, r/w `spawn.counts`, `spawn.restart.*`, emits `trace.spawn_circuit_open`
 
 Additional single-purpose capability plugins (`plugins/compaction/`,
 `plugins/cron/`, `plugins/mcp/`, `plugins/telemetry/`) follow the same zero
@@ -265,3 +265,103 @@ All land with **zero `core/` edits**:
     way, `core/` only rolls back `state_patch`, `extensions`, and `emit` —
     irreversible external I/O must use the transactional outbox pattern on
     post-commit events with idempotency keys.
+
+--------------------------------------------------------------------------------
+
+## 6. Hidden-Coupling Prevention & Anti-Coupling Contract `[Live at HEAD]`
+
+A 0-cycle Cargo/build DAG and zero sibling imports only stop *compile-time*
+coupling. Because `Store` (`Node`, `Edge`, `StoreEvent`), `Event`, `StateFn`,
+TOML config, environment variables, filesystems, and DOM events carry untyped
+strings, plugins can still couple silently across crates, languages, and
+downstream `[[stack]]` layers. Whenever a change crosses a plugin or layer
+boundary, apply this contract alongside
+[`../../../../../skills/references/principles/boundary-discipline.md`](../../../../../skills/references/principles/boundary-discipline.md),
+[`../../../../../skills/references/principles/type-system-discipline.md`](../../../../../skills/references/principles/type-system-discipline.md),
+and
+[`../../../../../skills/references/principles/encode-lessons-in-structure.md`](../../../../../skills/references/principles/encode-lessons-in-structure.md).
+
+### 6.1 Intentional Substrate Seams vs. Accidental Hidden Coupling
+
+-   **Intentional domain-free seams (keep):** `core/`'s six primitives
+    (`Context`, `Event`, `Func`, `Source`, `emit`, `Plugin`), `core::rpc` +
+    `HelloParams`, `Store`'s generic `Node`/`Edge`/`StoreEvent` + CAS +
+    `store.commit.{before,after,apply}` + `StateFn` (`state:<actor>:<key>`),
+    `plugins/turn/`'s `Model`/`DoorClass`/tool contracts, `ui/core/`
+    (`@imp/core`) and `ui/components/` (`@imp/components`) public component
+    events, declared `plugin.toml` `[[groups]]` contracts checked by
+    `ContractGraph` (`plugins/services/src/contracts/`), and optional open-ended
+    hook conventions paired with a single typed contract (such as
+    `plugins/tasks/src/pulse.rs` declared in `plugins/tasks/plugin.toml`).
+-   **Accidental hidden coupling (reject and root out):** Two or more plugins or
+    layers agreeing on an unchecked string literal, tag prefix, JSON `body` key,
+    private `StateFn` key, edge kind, event topic, error-message wording, TOML
+    section, env var, file/DB path, role name, DOM `CustomEvent`, or execution
+    order with no single authoritative owner, compile-time type, commit-time
+    validator, or manifest check.
+
+### 6.2 Hidden-Coupling Taxonomy & Canonical Replacements
+
+Class | Failure Mode to Spot | Canonical Replacement
+--- | --- | ---
+**1. Shared Store tags & bare-tag collisions** | Multiple crates/TS formatting/parsing the same prefix (`status:*`, `channel:*`, `role:*`, `priority:*`, `wl:*`, `kind:*`, `fork_of:*`, `ephemeral_for:*`, `visibility:*`, `provenance:*`, `kb:*`, `source:*`, `waiting:*`), overloading prefixes, colliding bare tags, or copied denylists. | One owning plugin defines the sole typed parser/formatter + `store.commit.before` validation; use positive canonical tags, never copied denylists.
+**2. Cross-plugin `body`, `StateFn` & direct writes** | Reading/patching sibling `body["..."]` keys, `_`-prefixed sentinels, `state:<actor>:<key>` IDs, or `StateFn` keys; minting/mutating sibling nodes (`task`, `actor`, `channel`, `artifact`) via raw `CommitOp::PutNode`/`PatchNode`. | Keep `body` and `StateFn` private; call owner tools/RPCs or invert via domain events (`A` emits -> owner `B` writes). Inherit fork state via `Context` `ForkHook` or manifest metadata.
+**3. Undeclared contracts & error prose** | Missing `plugin.toml`; drifted `EmitEvent`/`on`/`emit_allow`/`state_reads`/`state_writes`/`tables`/`isolated_edge_kinds`; `is_graph_state_key` (`node:*`, `table:*`) blind spots; parallel edge aliases (`reply_to` vs `replies_to`); error-prose matching. | Keep `plugin.toml` + `annotate_contract` synced with `ContractGraph` (`plugins/services/src/contracts/`). Canonicalize one edge kind per relation; match typed error variants/codes.
+**4. Sibling config, env vars, paths & raw SQLite** | Reading `[<other_plugin>]` TOML; new `IMP_*`/`IMPROMPTU_*`/`SWARM_*` env vars; hardcoded sibling DBs (`telemetry.db`), paths, or `/proc` env inspection; raw SQLite on `store.db` (`node_tag_index`). | Read only own `[<plugin>]`/`[plugins.<group>]` or host `HelloParams` / `Context` extensions; use `Store` APIs / `store/*` RPC.
+**5. Magic IDs & duplicated cross-layer protocols** | Branching on hardcoded role/principal/channel/view strings (`lead`, `worker-*`, `reviewer`, `host_lead`, `human:owner`, `role:human`, `?view=...`); duplicated `#[serde(deny_unknown_fields)]` structs, constants, TTLs, or parsers across Rust/TS/downstream; untyped DOM `CustomEvent`s; constructed `/api/` strings evading `doctor.sh` `#10e`. | Branch on typed lifecycle/capability fields. Project typed fields from `ui/src/` (importing owning crate) instead of re-parsing in TS; put shared UI events in `@imp/core`; share OSS schemas/constants with downstream.
+**6. Temporal, priority & migration coupling** | Magic `i32` hook priorities (`i32::MAX - 1`); computing future `node.version` increments across commits; order-dependent startup migrations; lazy `ensure_table` races. | Use named priority bands or causal event chaining; replace version math with owner event metadata; make migrations idempotent and register tables at init.
+
+### 6.3 Lifecycle Checklist (Prevent & Root Out)
+
+-   **Planning (`<= 3`-bullet plan):** For any shared state, tag, edge, event,
+    config key, or UI field, name its **single owning plugin** and the
+    cross-boundary mechanism (direct typed import along the DAG, event/`Func`
+    inversion, `plugin.toml` contract, or typed `ui/src/` projection). Confirm
+    the non-owning plugin still works cleanly when the owner is disabled.
+-   **Implementation (prevent + boy-scout root-out):** Never add a new reader or
+    writer to an existing unchecked string convention. When touching an already
+    coupled seam, collapse it to the single owner in the same change if small
+    and in-scope; otherwise keep the change clean and flag a concrete,
+    single-concern follow-up decoupling slice in your handoff (never mask it
+    with a fallback chain of alias keys or a constructed literal).
+-   **30-second self-diff audit:** Before `status:in_review`, scan every added
+    line of your diff for:
+    1.  New raw `prefix:*` tags, bare entity tags, or `body["..."]` /
+        `body.get(...)` / `body.pointer(...)` keys owned by another plugin.
+    2.  Raw `CommitOp` writes targeting a sibling's node type, or new
+        `state:<actor>:` / sibling `StateFn` reads.
+    3.  New `EmitEvent` kinds, `on` patterns, edge kinds, or tables absent from
+        `plugin.toml` (or missing `plugin.toml` on a new plugin).
+    4.  New `[<other_plugin>]` config reads, `IMP_*`/`IMPROMPTU_*`/`SWARM_*` env
+        vars, hardcoded sibling paths/DB files, raw SQL, or error-string
+        comparisons.
+    5.  Duplicated Rust/TS/downstream structs, constants, TTLs, exclusion lists,
+        hardcoded role/principal/channel/view strings, untyped `CustomEvent`
+        names, or split `/api/...` route literals.
+    6.  New magic `i32` hook priorities, `node.version` arithmetic, or
+        order-sensitive startup migrations.
+-   **`1/1` review:** Reject (`verdict = "changes"`, P1 boundary/gate defect)
+    any diff that introduces a new unchecked cross-plugin state write,
+    duplicated tag/wire/ACL parser, sibling config/`body`/`StateFn`/SQLite peek,
+    undeclared cross-plugin event/table/state key, or static-check evasion. Do
+    not block on untouched pre-existing coupling — approve with a non-blocking
+    note naming the follow-up decoupling slice unless the diff widens it.
+-   **`2x` shift-left verification:** Whenever reviewers catch the same hidden
+    coupling class twice, encode a deterministic check in `verifiers/doctor.sh`,
+    `ContractGraph` (`plugins/services/src/contracts/`), a `store.commit.before`
+    validator, or `ui/tests/invariants.test.ts` (for example, static
+    manifest-vs-source parity, expanded env-var ratchets, or forbidden
+    constructed `/api/` strings).
+
+### 6.4 Queued Structural Enforcement `[Queued Target]`
+
+-   **Manifest tag & edge ownership:** Extend `plugin.toml` and `ContractGraph`
+    with `owns_tags` / `reads_tags` (and `owns_edges` / `reads_edges` plus
+    source-verified `emits`/`tables` parity and a single Rust-backed checker
+    shared by `imp inspect` and `verifiers/doctor.sh`), closing the
+    `is_graph_state_key` blind spot for `node:*` and `table:*` reads.
+-   **Single-owner `waiting:*` & domain-free `core/`/`store/`:** Keep
+    `waiting:*` solely owned by `plugins/swarm/` (typed target +
+    `store.commit.before` validation, fed by sibling events), and move remaining
+    plugin-specific table/tag/config defaults out of `core/` and
+    `plugins/store/` into owning plugin registrations.

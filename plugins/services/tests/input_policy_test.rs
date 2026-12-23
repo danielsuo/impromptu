@@ -240,7 +240,7 @@ async fn core_tool_policy_enforces_allow_deny_check_and_skill_patterns() {
         .iter()
         .filter_map(|s| s["name"].as_str().map(str::to_string))
         .collect();
-    assert_eq!(shown, vec!["read_secret", "read_ok", "return_output"]);
+    assert_eq!(shown, vec!["read_ok", "read_secret", "return_output"]);
     let res = ctx.turn_state().messages.iter().find(|m| !m.results.is_empty()).unwrap().results.clone();
     assert!(res[0].output.as_deref().unwrap_err().contains("deny list"));
     assert!(res[1].output.as_deref().unwrap_err().contains("restricted read_secret"));

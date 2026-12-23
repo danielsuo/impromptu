@@ -651,7 +651,6 @@ ${swCss}
       uiVersion: '${UI_VERSION}',
       url: createMemoryUrlDriver('/'),
       draftPersistence: { loadSync: () => ({}), save: () => {} },
-      outboxPersistence: { loadSync: () => [], save: () => {} },
     });
     window.__t9 = {
       sid: '${sid}',
@@ -1025,13 +1024,43 @@ describe(
         }
         if (url.pathname === '/api/feed' && req.method === 'GET') {
           const reqRootId = (url.searchParams.get('thread_root_id') ?? '').trim();
-          const lim = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? '50') || 50));
+          const reqChannel = (url.searchParams.get('channel') ?? '').trim();
+          const lim = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? '75') || 75));
           const beforeTsRaw = url.searchParams.get('before_ts');
           const beforeTs = beforeTsRaw !== null && /^-?\d+$/.test(beforeTsRaw) ? Number(beforeTsRaw) : null;
           const beforeId = (url.searchParams.get('before_id') ?? '').trim() || null;
           if (!reqRootId) {
-            res.writeHead(400, {'content-type': 'application/json'});
-            res.end(JSON.stringify({ok: false, error: 'thread_root_id required'}));
+            if (!reqChannel) {
+              res.writeHead(400, {'content-type': 'application/json'});
+              res.end(JSON.stringify({ok: false, error: 'thread_root_id or channel required'}));
+              return;
+            }
+            const replySrcs = new Set(
+              [...store.edges.values()]
+                .filter((e) => (e.kind === 'reply_to' || e.kind === 'replies_to') && e.dst.startsWith('node:'))
+                .map((e) => e.src),
+            );
+            const roots = [...store.nodes.values()]
+              .filter((n) => (n.tags.includes('message') || n.tags.includes('post'))
+                && !replySrcs.has(n.id)
+                && typeof n.body['reply_to'] !== 'string'
+                && ((n.tags.find((t) => t.startsWith('channel:'))?.slice(8)
+                  ?? (typeof n.body['channel'] === 'string' ? n.body['channel'].trim() : '')) || 'main') === reqChannel)
+              .sort((a, b) => a.updated_at - b.updated_at || a.id.localeCompare(b.id));
+            const filteredRoots = beforeTs === null
+              ? roots
+              : roots.filter((n) => n.updated_at < beforeTs || (n.updated_at === beforeTs && beforeId !== null && n.id < beforeId));
+            const chHasMore = filteredRoots.length > lim;
+            const chPage = filteredRoots.slice(Math.max(0, filteredRoots.length - lim));
+            res.writeHead(200, {'content-type': 'application/json'});
+            res.end(JSON.stringify({
+              ok: true,
+              channel: reqChannel,
+              posts: chPage,
+              edges: [],
+              has_more: chHasMore,
+              next_cursor: chHasMore && chPage[0] ? {before_ts: chPage[0].updated_at, before_id: chPage[0].id} : null,
+            }));
             return;
           }
           if (beforeTs !== null && store.feedCursorGate) {
@@ -2033,11 +2062,11 @@ describe(
       }, oldTs + 20);
       putRawEdge('msg-ancient-reply', 'reply_to', 'node:msg-ancient-root', oldTs + 20);
 
-      // Also seed a >50-reply old thread outside the 100-node window so page 1 of /api/feed omits msg-long-r01.
+      // Also seed a >75-reply old thread outside the 100-node window so page 1 of /api/feed omits msg-long-r01.
       putRawNode('msg-long-root', ['message', 'channel:impromptu'], 'human:alice', {
         author: 'human:alice', channel: 'impromptu', text: 'Long old root outside 100-node window', created_at: oldTs + 100,
       }, oldTs + 100);
-      for (let i = 1; i <= 55; i++) {
+      for (let i = 1; i <= 80; i++) {
         const rid = `msg-long-r${String(i).padStart(2, '0')}`;
         putRawNode(rid, ['message', 'channel:impromptu'], 'agent:worker1', {
           author: 'agent:worker1', channel: 'impromptu', reply_to: 'msg-long-root', text: `Long reply #${i}`, created_at: oldTs + 100 + i,
@@ -2092,8 +2121,8 @@ describe(
       assert.match(deepState.text, /Ancient root post outside 100-node window/);
       assert.match(deepState.text, /Ancient reply target for deep-link/);
 
-      // Deep-linking to an older reply (`msg-long-r01`) in a >50-reply thread resolves to `msg-long-root`
-      // even when page 1 of `/api/feed?thread_root_id=msg-long-r01&limit=50` returns only `r06..r55`.
+      // Deep-linking to an older reply (`msg-long-r01`) in a >75-reply thread resolves to `msg-long-root`
+      // even when page 1 of `/api/feed?thread_root_id=msg-long-r01&limit=75` returns only `r06..r80`.
       let releasePage2!: () => void;
       const page2Gate = new Promise<void>((r) => { releasePage2 = r; });
       store.feedCursorGate = () => page2Gate;
@@ -2109,8 +2138,8 @@ describe(
           return window.__t9.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'impromptu', thread: 'msg-long-r01' });
         })()`);
         await desktop.waitFor(
-          `document.querySelector('.swarm-thread article[data-message-id="msg-long-r55"]') && document.querySelector('.swarm-thread imp-state-card')?.hidden === true`,
-          'deep-linked >50-reply thread renders newest reply without Thread not found',
+          `document.querySelector('.swarm-thread article[data-message-id="msg-long-r80"]') && document.querySelector('.swarm-thread imp-state-card')?.hidden === true`,
+          'deep-linked >75-reply thread renders newest reply without Thread not found',
         );
         const page1State = await desktop.eval<{sawMissing: boolean; cardHidden: boolean; msgCount: number; firstMsgId: string; hasR01: boolean; sampleIds: string[]}>(`(() => {
           window.__t6453LongObs?.disconnect();
@@ -2130,9 +2159,9 @@ describe(
         })()`);
         assert.equal(page1State.sawMissing, false, 'must not flash "Thread not found" when reply is outside page 1');
         assert.equal(page1State.cardHidden, true);
-        assert.equal(page1State.msgCount, 51, `page 1 renders root + 50 newest replies (got ${JSON.stringify(page1State)})`);
+        assert.equal(page1State.msgCount, 76, `page 1 renders root + 75 newest replies (got ${JSON.stringify(page1State)})`);
         assert.equal(page1State.firstMsgId, 'msg-long-root');
-        assert.equal(page1State.hasR01, false, 'page 1 of limit=50 omits r01 while still rendering resolved root');
+        assert.equal(page1State.hasR01, false, 'page 1 of limit=75 omits r01 while still rendering resolved root');
       } finally {
         releasePage2();
         store.feedCursorGate = null;
@@ -2143,7 +2172,7 @@ describe(
       })()`);
       await desktop.waitFor(
         `document.querySelector('.swarm-thread article[data-message-id="msg-long-root"]')`,
-        'deep-linked >50-reply thread renders resolved root when scrolled to top',
+        'deep-linked >75-reply thread renders resolved root when scrolled to top',
       );
       const longState = await desktop.eval<{text: string}>(`({ text: document.querySelector('.swarm-thread')?.textContent ?? '' })`);
       assert.match(longState.text, /Long old root outside 100-node window/);

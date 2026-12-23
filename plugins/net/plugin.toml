@@ -21,6 +21,7 @@ lifecycle_emits = ["external", "net.request.before"]
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.net"
 "x-title" = "Network Events"
 "x-description" = "Inbound HTTP/Unix event listener and outbound webhook settings."
 
@@ -46,6 +47,7 @@ on = ["tool.call", "net.request.before"]
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.safe_net"
 "x-title" = "Safe Network"
 "x-description" = "SSRF private-CIDR, cloud-metadata, and outbound host allow/deny policy."
 

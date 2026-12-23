@@ -112,26 +112,14 @@ async fn feedback_config_validation_and_post_endpoint() {
     assert_eq!(self_hosted["persisted"], json!(true));
     assert_eq!(self_hosted["hook_executed"], json!(false));
     assert_eq!(self_hosted["hook_configured"], json!(false));
-    assert_eq!(self_hosted["task_created"], json!(true));
-    let promoted_task_id = self_hosted["promoted_task_id"].as_str().unwrap().to_string();
-    assert!(promoted_task_id.starts_with("task-fb-"), "unexpected promoted_task_id={promoted_task_id}");
     assert_eq!(self_hosted["attachments"], json!(1));
     let fb_id = self_hosted["id"].as_str().unwrap().to_string();
+    assert!(
+        u.store.node_get(&format!("task-fb-{fb_id}")).unwrap().is_none(),
+        "POST /api/feedback must not auto-spawn duplicate task-fb-* tasks"
+    );
     let blob_url = self_hosted["attachment_items"][0]["url"].as_str().unwrap().to_string();
     assert!(blob_url.starts_with("/api/blobs/"), "unexpected blob_url={blob_url}");
-
-    // Promoted P0 flywheel task exists in Store without requiring [ui.feedback].script.
-    let task_node = u
-        .req(
-            "POST",
-            "/api/read",
-            Some(&json!({"Node": {"id": promoted_task_id}}).to_string()),
-            200,
-        )
-        .await;
-    assert_eq!(task_node["Node"]["body"]["priority"], json!(0));
-    assert_eq!(task_node["Node"]["body"]["source"], json!("human_feedback"));
-    assert_eq!(task_node["Node"]["body"]["feedback_id"], json!(fb_id));
 
     // Persisted screenshot blob is served inline from UiBlob store.
     let blob_resp = u.http("GET", &blob_url, &[], None).await;
@@ -143,15 +131,14 @@ async fn feedback_config_validation_and_post_endpoint() {
     );
     assert!(blob_resp.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-    // GET /api/feedback lists & filters persisted feedback items with counts (promoted -> triaged).
-    let list0 = u.req("GET", "/api/feedback?status=triaged", None, 200).await;
+    // GET /api/feedback lists & filters persisted feedback items with counts (open).
+    let list0 = u.req("GET", "/api/feedback?status=open", None, 200).await;
     assert_eq!(list0["ok"], json!(true));
-    assert_eq!(list0["counts"]["triaged"], json!(1));
-    assert_eq!(list0["counts"]["open"], json!(0));
+    assert_eq!(list0["counts"]["open"], json!(1));
+    assert_eq!(list0["counts"]["triaged"], json!(0));
     assert_eq!(list0["counts"]["total"], json!(1));
     assert_eq!(list0["items"][0]["id"], json!(fb_id));
-    assert_eq!(list0["items"][0]["status"], json!("triaged"));
-    assert_eq!(list0["items"][0]["promoted_task_id"], json!(promoted_task_id));
+    assert_eq!(list0["items"][0]["status"], json!("open"));
     assert_eq!(list0["items"][0]["attachments"][0]["url"], json!(blob_url));
     let v0 = list0["items"][0]["version"].as_u64().unwrap();
 
@@ -216,18 +203,11 @@ async fn feedback_config_validation_and_post_endpoint() {
     assert_eq!(list_resolved["counts"]["resolved"], json!(1));
     assert_eq!(list_resolved["counts"]["open"], json!(0));
 
-    // Explicit promote=false keeps feedback open without creating a P0 flywheel task.
-    let unpromoted = u
-        .req(
-            "POST",
-            "/api/feedback",
-            Some(&json!({ "title": "FYI note", "promote": false }).to_string()),
-            200,
-        )
+    // Subsequent POST /api/feedback also stays open without creating any task-fb-* node.
+    let second = u
+        .req("POST", "/api/feedback", Some(&json!({ "title": "FYI note" }).to_string()), 200)
         .await;
-    assert_eq!(unpromoted["task_created"], json!(false));
-    assert_eq!(unpromoted["promoted_task_id"], Value::Null);
-    assert_eq!(unpromoted["item"]["status"], json!("open"));
+    assert_eq!(second["item"]["status"], json!("open"));
 
     // Invalid [ui.feedback] config is rejected.
     u.req(
@@ -386,7 +366,12 @@ printf '{{"ok":true,"saved":2}}\n'
     // Failing sender script still persists feedback in Store (non-lossy) and records hook failure.
     std::fs::write(&script_p, "#!/bin/sh\necho 'boom' >&2\nexit 7\n").unwrap();
     let fail = u
-        .req("POST", "/api/feedback", Some(&json!({"title": "Should persist despite hook failure"}).to_string()), 200)
+        .req(
+            "POST",
+            "/api/feedback",
+            Some(&json!({"title": "Should persist despite hook failure"}).to_string()),
+            200,
+        )
         .await;
     assert_eq!(fail["ok"], json!(true));
     assert_eq!(fail["persisted"], json!(true));
@@ -484,10 +469,10 @@ printf '{{"ok":true,"slow":true}}\n'
     assert_eq!(resp["hook_status"], json!("pending"));
     assert!(!out_p.exists(), "slow hook should still be running asynchronously");
 
-    // Feedback + screenshot blob are immediately visible in GET /api/feedback (promoted -> triaged).
+    // Feedback + screenshot blob are immediately visible in GET /api/feedback (status=open).
     let fb_id = resp["id"].as_str().unwrap().to_string();
-    let list = u.req("GET", "/api/feedback?status=triaged", None, 200).await;
-    assert_eq!(list["counts"]["triaged"], json!(1));
+    let list = u.req("GET", "/api/feedback?status=open", None, 200).await;
+    assert_eq!(list["counts"]["open"], json!(1));
     assert_eq!(list["items"][0]["id"], json!(fb_id));
     assert_eq!(list["items"][0]["hook"]["status"], json!("pending"));
 
@@ -685,11 +670,7 @@ async fn feedback_xss_attachment_sanitization_and_multistore_routing() {
     assert_eq!(list_sec["items"][0]["attachments"][0]["url"], json!(sec_blob_url));
 
     let list_def2 = u.req("GET", "/api/feedback", None, 200).await;
-    assert!(list_def2["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|it| it["id"] != json!(sec_id)));
+    assert!(list_def2["items"].as_array().unwrap().iter().all(|it| it["id"] != json!(sec_id)));
 
     // Status update on secondary store persists cleanly.
     let sec_triaged = u
@@ -706,354 +687,44 @@ async fn feedback_xss_attachment_sanitization_and_multistore_routing() {
 }
 
 #[tokio::test]
-async fn automated_demo_audit_post_stays_open_without_p0_promotion() {
+async fn post_api_feedback_stays_open_without_auto_promotion_and_promote_route_is_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_p = dir.path().join("config.toml");
     std::fs::write(&cfg_p, "[ui]\ndeveloper_mode = true\n").unwrap();
-    let u = Ui::start_cfg("feedback_auto_audit.db", move |c| c.with_config_path(&cfg_p)).await;
+    let u = Ui::start_cfg("feedback_no_auto_promote.db", move |c| c.with_config_path(&cfg_p)).await;
 
-    // Automated demo-audit POST with promote omitted must NOT auto-promote to a P0 task.
-    let audit_resp = u
-        .req(
-            "POST",
-            "/api/feedback",
-            Some(
-                &json!({
-                    "title": "Demo audit P2 finding",
-                    "body": "Detected minor alignment warning",
-                    "context": {
-                        "check_id": "chk-layout-01",
-                        "reporter": "impromptu-demo-audit"
-                    }
-                })
-                .to_string(),
-            ),
-            200,
-        )
-        .await;
-    assert_eq!(audit_resp["ok"], json!(true));
-    assert_eq!(audit_resp["task_created"], json!(false));
-    assert_eq!(audit_resp["promoted_task_id"], serde_json::Value::Null);
-    assert_eq!(audit_resp["item"]["status"], json!("open"));
-
-    let audit_id = audit_resp["id"].as_str().unwrap().to_string();
-    assert!(u
-        .store
-        .node_get(&impromptu_feedback::promoted_task_id_for_feedback(&audit_id))
-        .unwrap()
-        .is_none());
-
-    // Reporter-only automated audit POST (no check_id) also stays open without P0 promotion.
-    let reporter_only_resp = u
-        .req(
-            "POST",
-            "/api/feedback",
-            Some(
-                &json!({
-                    "title": "Demo audit reporter only",
-                    "body": "Reporter match without check_id",
-                    "context": { "reporter": "impromptu-demo-audit" }
-                })
-                .to_string(),
-            ),
-            200,
-        )
-        .await;
-    assert_eq!(reporter_only_resp["task_created"], json!(false));
-    assert_eq!(
-        reporter_only_resp["promoted_task_id"],
-        serde_json::Value::Null
-    );
-    assert_eq!(reporter_only_resp["item"]["status"], json!("open"));
-
-    // Human UI POST with promote omitted promotes immediately to P0 task + triaged.
-    let human_resp = u
-        .req(
-            "POST",
-            "/api/feedback",
-            Some(
-                &json!({
-                    "title": "Human bug report",
-                    "body": "Button does not respond",
-                    "context": { "scope": "viewport" }
-                })
-                .to_string(),
-            ),
-            200,
-        )
-        .await;
-    assert_eq!(human_resp["task_created"], json!(true));
-    let task_id = human_resp["promoted_task_id"].as_str().unwrap();
-    assert_eq!(human_resp["item"]["status"], json!("triaged"));
-    assert!(u.store.node_get(task_id).unwrap().is_some());
-
-    u.end().await;
-}
-
-#[tokio::test]
-async fn post_api_feedback_wakes_lead_once_in_standing_mode_and_coalesces_lead_mention() {
-    use impromptu_feedback::{FeedbackFlywheel, FeedbackFlywheelConfig};
-    use impromptu_store::{in_memory_store, Caller, RpcStoreOpener};
-    use impromptu_swarm::{
-        actor_upsert, configure_swarm_store, ActorUpsertReq, Swarm, EVENT_WAKE_DELIVER,
-    };
-    use std::sync::Arc;
-
-    let dir = tempfile::tempdir().unwrap();
-    let hook_sh = dir.path().join("ok_hook.sh");
-    std::fs::write(&hook_sh, "#!/bin/sh\ncat >/dev/null\necho forwarded\n").unwrap();
-    std::fs::set_permissions(&hook_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let cfg_p = dir.path().join("standing.toml");
-    std::fs::write(
-        &cfg_p,
-        format!(
-            "[swarm.task_dispatch]\nenabled = false\n\n[ui.feedback]\nscript = \"{}\"\n",
-            hook_sh.display()
+    for (title, ctx) in [
+        (
+            "Demo audit P2 finding",
+            json!({ "check_id": "chk-layout-01", "reporter": "impromptu-demo-audit" }),
         ),
-    )
-    .unwrap();
-
-    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
-    let db_p = dir.path().join("feedback_standing_wake.db");
-    let shared_store = in_memory_store();
-    configure_swarm_store(&shared_store);
-    shared_store
-        .install_hook_plugin(&FeedbackFlywheel::new(FeedbackFlywheelConfig::default()))
-        .unwrap();
-    let mut swarm = Swarm::default();
-    swarm.wake_router = swarm.wake_router.with_config_path(Some(cfg_p.clone())).unwrap();
-    shared_store.install_hook_plugin(&swarm).unwrap();
-
-    let admin = Caller::human("owner").unwrap();
-    for (id, role) in [("lead", "lead"), ("worker1", "worker"), ("reviewer", "reviewer")] {
-        actor_upsert(
-            &shared_store,
-            &admin,
-            ActorUpsertReq {
-                id: Some(id.into()),
-                handles: vec![format!("agent:{id}"), format!("role:{role}")],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
-    shared_store.replay_after_cursor().await.unwrap();
-
-    let mut srv_cfg = impromptu_ui::ServerConfig::new(db_p.clone())
-        .with_config_path(&cfg_p)
-        .with_preopened_store(
-            shared_store.clone(),
-            db_p.clone(),
-            Arc::new(RpcStoreOpener::default()),
-        );
-    srv_cfg.port = 0;
-    let srv = impromptu_ui::start_server(srv_cfg).await.unwrap();
-    let u = Ui::from_parts(dir, db_p, shared_store, srv);
-
-    // 1. Real `POST /api/feedback` with NO `@lead` mention in standing mode (`enabled = false`):
-    //    `agent:lead` must receive exactly ONE `wake.deliver` referencing `task-fb-*`, even after
-    //    the async `[ui.feedback].script` hook writes v3 on the feedback node.
-    let before = u.store.head_seq().unwrap();
-    let resp = u
-        .req(
-            "POST",
-            "/api/feedback",
-            Some(
-                &json!({
-                    "title": "Table clips rightmost column on mobile",
-                    "body": "Horizontal scroll is required to inspect narrow viewports",
-                    "images": [{"name": "mobile.png", "data_url": tiny_png_data_url()}],
-                    "context": { "scope": "viewport" }
-                })
-                .to_string(),
-            ),
-            200,
-        )
-        .await;
-    assert_eq!(resp["ok"], json!(true));
-    let fb_id = resp["id"].as_str().unwrap().to_string();
-    let promoted_tid = resp["promoted_task_id"].as_str().unwrap().to_string();
-    assert!(promoted_tid.starts_with("task-fb-"), "promoted_tid={promoted_tid}");
-    wait_for_feedback_hook(&u, &fb_id, Duration::from_secs(5)).await;
-    u.store.replay_after_cursor().await.unwrap();
-
-    let evs = u.store.events_since(before, None).unwrap();
-    let wakes: Vec<_> = evs.iter().filter(|e| e.kind == EVENT_WAKE_DELIVER).collect();
-    assert_eq!(
-        wakes.len(),
-        1,
-        "standing-mode POST /api/feedback without @lead must emit exactly 1 wake.deliver: {evs:?}"
-    );
-    assert_eq!(wakes[0].target, "agent:lead");
-    assert_eq!(wakes[0].payload["node_id"], json!(promoted_tid));
-    assert_eq!(wakes[0].payload["reason"], json!("feedback_promoted"));
-    assert_eq!(wakes[0].payload["urgent"], json!(false));
-
-    // 2. Real `POST /api/feedback` whose body DOES contain `@lead` coalesces cleanly to 1 wake
-    //    (not 3-5 duplicate wakes across feedback v1, task-fb-*, feedback v2/v3, and goal-auto-*),
-    //    and idempotent `/api/feedback/promote` + `/api/feedback/status` (`resolved`) emit 0 wakes.
-    let before = u.store.head_seq().unwrap();
-    let mention_resp = u
-        .req(
-            "POST",
-            "/api/feedback",
-            Some(
-                &json!({
-                    "title": "Agents > @lead header repeats",
-                    "body": "Opening @lead from Agents shows duplicate @lead title",
-                    "context": { "scope": "viewport" }
-                })
-                .to_string(),
-            ),
-            200,
-        )
-        .await;
-    let mention_fb_id = mention_resp["id"].as_str().unwrap().to_string();
-    let mention_tid = mention_resp["promoted_task_id"].as_str().unwrap().to_string();
-    wait_for_feedback_hook(&u, &mention_fb_id, Duration::from_secs(5)).await;
-    u.store.replay_after_cursor().await.unwrap();
-
-    let mention_wakes: Vec<_> = u
-        .store
-        .events_since(before, None)
-        .unwrap()
-        .into_iter()
-        .filter(|e| e.kind == EVENT_WAKE_DELIVER)
-        .collect();
-    assert_eq!(
-        mention_wakes.len(),
-        1,
-        "POST /api/feedback mentioning @lead must coalesce to 1 lead wake: {mention_wakes:?}"
-    );
-    assert_eq!(mention_wakes[0].target, "agent:lead");
-    assert_eq!(mention_wakes[0].payload["node_id"], json!(mention_tid));
-
-    let before = u.store.head_seq().unwrap();
-    u.req(
-        "POST",
-        &format!("/api/feedback/{mention_fb_id}/status"),
-        Some(
-            &json!({
-                "status": "triaged",
-                "triage_note": "Investigating @lead breadcrumb duplication"
-            })
-            .to_string(),
-        ),
-        200,
-    )
-    .await;
-    u.req(
-        "POST",
-        &format!("/api/feedback/{mention_fb_id}/status"),
-        Some(
-            &json!({
-                "status": "resolved",
-                "triage_note": "Verified on @lead detail page"
-            })
-            .to_string(),
-        ),
-        200,
-    )
-    .await;
-    u.store.replay_after_cursor().await.unwrap();
-    assert!(
-        u.store
-            .events_since(before, None)
-            .unwrap()
-            .iter()
-            .all(|e| e.kind != EVENT_WAKE_DELIVER),
-        "triaged and resolved status updates (even mentioning @lead) must emit zero wakes"
-    );
-
-    // 3. Automated audit `POST /api/feedback` (unpromoted) emits zero wakes.
-    let before = u.store.head_seq().unwrap();
-    let audit_resp = u
-        .req(
-            "POST",
-            "/api/feedback",
-            Some(
-                &json!({
-                    "title": "[AUDIT] Contrast warning",
-                    "body": "Automated check",
-                    "context": { "check_id": "a11y.contrast", "source": "auto_audit" }
-                })
-                .to_string(),
-            ),
-            200,
-        )
-        .await;
-    assert_eq!(audit_resp["task_created"], json!(false));
-    let audit_id = audit_resp["id"].as_str().unwrap().to_string();
-    wait_for_feedback_hook(&u, &audit_id, Duration::from_secs(5)).await;
-    u.store.replay_after_cursor().await.unwrap();
-    assert!(
-        u.store
-            .events_since(before, None)
-            .unwrap()
-            .iter()
-            .all(|e| e.kind != EVENT_WAKE_DELIVER),
-        "unpromoted automated audit feedback must emit zero wakes"
-    );
-
-    // 4. Ephemeral mode (`[swarm.task_dispatch].enabled = true`): real `POST /api/feedback` still
-    //    promotes to `task-fb-*` (`status:todo`) for `TaskDispatcher`, while emitting zero lead
-    //    wakes (both without and with `@lead` in body).
-    std::fs::write(
-        &cfg_p,
-        format!(
-            "[swarm.task_dispatch]\nenabled = true\n\n[ui.feedback]\nscript = \"{}\"\n",
-            hook_sh.display()
-        ),
-    )
-    .unwrap();
-    let before = u.store.head_seq().unwrap();
-    for (title, body) in [
-        ("Ephemeral feedback without mention", "TaskDispatcher claims directly"),
-        ("Ephemeral feedback mentioning @lead", "Agents > @lead badge alignment"),
+        ("Human bug report", json!({ "scope": "viewport" })),
     ] {
-        let eph = u
+        let resp = u
             .req(
                 "POST",
                 "/api/feedback",
-                Some(
-                    &json!({
-                        "title": title,
-                        "body": body,
-                        "context": { "scope": "viewport" }
-                    })
-                    .to_string(),
-                ),
+                Some(&json!({ "title": title, "body": "detail", "context": ctx }).to_string()),
                 200,
             )
             .await;
-        let eph_tid = eph["promoted_task_id"].as_str().unwrap();
-        assert!(eph_tid.starts_with("task-fb-"), "eph_tid={eph_tid}");
-        assert_eq!(eph["item"]["status"], json!("triaged"));
-        let eph_task = u.store.node_get(eph_tid).unwrap().unwrap();
-        assert!(eph_task.tags.iter().any(|t| t == "status:todo"));
-        let eph_id = eph["id"].as_str().unwrap().to_string();
-        wait_for_feedback_hook(&u, &eph_id, Duration::from_secs(5)).await;
+        assert_eq!(resp["ok"], json!(true));
+        assert!(resp.get("task_created").is_none(), "unexpected task_created in {resp}");
+        assert!(resp.get("promoted_task_id").is_none(), "unexpected promoted_task_id in {resp}");
+        assert_eq!(resp["item"]["status"], json!("open"));
+        let id = resp["id"].as_str().unwrap();
+        assert!(
+            u.store.node_get(&format!("task-fb-{id}")).unwrap().is_none(),
+            "POST /api/feedback must leave task promotion exclusively to plugins/flywheel"
+        );
+        u.req("POST", &format!("/api/feedback/{id}/promote"), Some("{}"), 404).await;
     }
-    u.store.replay_after_cursor().await.unwrap();
-    let eph_wakes: Vec<_> = u
-        .store
-        .events_since(before, None)
-        .unwrap()
-        .into_iter()
-        .filter(|e| e.kind == EVENT_WAKE_DELIVER)
-        .collect();
-    assert!(
-        eph_wakes.is_empty(),
-        "ephemeral-mode POST /api/feedback must not emit lead wakes: {eph_wakes:?}"
-    );
 
     u.end().await;
 }
 
 #[tokio::test]
 async fn post_api_feedback_posts_root_message_to_configured_channel_and_wakes_lead() {
-    use impromptu_feedback::{FeedbackFlywheel, FeedbackFlywheelConfig};
     use impromptu_store::{in_memory_store, Caller, CommitOp, Handle, RpcStoreOpener};
     use impromptu_swarm::{
         actor_upsert, configure_swarm_store, ActorUpsertReq, ConversationMessage, Swarm,
@@ -1114,11 +785,6 @@ order = 10
     let db_p = dir.path().join("feedback_channel.db");
     let shared_store = in_memory_store();
     configure_swarm_store(&shared_store);
-    // Install FeedbackFlywheel with default auto_promote=true to prove channel-posted feedback
-    // stays `status:open` instead of auto-promoting and racing `@lead`.
-    shared_store
-        .install_hook_plugin(&FeedbackFlywheel::new(FeedbackFlywheelConfig::default()))
-        .unwrap();
     let mut swarm = Swarm::default();
     swarm.wake_router = swarm.wake_router.with_config_path(Some(cfg_p.clone())).unwrap();
     shared_store.install_hook_plugin(&swarm).unwrap();
@@ -1147,6 +813,7 @@ order = 10
             Arc::new(RpcStoreOpener::default()),
         );
     srv_cfg.port = 0;
+    srv_cfg.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
     let srv = impromptu_ui::start_server(srv_cfg).await.unwrap();
     let u = Ui::from_parts(dir, db_p, shared_store, srv);
 
@@ -1190,9 +857,9 @@ order = 10
     assert_eq!(raw_resp.status, 200, "POST /api/feedback: {}", raw_resp.body());
     let resp: Value = serde_json::from_slice(&raw_resp.bytes).unwrap();
     assert_eq!(resp["ok"], json!(true));
-    assert_eq!(resp["task_created"], json!(false));
-    assert_eq!(resp["promoted_task_id"], Value::Null);
+    assert!(resp.get("task_created").is_none());
     let fb_id = resp["id"].as_str().unwrap().to_string();
+    assert!(u.store.node_get(&format!("task-fb-{fb_id}")).unwrap().is_none());
 
     let settled = wait_for_feedback_hook(&u, &fb_id, Duration::from_secs(5)).await;
     assert_eq!(settled["hook"]["status"], json!("sent"));
@@ -1210,7 +877,10 @@ order = 10
     assert_eq!(node.body["body"], json!("Line one for @worker1\nLine two for @role:reviewer"));
     let formatted = node.body["text"].as_str().unwrap();
     assert!(formatted.contains("**Feedback: Merge top bar with nav row**"), "{formatted}");
-    assert!(formatted.contains("Line one for @worker1\nLine two for @role:reviewer"), "{formatted}");
+    assert!(
+        formatted.contains("Line one for @worker1\nLine two for @role:reviewer"),
+        "{formatted}"
+    );
     assert!(formatted.contains("_Context:_ url=/?view=quota · viewport=443x862"), "{formatted}");
     let att = &node.body["attachments"][0];
     let blob_id = att["blob_id"].as_str().unwrap();

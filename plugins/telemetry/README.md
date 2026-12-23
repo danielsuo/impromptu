@@ -35,18 +35,14 @@ helpers, and `stats()` JSONL telemetry summary for `impromptu`.
     ingestion across trace records, `trajectories/*/*.jsonl`, and
     `telemetry.jsonl` with cross-source dedup and watermarked incremental
     backfill.
--   **`usage_store` (`UsageRecord`, `UsageQuery`, `ensure_usage_tables`,
-    `append_usage_record`, `append_usage_batch`, `query_usage_window`,
-    `prune_usage_records`)**:
-    Plugin-owned time-indexed `"usage"` `Store` ORM table (declared via
-    `[[tables]]` in `plugin.toml` and auto-migrated on
-    `PluginHost::attach_store`) for fast time/endpoint/bucket/agent slicing.
--   **`backfill` (`backfill_usage_to_store`,
-    `backfill_usage_to_store_with_models`, `BackfillModelMeta`,
-    `load_backfill_cursor`, `save_backfill_cursor`)**:
-    Watermarked incremental backfill of `traces.db`, `trajectories/*/*.jsonl`,
-    and `telemetry.jsonl` into Store `usage` with caller-provided model
-    attribution.
+-   **`usage_events_store` (`UsageEvent`, `UsageEventQuery`,
+    `ensure_usage_events_tables`, `ingest_usage`, `query_usage_events_filtered`,
+    `prune_usage_events`, `migrate_legacy_usage_to_events`)**:
+    Plugin-owned time-indexed `"usage_events"` + `"usage_source_cursors"`
+    `Store` ORM tables in sibling `telemetry.db` (declared via `[[tables]]` in
+    `plugin.toml` and auto-migrated on `PluginHost::attach_store`) with
+    `dedup_key` uniqueness and `precedence` upgrades (`LiveTurn = 3` >
+    `HarnessTranscript = 2` > `Orchestrator = 1` > `LegacyBackfill = 0`).
 -   **`query` (`UsageGroupBy`, `ModelMetaLookup`, `QAst`, `parse_q_ast`,
     `eval_q_ast`)**: Boolean/facet query AST, model/slot/regime index, and
     record-grouping primitives.
@@ -59,8 +55,8 @@ helpers, and `stats()` JSONL telemetry summary for `impromptu`.
     `guardrail`, `errors429Tracked`, post-reset expiry) rollup builder
     comparing local (`mine`) vs aggregate (`all_users_1h`) metrics without
     alias double-counting.
--   **`views` (`QuotaWindow`, `StoreUsageQuery`, `StoreUsageReport`,
-    `summarize_store_usage`, `agent_model_map`)**:
+-   **`views` (`QuotaWindow`, `UsageQuery`, `UsageReport`,
+    `query_usage_summary`, `query_usage_series`, `agent_model_map`)**:
     Store-usage aggregation, `per_store_agent` recent-rate windows, and
     time-series grid projection.
 -   **`stats(path)`**: Aggregates a `Telemetry` JSONL log into token totals,

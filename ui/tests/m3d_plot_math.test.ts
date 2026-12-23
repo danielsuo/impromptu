@@ -226,6 +226,7 @@ describe('ui/core/plot_math.ts — M4, 2D dot-bin, rect-agg, nearest-point & per
     const m4P95 = p95(m4Times);
     assert.ok(m4P95 <= 4.0, `100k M4 decimation p95 ${m4P95.toFixed(2)}ms exceeded 4.0ms`);
 
+    for (let i = 0; i < 20; i++) findNearestPoint(xs, ys, ((i * 997) % N) + 0.2);
     const hitTimes: number[] = [];
     for (let i = 0; i < 100; i++) {
       const target = (i * 997) % N;

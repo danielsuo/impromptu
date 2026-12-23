@@ -3,12 +3,12 @@
 use crate::commands::{self, ContextBreakdown, ContextParams};
 use crate::contract;
 use crate::{
-    bump, clamp_threshold_for_model, handle_model_error_for_role, handle_step_done,
+    bump, clamp_threshold_for_model_and_window, handle_model_error_for_role, handle_step_done,
     handle_step_start_for_role, handle_step_start_with_meta_anchor, is_context_overflow_error,
-    resolve_compaction_config_path, resolve_model_key, state_patch_out, CompactionConfig,
-    HookState, MetaAnchor, COMPACTION_DONE_EVENT, COMPACTION_LAST_KEY,
-    COMPACTION_LIMIT_REACHED_EVENT, COMPACTION_ROTATION_KEY, COMPACTION_STATE_KEY,
-    DEFAULT_COMPACT_TOKENS, DEFAULT_MODEL_KEY,
+    resolve_compaction_config_path, resolve_model_context_window, resolve_model_key,
+    state_patch_out, CompactionConfig, HookState, MetaAnchor, COMPACTION_DONE_EVENT,
+    COMPACTION_LAST_KEY, COMPACTION_LIMIT_REACHED_EVENT, COMPACTION_ROTATION_KEY,
+    COMPACTION_STATE_KEY, DEFAULT_COMPACT_TOKENS, DEFAULT_MODEL_KEY,
 };
 use impromptu_core::config::opt_trimmed;
 use crate::contract::{CompactParams, CompactResult};
@@ -308,7 +308,14 @@ impl CompactionRuntime {
                         .threshold_tokens
                         .unwrap_or(DEFAULT_COMPACT_TOKENS)
                         .min(u32::MAX as usize) as u32;
-                    let base_t = clamp_threshold_for_model(raw_t, 0, &hook, &model_key);
+                    let context_window = resolve_model_context_window(&st, &payload, &model_key);
+                    let base_t = clamp_threshold_for_model_and_window(
+                        raw_t,
+                        0,
+                        &hook,
+                        &model_key,
+                        context_window,
+                    );
                     hook.last_thresh = base_t;
                     if meta.message_count == 0 {
                         self.clear_meta_anchor();
@@ -323,7 +330,9 @@ impl CompactionRuntime {
                     }
                     let eff_tok = self.estimate_meta_tokens(meta, hook.compaction_count, &model_key);
                     if base_t == 0 || eff_tok <= base_t.max(hook.cooldown) {
-                        if base_t == 0 || eff_tok <= base_t {
+                        if base_t == 0
+                            || eff_tok <= crate::strategies::proactive_ceiling_tokens(base_t)
+                        {
                             hook.cooldown = 0;
                         }
                         let mut res = ok_result(
@@ -362,8 +371,11 @@ impl CompactionRuntime {
                         });
                     let ti = tokens_in.min(u32::MAX as u64) as u32;
                     let t = hook.last_thresh;
-                    if std::mem::take(&mut hook.awaiting_reply) && t > 0 && ti > t {
-                        bump(&mut hook.cooldown, ti, t);
+                    if std::mem::take(&mut hook.awaiting_reply)
+                        && t > 0
+                        && ti > crate::strategies::proactive_ceiling_tokens(t)
+                    {
+                        bump(&mut hook.cooldown, ti.max(t), t);
                     }
                     if tokens_in > 0 && meta.message_count > 0 && meta.approx_bytes > 0 {
                         let eff_cfg = active_cfg

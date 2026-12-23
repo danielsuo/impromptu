@@ -16,9 +16,12 @@ import type {ImpSelect, SelectEntry, SelectOption} from '@imp/components/select.
 import {defineStack, type ImpStack} from '@imp/components/stack.js';
 import {defineTextarea, type ImpTextarea} from '@imp/components/textarea.js';
 import {showToast} from '@imp/components/toast.js';
+import {type ImpClient, createImpClient, getDefaultImpClient} from '@imp/core/client.js';
 import type {JsonObject, JsonValue, NodeRecord} from '@imp/core/state.js';
 
+import {type AgentLifecyclePayload, agentOrPoolApiPath, createAgentDeleteDialog, parseAgentLifecycle} from './agent_lifecycle.js';
 import type {ClassifiedAgent, RolePoolsSnapshot} from './graph.js';
+import {getSharedOfflineCache} from './history.js';
 import {
   type RolePoolMutationPayload,
   parseRolePoolMutation,
@@ -27,10 +30,18 @@ import {
 
 export type {RolePoolMutationPayload};
 
-/** Canonical selectable agent roles matching backend `AgentRole`. */
-export const AGENT_ROLES = Object.freeze(['worker', 'lead', 'reviewer', 'chat', 'service'] as const);
-/** Canonical selectable agent role identifier. */
-export type AgentRole = (typeof AGENT_ROLES)[number];
+/** Built-in fallback agent types matching `AgentTypeId::BUILTIN`, ordered by `(ui_order, id)`. */
+export const BUILTIN_AGENT_TYPES = Object.freeze(['lead', 'chat', 'reviewer', 'service', 'worker'] as const);
+/** Validated open-ended agent type identifier matching backend `AgentTypeId`. */
+export type AgentTypeId = string;
+
+/** Metadata for a root-visible registered agent type returned by `GET /api/agents`. */
+export interface RegisteredAgentType {
+  readonly id: AgentTypeId;
+  readonly ui_order: number;
+  readonly supervisor: boolean;
+  readonly builtin: boolean;
+}
 
 /** Reserved agent IDs rejected on create to match server validation. */
 export const RESERVED_AGENT_IDS: ReadonlySet<string> = new Set([
@@ -44,6 +55,11 @@ const MANAGED_TAGS: ReadonlySet<string> = new Set([
 ]);
 const MANAGED_TAG_PREFIXES = ['role:', 'model:', 'host:', 'ephemeral_for:', 'spawned_by:', 'status:'] as const;
 const MAX_AGENT_ID_LEN = 64;
+const MAX_AGENT_TYPE_DEPTH = 8;
+const MAX_AGENT_TYPE_ID_LEN = 123;
+const DEFAULT_AGENT_TYPE_UI_ORDER = 100;
+const AGENT_TYPE_SEG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+const RESERVED_AGENT_TYPE_IDS: ReadonlySet<string> = new Set(['owner', 'admin', 'editor', 'revoked']);
 const MAX_CUSTOM_TAGS = 32;
 const MODEL_FILTER_THRESHOLD = 10;
 
@@ -81,7 +97,7 @@ export const EMPTY_MODEL_CATALOG: ModelCatalogSnapshot = Object.freeze({
 /** Payload for creating a persisted agent via `POST /api/agents`. */
 export interface AgentCreateInput {
   readonly id: string;
-  readonly role: AgentRole;
+  readonly role: AgentTypeId;
   readonly model?: string;
   readonly display_name?: string;
   readonly description?: string;
@@ -94,7 +110,7 @@ export interface AgentCreateInput {
 
 /** Partial payload for updating an agent via `PATCH /api/agents/{id}`. */
 export interface AgentUpdateInput {
-  readonly role?: AgentRole;
+  readonly role?: AgentTypeId;
   readonly model?: string;
   readonly display_name?: string;
   readonly description?: string;
@@ -126,12 +142,13 @@ export interface AgentMutationPayload {
   readonly warning?: string;
 }
 
-/** Response payload returned by `DELETE /api/agents/{id}`. */
+/** Response payload returned by `DELETE /api/agents/{id}` or `DELETE /api/roles/pools/{role}`. */
 export interface AgentDeletePayload {
   readonly deleted: boolean;
   readonly was_active?: boolean;
   readonly was_online?: boolean;
   readonly cleaned_edges?: number;
+  readonly snapshot?: RolePoolsSnapshot;
 }
 
 /** Discriminated HTTP result returned by `AgentsApiClient` methods. */
@@ -142,10 +159,13 @@ export type AgentsApiResult<T> =
 /** Transport interface for Agents CRUD, role-pool state, and plugin model-catalog queries. */
 export interface AgentsApiClient {
   getModelCatalog(signal?: AbortSignal): Promise<AgentsApiResult<ModelCatalogSnapshot>>;
+  getAgentTypes?(signal?: AbortSignal): Promise<AgentsApiResult<readonly RegisteredAgentType[]>>;
   createAgent(input: AgentCreateInput, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
   updateAgent(id: string, patch: AgentUpdateInput, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
   setAgentModel(id: string, model: string, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
   deleteAgent(id: string, opts?: { readonly force?: boolean }, signal?: AbortSignal): Promise<AgentsApiResult<AgentDeletePayload>>;
+  stopAgent?(id: string, opts?: { readonly reason?: string }, signal?: AbortSignal): Promise<AgentsApiResult<AgentLifecyclePayload>>;
+  resumeAgent?(id: string, signal?: AbortSignal): Promise<AgentsApiResult<AgentLifecyclePayload>>;
   getRolePools?(signal?: AbortSignal): Promise<AgentsApiResult<RolePoolsSnapshot>>;
   setRolePoolModel?(role: string, model: string, signal?: AbortSignal): Promise<AgentsApiResult<RolePoolMutationPayload>>;
 }
@@ -161,7 +181,7 @@ export interface ModelSelectBuild {
 /** Editable configuration fields loaded into the Create/Edit agent dialog. */
 export interface AgentEditableFields {
   readonly id: string;
-  readonly role: AgentRole;
+  readonly role: AgentTypeId;
   readonly model: string;
   readonly displayName: string;
   readonly description: string;
@@ -180,9 +200,49 @@ function asStr(v: unknown): string {
   return typeof v === 'string' ? v.trim() : '';
 }
 
-/** Returns true when `raw` is a canonical `AgentRole`. */
-export function isAgentRole(raw: string): raw is AgentRole {
-  return (AGENT_ROLES as readonly string[]).includes(raw.trim());
+/** Returns true when `raw` satisfies backend `AgentTypeId::parse` (no trimming or case-folding). */
+export function isAgentTypeId(raw: string): raw is AgentTypeId {
+  if (!raw || raw.length > MAX_AGENT_TYPE_ID_LEN || RESERVED_AGENT_TYPE_IDS.has(raw)) return false;
+  const segs = raw.split('/');
+  return segs.length <= MAX_AGENT_TYPE_DEPTH && segs.every((s) => AGENT_TYPE_SEG_RE.test(s));
+}
+
+function normalizeAgentTypes(items: readonly unknown[]): RegisteredAgentType[] {
+  const byId = new Map<string, RegisteredAgentType>();
+  for (const item of items) {
+    if (!isObj(item) || typeof item['id'] !== 'string') continue;
+    const id = item['id'];
+    if (!isAgentTypeId(id) || byId.has(id)) continue;
+    const ord = item['ui_order'];
+    byId.set(id, {
+      id,
+      ui_order: typeof ord === 'number' && Number.isFinite(ord) ? ord : (id === 'lead' ? 0 : DEFAULT_AGENT_TYPE_UI_ORDER),
+      supervisor: item['supervisor'] === true,
+      builtin: item['builtin'] === true,
+    });
+  }
+  return [...byId.values()].sort((a, b) =>
+    a.ui_order !== b.ui_order ? (a.ui_order < b.ui_order ? -1 : 1) : (a.id < b.id ? -1 : 1));
+}
+
+/** Parses root-visible `agent_types` from `GET /api/agents` without scraping `agents` or `roles`. */
+export function parseAgentTypesResponse(raw: unknown): RegisteredAgentType[] {
+  return isObj(raw) && Array.isArray(raw['agent_types']) ? normalizeAgentTypes(raw['agent_types']) : [];
+}
+
+/** Builds `<imp-select>` options from `agent_types` (built-in fallback when empty), keeping `currentType` on edit. */
+export function buildAgentTypeOptions(
+  agentTypes: readonly RegisteredAgentType[],
+  currentType = '',
+): SelectOption[] {
+  const registered = normalizeAgentTypes(agentTypes).map((t) => t.id);
+  const base: readonly string[] = registered.length > 0 ? registered : BUILTIN_AGENT_TYPES;
+  const cur = currentType.trim();
+  const opts: SelectOption[] = isAgentTypeId(cur) && !base.includes(cur)
+    ? [{ value: cur, label: `${cur} (current)` }]
+    : [];
+  for (const id of base) opts.push({ value: id, label: id });
+  return opts;
 }
 
 /** Returns true for system-managed actor tags excluded from custom tag edits. */
@@ -471,7 +531,7 @@ export function agentRecordToNode(rec: AgentApiRecord): NodeRecord | null {
 export function readAgentEditableFields(agent: ClassifiedAgent, rawNode: NodeRecord | null): AgentEditableFields {
   const spec = rawNode && isObj(rawNode.body['spec']) ? rawNode.body['spec'] : null;
   const meta = rawNode && isObj(rawNode.body['meta']) ? rawNode.body['meta'] : null;
-  const role: AgentRole = isAgentRole(agent.role) ? agent.role : 'worker';
+  const role: AgentTypeId = [asStr(spec?.['role']), agent.role.trim()].find(isAgentTypeId) ?? 'worker';
   const keepAlive = typeof spec?.['keep_alive'] === 'boolean'
     ? spec['keep_alive']
     : (rawNode ? rawNode.tags.includes('standing') || !rawNode.tags.includes('ephemeral') : true);
@@ -520,11 +580,13 @@ function parseCatalogResponse(raw: unknown): ModelCatalogSnapshot {
   return { models, defaultModel: def || null, sourcePlugins: srcPlugins, loaded: true, error: null };
 }
 
-/** Creates a `fetch`-backed `AgentsApiClient` honoring optional `store_id`. */
+/** Creates an `ImpClient`-backed `AgentsApiClient` honoring optional `store_id`. */
 export function createHttpAgentsApi(opts: {
+  readonly client?: ImpClient;
   readonly fetch?: typeof globalThis.fetch;
   readonly getStoreId?: () => string;
 } = {}): AgentsApiClient {
+  const client = opts.client ?? (opts.fetch ? createImpClient({ fetch: opts.fetch }) : null);
   const withStore = (path: string, extra?: Record<string, string>): string => {
     const sp = new URLSearchParams(extra);
     const sid = opts.getStoreId?.().trim() ?? '';
@@ -539,12 +601,12 @@ export function createHttpAgentsApi(opts: {
     signal: AbortSignal | undefined,
     map: (v: unknown) => T,
   ): Promise<AgentsApiResult<T>> => {
-    const doFetch = opts.fetch ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
-    if (!doFetch) return { ok: false, status: 0, error: 'HTTP transport unavailable.' };
+    const activeClient = client ?? (typeof globalThis.fetch === 'function' ? getDefaultImpClient() : null);
+    if (!activeClient) return { ok: false, status: 0, error: 'HTTP transport unavailable.' };
+    const doFetch = activeClient.fetch.bind(activeClient);
     try {
       const init: RequestInit = {
         method,
-        credentials: 'same-origin',
         cache: 'no-store',
         ...(signal ? { signal } : {}),
         headers: body !== undefined
@@ -578,14 +640,49 @@ export function createHttpAgentsApi(opts: {
       ...(warning ? { warning } : {}),
     };
   };
+  const callSnap = async <T>(
+    snapName: string,
+    path: string,
+    signal: AbortSignal | undefined,
+    map: (v: unknown) => T,
+  ): Promise<AgentsApiResult<T>> => {
+    const sid = opts.getStoreId?.().trim() ?? '';
+    const cache = !opts.fetch && (!sid || sid === 'default') ? getSharedOfflineCache() : null;
+    const key = `snap:${snapName}`;
+    const readCached = async (): Promise<AgentsApiResult<T> | null> => {
+      if (!cache) return null;
+      const hit = await cache.getPage<unknown>(key).catch(() => null);
+      if (!hit || hit.payload == null) return null;
+      return { ok: true, status: 200, data: map(hit.payload) };
+    };
+    if (cache && globalThis.navigator?.onLine === false) {
+      const cached = await readCached();
+      if (cached) return cached;
+    }
+    let rawPayload: unknown = undefined;
+    const res = await call('GET', withStore(path), undefined, signal, (v) => {
+      rawPayload = v;
+      return map(v);
+    });
+    if (res.ok && cache && rawPayload !== undefined && rawPayload !== null) {
+      void cache.putPage({ key, scopeKey: 'snap', kind: 'snap', payload: rawPayload as JsonValue }).catch(() => false);
+      return res;
+    }
+    if (!res.ok && !signal?.aborted && (res.status === 0 || res.status >= 500)) {
+      const cached = await readCached();
+      if (cached) return cached;
+    }
+    return res;
+  };
   return {
-    getModelCatalog: (signal) => call('GET', withStore('/api/models/catalog'), undefined, signal, parseCatalogResponse),
+    getModelCatalog: (signal) => callSnap('models_catalog', '/api/models/catalog', signal, parseCatalogResponse),
+    getAgentTypes: (signal) => call('GET', withStore('/api/agents'), undefined, signal, parseAgentTypesResponse),
     createAgent: (input, signal) => call('POST', withStore('/api/agents'), input, signal, mapMutation),
     updateAgent: (id, patch, signal) => call('PATCH', withStore(`/api/agents/${encodeURIComponent(id)}`), patch, signal, mapMutation),
     setAgentModel: (id, model, signal) => call('POST', withStore(`/api/agents/${encodeURIComponent(id)}/model`), { model }, signal, mapMutation),
     deleteAgent: (id, delOpts, signal) => call(
       'DELETE',
-      withStore(`/api/agents/${encodeURIComponent(id)}`, delOpts?.force ? { force: 'true' } : undefined),
+      withStore(agentOrPoolApiPath(id), delOpts?.force ? { force: 'true' } : undefined),
       undefined,
       signal,
       (v) => {
@@ -595,10 +692,25 @@ export function createHttpAgentsApi(opts: {
           ...(typeof o['was_active'] === 'boolean' ? { was_active: o['was_active'] } : {}),
           ...(typeof o['was_online'] === 'boolean' ? { was_online: o['was_online'] } : {}),
           ...(typeof o['cleaned_edges'] === 'number' ? { cleaned_edges: o['cleaned_edges'] } : {}),
+          ...(isObj(o['snapshot']) ? { snapshot: parseRolePools(o['snapshot']) } : {}),
         };
       },
     ),
-    getRolePools: (signal) => call('GET', withStore('/api/roles/pools'), undefined, signal, parseRolePools),
+    stopAgent: (id, stopOpts, signal) => call(
+      'POST',
+      withStore(`${agentOrPoolApiPath(id)}/stop`),
+      stopOpts?.reason ? { reason: stopOpts.reason } : {},
+      signal,
+      (v) => parseAgentLifecycle(v, id, 'stop'),
+    ),
+    resumeAgent: (id, signal) => call(
+      'POST',
+      withStore(`${agentOrPoolApiPath(id)}/resume`),
+      {},
+      signal,
+      (v) => parseAgentLifecycle(v, id, 'resume'),
+    ),
+    getRolePools: (signal) => callSnap('role_pools', '/api/roles/pools', signal, parseRolePools),
     setRolePoolModel: (role, model, signal) => call(
       'POST',
       withStore(`/api/roles/pools/${encodeURIComponent(role.trim())}/model`),
@@ -615,12 +727,14 @@ export interface AgentCrudDeps {
   readonly getCatalog: () => ModelCatalogSnapshot;
   readonly refreshCatalog: () => Promise<ModelCatalogSnapshot>;
   readonly getExistingIds: () => readonly string[];
+  readonly getStoreId?: () => string;
   readonly onUpserted: (payload: AgentMutationPayload, mode: 'create' | 'edit' | 'model') => void;
   readonly onPoolUpdated?: (payload: RolePoolMutationPayload) => void;
   readonly onDeleted: (agentId: string, prevVersion: number, result: AgentDeletePayload) => void;
   readonly onInspect: (agentId: string) => void;
   readonly onMention: (agentId: string) => void;
   readonly onOpenQuota: (model: string) => void;
+  readonly getLifecycleMenuItems?: (agent: ClassifiedAgent, rawNode: NodeRecord | null) => readonly MenuItem[];
 }
 
 /** Controller exposing Create, Edit, Delete, and row-menu triggers plus teardown. */
@@ -698,7 +812,6 @@ export function createAgentCrudController(
   roleSelect.size = 'sm';
   roleSelect.dataset['field'] = 'role';
   roleSelect.setAttribute('aria-label', 'Role');
-  roleSelect.options = AGENT_ROLES.map((r) => ({ value: r, label: r }));
   const roleField = mkField(doc, 'Role', roleSelect);
 
   const modelStack = doc.createElement('imp-stack') as ImpStack;
@@ -766,6 +879,26 @@ export function createAgentCrudController(
   let editing: AgentEditableFields | null = null;
   let editingPoolRole: string | null = null;
   let busy = false;
+  let agentTypes: readonly RegisteredAgentType[] = [];
+  let agentTypesStore = '';
+  let roleFetchSeq = 0;
+  let roleOptions: readonly SelectOption[] = [];
+  let roleOptionsKey = '';
+  const readStoreKey = (): string => deps.getStoreId?.().trim() || 'default';
+
+  const applyRoleOptions = (preferred: string): void => {
+    const preserved = mode === 'edit' ? (editing?.role ?? '') : '';
+    const opts = buildAgentTypeOptions(agentTypes, preserved);
+    const key = opts.map((o) => `${o.value}\0${o.label}`).join('\n');
+    roleOptions = opts;
+    if (key !== roleOptionsKey) {
+      roleOptionsKey = key;
+      roleSelect.options = opts;
+    }
+    const has = (v: string): boolean => Boolean(v) && opts.some((o) => o.value === v);
+    roleSelect.value = [preferred.trim(), preserved, 'worker'].find(has) ?? opts[0]?.value ?? '';
+  };
+  applyRoleOptions('worker');
 
   const setFormError = (msg: string): void => {
     errText.textContent = msg;
@@ -829,7 +962,6 @@ export function createAgentCrudController(
       formDlg.description = 'Register a new agent in the Store.';
       submitBtn.textContent = 'Create agent';
       idInput.value = '';
-      roleSelect.value = 'worker';
       nameInput.value = '';
       descInput.value = '';
       cwdInput.value = '';
@@ -848,7 +980,6 @@ export function createAgentCrudController(
         : 'Update role, model, or configuration metadata.';
       submitBtn.textContent = isModelOnly ? 'Save model' : 'Save changes';
       idInput.value = initial.id;
-      roleSelect.value = initial.role;
       nameInput.value = initial.displayName;
       descInput.value = initial.description;
       cwdInput.value = initial.cwd;
@@ -857,9 +988,26 @@ export function createAgentCrudController(
       keepAliveChk.checked = initial.keepAlive;
     }
 
+    const storeKey = readStoreKey();
+    if (storeKey !== agentTypesStore) {
+      agentTypes = [];
+      agentTypesStore = storeKey;
+      roleFetchSeq++;
+    }
+    if (!isModelOnly) applyRoleOptions(isCreate ? 'worker' : (initial?.role ?? 'worker'));
     const cat = deps.getCatalog();
     applyModelOptions(cat, initial?.model ?? '');
     formDlg.open = true;
+    if (!isModelOnly && deps.api.getAgentTypes) {
+      const seq = ++roleFetchSeq;
+      void deps.api.getAgentTypes(sig).then((res) => {
+        if (sig.aborted || seq !== roleFetchSeq || readStoreKey() !== storeKey || !res.ok) return;
+        agentTypes = res.data;
+        if (formDlg.open && mode === nextMode && editing?.id === initial?.id) {
+          applyRoleOptions(roleSelect.value || initial?.role || 'worker');
+        }
+      });
+    }
     void deps.refreshCatalog().then((fresh) => {
       if (!sig.aborted && formDlg.open && mode === nextMode && editing?.id === initial?.id) {
         applyModelOptions(fresh, modelSelect.value || initial?.model || '');
@@ -922,7 +1070,7 @@ export function createAgentCrudController(
       }
 
       const roleRaw = roleSelect.value.trim();
-      if (!isAgentRole(roleRaw)) {
+      if (!isAgentTypeId(roleRaw) || !roleOptions.some((o) => o.value === roleRaw)) {
         setFormError(`Unknown agent role '${roleRaw}'.`);
         return;
       }
@@ -989,84 +1137,12 @@ export function createAgentCrudController(
     void submit();
   }, { signal: sig });
 
-  // --- Delete Confirmation Dialog ---
-  const delDlg = doc.createElement('imp-dialog') as ImpDialog;
-  delDlg.dataset['part'] = 'agent-delete-dialog';
-  delDlg.size = 'sm';
-
-  const delBody = doc.createElement('imp-stack') as ImpStack;
-  delBody.gap = '3';
-  const delErr = doc.createElement('imp-callout') as ImpCallout;
-  delErr.tone = 'danger';
-  delErr.dataset['part'] = 'delete-error';
-  delErr.hidden = true;
-  const delErrText = doc.createElement('span');
-  delErr.appendChild(delErrText);
-
-  const delWarn = doc.createElement('imp-callout') as ImpCallout;
-  delWarn.tone = 'warning';
-  delWarn.dataset['part'] = 'active-warning';
-  delWarn.hidden = true;
-  const delWarnText = doc.createElement('span');
-  delWarn.appendChild(delWarnText);
-
-  const delForceChk = doc.createElement('imp-checkbox') as ImpCheckbox;
-  delForceChk.dataset['part'] = 'confirm-active';
-  delForceChk.hidden = true;
-  delForceChk.appendChild(doc.createTextNode('Stop and delete this active agent'));
-
-  const delCancel = doc.createElement('imp-button') as ImpButton;
-  delCancel.variant = 'ghost';
-  delCancel.size = 'sm';
-  delCancel.dataset['action'] = 'cancel-delete-agent';
-  delCancel.textContent = 'Cancel';
-
-  const delConfirm = doc.createElement('imp-button') as ImpButton;
-  delConfirm.variant = 'danger';
-  delConfirm.size = 'sm';
-  delConfirm.dataset['action'] = 'confirm-delete-agent';
-  delConfirm.textContent = 'Delete agent';
-
-  delBody.append(delErr, delWarn, delForceChk, mkActions(doc, delCancel, delConfirm));
-  delDlg.appendChild(delBody);
-
-  let delTarget: { readonly id: string; readonly version: number; requireForce: boolean } | null = null;
-  let delBusy = false;
-
-  const syncDelConfirm = (): void => {
-    delConfirm.loading = delBusy;
-    delConfirm.disabled = delBusy || Boolean(delTarget?.requireForce && !delForceChk.checked);
-    delCancel.disabled = delBusy;
-  };
-  delForceChk.addEventListener('imp-change', syncDelConfirm, { signal: sig });
-  delCancel.addEventListener('click', () => { if (!delBusy) delDlg.open = false; }, { signal: sig });
-  delConfirm.addEventListener('click', () => {
-    if (delBusy || !delTarget) return;
-    const target = delTarget;
-    if (target.requireForce && !delForceChk.checked) return;
-    delErr.hidden = true;
-    delBusy = true;
-    syncDelConfirm();
-    void deps.api.deleteAgent(target.id, { force: target.requireForce || delForceChk.checked }, sig).then((res) => {
-      if (sig.aborted) return;
-      delBusy = false;
-      if (!res.ok) {
-        if (res.status === 409) {
-          target.requireForce = true;
-          delWarnText.textContent = `@${target.id} is currently active. Deleting it requests a stop and clears its active assignment and review edges.`;
-          delWarn.hidden = false;
-          delForceChk.hidden = false;
-        }
-        delErrText.textContent = res.error;
-        delErr.hidden = false;
-        syncDelConfirm();
-        return;
-      }
-      delDlg.open = false;
-      syncDelConfirm();
-      deps.onDeleted(target.id, target.version, res.data);
-    });
-  }, { signal: sig });
+  const delCtl = createAgentDeleteDialog(doc, sig, {
+    isActive: isAgentActive,
+    deleteAgent: (id, delOpts, s) => deps.api.deleteAgent(id, delOpts, s),
+    onDeleted: deps.onDeleted,
+  });
+  const openDelete = delCtl.open;
 
   // --- Shared Row Overflow Menu ---
   const rowMenu = doc.createElement('imp-menu') as ImpMenu;
@@ -1076,26 +1152,8 @@ export function createAgentCrudController(
   // go solely through `openRowMenu` without double-toggling against `ImpMenu._bindTrigger`.
   rowMenu.addEventListener('imp-close', () => { rowMenu.anchor = null; }, { signal: sig });
 
-  const openDelete = (agent: ClassifiedAgent, rawNode: NodeRecord | null): void => {
-    const active = isAgentActive(agent, rawNode);
-    const online = agent.state !== 'offline';
-    delTarget = { id: agent.id, version: rawNode?.version ?? 1, requireForce: active };
-    delBusy = false;
-    delErr.hidden = true;
-    delForceChk.checked = false;
-    delForceChk.hidden = !active;
-    delDlg.title = `Delete @${agent.id}?`;
-    delDlg.description = 'This removes the agent record and cleans up its assignment and review edges.';
-    delWarn.hidden = !active && !online;
-    delWarnText.textContent = active
-      ? `@${agent.id} is currently active (${agent.stateLabel.toLowerCase()}). Confirm below to request a stop and remove it.`
-      : (online ? `@${agent.id} appears online (${agent.stateLabel.toLowerCase()}). A delete signal will be sent to its supervisor.` : '');
-    syncDelConfirm();
-    delDlg.open = true;
-  };
-
   return {
-    elements: [formDlg, delDlg, rowMenu],
+    elements: [formDlg, delCtl.element, rowMenu],
     openCreate: () => openForm('create', null),
     openEdit: (agent, rawNode) => openForm('edit', readAgentEditableFields(agent, rawNode)),
     openModel: (agent, rawNode) => openForm('model', readAgentEditableFields(agent, rawNode), agent.isPool ? agent.role : null),
@@ -1108,6 +1166,7 @@ export function createAgentCrudController(
       if (agent.isPool) {
         const poolItems: MenuItem[] = [
           { id: 'inspect', label: `Inspect @${agent.id}`, onSelect: () => deps.onInspect(agent.nodeId) },
+          ...(deps.getLifecycleMenuItems?.(agent, null) ?? []),
         ];
         if (agent.poolModelEditable !== false && agent.poolWritable !== false && deps.api.setRolePoolModel) {
           poolItems.push({
@@ -1119,23 +1178,40 @@ export function createAgentCrudController(
         if (agent.model) {
           poolItems.push({ id: 'quota', label: 'View model quota', onSelect: () => deps.onOpenQuota(agent.model) });
         }
+        poolItems.push(
+          { kind: 'separator' },
+          {
+            id: 'delete',
+            label: 'Delete pool…',
+            tone: 'danger',
+            ...(agent.poolWritable === false ? { disabled: true } : { onSelect: () => openDelete(agent, null) }),
+          },
+        );
         rowMenu.items = poolItems;
         rowMenu.show(anchor);
         return;
       }
+      const canMutate = !agent.isEphemeral || Boolean(rawNode);
       const items: MenuItem[] = [
         { id: 'inspect', label: `Inspect @${agent.id}`, onSelect: () => deps.onInspect(agent.id) },
         { id: 'mention', label: `Mention @${agent.id}`, onSelect: () => deps.onMention(agent.id) },
-        { id: 'model', label: 'Change model…', onSelect: () => openForm('model', readAgentEditableFields(agent, rawNode)) },
-        { id: 'edit', label: 'Edit agent…', onSelect: () => openForm('edit', readAgentEditableFields(agent, rawNode)) },
+        ...(deps.getLifecycleMenuItems?.(agent, rawNode) ?? []),
       ];
+      if (canMutate) {
+        items.push(
+          { id: 'model', label: 'Change model…', onSelect: () => openForm('model', readAgentEditableFields(agent, rawNode)) },
+          { id: 'edit', label: 'Edit agent…', onSelect: () => openForm('edit', readAgentEditableFields(agent, rawNode)) },
+        );
+      }
       if (agent.model) {
         items.push({ id: 'quota', label: 'View model quota', onSelect: () => deps.onOpenQuota(agent.model) });
       }
-      items.push(
-        { kind: 'separator' },
-        { id: 'delete', label: 'Delete agent…', tone: 'danger', onSelect: () => openDelete(agent, rawNode) },
-      );
+      if (canMutate) {
+        items.push(
+          { kind: 'separator' },
+          { id: 'delete', label: 'Delete agent…', tone: 'danger', onSelect: () => openDelete(agent, rawNode) },
+        );
+      }
       rowMenu.items = items;
       rowMenu.show(anchor);
     },

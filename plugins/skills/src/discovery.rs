@@ -17,21 +17,22 @@ use crate::markdown::{
 use crate::sync;
 use crate::watch;
 use impromptu_core::stack::{
-    asset_allowed, discover_assets_from_paths, has_ext_ci, DiscoveredAsset,
+    asset_allowed, canonical_root_check, discover_assets_from_paths, has_ext_ci, DiscoveredAsset,
 };
 use impromptu_core::Context;
 use impromptu_shell::path_guard::check_credential_path;
 use impromptu_core::config::{
     config_path,
+    load_config_json,
     resolve_path,
     resolve_path_with_roots,
     try_load_config_section,
 };
 use impromptu_turn::ContextTurnExt;
-use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const SKIP_SKILL_SUBDIRS: &[&str] = &[
     ".git",
@@ -709,18 +710,66 @@ pub fn resolve_pinned_skill_path(raw: &str, roots: &[PathBuf]) -> Result<PathBuf
     })
 }
 
-fn seed_seen_source_paths(existing: &str, seen_paths: &mut HashSet<PathBuf>) {
+fn seed_seen_source_paths(
+    existing: &str,
+    cwd: &Path,
+    prompt_roots: &[PathBuf],
+    seen_paths: &mut HashSet<PathBuf>,
+) {
     for line in existing.lines() {
         if let Some(src) = line
             .strip_prefix("source: ")
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Ok(canon) = std::fs::canonicalize(Path::new(src)) {
-                seen_paths.insert(canon);
+            let p = Path::new(src);
+            if p.is_absolute() {
+                if let Ok(canon) = std::fs::canonicalize(p) {
+                    seen_paths.insert(canon);
+                }
+                continue;
+            }
+            for base in cwd.ancestors().chain(prompt_roots.iter().map(PathBuf::as_path)) {
+                let cand = base.join(p);
+                if cand.is_file() {
+                    if let Ok(canon) = std::fs::canonicalize(&cand) {
+                        seen_paths.insert(canon);
+                    }
+                }
             }
         }
     }
+}
+
+fn find_repo_root_for(dir: &Path, markers: Option<&str>) -> Option<PathBuf> {
+    for anc in dir.ancestors() {
+        let has_m = markers.is_some_and(|m| {
+            m.split(',')
+                .any(|s| !s.trim().is_empty() && anc.join(s.trim()).exists())
+        });
+        if anc.join(".git").exists()
+            || anc.join(".hg").exists()
+            || anc.join(".jj").exists()
+            || has_m
+        {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+fn format_repo_relative_source(p: &Path, anchor_dir: &Path, repo_root: Option<&Path>) -> String {
+    if let Some(root) = repo_root {
+        if let Ok(rel) = p.strip_prefix(root) {
+            return rel.display().to_string();
+        }
+    }
+    if let Ok(rel) = p.strip_prefix(anchor_dir) {
+        return rel.display().to_string();
+    }
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
 }
 
 /// Discovers user/workspace `AGENTS.md` + `instructions.md` sections and optional channel
@@ -735,7 +784,7 @@ pub(crate) fn discover_prompt_sections(
     prompt_roots: &[PathBuf],
 ) -> Result<Vec<String>, String> {
     let (mut sp, mut sc, mut out) = (HashSet::new(), HashSet::new(), Vec::new());
-    seed_seen_source_paths(existing, &mut sp);
+    seed_seen_source_paths(existing, cwd, prompt_roots, &mut sp);
 
     let slice_for_role = |raw: &str| -> String {
         match narrow_role {
@@ -744,7 +793,7 @@ pub(crate) fn discover_prompt_sections(
         }
     };
 
-    let mut push = |p: PathBuf| {
+    let mut push = |p: PathBuf, label: Option<String>| {
         if !p.is_file() {
             return;
         }
@@ -761,24 +810,33 @@ pub(crate) fn discover_prompt_sections(
         let sliced = slice_for_role(raw.trim());
         let t = sliced.trim();
         if !t.is_empty() && sc.insert(t.to_string()) && !existing.contains(t) {
-            out.push(format!("source: {}\n{t}", p.display()));
+            let src = label.unwrap_or_else(|| p.display().to_string());
+            out.push(format!("source: {src}\n{t}"));
         }
     };
     if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
-        push(h.join(".config/impromptu/agents.md"));
-        push(h.join(".config/impromptu/instructions.md"));
+        push(h.join(".config/impromptu/agents.md"), None);
+        push(h.join(".config/impromptu/instructions.md"), None);
     }
     let markers = std::env::var("IMP_WORKSPACE_MARKERS").ok();
     for (i, anc) in cwd.ancestors().enumerate() {
-        if anc.join("AGENTS.md").is_file() {
-            push(anc.join("AGENTS.md"));
+        let cand = anc.join("AGENTS.md");
+        if cand.is_file() {
+            let repo_root = find_repo_root_for(anc, markers.as_deref());
+            let label = format_repo_relative_source(&cand, anc, repo_root.as_deref());
+            push(cand, Some(label));
             break;
         }
         let has_m = markers.as_deref().is_some_and(|m| {
             m.split(',')
                 .any(|s| !s.trim().is_empty() && anc.join(s.trim()).exists())
         });
-        if i > 0 && (anc.join(".git").exists() || anc.join(".hg").exists() || has_m) {
+        if i > 0
+            && (anc.join(".git").exists()
+                || anc.join(".hg").exists()
+                || anc.join(".jj").exists()
+                || has_m)
+        {
             break;
         }
     }
@@ -822,7 +880,7 @@ pub(crate) fn discover_prompt_sections(
                 body.push_str("\n...[truncated channel prompt_file]");
             }
             if sc.insert(body.clone()) && !existing.contains(&body) {
-                out.push(format!("source: {}\n{body}", canon.display()));
+                out.push(format!("source: {rel}\n{body}"));
             }
         }
     }
@@ -855,6 +913,383 @@ impl Default for ResolvedRoleSettings {
     }
 }
 
+const MAX_AGENT_EXTENDS_DEPTH: usize = 8;
+
+#[derive(Clone, Copy)]
+struct RoleSettingsCtx<'a> {
+    agents: &'a BTreeMap<String, Value>,
+    roles: &'a BTreeMap<String, Value>,
+    root_dir: Option<&'a Path>,
+    cfg_path: &'a Path,
+    isolated: bool,
+    roots: &'a [(&'a str, &'a Path)],
+}
+
+struct LocatedRoleAgent {
+    id: String,
+    table: Option<Map<String, Value>>,
+    base_dir: Option<PathBuf>,
+    confine_root: Option<PathBuf>,
+    discovered_bundle: Option<PathBuf>,
+    is_legacy_role: bool,
+}
+
+fn is_safe_agent_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 64
+        && seg.as_bytes()[0].is_ascii_alphabetic()
+        && seg.as_bytes()[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn resolve_agent_path(
+    raw: &str,
+    base_dir: Option<&Path>,
+    confine_root: Option<&Path>,
+    roots: &[(&str, &Path)],
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(format!(
+            "invalid path '{trimmed}': must be non-empty without NUL bytes"
+        ));
+    }
+    if let Some(root) = confine_root {
+        let p = Path::new(trimmed);
+        if p.is_absolute() || trimmed.starts_with('~') {
+            return Err(format!(
+                "path '{trimmed}' escapes confined bundle root '{}': absolute and '~' paths are not allowed",
+                root.display()
+            ));
+        }
+        if p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            return Err(format!(
+                "path '{trimmed}' escapes confined bundle root '{}': parent traversal is not allowed",
+                root.display()
+            ));
+        }
+        let full = base_dir.unwrap_or(root).join(p);
+        if std::fs::symlink_metadata(&full).is_ok() {
+            canonical_root_check(&full, root).map_err(|e| {
+                format!(
+                    "path '{trimmed}' escapes confined bundle root '{}': {e}",
+                    root.display()
+                )
+            })?;
+        }
+        return Ok(full);
+    }
+    let expanded =
+        resolve_path_with_roots(trimmed, roots).ok_or_else(|| format!("invalid path '{trimmed}'"))?;
+    if expanded.is_relative() {
+        Ok(match base_dir {
+            Some(base) => base.join(expanded),
+            None => expanded,
+        })
+    } else {
+        Ok(expanded)
+    }
+}
+
+fn locate_role_agent(ctx: RoleSettingsCtx<'_>, id: &str) -> Result<Option<LocatedRoleAgent>, String> {
+    let exact_role = ctx
+        .roles
+        .get_key_value(id)
+        .or_else(|| ctx.roles.iter().find(|(k, _)| k.eq_ignore_ascii_case(id)));
+    let root_agent = ctx.agents.get_key_value(id).or_else(|| {
+        if exact_role.is_some() {
+            None
+        } else {
+            ctx.agents.iter().find(|(k, _)| role_id_eq(k, id))
+        }
+    });
+    let root_table = match root_agent {
+        Some((k, v)) => Some((
+            k.clone(),
+            v.as_object().cloned().ok_or_else(|| {
+                format!(
+                    "invalid [agents.{k}] in {}: expected table",
+                    ctx.cfg_path.display()
+                )
+            })?,
+        )),
+        None => None,
+    };
+
+    let mut discovered_bundle = None;
+    let mut local_table = None;
+    let mut local_base = None;
+    let mut local_confine = None;
+    if let Some((parent_id, leaf)) = id.rsplit_once('/') {
+        if is_safe_agent_segment(leaf) {
+            if let Some(parent) = locate_role_agent(ctx, parent_id)? {
+                let parent_bundle = match parent
+                    .table
+                    .as_ref()
+                    .and_then(|t| t.get("bundle"))
+                    .and_then(Value::as_str)
+                {
+                    Some(b) if !parent.is_legacy_role => Some(resolve_agent_path(
+                        b,
+                        parent.base_dir.as_deref(),
+                        parent.confine_root.as_deref(),
+                        ctx.roots,
+                    )?),
+                    _ => parent.discovered_bundle.clone(),
+                };
+                if let Some(pdir) = parent_bundle.filter(|d| d.is_dir()) {
+                    let nested_root = pdir.join("agents");
+                    let child_dir = nested_root.join(leaf);
+                    if std::fs::symlink_metadata(&child_dir).is_ok() {
+                        canonical_root_check(&nested_root, &pdir)?;
+                        let canon = canonical_root_check(&child_dir, &nested_root)?;
+                        if canon.is_dir() {
+                            discovered_bundle = Some(child_dir);
+                            local_confine = Some(pdir.clone());
+                        }
+                    }
+                    let pcfg_path = pdir.join("config.toml");
+                    if pcfg_path.is_file() {
+                        let pcfg = load_config_json(&pcfg_path)?;
+                        if let Some(raw_child) = pcfg.get("agents").and_then(|a| a.get(leaf)) {
+                            let obj = raw_child.as_object().cloned().ok_or_else(|| {
+                                format!(
+                                    "invalid [agents.{leaf}] in {}: expected table",
+                                    pcfg_path.display()
+                                )
+                            })?;
+                            local_table = Some(obj);
+                            local_base = Some(pdir.clone());
+                            local_confine = Some(pdir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((matched_id, tbl)) = root_table {
+        return Ok(Some(LocatedRoleAgent {
+            id: matched_id,
+            table: Some(tbl),
+            base_dir: ctx.root_dir.map(Path::to_path_buf),
+            confine_root: None,
+            discovered_bundle,
+            is_legacy_role: false,
+        }));
+    }
+    if local_table.is_some() || discovered_bundle.is_some() {
+        return Ok(Some(LocatedRoleAgent {
+            id: id.to_string(),
+            table: local_table,
+            base_dir: local_base.or_else(|| discovered_bundle.clone()),
+            confine_root: local_confine,
+            discovered_bundle,
+            is_legacy_role: false,
+        }));
+    }
+    if let Some((matched_name, entry)) =
+        exact_role.or_else(|| ctx.roles.iter().find(|(r, _)| role_id_eq(r, id)))
+    {
+        let obj = entry.as_object().cloned().ok_or_else(|| {
+            format!(
+                "invalid [roles.{matched_name}] in {}: expected table",
+                ctx.cfg_path.display()
+            )
+        })?;
+        return Ok(Some(LocatedRoleAgent {
+            id: matched_name.clone(),
+            table: Some(obj),
+            base_dir: ctx.root_dir.map(Path::to_path_buf),
+            confine_root: None,
+            discovered_bundle: None,
+            is_legacy_role: true,
+        }));
+    }
+    Ok(None)
+}
+
+fn collect_role_agent_order(
+    ctx: RoleSettingsCtx<'_>,
+    cur: &str,
+    visiting: &mut Vec<String>,
+    visited: &mut BTreeSet<String>,
+    out: &mut Vec<LocatedRoleAgent>,
+) -> Result<(), String> {
+    let Some(entry) = locate_role_agent(ctx, cur)? else {
+        return Err(format!(
+            "unknown base agent type '{cur}' referenced from {}",
+            ctx.cfg_path.display()
+        ));
+    };
+    let key = entry.id.clone();
+    if let Some(pos) = visiting.iter().position(|x| x == &key) {
+        let cycle = visiting[pos..]
+            .iter()
+            .chain(std::iter::once(&key))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        return Err(format!(
+            "agent extends cycle in {}: {cycle}",
+            ctx.cfg_path.display()
+        ));
+    }
+    if visiting.len() > MAX_AGENT_EXTENDS_DEPTH {
+        return Err(format!(
+            "agent extends chain for '{key}' in {} exceeds max depth {MAX_AGENT_EXTENDS_DEPTH}",
+            ctx.cfg_path.display()
+        ));
+    }
+    if visited.contains(&key) {
+        return Ok(());
+    }
+    visiting.push(key.clone());
+    if !entry.is_legacy_role {
+        if let Some(ext) = entry
+            .table
+            .as_ref()
+            .and_then(|t| t.get("extends"))
+            .filter(|v| !v.is_null())
+        {
+            let parents: Vec<&str> = match ext {
+                Value::String(s) => vec![s.as_str()],
+                Value::Array(arr) => arr
+                    .iter()
+                    .map(|v| {
+                        v.as_str().ok_or_else(|| {
+                            format!(
+                                "invalid [agents.{key}].extends in {}: expected string entries",
+                                ctx.cfg_path.display()
+                            )
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
+                other => {
+                    return Err(format!(
+                        "invalid [agents.{key}].extends in {}: expected string or array, got {other}",
+                        ctx.cfg_path.display()
+                    ));
+                }
+            };
+            for parent in parents {
+                collect_role_agent_order(ctx, parent.trim(), visiting, visited, out)?;
+            }
+        }
+    }
+    visiting.pop();
+    visited.insert(key);
+    out.push(entry);
+    Ok(())
+}
+
+fn apply_role_settings_layer(
+    ctx: RoleSettingsCtx<'_>,
+    entry: &Map<String, Value>,
+    label: &str,
+    base_dir: Option<&Path>,
+    confine_root: Option<&Path>,
+    out: &mut ResolvedRoleSettings,
+) -> Result<(), String> {
+    match entry.get("shell_access") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => out.shell_access = *b,
+        Some(other) => {
+            return Err(format!(
+                "invalid {label}.shell_access: expected boolean, got {other}"
+            ));
+        }
+    }
+    match entry.get("channel") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => {
+            out.channel =
+                Some(normalize_channel_key(s).map_err(|e| format!("invalid {label}.channel: {e}"))?);
+        }
+        Some(other) => {
+            return Err(format!(
+                "invalid {label}.channel: expected string, got {other}"
+            ));
+        }
+    }
+    if let Some(sk) = entry.get("skills") {
+        let not_global = |path: &Path| !ctx.isolated || !isolation::is_host_global_config_path(path);
+        if let Some(b) = sk.get("enforce_allowed_tools").and_then(Value::as_bool) {
+            out.enforce_allowed_tools = b;
+        }
+        if let Some(arr) = sk.as_array().or_else(|| sk.get("paths").and_then(Value::as_array)) {
+            let mut next_paths = Vec::new();
+            for raw in arr.iter().filter_map(Value::as_str) {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                if ctx.isolated && isolation::is_host_global_config_path(Path::new(raw)) {
+                    continue;
+                }
+                let q = if confine_root.is_some() {
+                    resolve_agent_path(raw, base_dir, confine_root, ctx.roots)
+                        .map_err(|e| format!("invalid {label}.skills: {e}"))?
+                } else {
+                    let Some(q) = resolve_path_with_roots(raw, ctx.roots) else {
+                        continue;
+                    };
+                    if !q.exists() && q.is_relative() {
+                        base_dir
+                            .map(|d| d.join(&q))
+                            .filter(|x| x.exists())
+                            .unwrap_or(q)
+                    } else {
+                        q
+                    }
+                };
+                if not_global(&q) {
+                    next_paths.push(q);
+                }
+            }
+            out.skill_paths = next_paths;
+        }
+    }
+    Ok(())
+}
+
+fn apply_agent_bundle_dir(
+    ctx: RoleSettingsCtx<'_>,
+    dir: &Path,
+    confine_root: Option<&Path>,
+    out: &mut ResolvedRoleSettings,
+    bundle_skill_dirs: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let cfg_file = dir.join("config.toml");
+    if cfg_file.is_file() {
+        let raw = load_config_json(&cfg_file)?;
+        let obj = raw.as_object().ok_or_else(|| {
+            format!("invalid bundle config '{}': expected table", cfg_file.display())
+        })?;
+        apply_role_settings_layer(
+            ctx,
+            obj,
+            &cfg_file.display().to_string(),
+            Some(dir),
+            confine_root,
+            out,
+        )?;
+    }
+    let skills_dir = dir.join("skills");
+    if std::fs::symlink_metadata(&skills_dir).is_ok() {
+        let canon = canonical_root_check(&skills_dir, dir)?;
+        if canon.is_dir()
+            && (!ctx.isolated || !isolation::is_host_global_config_path(&skills_dir))
+            && !bundle_skill_dirs.contains(&skills_dir)
+        {
+            bundle_skill_dirs.push(skills_dir);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_role_settings(
     cfg: Option<&Path>,
     role: Option<&str>,
@@ -867,53 +1302,180 @@ pub(crate) fn resolve_role_settings(
         cfg.filter(|p| p.exists()),
         role.map(str::trim).filter(|s| !s.is_empty()),
     ) {
+        let agents: BTreeMap<String, Value> = try_load_config_section(p, "agents")?;
         let roles: BTreeMap<String, Value> = try_load_config_section(p, "roles")?;
-        if let Some((matched_name, entry)) = roles.iter().find(|(r, _)| role_id_eq(r, rk)) {
-            match entry.get("shell_access") {
-                None | Some(Value::Null) => {}
-                Some(Value::Bool(b)) => out.shell_access = *b,
-                Some(other) => {
+        if !agents.is_empty() {
+            for raw_key in roles.keys() {
+                let folded = raw_key.trim().to_ascii_lowercase();
+                if agents.contains_key(&folded) {
                     return Err(format!(
-                        "invalid [roles.{matched_name}].shell_access: expected boolean, got {other}"
+                        "conflicting agent definition in {}: both [roles.{raw_key}] and [agents.{folded}] are defined; remove legacy [roles.{raw_key}]",
+                        p.display()
                     ));
                 }
             }
-            match entry.get("channel") {
-                None | Some(Value::Null) => {}
-                Some(Value::String(s)) => {
-                    out.channel = Some(normalize_channel_key(s).map_err(|e| {
-                        format!("invalid [roles.{matched_name}].channel: {e}")
-                    })?);
-                }
-                Some(other) => {
-                    return Err(format!(
-                        "invalid [roles.{matched_name}].channel: expected string, got {other}"
-                    ));
-                }
+        }
+        let ctx = RoleSettingsCtx {
+            agents: &agents,
+            roles: &roles,
+            root_dir: p.parent().filter(|d| !d.as_os_str().is_empty()),
+            cfg_path: p,
+            isolated,
+            roots,
+        };
+        if let Some(target) = locate_role_agent(ctx, rk)? {
+            let mut visiting = Vec::new();
+            let mut visited = BTreeSet::new();
+            let mut order = Vec::new();
+            if target.is_legacy_role {
+                order.push(target);
+            } else {
+                collect_role_agent_order(ctx, &target.id, &mut visiting, &mut visited, &mut order)?;
             }
-            if let Some(sk) = entry.get("skills") {
-                let not_global =
-                    |path: &Path| !isolated || !isolation::is_host_global_config_path(path);
-                out.enforce_allowed_tools = sk["enforce_allowed_tools"].as_bool().unwrap_or(false);
-                for q in sk
-                    .as_array()
-                    .or_else(|| sk["paths"].as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .filter(|r| !isolated || !isolation::is_host_global_config_path(Path::new(r)))
-                    .filter_map(|r| resolve_path_with_roots(r, roots))
-                {
-                    let q = if !q.exists() && q.is_relative() {
-                        p.parent()
-                            .map(|d| d.join(&q))
-                            .filter(|x| x.exists())
-                            .unwrap_or(q)
-                    } else {
-                        q
+            let is_non_imp = order.last().is_some_and(|e| {
+                !e.is_legacy_role
+                    && e.table
+                        .as_ref()
+                        .and_then(|t| t.get("runtime"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| r != "imp")
+            });
+            if !is_non_imp {
+                let mut bundle_skill_dirs = Vec::new();
+                for entry in &order {
+                    if entry.is_legacy_role {
+                        if let Some(ref tbl) = entry.table {
+                            apply_role_settings_layer(
+                                ctx,
+                                tbl,
+                                &format!("[roles.{}]", entry.id),
+                                entry.base_dir.as_deref(),
+                                None,
+                                &mut out,
+                            )?;
+                        }
+                        continue;
+                    }
+                    let explicit_bundle = match entry
+                        .table
+                        .as_ref()
+                        .and_then(|t| t.get("bundle"))
+                        .filter(|v| !v.is_null())
+                    {
+                        Some(v) => {
+                            let s = v.as_str().ok_or_else(|| {
+                                format!(
+                                    "invalid [agents.{}].bundle in {}: expected string",
+                                    entry.id,
+                                    p.display()
+                                )
+                            })?;
+                            let d = resolve_agent_path(
+                                s,
+                                entry.base_dir.as_deref(),
+                                entry.confine_root.as_deref(),
+                                roots,
+                            )?;
+                            if !d.is_dir() {
+                                return Err(format!(
+                                    "agent type '{}' bundle directory '{}' does not exist",
+                                    entry.id,
+                                    d.display()
+                                ));
+                            }
+                            Some(d)
+                        }
+                        None => None,
                     };
-                    if not_global(&q) {
-                        out.skill_paths.push(q);
+                    if let Some(ref disc) = entry.discovered_bundle {
+                        if explicit_bundle.as_ref() != Some(disc) && disc.is_dir() {
+                            apply_agent_bundle_dir(
+                                ctx,
+                                disc,
+                                entry.confine_root.as_deref(),
+                                &mut out,
+                                &mut bundle_skill_dirs,
+                            )?;
+                        }
+                    }
+                    if let Some(ref bdir) = explicit_bundle {
+                        apply_agent_bundle_dir(
+                            ctx,
+                            bdir,
+                            entry.confine_root.as_deref(),
+                            &mut out,
+                            &mut bundle_skill_dirs,
+                        )?;
+                    }
+                    if let Some(raw_layers) = entry
+                        .table
+                        .as_ref()
+                        .and_then(|t| t.get("layers"))
+                        .filter(|v| !v.is_null())
+                    {
+                        let arr = raw_layers.as_array().ok_or_else(|| {
+                            format!(
+                                "invalid [agents.{}].layers in {}: expected array",
+                                entry.id,
+                                p.display()
+                            )
+                        })?;
+                        for (i, item) in arr.iter().enumerate() {
+                            let s = item.as_str().ok_or_else(|| {
+                                format!(
+                                    "invalid [agents.{}].layers[{i}] in {}: expected string",
+                                    entry.id,
+                                    p.display()
+                                )
+                            })?;
+                            let d = resolve_agent_path(
+                                s,
+                                entry.base_dir.as_deref(),
+                                entry.confine_root.as_deref(),
+                                roots,
+                            )?;
+                            if !d.is_dir() {
+                                return Err(format!(
+                                    "agent type '{}' layer directory '{}' does not exist",
+                                    entry.id,
+                                    d.display()
+                                ));
+                            }
+                            apply_agent_bundle_dir(
+                                ctx,
+                                &d,
+                                entry.confine_root.as_deref(),
+                                &mut out,
+                                &mut bundle_skill_dirs,
+                            )?;
+                        }
+                    }
+                    if let Some(cfg_val) = entry
+                        .table
+                        .as_ref()
+                        .and_then(|t| t.get("config"))
+                        .filter(|v| !v.is_null())
+                    {
+                        let cfg_obj = cfg_val.as_object().ok_or_else(|| {
+                            format!(
+                                "invalid [agents.{}.config] in {}: expected table",
+                                entry.id,
+                                p.display()
+                            )
+                        })?;
+                        apply_role_settings_layer(
+                            ctx,
+                            cfg_obj,
+                            &format!("[agents.{}.config]", entry.id),
+                            entry.base_dir.as_deref(),
+                            entry.confine_root.as_deref(),
+                            &mut out,
+                        )?;
+                    }
+                }
+                for dir in bundle_skill_dirs {
+                    if !out.skill_paths.contains(&dir) {
+                        out.skill_paths.push(dir);
                     }
                 }
             }
@@ -1452,7 +2014,8 @@ impl Skills {
         let mut md_errors = Vec::new();
         let mut by = if !shell_access {
             // Narrow (`shell_access = false`) roles drop the entire shared global skill catalog
-            // and load strictly `[roles.<r>.skills]` and `role_skills` bindings.
+            // and load strictly `[agents.<id>.config.skills]` (or legacy `[roles.<r>.skills]`)
+            // and `role_skills` bindings.
             let narrow_ws = ws.as_deref().or(ws_for_verifiers.as_deref());
             let Some(map) = Self::load_narrow_role_catalog(
                 NarrowCatalogInputs {

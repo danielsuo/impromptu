@@ -39,6 +39,7 @@ state_writes = ["knowledge.startup_memory", "knowledge.injected_decisions"]
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.knowledge"
 
 [groups.config_schema.properties.default_author]
 type = ["string", "null"]
@@ -82,6 +83,19 @@ description = "Trusted agent specialty tags for K4 Knowledge Base tag matching."
 
 [groups.config_schema.properties.agent_tags.items]
 type = "string"
+
+[groups.config_schema.properties.kb_budget_bytes]
+type = ["integer", "null"]
+minimum = 0
+maximum = 262144
+description = "Explicit K4 Knowledge Base byte budget for hydrating profiles (defaults to 0 under pull_only and <= 2048 compact kb:index diet for default/coordinator/review; explicit values > 2048 enable full-body hydration up to 262144)."
+
+[groups.config_schema.properties.hydration_profile]
+oneOf = [
+    { type = "string", enum = ["default", "coordinator", "review", "pull_only"] },
+    { type = "null" },
+]
+description = "Explicit memory hydration profile (defaults to pull_only for worker/reviewer roles and non-fork ephemeral agents, coordinator for lead, and default for cos and other standing agents)."
 
 [capabilities]
 allow = ["tools", "events.blocking"]
@@ -179,6 +193,11 @@ type = ["string", "null"]
 [tools.parameters.properties.user_facing]
 type = ["boolean", "null"]
 
+[tools.parameters.properties.expires_at_ms]
+type = ["integer", "null"]
+minimum = 0
+description = "Optional expiry timestamp in epoch ms (defaults to now + 30d for provisional decisions and kb:lessons; durable docs/reports/runbooks and confirmed permanent decisions are exempt unless set)."
+
 [[tools]]
 name = "knowledge_update"
 description = "Atomically update a knowledge artifact with CAS (expected_version) and record a new artifact_version revision (last 20 retained)."
@@ -273,6 +292,15 @@ type = ["string", "null"]
 
 [tools.parameters.properties.user_facing]
 type = ["boolean", "null"]
+
+[tools.parameters.properties.expires_at_ms]
+type = ["integer", "null"]
+minimum = 0
+description = "Optional replacement expiry timestamp in epoch ms to set or renew TTL (mutually exclusive with clear_expires_at = true)."
+
+[tools.parameters.properties.clear_expires_at]
+type = ["boolean", "null"]
+description = "When true, explicitly clears expires_at_ms so the item no longer expires (mutually exclusive with expires_at_ms)."
 
 [[tools]]
 name = "knowledge_read"

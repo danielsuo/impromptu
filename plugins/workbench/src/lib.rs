@@ -44,6 +44,8 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/bottombar.js", include_bytes!("../ui/dist/bottombar.js")),
     ("ui/dist/feedback.js", include_bytes!("../ui/dist/feedback.js")),
     ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
+    ("ui/dist/ios_shell_warm.js", include_bytes!("../ui/dist/ios_shell_warm.js")),
+    ("ui/dist/offline_cache.js", include_bytes!("../ui/dist/offline_cache.js")),
     ("ui/dist/omnibox.js", include_bytes!("../ui/dist/omnibox.js")),
     ("ui/dist/settings.js", include_bytes!("../ui/dist/settings.js")),
     ("ui/dist/shell.js", include_bytes!("../ui/dist/shell.js")),
@@ -62,6 +64,8 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
 pub enum WorkbenchView {
     #[default]
     Chat,
+    Tasks,
+    Flywheel,
     Quota,
     Agents,
     Settings,
@@ -71,6 +75,8 @@ impl WorkbenchView {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
+            Self::Tasks => "tasks",
+            Self::Flywheel => "flywheel",
             Self::Quota => "quota",
             Self::Agents => "agents",
             Self::Settings => "settings",

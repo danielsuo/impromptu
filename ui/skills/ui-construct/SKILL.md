@@ -29,8 +29,8 @@ constructing pane in every connected browser via server→UI SSE
     from the closed 12-atom `ViewSpec` set (`feed`, `list`, `table`, `board`,
     `kv`, `sparkline`, `chart`, `filter_bar`, `metric_chip`, `text`, `button`,
     `confirm_gate`), backed by `@imp/components` (`<imp-feed>`, `<imp-list>`,
-    `<imp-table>`, `<imp-board>`, `<imp-kv>`, `<imp-timeseries-chart>`,
-    `<imp-filter-bar>`, `<imp-kpi-strip>`, `<imp-button>`).
+    `<imp-table>`, `<imp-grid>`, `<imp-row>`, `<imp-sparkline>`, `<imp-plot>`,
+    `<imp-filter-box>`, `<imp-kpi>`, `<imp-button>`, `<imp-confirm-gate>`).
     -   For activity, chat, or mention streams, **always use `kind: "feed"`**
         (renders `<imp-feed>` / `createFeed` with keyed in-place updates)—never
         hand-roll bespoke HTML feeds or fall back to `kind: "list"`.

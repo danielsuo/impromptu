@@ -474,6 +474,7 @@ pub fn pick_default_model(
 }
 
 const PRESERVED_ENRICHMENT_META_KEYS: &[&str] = &[
+    "slot_id",
     "slot_family",
     "slot_label",
     "slot_tier",
@@ -620,6 +621,23 @@ fn default_option_available() -> bool {
     true
 }
 
+/// Context pricing/window tier entry exposed on [`RegisteredModelOption`] (`GET /api/models/catalog`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelContextTier {
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_tokens: Option<u64>,
+}
+
+/// Safe HTTP(S) provenance link exposed on [`RegisteredModelOption`] (`GET /api/models/catalog`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSourceLink {
+    pub label: String,
+    pub url: String,
+}
+
 /// Vendor-neutral model option contributed by any enabled plugin (e.g. `plugins/models` via the
 /// `models` Store table, or any plugin declaring `[[objects]] kind = "model"` or `[[models]]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,10 +657,177 @@ pub struct RegisteredModelOption {
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_bucket_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_tiers: Vec<ModelContextTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_limit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_shorthand: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_config: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_links: Vec<CatalogSourceLink>,
 }
 
 fn non_empty_trimmed(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn push_unique_str(out: &mut Vec<String>, raw: &str) {
+    let s = raw.trim();
+    if !s.is_empty() && !out.iter().any(|existing| existing == s) {
+        out.push(s.to_string());
+    }
+}
+
+fn collect_str_array(out: &mut Vec<String>, val: Option<&Value>) {
+    if let Some(arr) = val.and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_unique_str(out, s);
+            }
+        }
+    }
+}
+
+/// Extracts ordered, deduplicated effective quota bucket keys (`bucket_key`, `buckets`, `slot:<id>`,
+/// or synthesized `<provider>[:<surface>]:<bucket_id>`) from a model record or JSON object.
+pub fn extract_effective_bucket_keys(
+    primary: Option<&Map<String, Value>>,
+    meta: Option<&Map<String, Value>>,
+    provider: Option<&str>,
+    surface: Option<&str>,
+    bucket_id: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for src in [primary, meta].into_iter().flatten() {
+        collect_str_array(&mut out, src.get("effective_bucket_keys"));
+        collect_str_array(&mut out, src.get("effectiveBucketKeys"));
+        collect_str_array(&mut out, src.get("buckets"));
+        if let Some(bk) = non_empty_trimmed(src.get("bucket_key"))
+            .or_else(|| non_empty_trimmed(src.get("bucketKey")))
+        {
+            push_unique_str(&mut out, &bk);
+        }
+        if let Some(sid) = non_empty_trimmed(src.get("slot_id"))
+            .or_else(|| non_empty_trimmed(src.get("slotId")))
+            .or_else(|| non_empty_trimmed(src.get("slot_family")))
+            .or_else(|| non_empty_trimmed(src.get("slotFamily")))
+        {
+            let slot_key = if sid.starts_with("slot:") { sid } else { format!("slot:{sid}") };
+            push_unique_str(&mut out, &slot_key);
+        }
+    }
+    let has_non_slot_bucket = out.iter().any(|k| !k.starts_with("slot:"));
+    if !has_non_slot_bucket {
+        if let Some(bid) = bucket_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let key = if bid.contains(':') {
+                bid.to_string()
+            } else if let Some(prov) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(surf) = surface.map(str::trim).filter(|s| !s.is_empty()) {
+                    format!("{prov}:{surf}:{bid}")
+                } else {
+                    format!("{prov}:{bid}")
+                }
+            } else {
+                bid.to_string()
+            };
+            push_unique_str(&mut out, &key);
+        }
+    }
+    out
+}
+
+fn opt_u64(v: Option<&Value>) -> Option<u64> {
+    v.and_then(|x| x.as_u64().or_else(|| x.as_i64().and_then(|i| u64::try_from(i).ok())))
+        .filter(|&n| n > 0)
+}
+
+/// Extracts context-window / tier metadata from `context_tiers`, `tier_cutoff_tokens`, and `max_tokens`.
+pub fn extract_context_tiers(
+    primary: Option<&Map<String, Value>>,
+    meta: Option<&Map<String, Value>>,
+    max_tokens: Option<i64>,
+) -> Vec<ModelContextTier> {
+    for src in [primary, meta].into_iter().flatten() {
+        if let Some(arr) = src
+            .get("context_tiers")
+            .or_else(|| src.get("contextTiers"))
+            .and_then(Value::as_array)
+        {
+            let mut parsed = Vec::new();
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    if let Some(tier) = non_empty_trimmed(obj.get("tier")) {
+                        parsed.push(ModelContextTier {
+                            tier,
+                            max_input_tokens: opt_u64(
+                                obj.get("max_input_tokens").or_else(|| obj.get("maxInputTokens")),
+                            ),
+                            cutoff_tokens: opt_u64(
+                                obj.get("cutoff_tokens").or_else(|| obj.get("cutoffTokens")),
+                            ),
+                        });
+                    }
+                }
+            }
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    let max_tok = max_tokens.and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0).or_else(|| {
+        [primary, meta]
+            .into_iter()
+            .flatten()
+            .find_map(|src| opt_u64(src.get("max_tokens").or_else(|| src.get("maxTokens"))))
+    });
+    let cutoff = [primary, meta].into_iter().flatten().find_map(|src| {
+        opt_u64(
+            src.get("tier_cutoff_tokens")
+                .or_else(|| src.get("tierCutoffTokens"))
+                .or_else(|| src.get("long_context_cutoff_tokens")),
+        )
+    });
+    match (cutoff, max_tok) {
+        (Some(c), Some(m)) if m > c => vec![
+            ModelContextTier {
+                tier: "standard".to_string(),
+                max_input_tokens: Some(c),
+                cutoff_tokens: Some(c),
+            },
+            ModelContextTier {
+                tier: "long".to_string(),
+                max_input_tokens: Some(m),
+                cutoff_tokens: Some(c),
+            },
+        ],
+        (Some(c), _) => vec![ModelContextTier {
+            tier: "standard".to_string(),
+            max_input_tokens: Some(c),
+            cutoff_tokens: Some(c),
+        }],
+        (None, Some(m)) => vec![ModelContextTier {
+            tier: "standard".to_string(),
+            max_input_tokens: Some(m),
+            cutoff_tokens: None,
+        }],
+        (None, None) => Vec::new(),
+    }
 }
 
 /// Validates a model identifier's lexical shape (non-empty, `<= 128` ASCII bytes, no whitespace,
@@ -668,6 +853,44 @@ pub fn validate_model_id_syntax(raw: &str) -> Result<String, String> {
         return Err(format!("invalid model id '{trimmed}': contains disallowed characters"));
     }
     Ok(trimmed.to_string())
+}
+
+fn extract_catalog_source_links(
+    primary: Option<&Map<String, Value>>,
+    meta: Option<&Map<String, Value>>,
+) -> Vec<CatalogSourceLink> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    let push_link = |label: String, url: String, out: &mut Vec<CatalogSourceLink>, seen: &mut Vec<String>| {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        if !seen.contains(&url) {
+            seen.push(url.clone());
+            out.push(CatalogSourceLink { label, url });
+        }
+    };
+    for src in [primary, meta].into_iter().flatten() {
+        if let Some(arr) = src.get("endpoints").and_then(Value::as_array) {
+            for ep in arr {
+                let Some(obj) = ep.as_object() else { continue };
+                let Some(url) = non_empty_trimmed(obj.get("config_url")) else { continue };
+                let label = non_empty_trimmed(obj.get("surface"))
+                    .unwrap_or_else(|| "Endpoint config".to_string());
+                push_link(label, url, &mut out, &mut seen);
+            }
+        }
+        if let Some(arr) = src.get("source_links").and_then(Value::as_array) {
+            for sl in arr {
+                let Some(obj) = sl.as_object() else { continue };
+                let Some(url) = non_empty_trimmed(obj.get("url")) else { continue };
+                let label = non_empty_trimmed(obj.get("label"))
+                    .unwrap_or_else(|| "Source".to_string());
+                push_link(label, url, &mut out, &mut seen);
+            }
+        }
+    }
+    out
 }
 
 /// Projects a single active `models` table row into a [`RegisteredModelOption`].
@@ -702,6 +925,25 @@ pub fn model_row_to_registered_option(
     aliases.sort();
     aliases.dedup();
     let available = health.available && !status_means_unavailable(&health.status);
+    let meta_obj = r.meta.as_object();
+    let surface = r.surface.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+        .or_else(|| meta_obj.and_then(|m| non_empty_trimmed(m.get("surface"))));
+    let bucket_id = r.bucket_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let effective_bucket_keys = extract_effective_bucket_keys(
+        None,
+        meta_obj,
+        provider.as_deref(),
+        surface.as_deref(),
+        bucket_id.as_deref(),
+    );
+    let context_tiers = extract_context_tiers(None, meta_obj, r.max_tokens);
+    let cooldown_until = r.cooldown_until.filter(|&ts| ts > now_ms);
+    let last_error = r.last_error.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let cost_shorthand = meta_obj.and_then(|m| {
+        non_empty_trimmed(m.get("cost_shorthand")).or_else(|| non_empty_trimmed(m.get("cost_summary")))
+    });
+    let in_config = meta_obj.and_then(|m| m.get("in_config").and_then(Value::as_bool));
+    let source_links = extract_catalog_source_links(None, meta_obj);
     Some(RegisteredModelOption {
         id: id.to_string(),
         label,
@@ -712,6 +954,18 @@ pub fn model_row_to_registered_option(
         status,
         available,
         aliases,
+        effective_bucket_keys,
+        context_tiers,
+        surface,
+        bucket_id,
+        no_limit: r.no_limit.then_some(true),
+        cooldown_until,
+        last_error,
+        max_tokens: r.max_tokens,
+        max_output_tokens: r.max_output_tokens,
+        cost_shorthand,
+        in_config,
+        source_links,
     })
 }
 
@@ -731,6 +985,7 @@ pub fn model_option_from_json(
     default_source_plugin: &str,
 ) -> Option<RegisteredModelOption> {
     let obj = val.as_object()?;
+    let meta_obj = obj.get("meta").and_then(Value::as_object);
     let raw_id = non_empty_trimmed(obj.get("slug"))
         .or_else(|| non_empty_trimmed(obj.get("id")))
         .or_else(|| non_empty_trimmed(obj.get("name")))?;
@@ -757,6 +1012,13 @@ pub fn model_option_from_json(
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .chain(
+            meta_obj
+                .and_then(|m| m.get("aliases"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        )
         .filter_map(|v| non_empty_trimmed(Some(v)))
         .filter(|a| a != &id)
         .collect();
@@ -767,6 +1029,33 @@ pub fn model_option_from_json(
     }
     aliases.sort();
     aliases.dedup();
+    let surface = non_empty_trimmed(obj.get("surface"))
+        .or_else(|| meta_obj.and_then(|m| non_empty_trimmed(m.get("surface"))));
+    let bucket_id = non_empty_trimmed(obj.get("bucket_id"));
+    let effective_bucket_keys = extract_effective_bucket_keys(
+        Some(obj),
+        meta_obj,
+        provider.as_deref(),
+        surface.as_deref(),
+        bucket_id.as_deref(),
+    );
+    let max_tokens = obj.get("max_tokens").and_then(opt_i64);
+    let max_output_tokens = obj.get("max_output_tokens").and_then(opt_i64);
+    let context_tiers = extract_context_tiers(Some(obj), meta_obj, max_tokens);
+    let no_limit = obj.get("no_limit").and_then(Value::as_bool).filter(|&b| b);
+    let cooldown_until = obj.get("cooldown_until").and_then(opt_i64);
+    let last_error = non_empty_trimmed(obj.get("last_error"));
+    let cost_shorthand = non_empty_trimmed(obj.get("cost_shorthand")).or_else(|| {
+        meta_obj.and_then(|m| {
+            non_empty_trimmed(m.get("cost_shorthand"))
+                .or_else(|| non_empty_trimmed(m.get("cost_summary")))
+        })
+    });
+    let in_config = obj
+        .get("in_config")
+        .and_then(Value::as_bool)
+        .or_else(|| meta_obj.and_then(|m| m.get("in_config").and_then(Value::as_bool)));
+    let source_links = extract_catalog_source_links(Some(obj), meta_obj);
     Some(RegisteredModelOption {
         id,
         label,
@@ -777,5 +1066,17 @@ pub fn model_option_from_json(
         status,
         available,
         aliases,
+        effective_bucket_keys,
+        context_tiers,
+        surface,
+        bucket_id,
+        no_limit,
+        cooldown_until,
+        last_error,
+        max_tokens,
+        max_output_tokens,
+        cost_shorthand,
+        in_config,
+        source_links,
     })
 }

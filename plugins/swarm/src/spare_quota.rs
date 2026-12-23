@@ -1,24 +1,52 @@
 //! `SpareQuota` (Store scope): drains queued low-priority / `spare-quota` backlog tasks onto idle
-//! worker agents when a tracked `quota_buckets` window approaches reset with unspent headroom and
-//! no active `quota.mark.*` throttle or competing P0/P1 queue.
+//! worker agents when a tracked `quota_buckets` window approaches reset with unspent headroom, and
+//! publishes smooth, hysteresis- and cooldown-guarded per-bucket concurrency scale-down state
+//! (`swarm.spare_quota.scale`) when normalized headroom tightens toward `QuotaGuard` hard-stop.
 
+mod scale;
+
+use crate::actors::{TAG_ACTOR, TAG_AGENT, TAG_OFFLINE};
 use crate::attention_cap::EVENT_WAKE_DELIVER;
 use crate::path_locks::EVENT_CRON_TICK;
 use crate::process::now_epoch_ms;
 use crate::review_gate::{EDGE_ASSIGNED_TO, EDGE_WORKING_ON};
 use crate::store_util::{has_tag, read_edges, read_nodes, read_state_typed};
-use crate::actors::{TAG_ACTOR, TAG_AGENT, TAG_OFFLINE};
-use crate::task_dag::STATUS_TODO;
+use crate::task_dag::{STATUS_DONE, STATUS_TODO};
+use crate::task_dispatch::{split_state_node_key, TaskDispatchConfig};
+use impromptu_core::config::try_load_config;
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
-use impromptu_store::{CommitOp, Node, StoreAfterCommit, STORE_PRINCIPAL};
+use impromptu_knowledge::{
+    dream_observations_digest, normalize_dream_fingerprint, plan_dream_consolidation,
+    DreamConsolidateReq, DreamObservation, DreamObservationKind, KB_INDEX_MAX_BYTES,
+    MIN_LESSON_EVIDENCE_SESSIONS,
+};
+use impromptu_store::{CommitOp, Node, Precondition, StoreAfterCommit, STORE_PRINCIPAL};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use scale::{eq_ci, fraction_to_bps};
+pub use scale::{
+    classify_admission_class, classify_admission_class_with_state, classify_scope_node_admission,
+    evaluate_bucket_scale, is_interactive_role_name, is_quota_scale_enabled_in_config_root,
+    load_quota_scale_state, parse_virtual_model_aliases_from_root, quota_scale_query_for_node,
+    quota_scale_state_from_nodes, read_quota_scale_state, BucketScaleEntry, BucketScaleInput,
+    BucketScaleTransition, EffectiveQuotaCap, QuotaAdmissionClass, QuotaHeadroomSignal,
+    QuotaScaleConfig, QuotaScalePhase, QuotaScaleQuery, QuotaScaleState, ScaleHold,
+    DEFAULT_QUOTA_SCALE_COOLDOWN_MS, DEFAULT_QUOTA_SCALE_FLOOR_PCT,
+    DEFAULT_QUOTA_SCALE_HYSTERESIS_PCT, DEFAULT_QUOTA_SCALE_MIN_CONCURRENT,
+    DEFAULT_QUOTA_SCALE_START_PCT, DEFAULT_QUOTA_SCALE_STEPS, EVENT_TRACE_QUOTA_SCALE_CHANGED,
+    FULL_SCALE_BPS, QUOTA_SCALE_P0_RESERVE_SLOTS, STATE_SPARE_QUOTA_SCALE,
+    STATE_SPARE_QUOTA_SCALE_NODE_ID,
+};
 
 pub const SPARE_QUOTA_NAME: &str = "spare_quota";
 pub const EVENT_TRACE_SPARE_QUOTA_DISPATCH: &str = "trace.spare_quota_dispatch";
+pub const EVENT_TRACE_SPARE_QUOTA_DREAM: &str = "trace.spare_quota_dream";
 pub const STATE_SPARE_QUOTA_DISPATCHED: &str = "swarm.spare_quota.dispatched";
+pub const STATE_SPARE_QUOTA_DREAM: &str = "swarm.spare_quota.dream";
 
 pub const DEFAULT_SPARE_RESET_HORIZON_MS: i64 = 30 * 60 * 1_000;
 pub const DEFAULT_SPARE_MIN_REMAINING_PCT: u8 = 25;
@@ -26,8 +54,15 @@ pub const DEFAULT_SPARE_MAX_DISPATCH_PER_TICK: usize = 2;
 pub const DEFAULT_SPARE_HIGH_PRIORITY_MAX: u8 = 1;
 pub const DEFAULT_SPARE_MIN_BACKLOG_PRIORITY: u8 = 3;
 pub const DEFAULT_SPARE_WAKE_ROLE_TAG: &str = "role:worker";
+pub const DEFAULT_DREAM_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1_000;
+pub const DEFAULT_DREAM_MAX_OBSERVATIONS: usize = 64;
+pub const DEFAULT_DREAM_MIN_EVIDENCE_SESSIONS: usize = MIN_LESSON_EVIDENCE_SESSIONS;
+pub const DEFAULT_DREAM_MAX_INDEX_BYTES: usize = KB_INDEX_MAX_BYTES;
+
+pub const DEFAULT_QUOTA_BUCKET_STALE_AFTER_MS: i64 = 900_000;
 
 const TABLE_QUOTA_BUCKETS_KEY: &str = "table:quota_buckets?file=telemetry.db";
+const TABLE_MODELS_KEY: &str = "table:models?limit=10000";
 const STATE_QUOTA_MARK_PREFIX: &str = "quota.mark.";
 const STATE_QUOTA_CLEARED_PREFIX: &str = "quota.cleared.";
 const MAX_TRACKED_DISPATCH_RECORDS: usize = 512;
@@ -56,6 +91,34 @@ fn default_backlog_tags() -> Vec<String> {
 fn default_wake_role_tag() -> String {
     DEFAULT_SPARE_WAKE_ROLE_TAG.into()
 }
+fn default_dream_cooldown_ms() -> i64 {
+    DEFAULT_DREAM_COOLDOWN_MS
+}
+fn default_dream_max_observations() -> usize {
+    DEFAULT_DREAM_MAX_OBSERVATIONS
+}
+fn default_dream_min_evidence_sessions() -> usize {
+    DEFAULT_DREAM_MIN_EVIDENCE_SESSIONS
+}
+fn default_dream_max_index_bytes() -> usize {
+    DEFAULT_DREAM_MAX_INDEX_BYTES
+}
+
+/// Persisted watermark & idempotency digest for offline Dreaming under [`STATE_SPARE_QUOTA_DREAM`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DreamWatermarkState {
+    pub last_dream_ms: i64,
+    pub last_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_bucket_key: Option<String>,
+    pub runs_count: u64,
+    pub last_observations_count: usize,
+    pub last_lessons_promoted: usize,
+    pub last_candidates_created: usize,
+    pub last_suppressed_dismissed: usize,
+    pub last_index_bytes: usize,
+}
 
 /// One persisted per-window dispatch dedup entry under [`STATE_SPARE_QUOTA_DISPATCHED`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +138,78 @@ pub struct SpareQuotaState {
     pub records: Vec<SpareDispatchRecord>,
 }
 
+/// Decoded projection of a `models` row read via `table:models` to map models onto quota buckets.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SpareQuotaModelRow {
+    pub id: String,
+    pub provider: String,
+    pub bucket_id: Option<String>,
+    pub meta: Value,
+}
+
+impl SpareQuotaModelRow {
+    fn candidate_bucket_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut push = |raw: String| {
+            let t = raw.trim();
+            if !t.is_empty() && !keys.iter().any(|k: &String| eq_ci(k, t)) {
+                keys.push(t.to_ascii_lowercase());
+            }
+        };
+        if let Some(bk) = self.meta.get("bucket_key").and_then(Value::as_str) {
+            push(bk.to_string());
+        }
+        if let Some(bid) = self.bucket_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let prov = self.provider.trim();
+            if !prov.is_empty() {
+                push(format!("{prov}:{bid}"));
+            }
+            push(bid.to_string());
+        }
+        if let Some(slot) = self
+            .meta
+            .get("slot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if slot.starts_with("slot:") {
+                push(slot.to_string());
+            } else {
+                push(format!("slot:{slot}"));
+            }
+        }
+        keys
+    }
+
+    fn model_names(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        let id = self.id.trim().to_ascii_lowercase();
+        if !id.is_empty() {
+            let prov = self.provider.trim().to_ascii_lowercase();
+            if !prov.is_empty() && !id.contains(':') && !id.contains('/') {
+                names.insert(format!("{prov}:{id}"));
+                names.insert(format!("{prov}/{id}"));
+            }
+            names.insert(id);
+        }
+        for alias in self
+            .meta
+            .get("aliases")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            names.insert(alias);
+        }
+        names.into_iter().collect()
+    }
+}
+
 /// Decoded projection of a `quota_buckets` row read via `table:quota_buckets`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -88,6 +223,7 @@ pub struct SpareQuotaBucketRow {
     pub remaining_fraction: Option<f64>,
     pub reset_time_ms: Option<i64>,
     pub meta: Value,
+    pub updated_ms: i64,
 }
 
 impl SpareQuotaBucketRow {
@@ -117,13 +253,213 @@ impl SpareQuotaBucketRow {
         {
             let t = raw.trim();
             if !t.is_empty() {
-                keys.insert(t.to_string());
+                keys.insert(t.to_ascii_lowercase());
             }
         }
         for m in self.models() {
-            keys.insert(m);
+            keys.insert(m.to_ascii_lowercase());
         }
         keys.into_iter().collect()
+    }
+
+    fn is_unmetered(&self) -> bool {
+        self.no_limit
+            || self
+                .meta
+                .get("regime")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case("unmetered"))
+    }
+
+    fn effective_stale_after_ms(&self) -> i64 {
+        self.meta
+            .get("staleAfterMs")
+            .and_then(Value::as_i64)
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_QUOTA_BUCKET_STALE_AFTER_MS)
+    }
+
+    fn is_reset_window_expired(&self, now_ms: i64) -> bool {
+        self.reset_time_ms.is_some_and(|rt| rt > 0 && rt <= now_ms && self.updated_ms <= rt)
+    }
+
+    /// Computes the tightest fresh normalized headroom signal and any active bucket-level
+    /// hard-stop reason, matching `QuotaBucket::effective_headroom_fraction` and
+    /// `QuotaBucket::active_block_until_ms` in `plugins/models`.
+    pub fn effective_headroom_and_block(
+        &self,
+        now_ms: i64,
+    ) -> (Option<QuotaHeadroomSignal>, Option<String>) {
+        if self.is_unmetered() {
+            return (None, None);
+        }
+        if self
+            .meta
+            .get("circuitOpenUntilMs")
+            .and_then(Value::as_i64)
+            .is_some_and(|u| u > now_ms)
+        {
+            return (
+                Some(QuotaHeadroomSignal {
+                    fraction: 0.0,
+                    bps: 0,
+                    source: "circuitOpenUntilMs".into(),
+                }),
+                Some("circuitOpenUntilMs active".into()),
+            );
+        }
+        let stale_after_ms = self.effective_stale_after_ms();
+        let bucket_fresh =
+            self.updated_ms > 0 && now_ms.saturating_sub(self.updated_ms) <= stale_after_ms;
+        let mut tightest: Option<(f64, String)> = None;
+        let mut block_reason: Option<String> = None;
+        let mut record = |candidate: f64, source: &str| {
+            if candidate.is_finite() {
+                let clamped = candidate.clamp(0.0, 1.0);
+                if tightest.as_ref().is_none_or(|(prev, _)| clamped < *prev) {
+                    tightest = Some((clamped, source.to_string()));
+                }
+            }
+        };
+
+        if !self.is_reset_window_expired(now_ms) {
+            let rem_valid = match self.reset_time_ms {
+                Some(rt) => rt > now_ms,
+                None => bucket_fresh,
+            };
+            if rem_valid {
+                if let Some(rem) = self.remaining_fraction.filter(|f| f.is_finite()) {
+                    record(rem, "remaining_fraction");
+                    if rem <= 0.0 {
+                        block_reason = Some("remaining_fraction exhausted".into());
+                    }
+                }
+            }
+        }
+
+        if let Some(g) = self.meta.get("guardrail").and_then(Value::as_object) {
+            let g_upd = g.get("updatedMs").and_then(Value::as_i64).unwrap_or(0);
+            let guardrail_fresh = if g_upd > 0 {
+                now_ms.saturating_sub(g_upd) <= stale_after_ms
+            } else {
+                bucket_fresh
+            };
+            if guardrail_fresh {
+                if g.get("wouldTrigger").and_then(Value::as_bool) == Some(true) {
+                    record(0.0, "guardrail.wouldTrigger");
+                    block_reason = Some("guardrail.wouldTrigger".into());
+                }
+                if let Some(dims) = g.get("dims").and_then(Value::as_object) {
+                    for (axis, label) in [
+                        ("qps", "guardrail.qps"),
+                        ("input_tps", "guardrail.input_tps"),
+                        ("uncached_input_tps", "guardrail.uncached_input_tps"),
+                        ("output_tps", "guardrail.output_tps"),
+                    ] {
+                        let Some(dim) = dims.get(axis).and_then(Value::as_object) else {
+                            continue;
+                        };
+                        let prox = dim.get("proximity").and_then(Value::as_f64);
+                        let ceil =
+                            dim.get("effectiveCeiling").and_then(Value::as_f64).unwrap_or(0.0);
+                        if let Some(p) = prox.filter(|p| p.is_finite() && *p >= 0.0) {
+                            if ceil > 0.0 || p > 0.0 {
+                                record(1.0 - p, label);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if bucket_fresh {
+            if let Some(util) = self
+                .meta
+                .get("utilizationPct15m")
+                .and_then(Value::as_f64)
+                .filter(|u| u.is_finite() && *u >= 0.0)
+            {
+                record(1.0 - util / 100.0, "utilizationPct15m");
+            }
+        }
+
+        if let Some(dial) = self.meta.get("dial").and_then(Value::as_object) {
+            let dial_stale = dial
+                .get("staleAfterMs")
+                .and_then(Value::as_i64)
+                .filter(|&ms| ms > 0)
+                .unwrap_or(stale_after_ms);
+            let dial_fresh = match dial.get("tsMs").and_then(Value::as_i64) {
+                Some(ts) if ts > 0 => now_ms.saturating_sub(ts) <= dial_stale,
+                Some(_) => false,
+                None => bucket_fresh,
+            };
+            if dial_fresh {
+                let ratio = dial
+                    .get("ratio")
+                    .and_then(Value::as_f64)
+                    .filter(|r| r.is_finite() && *r >= 0.0);
+                let cap = dial.get("cap").and_then(Value::as_f64);
+                let val = dial.get("value").and_then(Value::as_f64);
+                if let Some(r) = ratio {
+                    record(1.0 - r, "dial");
+                } else if cap == Some(0.0) {
+                    record(0.0, "dial");
+                } else if let (Some(v), Some(c)) = (val, cap) {
+                    if v.is_finite() && v >= 0.0 && c.is_finite() && c > 0.0 {
+                        record(1.0 - v / c, "dial");
+                    }
+                }
+            }
+        }
+
+        if let Some(metrics) = self.meta.get("metrics5m").and_then(Value::as_array) {
+            for m in metrics.iter().filter_map(Value::as_object) {
+                let metric_fresh = match m.get("tsMs").and_then(Value::as_i64) {
+                    Some(ts) if ts > 0 => now_ms.saturating_sub(ts) <= stale_after_ms,
+                    Some(_) => false,
+                    None => bucket_fresh,
+                };
+                if !metric_fresh {
+                    continue;
+                }
+                let id = m.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                let label =
+                    if id.is_empty() { "metrics5m".to_string() } else { format!("metrics5m.{id}") };
+                let usage = m.get("usage").and_then(Value::as_f64);
+                let level = m.get("level").and_then(Value::as_f64);
+                let share_limit = m.get("shareLimit").and_then(Value::as_f64);
+                let share_usage = m.get("shareUsage").and_then(Value::as_f64);
+                let floor_pos = m.get("minFloor").and_then(Value::as_f64).is_some_and(|f| f > 0.0);
+                let blocked = !floor_pos
+                    && match (level, share_limit) {
+                        (Some(l), Some(s)) => l == 0.0 && s == 0.0,
+                        (Some(l), None) => l == 0.0,
+                        (None, Some(s)) => s == 0.0,
+                        (None, None) => false,
+                    };
+                if blocked {
+                    record(0.0, &label);
+                } else {
+                    let ratio = match (usage, level, share_usage, share_limit) {
+                        (Some(u), Some(l), _, _) if l > 0.0 => Some(u / l),
+                        (_, _, Some(su), Some(sl)) if sl > 0.0 => Some(su / sl),
+                        (Some(u), _, _, Some(sl)) if sl > 0.0 && u == 0.0 => Some(0.0),
+                        _ => None,
+                    };
+                    if let Some(r) = ratio.filter(|r| r.is_finite() && *r >= 0.0) {
+                        record(1.0 - r, &label);
+                    }
+                }
+            }
+        }
+
+        let sig = tightest.map(|(fraction, source)| QuotaHeadroomSignal {
+            fraction,
+            bps: fraction_to_bps(fraction),
+            source,
+        });
+        (sig, block_reason)
     }
 
     fn matches_task(&self, task: &Node) -> bool {
@@ -134,7 +470,6 @@ impl SpareQuotaBucketRow {
         if !has_constraint {
             return false;
         }
-        let eq_ci = |a: &str, b: &str| !a.is_empty() && a.eq_ignore_ascii_case(b);
         for tag in &task.tags {
             if let Some(m) = tag.strip_prefix("model:") {
                 if eq_ci(m, &self.bucket_key)
@@ -160,7 +495,8 @@ impl SpareQuotaBucketRow {
     }
 }
 
-/// Store-scoped spare-quota backlog scheduler (`name() == "spare_quota"`).
+/// Store-scoped spare-quota backlog scheduler and smooth quota-headroom concurrency scaler
+/// (`name() == "spare_quota"`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpareQuota {
@@ -189,6 +525,28 @@ pub struct SpareQuota {
     /// Required tag on online idle agent Actor nodes selected for wake delivery (empty allows any online idle agent).
     #[serde(default = "default_wake_role_tag")]
     pub wake_role_tag: String,
+    /// Enable opportunistic offline Dreaming memory consolidation when spare quota is available.
+    #[serde(default = "default_true")]
+    pub dream_enabled: bool,
+    /// Minimum milliseconds between offline Dreaming consolidation runs (default 24h).
+    #[serde(default = "default_dream_cooldown_ms")]
+    pub dream_cooldown_ms: i64,
+    /// Maximum distilled observations consolidated per Dreaming cycle.
+    #[serde(default = "default_dream_max_observations")]
+    pub dream_max_observations: usize,
+    /// Minimum independent sessions required before promoting a candidate lesson into global `kb:lessons`.
+    #[serde(default = "default_dream_min_evidence_sessions")]
+    pub dream_min_evidence_sessions: usize,
+    /// Strict byte cap for the rebuilt `kb:index` document (`<= 2048`).
+    #[serde(default = "default_dream_max_index_bytes")]
+    pub dream_max_index_bytes: usize,
+    /// Smooth hysteresis-guarded concurrency scale-down policy (omitted when default for rollback safety).
+    #[serde(default, skip_serializing_if = "QuotaScaleConfig::is_default")]
+    pub scale_down: QuotaScaleConfig,
+    /// Host `config.toml` path supplied via `plugin/hello` (or [`Self::with_config_path`]) to read
+    /// `[[models.virtual]]` aliases and optional pool cap summaries for scale transition traces.
+    #[serde(skip)]
+    pub config_path: Option<PathBuf>,
 }
 
 impl Default for SpareQuota {
@@ -203,6 +561,13 @@ impl Default for SpareQuota {
             min_backlog_priority: default_min_backlog_priority(),
             backlog_tags: default_backlog_tags(),
             wake_role_tag: default_wake_role_tag(),
+            dream_enabled: true,
+            dream_cooldown_ms: default_dream_cooldown_ms(),
+            dream_max_observations: default_dream_max_observations(),
+            dream_min_evidence_sessions: default_dream_min_evidence_sessions(),
+            dream_max_index_bytes: default_dream_max_index_bytes(),
+            scale_down: QuotaScaleConfig::default(),
+            config_path: None,
         }
     }
 }
@@ -213,6 +578,7 @@ impl Plugin for SpareQuota {
     }
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
+        self.validate()?;
         if !self.enabled {
             return Ok(());
         }
@@ -231,10 +597,16 @@ impl Plugin for SpareQuota {
                     }
                 },
             ),
-            "Drain queued low-priority and spare-quota backlog tasks onto idle workers when tracked quota buckets approach reset with unspent headroom.",
-            &[EVENT_WAKE_DELIVER, EVENT_TRACE_SPARE_QUOTA_DISPATCH],
+            "Drain queued low-priority and spare-quota backlog tasks near quota reset and publish hysteresis-guarded concurrency scale-down state when headroom tightens.",
+            &[
+                EVENT_WAKE_DELIVER,
+                EVENT_TRACE_SPARE_QUOTA_DISPATCH,
+                EVENT_TRACE_SPARE_QUOTA_DREAM,
+                EVENT_TRACE_QUOTA_SCALE_CHANGED,
+            ],
             &[
                 TABLE_QUOTA_BUCKETS_KEY,
+                TABLE_MODELS_KEY,
                 "node:*",
                 "nodes?*",
                 "edges?*",
@@ -247,126 +619,580 @@ impl Plugin for SpareQuota {
     }
 }
 
-impl SpareQuota {
-    async fn on_tick(&self, payload: &Value, sf: &StateFn) -> Result<Output, String> {
-        if self.max_dispatch_per_tick == 0 || self.reset_horizon_ms <= 0 {
-            return Ok(Output::default());
-        }
-        let now_ms = payload
-            .get("now_ms")
-            .and_then(Value::as_i64)
-            .unwrap_or_else(now_epoch_ms);
+#[derive(Default)]
+struct TickSink {
+    out: Output,
+    ops: Vec<CommitOp>,
+    emits: Vec<Event>,
+}
 
-        let eligible = self.collect_eligible_buckets(sf, now_ms).await?;
+impl TickSink {
+    fn put_state(&mut self, key: &str, val: Value) {
+        self.out = std::mem::take(&mut self.out).with_state_put(key, val);
+    }
+
+    fn delete_state(&mut self, key: &str) {
+        self.out = std::mem::take(&mut self.out).with_state_delete(key);
+    }
+
+    fn finish(mut self) -> Output {
+        if !self.ops.is_empty() {
+            self.out = self.out.with_emit(
+                StoreAfterCommit {
+                    preconditions: Vec::new(),
+                    ops: self.ops,
+                    on_ok_emit: self.emits,
+                }
+                .into_event(),
+            );
+        }
+        self.out
+    }
+}
+
+struct ScaleReconcileCtx<'a> {
+    sf: &'a StateFn,
+    raw_buckets: &'a [SpareQuotaBucketRow],
+    marks: &'a QuotaMarkSnapshot,
+    prev_scale: Option<&'a QuotaScaleState>,
+    now_ms: i64,
+}
+
+impl SpareQuota {
+    pub fn from_config_value(val: &Value) -> Result<Self, String> {
+        if val.is_null() {
+            return Ok(Self::default());
+        }
+        let parsed: Self = serde_json::from_value(val.clone())
+            .map_err(|e| format!("invalid spare_quota config: {e}"))?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.reset_horizon_ms < 0 {
+            return Err("spare_quota.reset_horizon_ms must be >= 0".into());
+        }
+        if !(1..=100).contains(&self.min_remaining_pct) {
+            return Err("spare_quota.min_remaining_pct must be within 1..=100".into());
+        }
+        if self.high_priority_max > 4 {
+            return Err("spare_quota.high_priority_max must be within 0..=4".into());
+        }
+        if self.min_backlog_priority > 4 {
+            return Err("spare_quota.min_backlog_priority must be within 0..=4".into());
+        }
+        self.scale_down.validate()?;
+        if self.scale_down.enabled && self.scale_down.start_pct > self.min_remaining_pct {
+            return Err(format!(
+                "spare_quota.scale_down.start_pct ({}) must be <= spare_quota.min_remaining_pct ({})",
+                self.scale_down.start_pct, self.min_remaining_pct
+            ));
+        }
+        Ok(())
+    }
+
+    /// Binds and validates the host `config.toml` path used to load `[[models.virtual]]` aliases.
+    pub fn with_config_path(mut self, config_path: Option<PathBuf>) -> Result<Self, String> {
+        if let Some(ref cp) = config_path {
+            if cp.exists() {
+                let root: Value = try_load_config(cp)?;
+                let _ = parse_virtual_model_aliases_from_root(&root, cp)?;
+            }
+        }
+        self.config_path = config_path;
+        Ok(self)
+    }
+
+    pub async fn on_tick(&self, payload: &Value, sf: &StateFn) -> Result<Output, String> {
+        let can_run_spare =
+            (self.max_dispatch_per_tick > 0 || self.dream_enabled) && self.reset_horizon_ms > 0;
+        let now_ms = payload.get("now_ms").and_then(Value::as_i64).unwrap_or_else(now_epoch_ms);
+
+        let prev_scale: Option<QuotaScaleState> =
+            read_state_typed(sf, STATE_SPARE_QUOTA_SCALE).await?;
+        let mut sink = TickSink::default();
+
+        if !self.scale_down.enabled && !can_run_spare {
+            if let Some(prev) = prev_scale {
+                self.clear_disabled_scale_state(&prev, now_ms, &mut sink);
+            }
+            return Ok(sink.finish());
+        }
+
+        let raw_buckets: Vec<SpareQuotaBucketRow> =
+            read_state_typed(sf, TABLE_QUOTA_BUCKETS_KEY).await?.unwrap_or_default();
+        let has_metered =
+            raw_buckets.iter().any(|b| !b.bucket_key.trim().is_empty() && !b.is_unmetered());
+        let marks =
+            if has_metered { load_quota_marks(sf, now_ms).await? } else { QuotaMarkSnapshot::default() };
+
+        let active_scaled: BTreeSet<String> = if self.scale_down.enabled {
+            self.reconcile_scale_state(
+                ScaleReconcileCtx {
+                    sf,
+                    raw_buckets: &raw_buckets,
+                    marks: &marks,
+                    prev_scale: prev_scale.as_ref(),
+                    now_ms,
+                },
+                &mut sink,
+            )
+            .await?
+        } else {
+            if let Some(prev) = prev_scale {
+                self.clear_disabled_scale_state(&prev, now_ms, &mut sink);
+            }
+            BTreeSet::new()
+        };
+
+        if !can_run_spare {
+            return Ok(sink.finish());
+        }
+
+        let eligible =
+            self.filter_eligible_buckets(raw_buckets, &marks.cooled, &active_scaled, now_ms);
         let mut st: SpareQuotaState =
             read_state_typed(sf, STATE_SPARE_QUOTA_DISPATCHED).await?.unwrap_or_default();
         let prev_len = st.records.len();
         st.records.retain(|r| r.reset_time_ms > now_ms);
         let pruned = st.records.len() != prev_len;
 
-        let pruned_or_empty = |pruned: bool, st: &SpareQuotaState| {
+        let finish_early = |mut sink: TickSink, pruned: bool, st: &SpareQuotaState| {
             if pruned {
-                Output::default().with_state_put(STATE_SPARE_QUOTA_DISPATCHED, json!(st))
-            } else {
-                Output::default()
+                sink.put_state(STATE_SPARE_QUOTA_DISPATCHED, json!(st));
             }
+            sink.finish()
         };
         if eligible.is_empty() {
-            return Ok(pruned_or_empty(pruned, &st));
+            return Ok(finish_early(sink, pruned, &st));
         }
 
         let todo_tasks = read_nodes(sf, &format!("nodes?tags=task,{STATUS_TODO}")).await?;
         let unparked_todo: Vec<Node> =
             todo_tasks.into_iter().filter(|t| !t.deleted && !is_task_parked(t)).collect();
         if self.reserve_for_high_priority
-            && unparked_todo
-                .iter()
-                .any(|t| !self.has_explicit_backlog_tag(t) && task_priority(t) <= self.high_priority_max)
+            && unparked_todo.iter().any(|t| {
+                !self.has_explicit_backlog_tag(t) && task_priority(t) <= self.high_priority_max
+            })
         {
-            return Ok(pruned_or_empty(pruned, &st));
+            return Ok(finish_early(sink, pruned, &st));
         }
 
-        let mut backlog: Vec<Node> =
-            unparked_todo.into_iter().filter(|t| self.is_backlog_candidate(t)).collect();
-        if backlog.is_empty() {
-            return Ok(pruned_or_empty(pruned, &st));
-        }
-        let mut idle_workers = self.find_idle_workers(sf).await?;
-        if idle_workers.is_empty() {
-            return Ok(pruned_or_empty(pruned, &st));
-        }
+        let mut dispatched_any = false;
 
-        let assigned_map = load_assigned_map(sf).await?;
-        backlog.sort_by(|a, b| {
-            b_flag(self.has_explicit_backlog_tag(a))
-                .cmp(&b_flag(self.has_explicit_backlog_tag(b)))
-                .then_with(|| task_priority(a).cmp(&task_priority(b)))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        if self.max_dispatch_per_tick > 0 {
+            let mut backlog: Vec<Node> =
+                unparked_todo.into_iter().filter(|t| self.is_backlog_candidate(t)).collect();
+            if !backlog.is_empty() {
+                let mut idle_workers = self.find_idle_workers(sf).await?;
+                if !idle_workers.is_empty() {
+                    let assigned_map = load_assigned_map(sf).await?;
+                    backlog.sort_by(|a, b| {
+                        b_flag(self.has_explicit_backlog_tag(a))
+                            .cmp(&b_flag(self.has_explicit_backlog_tag(b)))
+                            .then_with(|| task_priority(a).cmp(&task_priority(b)))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
 
-        let (ops, emits) = self.dispatch_eligible_buckets(
-            &eligible,
-            &backlog,
-            &mut idle_workers,
-            &assigned_map,
-            now_ms,
-            &mut st,
-        );
+                    let (d_ops, d_emits) = self.dispatch_eligible_buckets(
+                        &eligible,
+                        &backlog,
+                        &mut idle_workers,
+                        &assigned_map,
+                        now_ms,
+                        &mut st,
+                    );
+                    if !d_ops.is_empty() {
+                        dispatched_any = true;
+                        sink.ops.extend(d_ops);
+                        sink.emits.extend(d_emits);
+                    }
+                }
+            }
+        }
         if st.records.len() > MAX_TRACKED_DISPATCH_RECORDS {
             let drop_n = st.records.len() - MAX_TRACKED_DISPATCH_RECORDS;
             st.records.drain(0..drop_n);
         }
 
-        let mut out = Output::default();
-        if pruned || !ops.is_empty() {
-            out = out.with_state_put(STATE_SPARE_QUOTA_DISPATCHED, json!(st));
+        if pruned || dispatched_any {
+            sink.put_state(STATE_SPARE_QUOTA_DISPATCHED, json!(st));
         }
-        if !ops.is_empty() {
+        let mut out = sink.finish();
+
+        // Emit Dreaming in its own atomic `StoreAfterCommit` (watermark + KB mutations together)
+        // so a concurrent KB CAS conflict never rolls back backlog wakes or advances the watermark.
+        if let Some((dream_pre, dream_ops, dream_emit)) =
+            self.maybe_plan_dream(sf, &eligible, now_ms).await?
+        {
             out = out.with_emit(
-                StoreAfterCommit { preconditions: Vec::new(), ops, on_ok_emit: emits }.into_event(),
+                StoreAfterCommit {
+                    preconditions: dream_pre,
+                    ops: dream_ops,
+                    on_ok_emit: vec![dream_emit],
+                }
+                .into_event(),
             );
         }
         Ok(out)
     }
 
-    async fn collect_eligible_buckets(
+    async fn maybe_plan_dream(
         &self,
         sf: &StateFn,
+        eligible: &[(i64, f64, SpareQuotaBucketRow)],
         now_ms: i64,
-    ) -> Result<Vec<(i64, f64, SpareQuotaBucketRow)>, String> {
-        let raw_buckets: Vec<SpareQuotaBucketRow> =
-            read_state_typed(sf, TABLE_QUOTA_BUCKETS_KEY).await?.unwrap_or_default();
+    ) -> Result<Option<(Vec<Precondition>, Vec<CommitOp>, Event)>, String> {
+        if !self.dream_enabled || self.dream_cooldown_ms <= 0 || self.dream_max_observations == 0 {
+            return Ok(None);
+        }
+        let Some((_, _, lead_bucket)) = eligible.first() else {
+            return Ok(None);
+        };
+        let state_nodes = read_nodes(sf, "nodes?tags=state").await?;
+        let watermark_id = format!("state:{STORE_PRINCIPAL}:{STATE_SPARE_QUOTA_DREAM}");
+        let watermark_node = state_nodes.iter().find(|n| !n.deleted && n.id == watermark_id);
+        let watermark_ver = watermark_node.map_or(0, |n| n.version);
+        let mut dream_st: DreamWatermarkState = watermark_node
+            .and_then(|n| serde_json::from_value(n.body.clone()).ok())
+            .unwrap_or_default();
+        if dream_st.last_dream_ms > 0
+            && now_ms.saturating_sub(dream_st.last_dream_ms) < self.dream_cooldown_ms
+        {
+            return Ok(None);
+        }
+        let observations =
+            collect_dream_observations(sf, &state_nodes, self.dream_max_observations).await?;
+        if observations.is_empty() {
+            return Ok(None);
+        }
+        let max_index_bytes_override = (self.dream_max_index_bytes != KB_INDEX_MAX_BYTES)
+            .then(|| self.dream_max_index_bytes.clamp(256, KB_INDEX_MAX_BYTES));
+        let req = DreamConsolidateReq {
+            observations,
+            min_evidence_sessions: Some(
+                self.dream_min_evidence_sessions.max(MIN_LESSON_EVIDENCE_SESSIONS),
+            ),
+            max_index_bytes: max_index_bytes_override,
+            rebuild_index: Some(true),
+        };
+        let digest = dream_observations_digest(&req);
+        if digest == dream_st.last_digest {
+            return Ok(None);
+        }
+        let artifact_nodes = read_nodes(sf, "nodes?tags=artifact").await?;
+        let (mut pre, mut ops, report) =
+            plan_dream_consolidation(&artifact_nodes, now_ms, STORE_PRINCIPAL, &req)?;
+        let obs_count = req.observations.len();
+        dream_st.last_dream_ms = now_ms;
+        dream_st.last_digest = digest.clone();
+        dream_st.last_bucket_key = Some(lead_bucket.bucket_key.clone());
+        dream_st.runs_count = dream_st.runs_count.saturating_add(1);
+        dream_st.last_observations_count = obs_count;
+        dream_st.last_lessons_promoted = report.lessons_promoted;
+        dream_st.last_candidates_created = report.candidates_created;
+        dream_st.last_suppressed_dismissed = report.suppressed_dismissed;
+        dream_st.last_index_bytes = report.index_bytes;
+
+        pre.push(Precondition::NodeVersion {
+            id: watermark_id.clone(),
+            expected: watermark_ver,
+        });
+        ops.push(CommitOp::PutNode {
+            id: Some(watermark_id),
+            tags: vec!["state".into()],
+            owner: STORE_PRINCIPAL.into(),
+            body: json!(dream_st),
+        });
+
+        let trace_payload = json!({
+            "bucket_key": lead_bucket.bucket_key,
+            "provider": lead_bucket.provider,
+            "digest": digest,
+            "runs_count": dream_st.runs_count,
+            "observations_count": obs_count,
+            "candidates_created": report.candidates_created,
+            "candidates_updated": report.candidates_updated,
+            "lessons_promoted": report.lessons_promoted,
+            "suppressed_dismissed": report.suppressed_dismissed,
+            "index_id": report.index_id,
+            "index_bytes": report.index_bytes,
+            "affected_ids": report.affected_ids,
+        });
+        ops.push(CommitOp::EmitEvent {
+            kind: EVENT_TRACE_SPARE_QUOTA_DREAM.into(),
+            target: lead_bucket.bucket_key.clone(),
+            payload: trace_payload.clone(),
+            actor: STORE_PRINCIPAL.into(),
+        });
+        let emit = Event::new(EVENT_TRACE_SPARE_QUOTA_DREAM, trace_payload);
+        Ok(Some((pre, ops, emit)))
+    }
+
+    fn clear_disabled_scale_state(
+        &self,
+        prev: &QuotaScaleState,
+        now_ms: i64,
+        sink: &mut TickSink,
+    ) {
+        sink.delete_state(STATE_SPARE_QUOTA_SCALE);
+        let empty = QuotaScaleState::default();
+        let pool_caps = self.snapshot_effective_pool_caps(&empty);
+        for entry in prev.buckets.values() {
+            let tr = BucketScaleTransition {
+                bucket_key: entry.bucket_key.clone(),
+                provider: entry.provider.clone(),
+                prev_phase: entry.phase,
+                phase: QuotaScalePhase::Full,
+                prev_step: entry.step,
+                step: self.scale_down.steps,
+                steps: self.scale_down.steps,
+                prev_scale_bps: entry.scale_bps,
+                scale_bps: FULL_SCALE_BPS,
+                min_concurrent: self.scale_down.min_concurrent,
+                headroom_bps: None,
+                signal: "disabled".into(),
+                hold: None,
+                reason: format!(
+                    "quota scale-down cleared on '{}': scale_down disabled",
+                    entry.bucket_key
+                ),
+            };
+            push_scale_transition_event(&tr, now_ms, pool_caps.as_ref(), sink);
+        }
+    }
+
+    async fn reconcile_scale_state(
+        &self,
+        ctx: ScaleReconcileCtx<'_>,
+        sink: &mut TickSink,
+    ) -> Result<BTreeSet<String>, String> {
+        let start_bps = u16::from(self.scale_down.start_pct) * 100;
+        let mut observed = Vec::new();
+        let mut needs_models =
+            ctx.prev_scale.is_some_and(|p| !p.buckets.is_empty()) || !ctx.marks.cooled.is_empty();
+        for b in ctx.raw_buckets {
+            if b.bucket_key.trim().is_empty() || b.is_unmetered() {
+                continue;
+            }
+            let (sig, blk) = b.effective_headroom_and_block(ctx.now_ms);
+            if blk.is_some() || sig.as_ref().is_some_and(|s| s.bps < start_bps) {
+                needs_models = true;
+            }
+            observed.push((b, sig, blk));
+        }
+
+        if !needs_models {
+            if ctx.prev_scale.is_some() {
+                sink.delete_state(STATE_SPARE_QUOTA_SCALE);
+            }
+            return Ok(BTreeSet::new());
+        }
+
+        let linked_by_bucket = load_models_by_bucket(ctx.sf).await?;
+        let mut next_buckets = BTreeMap::new();
+        let mut transitions = Vec::new();
+        let mut seen_keys = BTreeSet::new();
+
+        for (b, sig, mut blk) in observed {
+            let key = b.bucket_key.trim();
+            seen_keys.insert(key.to_string());
+            let mut model_set: BTreeSet<String> =
+                b.models().into_iter().map(|m| m.to_ascii_lowercase()).collect();
+            let linked = linked_by_bucket.get(&key.to_ascii_lowercase());
+            if let Some(lm) = linked {
+                model_set.extend(lm.all_names.iter().cloned());
+            }
+            let mark_keys = b.mark_keys();
+            let direct_cooled = mark_keys.iter().any(|k| ctx.marks.cooled.contains(k));
+            let all_linked_cooled = linked.is_some_and(|lm| {
+                !lm.primary_ids.is_empty()
+                    && lm
+                        .primary_ids
+                        .iter()
+                        .all(|names| names.iter().any(|n| ctx.marks.cooled.contains(n)))
+            });
+            let cleared_at_ms = mark_keys
+                .iter()
+                .chain(model_set.iter())
+                .filter_map(|k| ctx.marks.cleared.get(k).copied())
+                .max()
+                .and_then(|ts| i64::try_from(ts).ok());
+
+            if cleared_at_ms.is_some_and(|clr| clr > 0 && b.updated_ms > 0 && b.updated_ms <= clr) {
+                blk = None;
+            }
+            let hard_stop_reason = if direct_cooled || all_linked_cooled {
+                Some("quota.mark active".to_string())
+            } else {
+                blk
+            };
+
+            let prev_entry = ctx.prev_scale.and_then(|p| p.buckets.get(key));
+            let (next_entry, tr) = evaluate_bucket_scale(
+                &self.scale_down,
+                prev_entry,
+                BucketScaleInput {
+                    bucket_key: key,
+                    provider: b.provider.trim(),
+                    surface: b.surface.trim(),
+                    bucket_id: b.bucket_id.trim(),
+                    rollup_group: b
+                        .rollup_group
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    models: model_set.into_iter().collect(),
+                    now_ms: ctx.now_ms,
+                    headroom: sig,
+                    hard_stop_reason,
+                    cleared_at_ms,
+                },
+            );
+            if let Some(entry) = next_entry {
+                next_buckets.insert(key.to_string(), entry);
+            }
+            if let Some(t) = tr {
+                transitions.push(t);
+            }
+        }
+
+        if let Some(prev) = ctx.prev_scale {
+            for (key, entry) in &prev.buckets {
+                if seen_keys.contains(key) {
+                    continue;
+                }
+                transitions.push(BucketScaleTransition {
+                    bucket_key: entry.bucket_key.clone(),
+                    provider: entry.provider.clone(),
+                    prev_phase: entry.phase,
+                    phase: QuotaScalePhase::Full,
+                    prev_step: entry.step,
+                    step: self.scale_down.steps,
+                    steps: self.scale_down.steps,
+                    prev_scale_bps: entry.scale_bps,
+                    scale_bps: FULL_SCALE_BPS,
+                    min_concurrent: self.scale_down.min_concurrent,
+                    headroom_bps: None,
+                    signal: "removed".into(),
+                    hold: None,
+                    reason: format!(
+                        "quota scale-down cleared on '{key}': bucket removed or unmetered"
+                    ),
+                });
+            }
+        }
+
+        let active_keys: BTreeSet<String> = next_buckets.keys().cloned().collect();
+        let next_state = if next_buckets.is_empty() {
+            if ctx.prev_scale.is_some() {
+                sink.delete_state(STATE_SPARE_QUOTA_SCALE);
+            }
+            QuotaScaleState::default()
+        } else {
+            let model_aliases = self.load_effective_model_aliases()?;
+            let unchanged = ctx
+                .prev_scale
+                .is_some_and(|p| p.buckets == next_buckets && p.model_aliases == model_aliases);
+            let st = QuotaScaleState {
+                updated_at_ms: ctx.now_ms,
+                buckets: next_buckets,
+                model_aliases,
+            };
+            if !unchanged {
+                sink.put_state(STATE_SPARE_QUOTA_SCALE, json!(st));
+            }
+            st
+        };
+
+        if !transitions.is_empty() {
+            let pool_caps = self.snapshot_effective_pool_caps(&next_state);
+            for tr in &transitions {
+                push_scale_transition_event(tr, ctx.now_ms, pool_caps.as_ref(), sink);
+            }
+        }
+        Ok(active_keys)
+    }
+
+    fn load_effective_model_aliases(&self) -> Result<BTreeMap<String, Vec<String>>, String> {
+        let mut aliases = BTreeMap::new();
+        if let Some(ref cp) = self.config_path {
+            if cp.exists() {
+                let root: Value = try_load_config(cp)?;
+                aliases = parse_virtual_model_aliases_from_root(&root, cp)?;
+            }
+        }
+        aliases.extend(self.scale_down.normalized_aliases());
+        Ok(aliases)
+    }
+
+    fn snapshot_effective_pool_caps(&self, scale: &QuotaScaleState) -> Option<Value> {
+        let cp = self.config_path.as_deref().filter(|p| p.exists())?;
+        let td = TaskDispatchConfig::from_config_path(Some(cp)).ok()?;
+        let mut map = serde_json::Map::new();
+        for (role, pool) in td.resolved_pools() {
+            if !pool.lifecycle.is_ephemeral() || (pool.is_custom_cmd() && !pool.has_explicit_model())
+            {
+                continue;
+            }
+            let model = pool.effective_model(&td);
+            let query = QuotaScaleQuery::for_model(model.as_deref());
+            let base_class = if is_interactive_role_name(&role) {
+                QuotaAdmissionClass::Interactive
+            } else {
+                QuotaAdmissionClass::Background
+            };
+            let p0_class = base_class.min(QuotaAdmissionClass::PriorityZero);
+            let eff = scale.effective_cap(pool.max_concurrent, &query, base_class);
+            let p0 = scale.effective_cap(pool.max_concurrent, &query, p0_class);
+            map.insert(
+                role,
+                json!({
+                    "configured_cap": eff.configured_cap,
+                    "effective_cap": eff.effective_cap,
+                    "p0_cap": p0.effective_cap,
+                    "phase": eff.phase.as_str(),
+                    "reason": eff.reason,
+                }),
+            );
+        }
+        (!map.is_empty()).then_some(Value::Object(map))
+    }
+
+    fn filter_eligible_buckets(
+        &self,
+        raw_buckets: Vec<SpareQuotaBucketRow>,
+        cooled: &BTreeSet<String>,
+        active_scaled: &BTreeSet<String>,
+        now_ms: i64,
+    ) -> Vec<(i64, f64, SpareQuotaBucketRow)> {
         let min_frac = f64::from(self.min_remaining_pct.clamp(1, 100)) / 100.0;
-        let mut candidates: Vec<(i64, f64, SpareQuotaBucketRow)> = Vec::new();
+        let mut eligible: Vec<(i64, f64, SpareQuotaBucketRow)> = Vec::new();
         for b in raw_buckets {
-            if b.no_limit || b.bucket_key.trim().is_empty() {
+            let key = b.bucket_key.trim();
+            if b.no_limit || key.is_empty() || active_scaled.contains(key) {
                 continue;
             }
             let (Some(reset_ms), Some(rem)) = (b.reset_time_ms, b.remaining_fraction) else {
                 continue;
             };
             let ttr = reset_ms.saturating_sub(now_ms);
-            if ttr <= 0 || ttr > self.reset_horizon_ms || !rem.is_finite() || rem + 1e-9 < min_frac {
+            if ttr <= 0 || ttr > self.reset_horizon_ms || !rem.is_finite() || rem + 1e-9 < min_frac
+            {
                 continue;
             }
-            candidates.push((ttr, rem, b));
+            if b.mark_keys().iter().any(|k| cooled.contains(k)) {
+                continue;
+            }
+            eligible.push((ttr, rem, b));
         }
-        let cooled = if candidates.is_empty() {
-            BTreeSet::new()
-        } else {
-            load_active_quota_marks(sf, now_ms).await?
-        };
-        let mut eligible: Vec<(i64, f64, SpareQuotaBucketRow)> = candidates
-            .into_iter()
-            .filter(|(_, _, b)| !b.mark_keys().iter().any(|k| cooled.contains(k)))
-            .collect();
-        // Drain buckets closest to expiring first; break ties by highest remaining fraction then key.
         eligible.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| b.1.total_cmp(&a.1))
                 .then_with(|| a.2.bucket_key.cmp(&b.2.bucket_key))
         });
-        Ok(eligible)
+        eligible
     }
 
     fn dispatch_eligible_buckets(
@@ -507,6 +1333,73 @@ impl SpareQuota {
     }
 }
 
+fn push_scale_transition_event(
+    tr: &BucketScaleTransition,
+    now_ms: i64,
+    pool_caps: Option<&Value>,
+    sink: &mut TickSink,
+) {
+    let mut payload = json!({
+        "bucket_key": tr.bucket_key,
+        "provider": tr.provider,
+        "prev_phase": tr.prev_phase.as_str(),
+        "phase": tr.phase.as_str(),
+        "prev_step": tr.prev_step,
+        "step": tr.step,
+        "steps": tr.steps,
+        "prev_scale_bps": tr.prev_scale_bps,
+        "scale_bps": tr.scale_bps,
+        "min_concurrent": tr.min_concurrent,
+        "p0_reserve_slots": QUOTA_SCALE_P0_RESERVE_SLOTS,
+        "headroom_bps": tr.headroom_bps,
+        "headroom_fraction": tr.headroom_bps.map(|b| f64::from(b) / f64::from(FULL_SCALE_BPS)),
+        "signal": tr.signal,
+        "hold": tr.hold.map(ScaleHold::as_str),
+        "reason": tr.reason,
+        "now_ms": now_ms,
+    });
+    if let Some(caps) = pool_caps {
+        payload["effective_pool_caps"] = caps.clone();
+    }
+    sink.ops.push(CommitOp::EmitEvent {
+        kind: EVENT_TRACE_QUOTA_SCALE_CHANGED.into(),
+        target: format!("node:{STATE_SPARE_QUOTA_SCALE_NODE_ID}"),
+        payload: payload.clone(),
+        actor: STORE_PRINCIPAL.into(),
+    });
+    sink.emits.push(Event::new(EVENT_TRACE_QUOTA_SCALE_CHANGED, payload));
+}
+
+#[derive(Default)]
+struct LinkedBucketModels {
+    all_names: BTreeSet<String>,
+    primary_ids: Vec<Vec<String>>,
+}
+
+async fn load_models_by_bucket(sf: &StateFn) -> Result<BTreeMap<String, LinkedBucketModels>, String> {
+    let rows: Vec<SpareQuotaModelRow> =
+        read_state_typed(sf, TABLE_MODELS_KEY).await?.unwrap_or_default();
+    let mut map: BTreeMap<String, LinkedBucketModels> = BTreeMap::new();
+    for row in rows {
+        let names = row.model_names();
+        if names.is_empty() {
+            continue;
+        }
+        for key in row.candidate_bucket_keys() {
+            let entry = map.entry(key).or_default();
+            entry.all_names.extend(names.iter().cloned());
+            entry.primary_ids.push(names.clone());
+        }
+    }
+    Ok(map)
+}
+
+#[derive(Default)]
+struct QuotaMarkSnapshot {
+    cooled: BTreeSet<String>,
+    cleared: BTreeMap<String, u64>,
+}
+
 fn b_flag(yes: bool) -> u8 {
     u8::from(!yes)
 }
@@ -542,22 +1435,11 @@ fn task_compatible_with_bucket(task: &Node, bucket: &SpareQuotaBucketRow) -> boo
     !constrained || bucket.matches_task(task)
 }
 
-fn split_state_node_key(id: &str) -> Option<&str> {
-    let rest = id.strip_prefix("state:")?;
-    if let Some(k) = rest.strip_prefix("store:").or_else(|| rest.strip_prefix("swarm:")) {
-        return Some(k);
-    }
-    let after_kind = rest.strip_prefix("agent:").or_else(|| rest.strip_prefix("human:"))?;
-    let (_, key) = after_kind.split_once(':')?;
-    Some(key)
-}
-
-/// Collects model/bucket identifiers with an active (unexpired, uncleared) shared `quota.mark.*`
-/// across both `state:swarm:*` and per-agent `state:<actor>:quota.mark.*` nodes.
-async fn load_active_quota_marks(sf: &StateFn, now_ms: i64) -> Result<BTreeSet<String>, String> {
+/// Collects lowercased active (unexpired, uncleared) shared `quota.mark.*` targets and
+/// `quota.cleared.*` watermarks across `state:{store,swarm,agent:*,human:*}:*` nodes.
+async fn load_quota_marks(sf: &StateFn, now_ms: i64) -> Result<QuotaMarkSnapshot, String> {
     let now_u = u64::try_from(now_ms.max(0)).unwrap_or(0);
     let nodes = read_nodes(sf, "nodes?tags=state").await?;
-    // key -> (until_ms, last_429_ms)
     let mut marks: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut cleared: BTreeMap<String, u64> = BTreeMap::new();
     for node in nodes {
@@ -580,7 +1462,7 @@ async fn load_active_quota_marks(sf: &StateFn, now_ms: i64) -> Result<BTreeSet<S
                 .get("marked_at_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or_else(|| u64::try_from(node.updated_at.max(0)).unwrap_or(0));
-            let entry = marks.entry(target.to_string()).or_insert((0, 0));
+            let entry = marks.entry(target.to_ascii_lowercase()).or_insert((0, 0));
             if until > entry.0 {
                 entry.0 = until;
             }
@@ -597,18 +1479,19 @@ async fn load_active_quota_marks(sf: &StateFn, now_ms: i64) -> Result<BTreeSet<S
                 .and_then(Value::as_u64)
                 .or_else(|| node.body.as_u64())
             {
-                let entry = cleared.entry(target.to_string()).or_insert(0);
+                let entry = cleared.entry(target.to_ascii_lowercase()).or_insert(0);
                 *entry = (*entry).max(ts);
             }
         }
     }
-    Ok(marks
+    let cooled = marks
         .into_iter()
         .filter(|(k, (_, stamped))| {
             cleared.get(k).is_none_or(|&clr| *stamped > 0 && clr < *stamped)
         })
         .map(|(k, _)| k)
-        .collect())
+        .collect();
+    Ok(QuotaMarkSnapshot { cooled, cleared })
 }
 
 async fn load_assigned_map(sf: &StateFn) -> Result<BTreeMap<String, String>, String> {
@@ -656,4 +1539,265 @@ fn select_worker(
             oa.cmp(&ob).then_with(|| ib.cmp(ia))
         })
         .map(|(i, _)| i)
+}
+
+async fn collect_dream_observations(
+    sf: &StateFn,
+    state_nodes: &[Node],
+    max_observations: usize,
+) -> Result<Vec<DreamObservation>, String> {
+    if max_observations == 0 {
+        return Ok(Vec::new());
+    }
+    let mut dismissals: Vec<DreamObservation> = Vec::new();
+    let mut candidates: Vec<DreamObservation> = Vec::new();
+
+    // 1. Dismissed Lightbulb / proposal ideas (`idea` + `status:dismissed`) -> suppress matching candidates.
+    let dismissed_ideas = read_nodes(sf, "nodes?tags=idea,status:dismissed").await?;
+    for node in dismissed_ideas {
+        if node.deleted {
+            continue;
+        }
+        let title = node.body.get("title").and_then(Value::as_str).unwrap_or("").trim();
+        let fp_raw = node
+            .body
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(title);
+        let fp = normalize_dream_fingerprint(fp_raw);
+        if fp.is_empty() {
+            continue;
+        }
+        dismissals.push(DreamObservation {
+            kind: Some(DreamObservationKind::DismissedProposal),
+            session_id: node.owner.clone(),
+            fingerprint: fp,
+            title: title.to_string(),
+            summary: node
+                .body
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            applies_when: None,
+            tags: Vec::new(),
+            ref_id: Some(node.id),
+        });
+    }
+
+    // 2. Open Lightbulb ideas (`idea` + `status:open`) -> candidate/session friction observations.
+    let open_ideas = read_nodes(sf, "nodes?tags=idea,status:open").await?;
+    for node in open_ideas {
+        if node.deleted {
+            continue;
+        }
+        let title = node.body.get("title").and_then(Value::as_str).unwrap_or("").trim();
+        let summary = node.body.get("summary").and_then(Value::as_str).unwrap_or("").trim();
+        let fp_raw = node
+            .body
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(title);
+        let fp = normalize_dream_fingerprint(fp_raw);
+        if fp.is_empty() {
+            continue;
+        }
+        let session = node
+            .body
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&node.owner);
+        candidates.push(DreamObservation {
+            kind: Some(DreamObservationKind::TapeFriction),
+            session_id: session.to_string(),
+            fingerprint: fp,
+            title: if title.is_empty() { node.id.clone() } else { title.to_string() },
+            summary: if summary.is_empty() { title.to_string() } else { summary.to_string() },
+            applies_when: node
+                .body
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            tags: vec!["lightbulb".into()],
+            ref_id: Some(node.id),
+        });
+    }
+
+    // 3. Resolved review defects (`review` + `changes` on `task` + `status:done`, plus `defect_rollup`).
+    let done_tasks = read_nodes(sf, &format!("nodes?tags=task,{STATUS_DONE}")).await?;
+    let done_task_ids: BTreeSet<String> =
+        done_tasks.into_iter().filter(|t| !t.deleted).map(|t| t.id).collect();
+    if !done_task_ids.is_empty() {
+        let change_reviews = read_nodes(sf, "nodes?tags=review,changes").await?;
+        for rev in change_reviews {
+            if rev.deleted {
+                continue;
+            }
+            let Some(tid) = rev
+                .body
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| done_task_ids.contains(*id))
+            else {
+                continue;
+            };
+            let defect_class = rev
+                .body
+                .get("defect_class")
+                .and_then(Value::as_str)
+                .or_else(|| rev.tag_value("defect"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(dc) = defect_class else {
+                continue;
+            };
+            let comment = rev
+                .body
+                .get("comment")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Resolved review changes finding");
+            candidates.push(DreamObservation {
+                kind: Some(DreamObservationKind::ResolvedDefect),
+                session_id: tid.to_string(),
+                fingerprint: format!("defect_{dc}"),
+                title: format!("Prevent repeat `{dc}` review defect"),
+                summary: comment.to_string(),
+                applies_when: Some(dc.to_string()),
+                tags: vec![format!("defect:{dc}"), "review-defect".into()],
+                ref_id: Some(tid.to_string()),
+            });
+        }
+    }
+
+    // 4. Persisted Tape observations (`tape` + `dream_observation`) and `lightbulb.signals` state.
+    let tape_obs_nodes = read_nodes(sf, "nodes?tags=tape,dream_observation").await?;
+    for node in tape_obs_nodes {
+        if node.deleted {
+            continue;
+        }
+        let fp = node
+            .body
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .map(normalize_dream_fingerprint)
+            .unwrap_or_default();
+        let sess = node
+            .body
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&node.owner);
+        let title = node.body.get("title").and_then(Value::as_str).unwrap_or("").trim();
+        let summary = node.body.get("summary").and_then(Value::as_str).unwrap_or(title).trim();
+        if fp.is_empty() || title.is_empty() {
+            continue;
+        }
+        let tags: Vec<String> = node
+            .body
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        candidates.push(DreamObservation {
+            kind: Some(DreamObservationKind::TapeFriction),
+            session_id: sess.to_string(),
+            fingerprint: fp,
+            title: title.to_string(),
+            summary: summary.to_string(),
+            applies_when: node
+                .body
+                .get("applies_when")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            tags,
+            ref_id: node
+                .body
+                .get("ref_id")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or(Some(node.id)),
+        });
+    }
+
+    for node in state_nodes {
+        if node.deleted {
+            continue;
+        }
+        let Some(rest) = node.id.strip_prefix("state:") else {
+            continue;
+        };
+        let Some(agent_part) = rest.strip_suffix(":lightbulb.signals") else {
+            continue;
+        };
+        let Some(buckets) = node.body.get("buckets").and_then(Value::as_object) else {
+            continue;
+        };
+        for (_k, b) in buckets {
+            let sig_kind = b.get("signal_kind").and_then(Value::as_str).unwrap_or("").trim();
+            let subj = b.get("subject").and_then(Value::as_str).unwrap_or("").trim();
+            let sample = b.get("sample").and_then(Value::as_str).unwrap_or("").trim();
+            let count = b.get("count").and_then(Value::as_u64).unwrap_or(0);
+            if sig_kind.is_empty() || count == 0 {
+                continue;
+            }
+            let fp = normalize_dream_fingerprint(&format!("tape_{sig_kind}_{subj}"));
+            if fp.is_empty() {
+                continue;
+            }
+            candidates.push(DreamObservation {
+                kind: Some(DreamObservationKind::TapeFriction),
+                session_id: agent_part.to_string(),
+                fingerprint: fp,
+                title: if subj.is_empty() {
+                    format!("Avoid repeated {sig_kind}")
+                } else {
+                    format!("Avoid repeated {sig_kind} on {subj}")
+                },
+                summary: if sample.is_empty() {
+                    format!("{count}x {sig_kind} observed on {subj}")
+                } else {
+                    sample.to_string()
+                },
+                applies_when: (!subj.is_empty()).then(|| subj.to_string()),
+                tags: vec!["tape-friction".into(), format!("signal:{sig_kind}")],
+                ref_id: Some(node.id.clone()),
+            });
+        }
+    }
+
+    // Never truncate `DismissedProposal` suppressions behind >= `max_observations` candidates.
+    dismissals.sort_by(|a, b| {
+        a.fingerprint
+            .cmp(&b.fingerprint)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    candidates.sort_by(|a, b| {
+        a.fingerprint
+            .cmp(&b.fingerprint)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    candidates.truncate(max_observations);
+    dismissals.extend(candidates);
+    Ok(dismissals)
 }

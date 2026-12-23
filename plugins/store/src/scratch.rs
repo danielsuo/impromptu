@@ -142,7 +142,10 @@ fn referenced_table_names(req: &ScratchCommitRequest) -> BTreeSet<String> {
         }
     }
     for op in &req.ops {
-        if let CommitOp::TablePut { table, .. } | CommitOp::TableDelete { table, .. } = op {
+        if let CommitOp::TablePut { table, .. }
+        | CommitOp::TablePatch { table, .. }
+        | CommitOp::TableDelete { table, .. } = op
+        {
             names.insert(table.clone());
         }
     }

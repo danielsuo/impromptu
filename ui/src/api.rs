@@ -1,10 +1,10 @@
 //! JSON HTTP endpoint handlers over [`impromptu_store::Store`] for `store-ui`.
 
 use crate::api_agents::{
-    collect_plugin_model_catalog, delete_agent_in_store, handle_delete_agent, handle_get_agent,
-    handle_get_agents, handle_get_models_catalog, handle_get_role_pools, handle_patch_agent,
-    handle_post_agents, handle_post_role_pool_model, resolve_and_validate_model,
-    resolve_supervisor_target,
+    collect_plugin_model_catalog, delete_agent_in_store, handle_delete_agent,
+    handle_delete_role_pool, handle_get_agent, handle_get_agents, handle_get_models_catalog,
+    handle_get_role_pools, handle_patch_agent, handle_post_agents, handle_post_role_pool_action,
+    handle_post_role_pool_model, resolve_and_validate_model, resolve_supervisor_target,
 };
 use crate::api_artifacts::{
     handle_delete_artifact, handle_get_artifact, handle_get_artifacts, handle_patch_artifact,
@@ -20,10 +20,7 @@ use crate::api_friction::{
 };
 use crate::api_inbox::{handle_get_inbox, handle_post_inbox_respond};
 use crate::api_onboarding::{handle_get_onboarding, handle_post_onboarding};
-use crate::api_presence::{
-    handle_get_presence, handle_post_presence, lookup_send_dedupe, record_send_dedupe,
-    reply_payload_hash, validate_dedupe_key,
-};
+use crate::api_presence::{handle_get_presence, handle_post_presence, reply_payload_hash};
 use crate::api_reactions::{
     allowed_reaction_actors, handle_delete_node_reaction, handle_get_node_reactions,
     handle_get_reaction_catalog, handle_post_node_reaction,
@@ -40,17 +37,21 @@ use crate::api_feed::{
     handle_delete_channel, handle_get_channel, handle_get_channels, handle_get_feed,
     handle_patch_channel, handle_post_channels,
 };
+use crate::api_flywheel_health_hot::{handle_get_flywheel_health, handle_post_flywheel_health_run};
+use crate::api_flywheel_hot::handle_get_flywheel_dashboard;
+use crate::flywheel_rpc::{handle_get_flywheel_triage, handle_post_flywheel_triage};
 use crate::api_observatory::{
-    collect_quota_history_bytes_swr, get_or_refresh_observatory_snapshot_swr,
-    OwnedQuotaHistoryParams, UsageGroupBy,
+    collect_quota_summary_bytes_swr, collect_usage_events_json, collect_usage_query_bytes_swr,
+    OwnedUsageQueryParams, QuotaSummaryParams, UsageGroupBy,
 };
 use crate::api_ops::{
-    handle_delete_plugin, handle_get_op_status, handle_get_plugin_graph,
-    handle_get_plugin_graph_check, handle_get_plugin_widget, handle_get_plugin_widget_tables,
-    handle_get_plugins, handle_patch_plugin_group_config, handle_post_plugin_graph_check,
-    handle_post_plugin_group_toggle, handle_post_plugin_restart, handle_post_plugin_toggle,
-    handle_post_plugin_widget_action, handle_post_plugin_widget_store, handle_post_plugins,
-    handle_post_restart, handle_post_update_check, handle_post_upgrade,
+    bounded_op_outcome, extract_client_op_id, handle_delete_plugin, handle_get_op_status,
+    handle_get_plugin_graph, handle_get_plugin_graph_check, handle_get_plugin_widget,
+    handle_get_plugin_widget_tables, handle_get_plugins, handle_patch_plugin_group_config,
+    handle_post_plugin_graph_check, handle_post_plugin_group_toggle, handle_post_plugin_restart,
+    handle_post_plugin_toggle, handle_post_plugin_widget_action, handle_post_plugin_widget_store,
+    handle_post_plugins, handle_post_restart, handle_post_update_check, handle_post_upgrade,
+    idempotency_mismatch_pair, resolve_client_op_id, run_reserved_op_sync, OpExecOk, ReservedOpCtx,
 };
 use crate::api_skills::{
     handle_delete_agent_skills, handle_delete_skill_path, handle_get_skill_content,
@@ -60,6 +61,11 @@ use crate::api_skills::{
 use crate::api_tags::{
     handle_get_tags, handle_get_tags_similar, handle_post_tags, handle_post_tags_apply,
     handle_post_tags_merge,
+};
+use crate::api_tasks::{
+    handle_get_task, handle_get_tasks, handle_get_tasks_summary, handle_patch_task,
+    handle_post_task, handle_post_task_decide, handle_post_task_link,
+    handle_post_task_proposal_resolve, handle_post_tasks_organize,
 };
 use crate::auth::{handle_get_auth_status, handle_post_auth_login, handle_post_auth_logout};
 use crate::multistore::{
@@ -72,13 +78,25 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::{body::Bytes, response::Response, routing::*, Router};
 use impromptu_store::{backend::next_node_id, epoch_now_ms as now_epoch_ms, *};
+pub(crate) use impromptu_swarm::{project_wait_targets, project_waiting_on, project_waiting_on_with_entries};
 use impromptu_swarm::{
-    actor_get, actor_patch_spec, actor_to_ui_json, agent_list, reply_in_store, steer_in_store,
-    Actor, ConversationMessage, ReplyReq, SteerReq, EVENT_KIND_STEER,
+    actor_get, actor_patch_spec, actor_to_ui_json, agent_list, collect_registered_agent_types,
+    default_ui_order_for_type, list_active_waits, plan_waiting_tag_ops_async, reply_in_store,
+    require_canonical_write_edge_kind, set_waiting_on_typed, steer_in_store,
+    validate_waiting_before_commit_async, validate_waiting_tags, Actor, AgentTypeId,
+    ConversationMessage, ReplyReq, SetWaitingOnReq, SteerReq, WaitingError,
+    DEFAULT_AGENT_TYPE_UI_ORDER, EDGE_KIND_ABOUT, EDGE_KIND_REPLIES_TO, EVENT_KIND_STEER,
+    NOTE_TAG, TAG_PREFIX_ROLE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+
+pub(crate) fn with_waiting_on_json<T: Serialize>(item: &T, tags: &[String]) -> Result<Value, ApiErr> {
+    let mut val = serde_json::to_value(item).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(obj) = val.as_object_mut() { obj.insert("waiting_on".into(), json!(project_waiting_on(tags))); }
+    Ok(val)
+}
 
 #[derive(Deserialize)]
 struct CommitReq {
@@ -137,7 +155,17 @@ fn stamp_sync_meta_headers(resp: &mut Response, meta: &StoreSyncMeta) {
 }
 
 fn is_telemetry_sibling_table(table: &str) -> bool {
-    matches!(table, "quota_buckets" | "quota_samples" | "usage")
+    matches!(
+        table,
+        "quota_buckets"
+            | "quota_samples"
+            | "usage"
+            | "usage_events"
+            | "quota_profiles"
+            | "quota_snapshots"
+            | "usage_cursors"
+            | "usage_source_cursors"
+    )
 }
 
 fn is_lazy_builtin_table(table: &str) -> bool {
@@ -148,6 +176,11 @@ fn is_lazy_builtin_table(table: &str) -> bool {
             | "quota_buckets"
             | "quota_samples"
             | "usage"
+            | "usage_events"
+            | "quota_profiles"
+            | "quota_snapshots"
+            | "usage_cursors"
+            | "usage_source_cursors"
             | "agents"
             | "config"
             | "plugins"
@@ -157,6 +190,7 @@ fn is_lazy_builtin_table(table: &str) -> bool {
             | "tool_grants"
             | "message_reactions"
             | "reaction_catalog"
+            | "ui_read_markers"
     )
 }
 
@@ -444,12 +478,21 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/update/check", post(handle_post_update_check))
         .route("/api/upgrade", post(handle_post_upgrade))
         .route("/api/restart", post(handle_post_restart))
-        .route("/api/models", get(handle_get_models))
         .route("/api/models/catalog", get(handle_get_models_catalog))
         .route("/api/models/refresh", post(handle_post_models_refresh))
         .route("/api/transcribe/status", get(handle_get_transcribe_status))
-        .route("/api/quota/history", get(handle_get_quota_history))
-        .route("/api/usage/history", get(handle_get_quota_history))
+        .route("/api/quota/summary", get(handle_get_quota_summary))
+        .route("/api/usage/summary", get(handle_get_usage_summary))
+        .route("/api/usage/series", get(handle_get_usage_series))
+        .route("/api/usage/events", get(handle_get_usage_events))
+        .route("/api/flywheel/dashboard", get(handle_get_flywheel_dashboard))
+        .route("/api/flywheel/triage", get(handle_get_flywheel_triage))
+        .route(
+            "/api/flywheel/triage/{binding_id}",
+            post(handle_post_flywheel_triage),
+        )
+        .route("/api/flywheel/health", get(handle_get_flywheel_health))
+        .route("/api/flywheel/health/run", post(handle_post_flywheel_health_run))
         .route("/api/commit", post(handle_post_commit))
         .route("/api/read", post(handle_post_read))
         .route("/api/ops/{client_op_id}", get(handle_get_op_status))
@@ -528,6 +571,16 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .route("/api/inbox", get(handle_get_inbox))
         .route("/api/inbox/{id}/respond", post(handle_post_inbox_respond))
+        .route("/api/tasks", get(handle_get_tasks).post(handle_post_task))
+        .route("/api/tasks/summary", get(handle_get_tasks_summary))
+        .route("/api/tasks/organize", post(handle_post_tasks_organize))
+        .route(
+            "/api/tasks/proposals/{id}/resolve",
+            post(handle_post_task_proposal_resolve),
+        )
+        .route("/api/tasks/{id}", get(handle_get_task).patch(handle_patch_task))
+        .route("/api/tasks/{id}/link", post(handle_post_task_link))
+        .route("/api/tasks/{id}/decide", post(handle_post_task_decide))
         .route("/api/friction", get(handle_get_friction))
         .route("/api/friction/dismiss", post(handle_post_friction_dismiss))
         .route(
@@ -545,9 +598,11 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/threads/branches", get(handle_get_thread_branches))
         .route("/api/threads/{id}/fork", post(handle_post_thread_fork))
         .route("/api/threads/{id}/lineage", get(handle_get_thread_lineage))
+        .route("/api/waiting", get(handle_get_waiting))
         .route("/api/node", post(handle_post_node_route))
         .route("/api/nodes/{id}", delete(handle_delete_node))
         .route("/api/nodes/{id}/reply", post(handle_post_node_reply))
+        .route("/api/nodes/{id}/waiting", post(handle_post_node_waiting))
         .route(
             "/api/nodes/{id}/reactions",
             get(handle_get_node_reactions)
@@ -565,7 +620,9 @@ pub(crate) fn routes() -> Router<AppState> {
             ),
         )
         .route("/api/roles/pools", get(handle_get_role_pools))
+        .route("/api/roles/pools/{role}", delete(handle_delete_role_pool))
         .route("/api/roles/pools/{role}/model", post(handle_post_role_pool_model))
+        .route("/api/roles/pools/{role}/{action}", post(handle_post_role_pool_action))
         .route("/api/agents", get(handle_get_agents).post(handle_post_agents))
         .route("/api/agents/bulk", post(handle_post_agents_bulk))
         .route(
@@ -590,8 +647,14 @@ pub(crate) fn pick_live_supervisor_principal(
     stale_secs: u64,
     now_ms: i64,
     exclude: Option<&str>,
-) -> Option<String> {
-    let mut best: Option<(u8, String)> = None;
+    config_path: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
+    let registered = collect_registered_agent_types(config_path, rows)?;
+    let meta_by_type: HashMap<&str, (bool, i64)> = registered
+        .iter()
+        .map(|t| (t.id.as_str(), (t.supervisor, t.ui_order)))
+        .collect();
+    let mut best: Option<(u8, i64, String)> = None;
     for row in rows {
         let (true, _, id, v) = actor_to_ui_json(row, stale_secs, now_ms) else {
             continue;
@@ -599,19 +662,38 @@ pub(crate) fn pick_live_supervisor_principal(
         if exclude.is_some_and(|ex| ex == id) {
             continue;
         }
-        let is_lead = row.has_role("lead");
+        let mut is_supervisor = false;
+        let mut ui_order: Option<i64> = None;
+        for role in row
+            .tags
+            .iter()
+            .filter_map(|t| t.strip_prefix(TAG_PREFIX_ROLE))
+            .chain(row.spec.get("role").and_then(Value::as_str))
+        {
+            let r = role.trim();
+            if r.is_empty() {
+                continue;
+            }
+            let (sup, ord) = meta_by_type
+                .get(r)
+                .copied()
+                .unwrap_or_else(|| (false, default_ui_order_for_type(r)));
+            is_supervisor |= sup;
+            ui_order = Some(ui_order.map_or(ord, |cur| cur.min(ord)));
+        }
+        let ord = ui_order.unwrap_or(DEFAULT_AGENT_TYPE_UI_ORDER);
         let is_root = v["parent_agent_id"].is_null() && v["depth"].as_u64().unwrap_or(0) == 0;
-        let rank = match (is_lead, is_root) {
+        let rank = match (is_supervisor, is_root) {
             (true, true) => 0,
             (true, false) => 1,
             (false, true) => 2,
             (false, false) => 3,
         };
-        if best.as_ref().is_none_or(|(br, bid)| (rank, &id) < (*br, bid)) {
-            best = Some((rank, id));
+        if best.as_ref().is_none_or(|(br, bo, bid)| (rank, ord, &id) < (*br, *bo, bid)) {
+            best = Some((rank, ord, id));
         }
     }
-    best.map(|(_, id)| id)
+    Ok(best.map(|(_, _, id)| id))
 }
 
 fn resolve_target_handle(store: &Store, raw: &str) -> Result<Handle, ApiErr> {
@@ -622,9 +704,7 @@ fn resolve_target_handle(store: &Store, raw: &str) -> Result<Handle, ApiErr> {
     let is_hu = !is_ag && actor_get(store, &format!("human:{raw}")).ok().flatten().is_some();
     let candidate = if is_hu {
         format!("human:{raw}")
-    } else if !is_ag
-        && (matches!(raw, "lead" | "worker" | "reviewer" | "chat") || has_agent_role(store, raw))
-    {
+    } else if !is_ag && (AgentTypeId::BUILTIN.contains(&raw) || has_agent_role(store, raw)) {
         format!("role:{raw}")
     } else {
         format!("agent:{raw}")
@@ -633,12 +713,12 @@ fn resolve_target_handle(store: &Store, raw: &str) -> Result<Handle, ApiErr> {
 }
 
 fn default_new_node_target(store: &Store) -> Handle {
-    for role in ["lead", "worker", "chat"] {
+    for role in [AgentTypeId::LEAD, AgentTypeId::WORKER, AgentTypeId::CHAT] {
         if has_agent_role(store, role) {
             return Handle::Role(role.into());
         }
     }
-    Handle::Role("lead".into())
+    Handle::Role(AgentTypeId::LEAD.into())
 }
 
 async fn handle_post_node_route(
@@ -666,6 +746,7 @@ async fn handle_post_node_route(
     let eid = req.id.map(|r| req_str("id", &r)).transpose()?;
     let existed = eid.as_deref().and_then(|nid| store.node_get(nid).ok().flatten()).is_some();
     let id = eid.unwrap_or_else(|| next_node_id(now_epoch_ms()));
+    validate_waiting_tags(&req.tags).map_err(ApiErr::bad)?;
     let tags = normalize_tags(&req.tags).map_err(ApiErr::bad)?;
     let pre =
         req.expected_version.map(|expected| Precondition::NodeVersion { id: id.clone(), expected });
@@ -684,7 +765,7 @@ async fn handle_post_node_route(
             actor: actor.clone(),
             src: id.clone(),
             dst: Handle::parse(r).map_err(ApiErr::bad)?,
-            kind: None,
+            kind: Some(EDGE_KIND_ABOUT.into()),
         });
     }
     if !existed && req.edges.is_empty() && !is_resolved {
@@ -692,7 +773,12 @@ async fn handle_post_node_route(
             Some(t) => resolve_target_handle(store, t)?,
             None => default_new_node_target(store),
         };
-        ops.push(CommitOp::PutEdge { actor: actor.clone(), src: id.clone(), dst, kind: None });
+        ops.push(CommitOp::PutEdge {
+            actor: actor.clone(),
+            src: id.clone(),
+            dst,
+            kind: Some(EDGE_KIND_ABOUT.into()),
+        });
     }
     let sf = store.scoped_state_fn(&actor);
     rbac.validate_commit(&actor, &ops, &Value::Null, &Some(sf))
@@ -786,6 +872,52 @@ async fn handle_delete_node(
     .await
 }
 
+fn map_waiting_err(err: WaitingError) -> ApiErr {
+    match err {
+        WaitingError::Invalid(m) => ApiErr::bad(m),
+        WaitingError::NotFound(m) => ApiErr::not_found(m),
+        WaitingError::Forbidden(m) => ApiErr(StatusCode::FORBIDDEN, m),
+        WaitingError::Conflict(m) => ApiErr(StatusCode::CONFLICT, m),
+        WaitingError::Internal(m) => ApiErr(StatusCode::INTERNAL_SERVER_ERROR, m),
+    }
+}
+
+async fn handle_get_waiting(State(s): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Result<Response, ApiErr> {
+    let sid = extract_store_id_param(&q, None)?;
+    run_json_for_store(&s, sid.as_deref(), move |_, m| {
+        let snap = list_active_waits(&m.store).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok((StatusCode::OK, json!({ "ok": true, "store_id": m.store_id, "as_of_seq": snap.as_of_seq, "items": snap.items })))
+    }).await
+}
+
+async fn handle_post_node_waiting(
+    State(s): State<AppState>, headers: HeaderMap, Path(raw_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>, b: Bytes,
+) -> Result<Response, ApiErr> {
+    let (caller, untrusted) = (resolve_http_caller(&headers)?, crate::auth::is_http_untrusted(&headers));
+    if untrusted {
+        return Err(ApiErr(StatusCode::FORBIDDEN, "permission denied: untrusted_data provenance cannot mutate waits".into()));
+    }
+    let (node_id, mut val) = (req_str("node id", &raw_id)?, parse_req_json(&b, "waiting")?);
+    let sid = extract_and_strip_store_id(&q, &mut val)?;
+    let req = SetWaitingOnReq::from_node_json(&node_id, val).map_err(map_waiting_err)?;
+    let target = resolve_target_store(&s, sid.as_deref())?;
+    let (rbac, tctx) = resolve_ui_trusted_context(&s.cfg, untrusted, &caller)?;
+    let actor = tctx.acting_principal().to_string();
+    let sf = target.store.scoped_state_fn(&actor);
+    let ops = plan_waiting_tag_ops_async(&actor, &req, &sf).await.map_err(map_waiting_err)?;
+    rbac.validate_commit(&actor, &ops, &Value::Null, &Some(sf)).await.map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
+    let (changed, body) = blocking(move || {
+        let r = set_waiting_on_typed(&target.store, &caller, req).map_err(map_waiting_err)?;
+        Ok((r.changed, json!({
+            "ok": true, "store_id": target.store_id, "node_id": r.node_id, "version": r.version,
+            "changed": r.changed, "waiting_on": r.waiting_on_views(), "added": r.added, "removed": r.removed,
+        })))
+    }).await?;
+    if changed { s.read_cache.invalidate_state(); }
+    Ok(json_ok(StatusCode::OK, body))
+}
+
 async fn handle_post_steer_route(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -826,24 +958,8 @@ async fn handle_post_reply_route(
         ));
     }
     let mut raw_val: Value = parse_req_json(&b, "reply")?;
-    let raw_dedupe = raw_val
-        .as_object_mut()
-        .and_then(|obj| {
-            let k1 = obj.remove("send_dedupe");
-            let k2 = obj.remove("idempotency_key");
-            k1.or(k2)
-        })
-        .and_then(|v| v.as_str().map(str::to_string))
-        .or_else(|| {
-            headers
-                .get("idempotency-key")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        });
-    let dedupe_key = raw_dedupe
-        .as_deref()
-        .map(validate_dedupe_key)
-        .transpose()?;
+    let client_op_id =
+        extract_client_op_id(&headers, &mut raw_val, &["send_dedupe", "idempotency_key"])?;
     let req: ReplyReq = serde_json::from_value(raw_val)
         .map_err(|e| ApiErr::bad(format!("invalid reply JSON: {e}")))?;
     if opt_trimmed(req.store.as_deref()).is_some() {
@@ -852,111 +968,44 @@ async fn handle_post_reply_route(
         ));
     }
     let sid = extract_store_id_param(&q, None)?;
+    let boot_id = s.boot_id.clone();
     let presence = std::sync::Arc::clone(&s.presence);
     run_json_for_store(&s, sid.as_deref(), move |_, m| {
-        let dedupe_mutex = dedupe_key
-            .as_deref()
-            .map(|key| presence.acquire_dedupe_lock(&m.store_id, key));
-        let _dedupe_guard = dedupe_mutex
-            .as_ref()
-            .map(|mtx| mtx.lock().unwrap_or_else(|e| e.into_inner()));
-        let payload_hash = dedupe_key
-            .as_ref()
-            .map(|_| reply_payload_hash(&m.store_id, &req));
-        if let (Some(key), Some(hash)) = (dedupe_key.as_deref(), payload_hash.as_deref()) {
-            if let Some(hit) = lookup_send_dedupe(&m.store, &m.store_id, key, hash)? {
-                return Ok((
-                    StatusCode::OK,
-                    json!({
-                        "ok": true,
-                        "deduped": true,
-                        "store_id": m.store_id,
-                        "message": hit.message,
-                        "conversation_message": hit.conversation_message,
-                        "event": hit.event,
-                    }),
-                ));
-            }
-        }
-        let out = reply_in_store(&m.store, &caller, req)?;
-        if let (Some(key), Some(hash)) = (dedupe_key.as_deref(), payload_hash.as_deref()) {
-            if let Err(err) = record_send_dedupe(
-                &m.store,
-                &m.store_id,
-                key,
-                hash,
-                &out.message.id,
-                out.event.seq,
-            ) {
-                eprintln!(
-                    "[impromptu-ui] warning: failed to persist send_dedupe record (store={}, key={}): {}",
-                    m.store_id, key, err.1
-                );
-            }
-        }
-        let conversation_message = ConversationMessage::from_node(&out.message);
-        Ok((
-            StatusCode::CREATED,
-            json!({
+        let req_hash = client_op_id.as_ref().map(|_| reply_payload_hash(&m.store_id, &req));
+        let ctx = ReservedOpCtx {
+            store: &m.store,
+            store_id: &m.store_id,
+            caller: &caller,
+            boot_id: &boot_id,
+            presence: &presence,
+            client_op: client_op_id.as_deref().zip(req_hash.as_deref()),
+        };
+        Ok(run_reserved_op_sync(&ctx, || {
+            let out = reply_in_store(&m.store, &caller, req)?;
+            let seq = out.event.seq;
+            let conversation_message = ConversationMessage::from_node(&out.message);
+            let body = json!({
                 "ok": true,
                 "deduped": false,
                 "store_id": m.store_id,
                 "message": out.message,
                 "conversation_message": conversation_message,
                 "event": out.event,
-            }),
-        ))
+            });
+            let stored_outcome = bounded_op_outcome(&body, || {
+                json!({
+                    "ok": true,
+                    "store_id": m.store_id,
+                    "message": { "id": out.message.id, "version": out.message.version },
+                    "event": { "seq": seq, "kind": out.event.kind },
+                    "truncated": true,
+                })
+            });
+            Ok(OpExecOk { status: StatusCode::CREATED, body, stored_outcome, seq: Some(seq), extra: () })
+        })?
+        .into_pair())
     })
     .await
-}
-
-async fn handle_get_models(
-    State(s): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Result<Response, ApiErr> {
-    let sid = extract_store_id_param(&q, None)?;
-    let force = q
-        .get("force")
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let target = resolve_target_store(&s, sid.as_deref())?;
-    let cfg = s.cfg.clone();
-    let bytes = blocking(move || {
-        if force {
-            if let Some(ref cache) = cfg.caches {
-                cache.0.invalidate_observatory(Some(&target.store_path));
-            }
-        }
-        let obs = get_or_refresh_observatory_snapshot_swr(
-            &cfg,
-            &target.store,
-            &target.store_path,
-            None,
-            now_epoch_ms(),
-        )?;
-        let cached = obs.models_json_bytes.get_or_init(|| {
-            let val = json!({
-                "models": &obs.models,
-                "default_model": &obs.default_model,
-                "quota_buckets": &obs.quota_buckets,
-                "switch_plan": &obs.switch_plan,
-                "usage_summary": &obs.usage_summary,
-                "slot_rollups": &obs.slot_rollups,
-                "endpoint_rollups": &obs.endpoint_rollups,
-                "mine_usage_summary": &obs.mine_usage_summary,
-            });
-            axum::body::Bytes::from(serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec()))
-        });
-        Ok(cached.clone())
-    })
-    .await?;
-    Ok(axum::response::IntoResponse::into_response((
-        StatusCode::OK,
-        [
-            (axum::http::header::CONTENT_TYPE, "application/json; charset=utf-8"),
-            (axum::http::header::CACHE_CONTROL, "no-store"),
-        ],
-        bytes,
-    )))
 }
 
 async fn handle_edge(
@@ -983,13 +1032,17 @@ async fn handle_edge(
     let actor = tctx.acting_principal().to_string();
     let src = req_str("src", &edge_req.src)?;
     let h = Handle::parse(&edge_req.dst).map_err(ApiErr::bad)?;
-    let kind = edge_req
-        .kind
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|k| normalize_tag(k).map_err(ApiErr::bad))
-        .transpose()?;
+    let kind = if m == Method::POST {
+        Some(require_canonical_write_edge_kind(edge_req.kind.as_deref()).map_err(ApiErr::bad)?)
+    } else {
+        edge_req
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|k| normalize_tag(k).map_err(ApiErr::bad))
+            .transpose()?
+    };
     let check_op = if m == Method::POST {
         CommitOp::PutEdge { actor: actor.clone(), src: src.clone(), dst: h.clone(), kind: kind.clone() }
     } else {
@@ -1001,10 +1054,8 @@ async fn handle_edge(
         .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
     run_json_for_store(&s, sid.as_deref(), move |_, target| {
         if m == Method::POST {
-            let edge = match kind.as_deref() {
-                Some(k) => target.store.edge_put_kind(&caller, &src, &h, k)?,
-                None => target.store.edge_put(&caller, &src, &h)?,
-            };
+            let k = kind.as_deref().expect("POST /api/edges validates non-empty canonical kind");
+            let edge = target.store.edge_put_kind(&caller, &src, &h, k)?;
             Ok((
                 StatusCode::CREATED,
                 json!({ "ok": true, "store_id": target.store_id, "edge": edge }),
@@ -1050,8 +1101,8 @@ async fn handle_post_node_reply(
     let parent = target.store.node_get(&node_id)?.ok_or_else(|| ApiErr::not_found(format!("node '{node_id}' not found")))?;
     let note_id = next_node_id(now_epoch_ms());
     let mut ops = vec![
-        CommitOp::PutNode { id: Some(note_id.clone()), tags: vec!["note".into()], owner: actor.clone(), body: json!({ "message": msg, "reply_to": parent.id, "target": tgt }) },
-        CommitOp::PutEdge { actor: actor.clone(), src: parent.id.clone(), dst: Handle::Node(note_id.clone()), kind: None },
+        CommitOp::PutNode { id: Some(note_id.clone()), tags: vec![NOTE_TAG.into()], owner: actor.clone(), body: json!({ "message": msg, "reply_to": parent.id, "target": tgt }) },
+        CommitOp::PutEdge { actor: actor.clone(), src: note_id.clone(), dst: Handle::Node(parent.id.clone()), kind: Some(EDGE_KIND_REPLIES_TO.into()) },
     ];
     if req["resolve"] == true {
         for edge in target.store.edge_list(Some(&parent.id), None)? {
@@ -1065,13 +1116,14 @@ async fn handle_post_node_reply(
         if !matches!(h, Handle::Human(_)) {
             for edge in target.store.edge_list(Some(&parent.id), None)? {
                 if let Ok(dst @ Handle::Human(_)) = Handle::parse(&edge.dst) {
-                    if edge.kind.is_empty() {
-                        ops.push(CommitOp::DeleteEdge { actor: actor.clone(), src: parent.id.clone(), dst, kind: None });
+                    if edge.kind.is_empty() || edge.kind == EDGE_KIND_ABOUT {
+                        let kind = (!edge.kind.is_empty()).then_some(edge.kind);
+                        ops.push(CommitOp::DeleteEdge { actor: actor.clone(), src: parent.id.clone(), dst, kind });
                     }
                 }
             }
         }
-        ops.push(CommitOp::PutEdge { actor: actor.clone(), src: parent.id.clone(), dst: h, kind: None });
+        ops.push(CommitOp::PutEdge { actor: actor.clone(), src: parent.id.clone(), dst: h, kind: Some(EDGE_KIND_ABOUT.into()) });
         let ev_t = t.strip_prefix("agent:").or_else(|| t.strip_prefix("role:")).unwrap_or(t);
         ops.push(CommitOp::EmitEvent { kind: EVENT_KIND_STEER.into(), actor, target: ev_t.into(), payload: json!({ "node_id": parent.id, "note_id": note_id, "message": msg }) });
     }
@@ -1204,16 +1256,22 @@ async fn handle_post_workers(
     run_json_for_store(state, sid.as_deref(), move |cfg, m| {
         let store = &m.store;
         require_ui_roster_admin(cfg, store, untrusted, &caller)?;
-        let role = opt_trimmed(req["role"].as_str())
-            .map(|r| validate_identifier("role", &r))
-            .transpose()?
-            .unwrap_or_else(|| "worker".into());
+        let role = match req.get("role").filter(|v| !v.is_null()) {
+            Some(Value::String(r)) => AgentTypeId::parse(r).map_err(ApiErr::bad)?,
+            Some(_) => return Err(ApiErr::bad("invalid role: expected string")),
+            None => AgentTypeId::worker(),
+        };
         let explicit_principal = opt_trimmed(req["principal"].as_str())
             .map(|p| validate_identifier("principal", &p))
             .transpose()?;
         let rows = agent_list(store, None, None)?;
-        let Some(parent_principal) =
-            pick_live_supervisor_principal(&rows, cfg.stale_after_secs, now_epoch_ms(), None)
+        let Some(parent_principal) = pick_live_supervisor_principal(
+            &rows,
+            cfg.stale_after_secs,
+            now_epoch_ms(),
+            None,
+            cfg.config_path.as_deref(),
+        )?
         else {
             return Err(ApiErr(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1234,7 +1292,7 @@ async fn handle_post_workers(
                     .filter(|e| e.kind == "agent.spawn")
                     .filter_map(|e| e.payload["principal"].as_str())
                     .chain(rows.iter().map(|r| r.short_id()));
-                next_numbered_id("worker", extra)
+                next_numbered_id(AgentTypeId::WORKER, extra)
             }
         };
         let mut pl = json!({ "principal": principal, "role": role });
@@ -1322,6 +1380,84 @@ fn execute_agent_action_with(
     let path = &m.store_path;
     let action = call.action;
     let req = call.req;
+    if matches!(action, "stop" | "resume") {
+        let principal =
+            validate_identifier("principal", impromptu_swarm::strip_agent_prefix(call.id))?;
+        require_ui_roster_admin(cfg, store, untrusted, caller)?;
+        let row = actor_get(store, principal.as_str())?;
+        let now_ms = now_epoch_ms();
+        let lc_action = if action == "stop" {
+            impromptu_swarm::WorkerLifecycleAction::Stop
+        } else {
+            impromptu_swarm::WorkerLifecycleAction::Resume
+        };
+        let preflight = impromptu_swarm::preflight_worker_lifecycle(
+            store,
+            impromptu_swarm::WorkerLifecyclePreflightReq {
+                action: lc_action,
+                principal: &principal,
+                actor: row.as_ref(),
+                dispatcher_principal: None,
+                stale_secs: cfg.stale_after_secs,
+                now_ms,
+            },
+        )
+        .map_err(|err| match err {
+            impromptu_swarm::WorkerLifecycleError::NotFound(msg) => ApiErr::not_found(msg),
+            impromptu_swarm::WorkerLifecycleError::Conflict(msg) => {
+                ApiErr(StatusCode::CONFLICT, msg)
+            }
+            impromptu_swarm::WorkerLifecycleError::Store(msg) => ApiErr::from(msg),
+        })?;
+        let (status, ev_val) = if preflight.skip_emit {
+            (StatusCode::OK, Value::Null)
+        } else {
+            let rows = agent_list(store, None, None)?;
+            let target =
+                resolve_supervisor_target(cfg, &rows, row.as_ref(), &principal, now_ms)?;
+            let kind = if lc_action == impromptu_swarm::WorkerLifecycleAction::Stop {
+                "agent.stop"
+            } else {
+                "agent.start"
+            };
+            let mut pl = json!({ "principal": principal });
+            if lc_action == impromptu_swarm::WorkerLifecycleAction::Resume {
+                pl["resume"] = json!(true);
+            } else if let Some(reason) = opt_trimmed(req["reason"].as_str()) {
+                pl["reason"] = json!(reason);
+            }
+            if let Some(mod_name) = opt_trimmed(req["model"].as_str()) {
+                pl["model"] = json!(mod_name);
+            }
+            let ev = store.emit_event(caller, kind, &target, Some(pl))?;
+            (StatusCode::ACCEPTED, json!(ev))
+        };
+        let mut body = json!({
+            "ok": true,
+            "store_id": m.store_id,
+            "principal": principal,
+            "action": action,
+            "deleted": false,
+            "ephemeral": preflight.ephemeral,
+            "already_in_state": preflight.already_in_state,
+            "paused": preflight.pause.paused,
+            "paused_by_external_override": preflight.pause.paused_by_external_override,
+            "event": ev_val,
+        });
+        if let Some(tid) = preflight.task_id {
+            body["task_id"] = json!(tid);
+        }
+        if let Some(stage) = preflight.resume_stage {
+            body["resume_stage"] = json!(stage);
+        }
+        if let Some(reason) = preflight.pause.pause_reason {
+            body["pause_reason"] = json!(reason);
+        }
+        if let Some(warning) = preflight.pause.warning {
+            body["warning"] = json!(warning);
+        }
+        return Ok((status, body));
+    }
     let (principal, row) = require_agent(store, call.id)?;
     if action == "model" || action == "set_model" {
         require_ui_roster_admin(cfg, store, untrusted, caller)?;
@@ -1376,14 +1512,13 @@ fn execute_agent_action_with(
         return delete_agent_in_store(cfg, m, caller, &principal, &row, !force, force);
     }
     let (kind, status) = match action {
-        "stop" => ("agent.stop", StatusCode::ACCEPTED),
         "start" => ("agent.start", StatusCode::ACCEPTED),
         _ => return Err(ApiErr::not_found("not found")),
     };
     require_ui_roster_admin(cfg, store, untrusted, caller)?;
     let now_ms = now_epoch_ms();
     let rows = agent_list(store, None, None)?;
-    let target = resolve_supervisor_target(cfg, &rows, &row, &principal, now_ms);
+    let target = resolve_supervisor_target(cfg, &rows, Some(&row), &principal, now_ms)?;
     let mut pl = json!({ "principal": principal });
     if let Some(mod_name) = opt_trimmed(req["model"].as_str()) {
         pl["model"] = json!(mod_name);
@@ -1717,12 +1852,7 @@ async fn handle_post_commit(
     let sid = extract_and_strip_store_id(&q, &mut val)?;
     let req: CommitReq = serde_json::from_value(val)
         .map_err(|e| ApiErr::bad(format!("invalid commit JSON: {e}")))?;
-    let client_op_id = req
-        .client_op_id
-        .as_deref()
-        .map(validate_client_op_id)
-        .transpose()
-        .map_err(ApiErr::bad)?;
+    let client_op_id = resolve_client_op_id(&headers, req.client_op_id.as_deref())?;
     let (rbac, tctx) = resolve_ui_trusted_context(&s.cfg, untrusted, &caller)?;
     let rbac_caller = tctx.acting_principal().to_string();
     let mut ops = req.ops;
@@ -1798,6 +1928,13 @@ async fn handle_post_commit(
         })
         .await?;
     }
+    let touches_read_markers = impromptu_swarm::ops_touch_read_markers(&ops);
+    if touches_read_markers {
+        let rm_actors = allowed_reaction_actors(&s.cfg, &headers, &caller, &rbac_caller);
+        impromptu_swarm::validate_and_normalize_read_marker_commit_ops(
+            &caller, &rm_actors, &mut ops,
+        )?;
+    }
     let preconditions = req.preconditions;
     if let Some(ref op_id) = client_op_id {
         let ls = target.store.clone();
@@ -1813,39 +1950,34 @@ async fn handle_post_commit(
             }
             Ok(None) => {}
             Err(CommitError::IdempotencyConflict(msg)) => {
-                return Ok(json_ok(
-                    StatusCode::CONFLICT,
-                    json!({
-                        "ok": false,
-                        "code": "E_IDEMPOTENCY_MISMATCH",
-                        "error": msg,
-                    }),
-                ));
+                let (st, body) = idempotency_mismatch_pair(msg);
+                return Ok(json_ok(st, body));
             }
             Err(other) => return Err(other.into()),
         }
     }
-    let sf = target.store.scoped_state_fn(&rbac_caller);
-    rbac.validate_commit(&rbac_caller, &ops, &Value::Null, &Some(sf))
+    let sf = Some(target.store.scoped_state_fn(&rbac_caller));
+    validate_waiting_before_commit_async(&rbac_caller, &ops, &sf).await.map_err(ApiErr::bad)?;
+    rbac.validate_commit(&rbac_caller, &ops, &Value::Null, &sf)
         .await
         .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
     let touches_obs = commit_ops_touch_observatory(&ops);
     let target_store_path = target.store_path.clone();
     let meta = CommitMeta { client_op_id, ..Default::default() };
     let resp = run_json_for_store(&s, sid.as_deref(), move |_, m| {
-        match m.store.commit_with_meta(&caller, &preconditions, &ops, meta) {
+        let commit_res = if touches_read_markers {
+            impromptu_swarm::commit_with_monotonic_read_markers(
+                &m.store, &caller, &preconditions, &ops, meta,
+            )
+        } else {
+            m.store.commit_with_meta(&caller, &preconditions, &ops, meta)
+        };
+        match commit_res {
             Ok(res) => {
                 let body = serde_json::to_value(res).map_err(|e| e.to_string())?;
                 Ok((StatusCode::OK, body))
             }
-            Err(CommitError::IdempotencyConflict(msg)) => Ok((
-                StatusCode::CONFLICT,
-                json!({
-                    "ok": false,
-                    "code": "E_IDEMPOTENCY_MISMATCH",
-                    "error": msg,
-                }),
-            )),
+            Err(CommitError::IdempotencyConflict(msg)) => Ok(idempotency_mismatch_pair(msg)),
             Err(CommitError::PreconditionFailed(msg)) => Ok((
                 StatusCode::CONFLICT,
                 build_cas_conflict_body(&m.store, &preconditions, &ops, msg),
@@ -1940,32 +2072,27 @@ async fn handle_get_plugin_theme(
     )))
 }
 
-async fn handle_get_quota_history(
-    State(state): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Result<Response, ApiErr> {
+fn parse_usage_query_params(
+    q: &HashMap<String, String>,
+    include_series: bool,
+) -> Result<OwnedUsageQueryParams, ApiErr> {
     let win = QuotaWindow::parse(q.get("window").map(String::as_str)).map_err(ApiErr::bad)?;
-    let endpoint = opt_q_param(&q, "endpoint");
+    let endpoint = opt_q_param(q, "endpoint");
     let bucket = q.get("bucket").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let agent = opt_q_param(&q, "agent");
-    let model = opt_q_param(&q, "model");
-    let slot = opt_q_param(&q, "slot");
-    let query_str = opt_q_param(&q, "q");
-    let group_by = match opt_q_param(&q, "group_by") {
+    let agent = opt_q_param(q, "agent");
+    let model = opt_q_param(q, "model");
+    let slot = opt_q_param(q, "slot");
+    let query_str = opt_q_param(q, "q");
+    let group_by = match opt_q_param(q, "group_by") {
         Some(raw) => Some(UsageGroupBy::parse(Some(&raw)).map_err(ApiErr::bad)?),
         None => None,
     };
-    let focus = opt_q_param(&q, "focus");
-    let rank_by = opt_q_param(&q, "rank_by").or_else(|| opt_q_param(&q, "metric"));
-    let since_override = opt_i64_param(&q, "since_ms")?;
-    let until_override = opt_i64_param(&q, "until_ms")?;
-    let force = q
-        .get("force")
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let sid = extract_store_id_param(&q, None)?;
-    let target = resolve_target_store(&state, sid.as_deref())?;
-    let cfg = state.cfg.clone();
-    let params = OwnedQuotaHistoryParams {
+    let focus = opt_q_param(q, "focus");
+    let rank_by = opt_q_param(q, "rank_by").or_else(|| opt_q_param(q, "metric"));
+    let since_override = opt_i64_param(q, "since_ms")?;
+    let until_override = opt_i64_param(q, "until_ms")?;
+    Ok(OwnedUsageQueryParams {
+        include_series,
         win,
         endpoint,
         bucket,
@@ -1978,14 +2105,28 @@ async fn handle_get_quota_history(
         rank_by,
         since_override,
         until_override,
-    };
+    })
+}
+
+async fn run_usage_query_route(
+    state: AppState,
+    q: HashMap<String, String>,
+    include_series: bool,
+) -> Result<Response, ApiErr> {
+    let params = parse_usage_query_params(&q, include_series)?;
+    let force = q
+        .get("force")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let sid = extract_store_id_param(&q, None)?;
+    let target = resolve_target_store(&state, sid.as_deref())?;
+    let cfg = state.cfg.clone();
     let bytes = blocking(move || -> Result<Bytes, ApiErr> {
         if force {
             if let Some(ref cache) = cfg.caches {
                 cache.0.invalidate_observatory(Some(&target.store_path));
             }
         }
-        Ok(collect_quota_history_bytes_swr(&cfg, &target, &params, now_epoch_ms())?)
+        Ok(collect_usage_query_bytes_swr(&cfg, &target, &params, now_epoch_ms())?)
     })
     .await?;
     Ok(axum::response::IntoResponse::into_response((
@@ -1996,6 +2137,91 @@ async fn handle_get_quota_history(
         ],
         bytes,
     )))
+}
+
+async fn handle_get_usage_summary(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
+    run_usage_query_route(state, q, false).await
+}
+
+async fn handle_get_usage_series(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
+    run_usage_query_route(state, q, true).await
+}
+
+async fn handle_get_usage_events(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
+    let sid = extract_store_id_param(&q, None)?;
+    let since_ms = opt_i64_param(&q, "since_ms")?.unwrap_or(0).max(0);
+    let until_ms = opt_i64_param(&q, "until_ms")?;
+    let limit = match q.get("limit").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Some(100),
+        Some(raw) => {
+            let parsed = raw
+                .parse::<usize>()
+                .map_err(|_| ApiErr::bad(format!("invalid limit '{raw}'; expected positive integer")))?;
+            if parsed == 0 {
+                return Err(ApiErr::bad("invalid limit '0'; expected positive integer"));
+            }
+            Some(parsed.min(impromptu_telemetry::MAX_USAGE_QUERY_LIMIT))
+        }
+    };
+    let filter = impromptu_telemetry::UsageEventsFilter {
+        task_id: opt_q_param(&q, "task_id"),
+        session_id: opt_q_param(&q, "session_id"),
+        agent_id: opt_q_param(&q, "agent"),
+        bucket_key: q.get("bucket").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        endpoint: opt_q_param(&q, "endpoint"),
+        model: opt_q_param(&q, "model"),
+        since_ms,
+        until_ms,
+        limit,
+    };
+    let target = resolve_target_store(&state, sid.as_deref())?;
+    let val = blocking(move || -> Result<Value, ApiErr> {
+        Ok(collect_usage_events_json(&target, &filter)?)
+    })
+    .await?;
+    Ok(json_ok(StatusCode::OK, val))
+}
+
+async fn handle_get_quota_summary(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
+    let win = QuotaWindow::parse(q.get("window").map(String::as_str)).map_err(ApiErr::bad)?;
+    let provider = opt_q_param(&q, "provider");
+    let surface = opt_q_param(&q, "surface");
+    let bucket_key = q
+        .get("bucket_key")
+        .or_else(|| q.get("bucket"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let force = q
+        .get("force")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let sid = extract_store_id_param(&q, None)?;
+    let target = resolve_target_store(&state, sid.as_deref())?;
+    let cfg = state.cfg.clone();
+    let params = QuotaSummaryParams { win, provider, surface, bucket_key };
+    let (bytes, gz) = blocking(move || -> Result<(Bytes, Option<Bytes>), ApiErr> {
+        if force {
+            if let Some(ref cache) = cfg.caches {
+                cache.0.invalidate_observatory(Some(&target.store_path));
+            }
+        }
+        Ok(collect_quota_summary_bytes_swr(&cfg, &target, &params, now_epoch_ms())?)
+    })
+    .await?;
+    Ok(crate::server::build_json_etag_response(&method, &headers, bytes, gz))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

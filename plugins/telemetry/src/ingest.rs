@@ -83,8 +83,7 @@ fn read_latency_ms(payload: &Value) -> Option<u64> {
 
 fn is_429_text(s: &str) -> bool {
     let low = s.to_ascii_lowercase();
-    !low.is_empty()
-        && ["429", "rate limit", "quota", "exhausted"].iter().any(|k| low.contains(k))
+    !low.is_empty() && ["429", "rate limit", "quota", "exhausted"].iter().any(|k| low.contains(k))
 }
 
 fn is_429_entry(kind: &str, payload: &Value) -> bool {
@@ -106,7 +105,11 @@ fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
 }
 
 fn epoch_to_ms(n: i64) -> i64 {
-    if n > 1_000_000_000_000 { n } else { n * 1000 }
+    if n > 1_000_000_000_000 {
+        n
+    } else {
+        n * 1000
+    }
 }
 
 fn parse_abs_ts_ms(val: &Value) -> Option<i64> {
@@ -177,20 +180,43 @@ fn resolve_traj_output(output: Option<&Value>, blobs_dir: Option<&Path>) -> Opti
     Some(out.clone())
 }
 
+type TrajectoryTurnSample =
+    (UsageSample, Option<String>, Option<String>, Option<impromptu_turn::TokenJob>);
+
 fn parse_trajectory_file(
     path: &Path,
     blobs_dir: Option<&Path>,
     mtime_ms: i64,
     store_agents: &HashSet<String>,
-) -> Option<Vec<UsageSample>> {
+    managed_sessions: &HashSet<String>,
+) -> Option<Vec<TrajectoryTurnSample>> {
     let mut reader = BufReader::new(File::open(path).ok()?);
     let mut line = String::new();
-    let (mut header_agent, mut header_model) = (None, None);
+    let (mut header_agent, mut header_model, mut header_session, mut header_trace) =
+        (None, None, None, None);
     if reader.read_line(&mut line).ok().is_some_and(|n| n > 0) {
         if let Ok(hdr) = serde_json::from_str::<Value>(&line) {
-            header_model = opt_trimmed(hdr.pointer("/header/init_state/plugin_state/model_hint/model"));
-            header_agent = opt_trimmed(hdr.pointer("/header/agent").or_else(|| hdr.pointer("/header/init_state/agent")));
+            header_model =
+                opt_trimmed(hdr.pointer("/header/init_state/plugin_state/model_hint/model"));
+            header_agent = opt_trimmed(
+                hdr.pointer("/header/agent").or_else(|| hdr.pointer("/header/init_state/agent")),
+            );
+            header_session = opt_trimmed(
+                hdr.pointer("/header/session_id")
+                    .or_else(|| hdr.pointer("/header/init_state/session_id")),
+            );
+            header_trace = opt_trimmed(
+                hdr.pointer("/header/trace_id")
+                    .or_else(|| hdr.pointer("/header/init_state/trace_id")),
+            );
         }
+    }
+    let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if header_session.as_deref().is_some_and(|s| managed_sessions.contains(s))
+        || header_trace.as_deref().is_some_and(|s| managed_sessions.contains(s))
+        || (!file_stem.is_empty() && managed_sessions.contains(file_stem))
+    {
+        return None;
     }
     let parent_agent = path
         .parent()
@@ -198,7 +224,8 @@ fn parse_trajectory_file(
         .and_then(|s| s.to_str())
         .filter(|name| store_agents.contains(*name))
         .map(str::to_string);
-    let default_agent = header_agent.or(parent_agent).unwrap_or_else(|| agent_from_traj_filename(path));
+    let default_agent =
+        header_agent.or(parent_agent).unwrap_or_else(|| agent_from_traj_filename(path));
     if !store_agents.contains(&default_agent) {
         return None;
     }
@@ -223,8 +250,16 @@ fn parse_trajectory_file(
         }
         let agent = opt_trimmed(val.get("agent").or_else(|| val.get("agent_id")))
             .unwrap_or_else(|| default_agent.clone());
-        let model = opt_trimmed(val.pointer("/plugin_state/model_hint/model").or_else(|| val.get("model")))
-            .or_else(|| header_model.clone());
+        let model =
+            opt_trimmed(val.pointer("/plugin_state/model_hint/model").or_else(|| val.get("model")))
+                .or_else(|| header_model.clone());
+        let line_sid = opt_trimmed(val.get("session_id"));
+        let line_tid = opt_trimmed(val.get("trace_id")).or_else(|| header_trace.clone());
+        if line_sid.as_deref().is_some_and(|s| managed_sessions.contains(s))
+            || line_tid.as_deref().is_some_and(|s| managed_sessions.contains(s))
+        {
+            continue;
+        }
         let Some(out_val) = resolve_traj_output(val.get("output"), blobs_dir) else { continue };
         let (ok_val, is_429) = if let Some(ok) = out_val.get("Ok") {
             (ok, false)
@@ -237,14 +272,29 @@ fn parse_trajectory_file(
         } else {
             continue;
         };
-        pending.push((abs_ts, rel_ms, sample_from_payload(0, agent, model.as_deref(), ok_val, u64::from(is_429))));
+        let meta = backfill_meta_from_payload(ok_val);
+        let mut dedup_key = meta.dedup_key;
+        let provider_request_id = meta.provider_request_id;
+        let token_job = meta.token_job.or_else(|| parse_token_job_opt(val.get("token_job")));
+        let sample = sample_from_payload(0, agent, model.as_deref(), ok_val, u64::from(is_429));
+        let has_tokens = sample.tokens_in > 0 || sample.tokens_out > 0 || sample.tokens_thought > 0;
+        if is_429 || !has_tokens {
+            dedup_key = None;
+        } else if dedup_key.is_none() {
+            if let Some(tid) = line_tid.as_deref() {
+                let turn_n = val.get("turn").and_then(Value::as_u64).unwrap_or(0);
+                let step_n = val.get("step").and_then(Value::as_u64).unwrap_or(0);
+                dedup_key = Some(format!("turn:{tid}:{turn_n}:{step_n}"));
+            }
+        }
+        pending.push((abs_ts, rel_ms, sample, dedup_key, provider_request_id, token_job));
     }
     Some(
         pending
             .into_iter()
-            .map(|(abs_ts, rel_ms, mut s)| {
+            .map(|(abs_ts, rel_ms, mut s, dk, prid, tj)| {
                 s.created_at = abs_ts.unwrap_or_else(|| (mtime_ms - (max_rel_ms - rel_ms)).max(0));
-                s
+                (s, dk, prid, tj)
             })
             .collect(),
     )
@@ -273,19 +323,56 @@ pub struct BackfillSample {
     pub tokens_cache_write: u64,
     pub cost_usd: Option<f64>,
     pub cost_source: Option<String>,
+    pub dedup_key: Option<String>,
+    pub provider_request_id: Option<String>,
+    pub token_job: Option<impromptu_turn::TokenJob>,
 }
 
-fn backfill_meta_from_payload(payload: &Value) -> (u64, Option<f64>, Option<String>) {
+fn parse_token_job_opt(v: Option<&Value>) -> Option<impromptu_turn::TokenJob> {
+    opt_trimmed(v).and_then(|s| impromptu_turn::TokenJob::parse(&s).ok())
+}
+
+struct BackfillPayloadMeta {
+    cache_write: u64,
+    cost_usd: Option<f64>,
+    cost_source: Option<String>,
+    dedup_key: Option<String>,
+    provider_request_id: Option<String>,
+    token_job: Option<impromptu_turn::TokenJob>,
+}
+
+fn backfill_meta_from_payload(payload: &Value) -> BackfillPayloadMeta {
     let u = usage_from_payload(payload);
     let cost_usd =
         payload.get("cost_usd").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0);
     let cost_source = opt_trimmed(payload.get("cost_source"));
-    (u.tokens_cache_write_5m.saturating_add(u.tokens_cache_write_1h), cost_usd, cost_source)
+    let dedup_key = opt_trimmed(payload.get("dedup_key").or_else(|| payload.get("turn_call_id")));
+    let provider_request_id = opt_trimmed(
+        payload
+            .get("provider_request_id")
+            .or_else(|| payload.get("request_id"))
+            .or_else(|| payload.get("x_request_id"))
+            .or_else(|| payload.pointer("/reply/provider_request_id"))
+            .or_else(|| payload.pointer("/reply/request_id")),
+    );
+    let token_job = parse_token_job_opt(payload.get("token_job"));
+    BackfillPayloadMeta {
+        cache_write: u
+            .tokens_cache_write_5m
+            .saturating_add(u.tokens_cache_write_1h)
+            .saturating_add(u.tokens_cache_write_other),
+        cost_usd,
+        cost_source,
+        dedup_key,
+        provider_request_id,
+        token_job,
+    }
 }
 
 fn scan_telemetry_incremental(
     store_dir: &Path,
     store_agents: &HashSet<String>,
+    managed_sessions: &HashSet<String>,
     cursor: &UsageBackfillCursor,
     next: &mut UsageBackfillCursor,
 ) -> Vec<BackfillSample> {
@@ -297,7 +384,8 @@ fn scan_telemetry_incremental(
         return Vec::new();
     };
     let file_size = key.0;
-    let start_offset = if file_size < cursor.telemetry_offset { 0 } else { cursor.telemetry_offset };
+    let start_offset =
+        if file_size < cursor.telemetry_offset { 0 } else { cursor.telemetry_offset };
     if file_size == start_offset {
         next.telemetry_offset = start_offset;
         next.telemetry_size = file_size;
@@ -325,10 +413,20 @@ fn scan_telemetry_incremental(
             if let Ok(val) = serde_json::from_str::<Value>(&line) {
                 let kind = val.get("kind").and_then(Value::as_str).unwrap_or("");
                 if matches!(kind, "step.done" | "model.error") {
+                    if kind == "step.done" && val.get("error").is_some_and(|v| !v.is_null()) {
+                        continue;
+                    }
                     if let (Some(agent), Some(ts_ms)) = (
                         opt_trimmed(val.get("agent").or_else(|| val.get("agent_id"))),
                         parse_abs_ts_ms(&val),
                     ) {
+                        let session_id = opt_trimmed(val.get("session_id"));
+                        let trace_id = opt_trimmed(val.get("trace_id"));
+                        if session_id.as_deref().is_some_and(|s| managed_sessions.contains(s))
+                            || trace_id.as_deref().is_some_and(|s| managed_sessions.contains(s))
+                        {
+                            continue;
+                        }
                         if store_agents.contains(&agent) {
                             let sample = sample_from_payload(
                                 ts_ms,
@@ -337,7 +435,29 @@ fn scan_telemetry_incremental(
                                 &val,
                                 u64::from(is_429_entry(kind, &val)),
                             );
-                            let (cw, cost_usd, cost_source) = backfill_meta_from_payload(&val);
+                            let BackfillPayloadMeta {
+                                cache_write: cw,
+                                cost_usd,
+                                cost_source,
+                                mut dedup_key,
+                                provider_request_id,
+                                token_job,
+                            } = backfill_meta_from_payload(&val);
+                            let has_tokens = sample.tokens_in > 0
+                                || sample.tokens_out > 0
+                                || sample.tokens_thought > 0
+                                || cw > 0;
+                            if sample.errors_429 > 0 || !has_tokens {
+                                dedup_key = None;
+                            } else if dedup_key.is_none() {
+                                if let Some(tid) = trace_id.as_deref() {
+                                    let turn_n =
+                                        val.get("turn").and_then(Value::as_u64).unwrap_or(0);
+                                    let step_n =
+                                        val.get("step").and_then(Value::as_u64).unwrap_or(0);
+                                    dedup_key = Some(format!("turn:{tid}:{turn_n}:{step_n}"));
+                                }
+                            }
                             out.push(BackfillSample {
                                 id: format!("tel:{line_off}"),
                                 source: "backfill_telemetry",
@@ -345,6 +465,9 @@ fn scan_telemetry_incremental(
                                 tokens_cache_write: cw,
                                 cost_usd,
                                 cost_source,
+                                dedup_key,
+                                provider_request_id,
+                                token_job,
                             });
                         }
                     }
@@ -360,6 +483,7 @@ fn scan_telemetry_incremental(
 fn scan_trajectories_incremental(
     store_dir: &Path,
     store_agents: &HashSet<String>,
+    managed_sessions: &HashSet<String>,
     cursor: &UsageBackfillCursor,
     next: &mut UsageBackfillCursor,
 ) -> Vec<BackfillSample> {
@@ -393,11 +517,15 @@ fn scan_trajectories_incremental(
                 .get(&rel)
                 .filter(|prev| key.0 >= prev.size)
                 .map_or(0, |prev| prev.lines_read);
-            let Some(parsed) = parse_trajectory_file(&p, blobs_opt, mtime_ms, store_agents) else {
+            let Some(parsed) =
+                parse_trajectory_file(&p, blobs_opt, mtime_ms, store_agents, managed_sessions)
+            else {
                 continue;
             };
             let total_items = parsed.len();
-            for (idx, s) in parsed.into_iter().enumerate().skip(skip_items) {
+            for (idx, (s, dedup_key, provider_request_id, token_job)) in
+                parsed.into_iter().enumerate().skip(skip_items)
+            {
                 if store_agents.contains(&s.agent_id) {
                     out.push(BackfillSample {
                         id: format!("traj:{rel}:{idx}"),
@@ -406,6 +534,9 @@ fn scan_trajectories_incremental(
                         tokens_cache_write: 0,
                         cost_usd: None,
                         cost_source: None,
+                        dedup_key,
+                        provider_request_id,
+                        token_job,
                     });
                 }
             }
@@ -425,6 +556,24 @@ pub fn collect_usage_samples_incremental<T: TraceUsageSource>(
     trace_entries: &[(u64, T)],
     cursor: &UsageBackfillCursor,
 ) -> (Vec<BackfillSample>, UsageBackfillCursor) {
+    collect_usage_samples_incremental_with_managed(
+        store_path,
+        store_agents,
+        agent_models,
+        trace_entries,
+        cursor,
+        &HashSet::new(),
+    )
+}
+
+pub fn collect_usage_samples_incremental_with_managed<T: TraceUsageSource>(
+    store_path: &Path,
+    store_agents: &HashSet<String>,
+    agent_models: &HashMap<String, String>,
+    trace_entries: &[(u64, T)],
+    cursor: &UsageBackfillCursor,
+    managed_sessions: &HashSet<String>,
+) -> (Vec<BackfillSample>, UsageBackfillCursor) {
     let store_dir = store_path.parent().unwrap_or_else(|| Path::new("."));
     let mut next = cursor.clone();
     let mut out = Vec::new();
@@ -439,7 +588,20 @@ pub fn collect_usage_samples_incremental<T: TraceUsageSource>(
         if !matches!(entry.kind(), "step.done" | "model.error") {
             continue;
         }
+        if entry.kind() == "step.done" && entry.payload().get("error").is_some_and(|v| !v.is_null())
+        {
+            continue;
+        }
         if !store_agents.is_empty() && !store_agents.contains(entry.agent_id()) {
+            continue;
+        }
+        if opt_trimmed(entry.payload().get("session_id"))
+            .as_deref()
+            .is_some_and(|s| managed_sessions.contains(s))
+            || opt_trimmed(entry.payload().get("trace_id"))
+                .as_deref()
+                .is_some_and(|s| managed_sessions.contains(s))
+        {
             continue;
         }
         let sample = sample_from_payload(
@@ -449,7 +611,25 @@ pub fn collect_usage_samples_incremental<T: TraceUsageSource>(
             entry.payload(),
             u64::from(is_429_entry(entry.kind(), entry.payload())),
         );
-        let (cw, cost_usd, cost_source) = backfill_meta_from_payload(entry.payload());
+        let BackfillPayloadMeta {
+            cache_write: cw,
+            cost_usd,
+            cost_source,
+            mut dedup_key,
+            provider_request_id,
+            token_job,
+        } = backfill_meta_from_payload(entry.payload());
+        let has_tokens =
+            sample.tokens_in > 0 || sample.tokens_out > 0 || sample.tokens_thought > 0 || cw > 0;
+        if sample.errors_429 > 0 || !has_tokens {
+            dedup_key = None;
+        } else if dedup_key.is_none() {
+            if let Some(tid) = opt_trimmed(entry.payload().get("trace_id")) {
+                let turn_n = entry.payload().get("turn").and_then(Value::as_u64).unwrap_or(0);
+                let step_n = entry.payload().get("step").and_then(Value::as_u64).unwrap_or(0);
+                dedup_key = Some(format!("turn:{tid}:{turn_n}:{step_n}"));
+            }
+        }
         trace_batch.push(BackfillSample {
             id: format!("trace:{seq}"),
             source: "backfill_trace",
@@ -457,25 +637,33 @@ pub fn collect_usage_samples_incremental<T: TraceUsageSource>(
             tokens_cache_write: cw,
             cost_usd,
             cost_source,
+            dedup_key,
+            provider_request_id,
+            token_job,
         });
     }
-    let traj_batch = scan_trajectories_incremental(store_dir, store_agents, cursor, &mut next);
-    let tel_batch = scan_telemetry_incremental(store_dir, store_agents, cursor, &mut next);
+    let traj_batch =
+        scan_trajectories_incremental(store_dir, store_agents, managed_sessions, cursor, &mut next);
+    let tel_batch =
+        scan_telemetry_incremental(store_dir, store_agents, managed_sessions, cursor, &mut next);
 
     for layer in [trace_batch, traj_batch, tel_batch] {
         let mut next_add: HashMap<(i64, String, u64, u64), usize> = HashMap::new();
         for mut item in layer {
-            let key = (
-                item.sample.created_at / 1000,
-                item.sample.agent_id.clone(),
-                item.sample.tokens_in,
-                item.sample.tokens_out,
-            );
-            if let Some(cnt) = prior_budget.get_mut(&key).filter(|c| **c > 0) {
-                *cnt -= 1;
-                continue;
+            // Only deduplicate historical offline layers when tokens > 0 (never zero-token / 429 bursts).
+            if item.sample.tokens_in > 0 || item.sample.tokens_out > 0 {
+                let key = (
+                    item.sample.created_at / 1000,
+                    item.sample.agent_id.clone(),
+                    item.sample.tokens_in,
+                    item.sample.tokens_out,
+                );
+                if let Some(cnt) = prior_budget.get_mut(&key).filter(|c| **c > 0) {
+                    *cnt -= 1;
+                    continue;
+                }
+                *next_add.entry(key).or_insert(0) += 1;
             }
-            *next_add.entry(key).or_insert(0) += 1;
             if item.sample.model.is_empty() || item.sample.model == "unknown" {
                 if let Some(m) = agent_models.get(&item.sample.agent_id) {
                     item.sample.model = m.clone();
@@ -512,10 +700,27 @@ mod tests {
         let min_sec = ((now_ms / 60_000) * 60_000) / 1000;
 
         let p_w1 = json!({"model": "m-w1", "tokens_in": 100, "tokens_out": 20});
-        let p_chat = json!({"model": "m-chat", "tokens_in": 300, "tokens_cached": 100, "tokens_out": 50});
+        let p_chat =
+            json!({"model": "m-chat", "tokens_in": 300, "tokens_cached": 100, "tokens_out": 50});
         let trace_entries = vec![
-            (1u64, TraceRecord { created_at: now_ms, agent_id: "worker1", kind: "step.done", payload: &p_w1 }),
-            (2u64, TraceRecord { created_at: now_ms, agent_id: "chat", kind: "step.done", payload: &p_chat }),
+            (
+                1u64,
+                TraceRecord {
+                    created_at: now_ms,
+                    agent_id: "worker1",
+                    kind: "step.done",
+                    payload: &p_w1,
+                },
+            ),
+            (
+                2u64,
+                TraceRecord {
+                    created_at: now_ms,
+                    agent_id: "chat",
+                    kind: "step.done",
+                    payload: &p_chat,
+                },
+            ),
         ];
 
         fs::write(
@@ -578,8 +783,10 @@ mod tests {
         )
         .unwrap();
 
-        let store_agents: HashSet<String> =
-            ["worker1", "worker2", "worker4", "worker5", "chat"].into_iter().map(str::to_string).collect();
+        let store_agents: HashSet<String> = ["worker1", "worker2", "worker4", "worker5", "chat"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let models = HashMap::new();
         let (samples, _) = collect_usage_samples_incremental(
             &store_path,
@@ -589,13 +796,14 @@ mod tests {
             &UsageBackfillCursor::default(),
         );
 
-        let by_ag: HashMap<String, (u64, u64)> = samples.iter().fold(HashMap::new(), |mut m, item| {
-            let s = &item.sample;
-            let e = m.entry(s.agent_id.clone()).or_insert((0, 0));
-            e.0 += s.requests;
-            e.1 += s.tokens_in;
-            m
-        });
+        let by_ag: HashMap<String, (u64, u64)> =
+            samples.iter().fold(HashMap::new(), |mut m, item| {
+                let s = &item.sample;
+                let e = m.entry(s.agent_id.clone()).or_insert((0, 0));
+                e.0 += s.requests;
+                e.1 += s.tokens_in;
+                m
+            });
         assert_eq!(by_ag.get("worker1"), Some(&(1, 100)));
         assert_eq!(by_ag.get("worker2"), Some(&(1, 450)));
         assert_eq!(by_ag.get("worker4"), Some(&(1, 600)));
@@ -613,8 +821,24 @@ mod tests {
         let store_path = dir.path().join("store.db");
         let err_payload = json!({"model": "m-p", "status": 429});
         let trace_entries = vec![
-            (1u64, TraceRecord { created_at: 1000, agent_id: "retry-ag", kind: "model.error", payload: &err_payload }),
-            (2u64, TraceRecord { created_at: 1000, agent_id: "retry-ag", kind: "model.error", payload: &err_payload }),
+            (
+                1u64,
+                TraceRecord {
+                    created_at: 1000,
+                    agent_id: "retry-ag",
+                    kind: "model.error",
+                    payload: &err_payload,
+                },
+            ),
+            (
+                2u64,
+                TraceRecord {
+                    created_at: 1000,
+                    agent_id: "retry-ag",
+                    kind: "model.error",
+                    payload: &err_payload,
+                },
+            ),
         ];
 
         let store_agents: HashSet<String> = ["retry-ag".to_string()].into_iter().collect();
@@ -657,9 +881,10 @@ mod tests {
         )
         .unwrap();
         let p_t1 = json!({"model": "m-tr", "tokens_in": 200, "tokens_out": 20});
-        let trace_entries = vec![
-            (10u64, TraceRecord { created_at: now_ms, agent_id: "w1", kind: "step.done", payload: &p_t1 }),
-        ];
+        let trace_entries = vec![(
+            10u64,
+            TraceRecord { created_at: now_ms, agent_id: "w1", kind: "step.done", payload: &p_t1 },
+        )];
         let agents: HashSet<String> = ["w1", "w2"].into_iter().map(str::to_string).collect();
         let models = HashMap::new();
 
@@ -691,8 +916,24 @@ mod tests {
         )
         .unwrap();
         let trace_entries2 = vec![
-            (10u64, TraceRecord { created_at: now_ms, agent_id: "w1", kind: "step.done", payload: &p_t1 }),
-            (11u64, TraceRecord { created_at: now_ms + 6000, agent_id: "w1", kind: "step.done", payload: &p_t1 }),
+            (
+                10u64,
+                TraceRecord {
+                    created_at: now_ms,
+                    agent_id: "w1",
+                    kind: "step.done",
+                    payload: &p_t1,
+                },
+            ),
+            (
+                11u64,
+                TraceRecord {
+                    created_at: now_ms + 6000,
+                    agent_id: "w1",
+                    kind: "step.done",
+                    payload: &p_t1,
+                },
+            ),
         ];
         let (third, c3) =
             collect_usage_samples_incremental(&store_path, &agents, &models, &trace_entries2, &c2);

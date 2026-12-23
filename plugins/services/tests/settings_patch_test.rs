@@ -1,5 +1,5 @@
 //! Unit, golden, concurrency, and property tests for `host::config::patch_user_config_toml`,
-//! `SettingsCatalog`, `build_config_provenance`, and `BootSettingsSnapshot` (`todo/WORKBENCH.md` §3).
+//! `SettingsCatalog`, `build_config_provenance`, and `BootSettingsSnapshot` (`specs/workbench.md` §3).
 
 use impromptu_core::config::state_dir;
 use impromptu_services::settings::{

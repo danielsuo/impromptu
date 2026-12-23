@@ -6,9 +6,9 @@
 //! hedged stream racing.
 
 use crate::policy::{
-    classify_quota_error_str, clear_shared_quota_mark, now_epoch_ms, persist_active_model_meta,
-    read_shared_quota_marks, write_shared_quota_mark, QuotaMark, DEFAULT_MAX_QUOTA_COOLDOWN_MS,
-    DEFAULT_QUOTA_COOLDOWN_MS, STATE_MODELS_ACTIVE,
+    classify_quota_error_str, clear_shared_quota_mark, is_content_safety_block_str, now_epoch_ms,
+    persist_active_model_meta, read_shared_quota_marks, write_shared_quota_mark, QuotaMark,
+    DEFAULT_MAX_QUOTA_COOLDOWN_MS, DEFAULT_QUOTA_COOLDOWN_MS, STATE_MODELS_ACTIVE,
 };
 use crate::virtual_model::{
     load_branch_virtual_state, resolve_branch_lineage_from_state, save_branch_virtual_state,
@@ -164,8 +164,7 @@ impl RouteContext {
         task_tag: Option<String>,
         max_cost_per_million: Option<f64>,
     ) -> Self {
-        let has_tool_results =
-            messages.last().is_some_and(|m| !m.results.is_empty());
+        let has_tool_results = messages.last().is_some_and(|m| !m.results.is_empty());
         let estimated_chars = messages
             .iter()
             .map(|m| m.content.len() + m.thought.len() + m.calls.len() * 64 + m.results.len() * 64)
@@ -195,8 +194,12 @@ impl RouteContext {
 
 /// Extensible route-ranking interface returning candidate indices in descending preference order.
 pub trait RouteSelector: Send + Sync {
-    fn rank(&self, routes: &[ModelRoute], active_id: Option<&str>, ctx: &RouteContext)
-        -> Vec<usize>;
+    fn rank(
+        &self,
+        routes: &[ModelRoute],
+        active_id: Option<&str>,
+        ctx: &RouteContext,
+    ) -> Vec<usize>;
 }
 
 /// Built-in route selection strategies covering pinned hot-swap, quota-aware priority failover,
@@ -417,9 +420,7 @@ impl ModelRouter {
         let id = id.into();
         let trimmed = id.trim().to_string();
         self.update_snap(|s| {
-            if s.routes.iter().any(|r| r.id == trimmed)
-                || s.virtual_models.contains_key(&trimmed)
-            {
+            if s.routes.iter().any(|r| r.id == trimmed) || s.virtual_models.contains_key(&trimmed) {
                 s.active_id = Some(trimmed.clone());
             }
         });
@@ -663,7 +664,10 @@ impl ModelRouter {
     /// Forks the active branch's virtual-model state into `child_scope`, persisting the cloned
     /// state under `models.virtual.<child_session>.<child_branch>` and advancing this router to
     /// `child_scope` while leaving the parent branch's state completely untouched.
-    pub async fn fork_branch(&self, child_scope: BranchScope) -> Result<BranchVirtualState, String> {
+    pub async fn fork_branch(
+        &self,
+        child_scope: BranchScope,
+    ) -> Result<BranchVirtualState, String> {
         let io = self.io.load();
         self.fork_branch_with_io(&io.state, &io.state_put, child_scope).await
     }
@@ -760,8 +764,7 @@ impl ModelRouter {
         let eff_actor =
             crate::policy::resolve_store_state_principal(&bound_store, explicit_actor.as_deref());
         self.io.rcu(|cur| {
-            let state =
-                cur.state.clone().or_else(|| Some(bound_store.scoped_state_fn(&eff_actor)));
+            let state = cur.state.clone().or_else(|| Some(bound_store.scoped_state_fn(&eff_actor)));
             let state_put = cur
                 .state_put
                 .clone()
@@ -1025,8 +1028,14 @@ impl ModelRouter {
     /// Persist `meta` to `state["models.active"]` + `state["model_hint"]` on bound state/store.
     pub async fn persist_meta(&self, meta: &ActiveModelMeta) -> Result<(), String> {
         let io = self.io.load();
-        persist_active_model_meta(&io.state, &io.state_put, io.store.as_ref(), io.actor.as_deref(), meta)
-            .await
+        persist_active_model_meta(
+            &io.state,
+            &io.state_put,
+            io.store.as_ref(),
+            io.actor.as_deref(),
+            meta,
+        )
+        .await
     }
 
     /// Hydrates the active branch's logical model and sticky/custom state strictly from
@@ -1117,8 +1126,7 @@ impl ModelRouter {
         let mut foreign_active_model: Option<String> = None;
         let from_active = match raw_active {
             Some(meta)
-                if !scope.is_default()
-                    && meta.scope.as_ref().is_some_and(|ws| ws != &scope) =>
+                if !scope.is_default() && meta.scope.as_ref().is_some_and(|ws| ws != &scope) =>
             {
                 foreign_active_model = Some(meta.model);
                 None
@@ -1131,9 +1139,7 @@ impl ModelRouter {
                 .await?
                 .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
                 .map(|m| m.trim().to_string())
-                .filter(|s| {
-                    !s.is_empty() && foreign_active_model.as_deref() != Some(s.as_str())
-                })
+                .filter(|s| !s.is_empty() && foreign_active_model.as_deref() != Some(s.as_str()))
                 .map(|model| ActiveModelMeta {
                     model,
                     reason: "restored".into(),
@@ -1244,7 +1250,7 @@ impl ModelRouter {
         cancel: CancellationToken,
         on_chunk: ChunkSink<'_>,
     ) -> Result<(String, ModelReply), String> {
-        let RouteCall { snap, ranked, messages, tools, .. } = call;
+        let RouteCall { snap, ranked, messages, tools, effort, .. } = call;
         let mut last_err = None;
         for (pos, &route_idx) in ranked.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -1254,13 +1260,15 @@ impl ModelRouter {
             let mut emitted_chunk = false;
             let res = {
                 let mut sink = |chunk: StreamChunk| {
-                    if matches!(&chunk, StreamChunk::Thought(s) | StreamChunk::Text(s) if !s.is_empty())
-                    {
+                    if matches!(&chunk, StreamChunk::Text(s) if !s.is_empty()) {
                         emitted_chunk = true;
                     }
                     on_chunk(chunk);
                 };
-                route.model.complete_cancellable(messages, tools, cancel.child_token(), &mut sink).await
+                route
+                    .model
+                    .complete_with_effort(messages, tools, effort, cancel.child_token(), &mut sink)
+                    .await
             };
             match res {
                 Ok(reply) => {
@@ -1272,11 +1280,11 @@ impl ModelRouter {
                         return Err("cancelled".into());
                     }
                     let is_throttle = classify_quota_error_str(&err).is_some();
+                    let is_safety = is_content_safety_block_str(&err);
                     if is_throttle {
                         let _ = self.record_throttle_mark(snap, &route.id, &err).await;
                     }
-                    let can_failover = snap.failover_on_rate_limit
-                        && is_throttle
+                    let can_failover = ((snap.failover_on_rate_limit && is_throttle) || is_safety)
                         && !emitted_chunk
                         && pos + 1 < ranked.len();
                     last_err = Some(err);
@@ -1296,7 +1304,7 @@ impl ModelRouter {
         parent_cancel: CancellationToken,
         on_chunk: ChunkSink<'_>,
     ) -> Result<(String, ModelReply), String> {
-        let RouteCall { snap, ranked, messages, tools, .. } = call;
+        let RouteCall { snap, ranked, messages, tools, effort, .. } = call;
         let race_cancel = parent_cancel.child_token();
         let _race_guard = race_cancel.clone().drop_guard();
         let msgs_arc: Arc<[Message]> = Arc::from(messages);
@@ -1335,7 +1343,10 @@ impl ModelRouter {
                         let _ = tx.send(LegEvent::Chunk { leg_id, chunk });
                     }
                 };
-                let res = route.model.complete_cancellable(&msgs, &tls, run_cancel, &mut sink).await;
+                let res = route
+                    .model
+                    .complete_with_effort(&msgs, &tls, effort, run_cancel, &mut sink)
+                    .await;
                 let _ = tx.send(LegEvent::Done { leg_id, res });
             });
             legs.push(Some(HedgeLeg {
@@ -1435,13 +1446,13 @@ impl ModelRouter {
                                 }
                                 Err(err) => {
                                     let is_throttle = classify_quota_error_str(&err).is_some();
+                                    let is_safety = is_content_safety_block_str(&err);
                                     if is_throttle {
                                         let _ = self.record_throttle_mark(snap, &leg.route_id, &err).await;
                                     }
                                     last_err = Some(err);
                                     if active_legs == 0 {
-                                        if snap.failover_on_rate_limit
-                                            && is_throttle
+                                        if ((snap.failover_on_rate_limit && is_throttle) || is_safety)
                                             && next_rank_pos < ranked.len()
                                         {
                                             let _ = spawn_next(
@@ -1482,8 +1493,14 @@ impl ModelRouter {
         tools: &[Value],
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, String> {
-        self.run_complete(None, Some(reason), messages, tools, CancellationToken::new(), on_chunk)
-            .await
+        self.run_complete(
+            RunCompleteOpts { explicit_reason: Some(reason), ..Default::default() },
+            messages,
+            tools,
+            CancellationToken::new(),
+            on_chunk,
+        )
+        .await
     }
 
     /// Cancellable variant of [`Self::complete_with_reason`].
@@ -1495,7 +1512,14 @@ impl ModelRouter {
         cancel: CancellationToken,
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, String> {
-        self.run_complete(None, Some(reason), messages, tools, cancel, on_chunk).await
+        self.run_complete(
+            RunCompleteOpts { explicit_reason: Some(reason), ..Default::default() },
+            messages,
+            tools,
+            cancel,
+            on_chunk,
+        )
+        .await
     }
 
     /// Invokes a named physical route or virtual model directly with `reason` without changing the
@@ -1514,7 +1538,18 @@ impl ModelRouter {
         if target.is_empty() {
             return Err("target model id must not be empty".into());
         }
-        self.run_complete(Some(target), Some(reason), messages, tools, cancel, on_chunk).await
+        self.run_complete(
+            RunCompleteOpts {
+                override_model: Some(target),
+                explicit_reason: Some(reason),
+                effort: None,
+            },
+            messages,
+            tools,
+            cancel,
+            on_chunk,
+        )
+        .await
     }
 
     fn resolve_candidate_indices(
@@ -1610,12 +1645,7 @@ impl ModelRouter {
         let mut rt = self.virt.lock().unwrap_or_else(|e| e.into_inner());
         rt.in_flight.insert(
             (scope.clone(), logical_id.to_string()),
-            InFlightVirtualAttempt {
-                primary_model,
-                pending_custom,
-                fingerprint,
-                failed: true,
-            },
+            InFlightVirtualAttempt { primary_model, pending_custom, fingerprint, failed: true },
         );
     }
 
@@ -1642,7 +1672,13 @@ impl ModelRouter {
             };
             route
                 .model
-                .complete_cancellable(step.messages, step.tools, cancel.child_token(), &mut sink)
+                .complete_with_effort(
+                    step.messages,
+                    step.tools,
+                    step.effort,
+                    cancel.child_token(),
+                    &mut sink,
+                )
                 .await
         };
         let single = [sticky_idx];
@@ -1654,6 +1690,7 @@ impl ModelRouter {
                     ctx: &step.ctx,
                     messages: step.messages,
                     tools: step.tools,
+                    effort: step.effort,
                 };
                 let reply = self.finalize_reply(&call, &route.id, false, raw_reply).await;
                 Ok(VirtualExecOutcome {
@@ -1715,6 +1752,7 @@ impl ModelRouter {
                     ctx: &step.ctx,
                     messages: step.messages,
                     tools: step.tools,
+                    effort: step.effort,
                 };
                 let (winner_id, reply) = self.execute_sequential(call, cancel, on_chunk).await?;
                 Ok(VirtualExecOutcome {
@@ -1761,6 +1799,7 @@ impl ModelRouter {
             ctx: &step.ctx,
             messages: step.messages,
             tools: step.tools,
+            effort: step.effort,
         };
         let exec_res = match step.snap.hedge {
             Some(hedge) if ranked.len() >= 2 => {
@@ -1805,8 +1844,9 @@ impl ModelRouter {
         cancel: CancellationToken,
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, String> {
-        let VirtualDispatch { snap, mut ctx, explicit_reason, is_override, messages, tools } =
-            dispatch;
+        let VirtualDispatch {
+            snap, mut ctx, explicit_reason, is_override, messages, tools, ..
+        } = dispatch;
         let io = self.io.load_full();
         let scope = self.sync_branch_from_state(&io.state).await?;
         let fingerprint = call_fingerprint(&vm.id, messages);
@@ -1845,14 +1885,8 @@ impl ModelRouter {
             dispatches: 0,
             updated_at_ms: 0,
         });
-        let sticky = Self::select_sticky_candidate(
-            snap,
-            vm,
-            &ctx,
-            reason,
-            &entry,
-            failed_attempt.as_ref(),
-        );
+        let sticky =
+            Self::select_sticky_candidate(snap, vm, &ctx, reason, &entry, failed_attempt.as_ref());
         let mut step = VirtualStep {
             snap,
             ctx,
@@ -1862,6 +1896,7 @@ impl ModelRouter {
             stateless_direct,
             messages,
             tools,
+            effort: dispatch.effort,
         };
         let mut outcome = match sticky {
             Some((idx, carry)) => {
@@ -1925,9 +1960,7 @@ impl ModelRouter {
         if cached_has_model {
             return Ok(());
         }
-        let mut branch = self
-            .load_or_seed_branch_state(&io.state, &scope, now_ms)
-            .await?;
+        let mut branch = self.load_or_seed_branch_state(&io.state, &scope, now_ms).await?;
         if branch.logical_model.as_deref().is_none_or(|m| m.trim().is_empty()) {
             branch.scope = scope;
             branch.logical_model = Some(active_id.to_string());
@@ -1939,13 +1972,13 @@ impl ModelRouter {
 
     async fn run_complete(
         &self,
-        override_model: Option<&str>,
-        explicit_reason: Option<RouteReason>,
+        opts: RunCompleteOpts<'_>,
         messages: &[Message],
         tools: &[Value],
         cancel: CancellationToken,
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, String> {
+        let RunCompleteOpts { override_model, explicit_reason, effort } = opts;
         if override_model.is_none() && explicit_reason != Some(RouteReason::Direct) {
             let io_h = self.io.load_full();
             if io_h.state.is_some() {
@@ -1959,9 +1992,8 @@ impl ModelRouter {
         let now_ms = now_epoch_ms();
         let ids: Vec<String> = snap.routes.iter().map(|r| r.id.clone()).collect();
         let io = self.io.load();
-        let marks = read_shared_quota_marks(&io.state, io.store.as_ref(), &ids)
-            .await
-            .unwrap_or_default();
+        let marks =
+            read_shared_quota_marks(&io.state, io.store.as_ref(), &ids).await.unwrap_or_default();
         drop(io);
         let mut ctx = RouteContext::from_call(
             messages,
@@ -1984,6 +2016,7 @@ impl ModelRouter {
                         is_override: override_model.is_some(),
                         messages,
                         tools,
+                        effort,
                     },
                     cancel,
                     on_chunk,
@@ -2014,7 +2047,8 @@ impl ModelRouter {
                 ));
             }
             let single = [idx];
-            let call = RouteCall { snap: &snap, ranked: &single, ctx: &ctx, messages, tools };
+            let call =
+                RouteCall { snap: &snap, ranked: &single, ctx: &ctx, messages, tools, effort };
             let (_, reply) = self.execute_sequential(call, cancel, on_chunk).await?;
             return Ok(reply);
         }
@@ -2029,17 +2063,15 @@ impl ModelRouter {
                 .map(|m| m.until_ms.saturating_sub(now_ms))
                 .min();
             if let Some(rem) = earliest_rem.filter(|_| snap.custom_selector.is_none()) {
-                let primary = snap
-                    .active_id
-                    .as_deref()
-                    .unwrap_or_else(|| snap.routes[0].id.as_str());
+                let primary =
+                    snap.active_id.as_deref().unwrap_or_else(|| snap.routes[0].id.as_str());
                 return Err(format!(
                     "[model_error status=429 error_kind=rate_limit retry_after_ms={rem} retryable=true] all ModelRouter routes in quota cooldown (active='{primary}', remaining={rem}ms)"
                 ));
             }
             return Err("ModelRouter: no eligible route matched active routing constraints".into());
         }
-        let call = RouteCall { snap: &snap, ranked: &ranked, ctx: &ctx, messages, tools };
+        let call = RouteCall { snap: &snap, ranked: &ranked, ctx: &ctx, messages, tools, effort };
         let (winner, reply) = match snap.hedge {
             Some(hedge) if ranked.len() >= 2 => {
                 self.execute_hedged(call, hedge, cancel, on_chunk).await?
@@ -2061,6 +2093,7 @@ struct VirtualDispatch<'a> {
     is_override: bool,
     messages: &'a [Message],
     tools: &'a [Value],
+    effort: Option<impromptu_turn::ReasoningEffort>,
 }
 
 struct VirtualStep<'a> {
@@ -2072,6 +2105,7 @@ struct VirtualStep<'a> {
     stateless_direct: bool,
     messages: &'a [Message],
     tools: &'a [Value],
+    effort: Option<impromptu_turn::ReasoningEffort>,
 }
 
 impl VirtualStep<'_> {
@@ -2098,6 +2132,7 @@ struct RouteCall<'a> {
     ctx: &'a RouteContext,
     messages: &'a [Message],
     tools: &'a [Value],
+    effort: Option<impromptu_turn::ReasoningEffort>,
 }
 
 struct HedgeLeg {
@@ -2175,11 +2210,8 @@ impl ModelRouter {
             }
         };
         let io = self.io.load();
-        let store_state = io
-            .store
-            .as_ref()
-            .zip(io.actor.as_ref())
-            .map(|(st, a)| st.scoped_state_fn(a));
+        let store_state =
+            io.store.as_ref().zip(io.actor.as_ref()).map(|(st, a)| st.scoped_state_fn(a));
         Self {
             instance_id: NEXT_ROUTER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             fork_seq: Arc::new(AtomicU64::new(0)),
@@ -2195,6 +2227,13 @@ impl ModelRouter {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct RunCompleteOpts<'a> {
+    override_model: Option<&'a str>,
+    explicit_reason: Option<RouteReason>,
+    effort: Option<impromptu_turn::ReasoningEffort>,
+}
+
 #[async_trait]
 impl Model for ModelRouter {
     async fn complete(
@@ -2203,7 +2242,14 @@ impl Model for ModelRouter {
         tools: &[Value],
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, String> {
-        self.run_complete(None, None, messages, tools, CancellationToken::new(), on_chunk).await
+        self.run_complete(
+            RunCompleteOpts::default(),
+            messages,
+            tools,
+            CancellationToken::new(),
+            on_chunk,
+        )
+        .await
     }
 
     async fn complete_cancellable(
@@ -2213,7 +2259,25 @@ impl Model for ModelRouter {
         cancel: CancellationToken,
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, String> {
-        self.run_complete(None, None, messages, tools, cancel, on_chunk).await
+        self.run_complete(RunCompleteOpts::default(), messages, tools, cancel, on_chunk).await
+    }
+
+    async fn complete_with_effort(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        effort: Option<impromptu_turn::ReasoningEffort>,
+        cancel: CancellationToken,
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
+        self.run_complete(
+            RunCompleteOpts { effort, ..Default::default() },
+            messages,
+            tools,
+            cancel,
+            on_chunk,
+        )
+        .await
     }
 
     fn model_id(&self) -> Option<String> {

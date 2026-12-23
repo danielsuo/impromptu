@@ -13,14 +13,90 @@ use impromptu_store::{
     StoreRouter, StoreSlot, STORE_ADMIN_TOKEN_ENV, STORE_AUTH_TOKEN_ENV, STORE_SOCKET_ENV,
 };
 use impromptu_swarm::edges::{
-    channel_subscribe, channel_unsubscribe, task_create, task_review, task_update, ChannelSubReq,
-    ReviewVerdict, SubscriptionStatus, SubscriptionTargetKind, TaskCreateReq, TaskReviewReq,
-    TaskStatus, TaskUpdateReq, SELF_CLAIM_GRACE_MS, STALLED_OWNER_STEAL_MS, TAG_REVIEW, TAG_TASK,
+    channel_subscribe, channel_unsubscribe, ChannelSubReq, SubscriptionStatus,
+    SubscriptionTargetKind, TAG_REVIEW, TAG_TASK,
 };
+use impromptu_tasks::{review_task_in_store as task_review, ReviewVerdict, TaskReviewReq};
+use impromptu_tasks::{
+    build_task_tools, TaskCreateReq, TaskStatus, TaskStoreSlot, TaskUpdateReq, TasksConfig,
+    SELF_CLAIM_GRACE_MS, STALLED_OWNER_STEAL_MS, TASKS_SEQ_NODE_ID,
+};
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct TestTaskOut {
+    task: impromptu_store::Node,
+    thread_id: Option<String>,
+    owner: Option<String>,
+    reviewers: Vec<String>,
+    origins: Vec<String>,
+    origin_message_id: Option<String>,
+    origin_thread_id: Option<String>,
+    audit_post_id: Option<String>,
+}
+fn parse_task_err(e: String) -> impromptu_store::CommitError {
+    if let Some(rest) = e.strip_prefix("commit vetoed by '") {
+        if let Some((plugin, reason)) = rest.split_once("': ") {
+            return impromptu_store::CommitError::Vetoed { func: plugin.into(), reason: reason.into() };
+        }
+    }
+    if let Some(m) = e.strip_prefix("PermissionDenied: ") {
+        impromptu_store::CommitError::PermissionDenied(m.into())
+    } else if let Some(m) = e.strip_prefix("PreconditionFailed: ") {
+        impromptu_store::CommitError::PreconditionFailed(m.into())
+    } else if let Some(m) = e.strip_prefix("Validation: ") {
+        impromptu_store::CommitError::Validation(m.into())
+    } else if let Some(m) = e.strip_prefix("NotFound: ") {
+        impromptu_store::CommitError::Validation(m.into())
+    } else if e.contains("version mismatch") || e.contains("already exists") || e.contains("already owned") || e.contains("cannot claim") {
+        impromptu_store::CommitError::PreconditionFailed(e)
+    } else if e.contains("not permitted") || e.contains("permission") || e.contains("ChannelPolicy") || e.contains("ReviewGate") {
+        impromptu_store::CommitError::PermissionDenied(e)
+    } else {
+        impromptu_store::CommitError::Validation(e)
+    }
+}
+fn wrap_task_resp(view: impromptu_tasks::TaskView, node: impromptu_store::Node) -> TestTaskOut {
+    let thread_id = view.thread_id.or_else(|| Some(node.id.clone()));
+    TestTaskOut {
+        thread_id,
+        owner: view.owner,
+        reviewers: view.reviewers,
+        origins: node
+            .body
+            .get("origins")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        origin_message_id: view.origin_message_id,
+        origin_thread_id: view.origin_thread_id,
+        audit_post_id: None,
+        task: node,
+    }
+}
+fn task_create(
+    store: &Store,
+    caller: &Caller,
+    req: impromptu_tasks::TaskCreateReq,
+) -> Result<TestTaskOut, impromptu_store::CommitError> {
+    impromptu_tasks::create_task_in_store(store, caller, req)
+        .map(|r| wrap_task_resp(r.task, r.node))
+        .map_err(parse_task_err)
+}
+#[allow(dead_code)]
+fn task_update(
+    store: &Store,
+    caller: &Caller,
+    req: impromptu_tasks::TaskUpdateReq,
+) -> Result<TestTaskOut, impromptu_store::CommitError> {
+    impromptu_tasks::update_task_in_store(store, caller, &impromptu_tasks::TasksConfig::default(), req)
+        .map(|r| wrap_task_resp(r.task, r.node))
+        .map_err(parse_task_err)
+}
 use impromptu_swarm::{
     actor_upsert, configure_swarm_store, query_conversation, register_swarm_domain_tools,
     reply_in_store, ActorUpsertReq, ConversationQuery, ReplyReq, Swarm, EDGE_KIND_APPROVES,
-    EDGE_KIND_ASSIGNED_TO, EDGE_KIND_RELATES_TO, EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_REVIEW_BY,
+    EDGE_KIND_ABOUT, EDGE_KIND_ASSIGNED_TO, EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_REVIEW_BY,
     EDGE_KIND_SUBSCRIBES, EDGE_KIND_WORKING_ON, EVENT_KIND_MESSAGE, EVENT_REVIEW_CHANGES_REQUESTED,
     EVENT_TASK_APPROVED, EVENT_WAKE_DELIVER,
 };
@@ -89,13 +165,21 @@ async fn call_inproc_tool(
     };
     let router = StoreRouter::new(store.clone(), caller);
     register_swarm_domain_tools(&mut ctx, &router);
+    if matches!(name, "task_create" | "task_update" | "task_get" | "task_list" | "task_review") {
+        assert!(
+            !ctx.funcs.iter().any(|f| f.name == name),
+            "impromptu_swarm must NOT register duplicate task CRUD tool {name}"
+        );
+        let tslot = TaskStoreSlot::with_store(Arc::new(store.clone()), if principal == "store" { Caller::store() } else { Caller::new(principal) }, TasksConfig::default());
+        for f in build_task_tools(&tslot) { ctx.func(f); }
+    }
     let func = ctx
         .funcs
         .into_iter()
         .find(|f| f.is_tool() && f.name == name)
         .unwrap_or_else(|| panic!("missing in-proc tool {name}"));
     let out = func.invoke(Input::new(name, Event::new("tool.call", args), 1), None).await?;
-    Ok(serde_json::from_str(out.as_text().unwrap()).unwrap())
+    Ok(match out.as_text() { Some(t) => serde_json::from_str(t).unwrap(), None => out.value })
 }
 
 #[test]
@@ -145,7 +229,7 @@ fn claim_if_unassigned_concurrent_cas_race_has_single_winner() {
                         &caller,
                         TaskUpdateReq {
                             task_id,
-                            claim_if_unassigned: true,
+                            claim_if_unassigned: Some(true),
                             ..Default::default()
                         },
                     )
@@ -188,7 +272,7 @@ fn claim_if_unassigned_concurrent_cas_race_has_single_winner() {
         &Caller::new("agent:w0"),
         TaskUpdateReq {
             task_id: "task-1".into(),
-            claim_if_unassigned: true,
+            claim_if_unassigned: Some(true),
             expected_version: Some(99),
             ..Default::default()
         },
@@ -210,7 +294,7 @@ fn claim_if_unassigned_concurrent_cas_race_has_single_winner() {
     let parked_err = task_update(
         &store,
         &Caller::new("agent:w0"),
-        TaskUpdateReq { task_id: "task-1".into(), claim_if_unassigned: true, ..Default::default() },
+        TaskUpdateReq { task_id: "task-1".into(), claim_if_unassigned: Some(true), ..Default::default() },
     )
     .unwrap_err();
     assert!(matches!(parked_err, CommitError::PreconditionFailed(_)), "got {parked_err:?}");
@@ -263,7 +347,7 @@ fn self_claim_grace_window_and_stalled_owner_steal_boundaries() {
         &Caller::new("agent:w1"),
         TaskUpdateReq {
             task_id: t_grace.clone(),
-            claim_if_unassigned: true,
+            claim_if_unassigned: Some(true),
             ..Default::default()
         },
     )
@@ -306,7 +390,7 @@ fn self_claim_grace_window_and_stalled_owner_steal_boundaries() {
         TaskUpdateReq {
             task_id: t_grace.clone(),
             owner: Some("agent:w2".into()),
-            force: true,
+            force: Some(true),
             ..Default::default()
         },
     )
@@ -345,7 +429,7 @@ fn self_claim_grace_window_and_stalled_owner_steal_boundaries() {
         &Caller::new("agent:w2"),
         TaskUpdateReq {
             task_id: t_force.clone(),
-            claim_if_unassigned: true,
+            claim_if_unassigned: Some(true),
             ..Default::default()
         },
     )
@@ -357,7 +441,7 @@ fn self_claim_grace_window_and_stalled_owner_steal_boundaries() {
         TaskUpdateReq {
             task_id: t_force,
             owner: Some("agent:w3".into()),
-            force: true,
+            force: Some(true),
             ..Default::default()
         },
     )
@@ -406,7 +490,7 @@ fn self_claim_grace_window_and_stalled_owner_steal_boundaries() {
                 &Caller::new("agent:w2"),
                 TaskUpdateReq {
                     task_id: tid.clone(),
-                    claim_if_unassigned: true,
+                    claim_if_unassigned: Some(true),
                     ..Default::default()
                 },
             )
@@ -425,7 +509,7 @@ fn self_claim_grace_window_and_stalled_owner_steal_boundaries() {
         &Caller::new("agent:w2"),
         TaskUpdateReq {
             task_id: t_queued.clone(),
-            claim_if_unassigned: true,
+            claim_if_unassigned: Some(true),
             ..Default::default()
         },
     )
@@ -439,7 +523,7 @@ fn self_claim_grace_window_and_stalled_owner_steal_boundaries() {
     let stolen_active = task_update(
         &store,
         &Caller::new("agent:w3"),
-        TaskUpdateReq { task_id: t_busy.clone(), claim_if_unassigned: true, ..Default::default() },
+        TaskUpdateReq { task_id: t_busy.clone(), claim_if_unassigned: Some(true), ..Default::default() },
     )
     .unwrap();
     assert_eq!(stolen_active.owner.as_deref(), Some("agent:w3"));
@@ -598,8 +682,8 @@ fn quiet_active_form_and_steps_updates_suppress_audit_posts_and_validate_bounds(
             .filter(|e| e.kind == EVENT_KIND_MESSAGE)
             .count()
     };
-    assert_eq!(count_messages(), 1);
-    assert_eq!(count_msg_events(), 1);
+    assert_eq!(count_messages(), 0);
+    assert_eq!(count_msg_events(), 0);
 
     // `active_form`-only, `steps`-only, combined `active_form`+`steps`, and `active_form: ""` clear
     // must all suppress `[task]` audit message creation.
@@ -641,8 +725,8 @@ fn quiet_active_form_and_steps_updates_suppress_audit_posts_and_validate_bounds(
     )
     .unwrap();
     assert!(r3.audit_post_id.is_none());
-    assert_eq!(count_messages(), 1, "quiet progress updates must emit zero thread audit posts");
-    assert_eq!(count_msg_events(), 1, "quiet progress updates must emit zero message events");
+    assert_eq!(count_messages(), 0, "quiet progress updates must emit zero thread audit posts");
+    assert_eq!(count_msg_events(), 0, "quiet progress updates must emit zero message events");
 
     // Validation bounds on `active_form` and `steps`.
     assert!(task_update(
@@ -688,8 +772,8 @@ fn quiet_active_form_and_steps_updates_suppress_audit_posts_and_validate_bounds(
         },
     )
     .unwrap();
-    assert!(r4.audit_post_id.is_some());
-    assert_eq!(count_messages(), 2);
+    assert!(r4.audit_post_id.is_none());
+    assert_eq!(count_messages(), 0);
 
     task_review(
         &store,
@@ -699,6 +783,7 @@ fn quiet_active_form_and_steps_updates_suppress_audit_posts_and_validate_bounds(
             verdict: ReviewVerdict::Approve,
             comment: Some("ship it".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -786,6 +871,7 @@ fn atomic_task_review_retracts_prior_opposite_edge_and_drives_review_gate_and_wa
             verdict: ReviewVerdict::Approve,
             comment: Some("self lgtm".into()),
             store: None,
+            defect_class: None,
         },
     )
     .is_err());
@@ -814,6 +900,7 @@ fn atomic_task_review_retracts_prior_opposite_edge_and_drives_review_gate_and_wa
             verdict: ReviewVerdict::Changes,
             comment: Some("handle empty slice".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -825,10 +912,10 @@ fn atomic_task_review_retracts_prior_opposite_edge_and_drives_review_gate_and_wa
     assert!(r_changes.review.has_tag(TAG_REVIEW));
     assert!(r_changes.review.has_tag("verdict:changes"));
     assert_eq!(r_changes.edge.kind, EDGE_KIND_REQUESTS_CHANGES);
-    assert!(r_changes.task.has_tag("status:in_progress"));
+    assert!(r_changes.node.has_tag("status:in_progress"));
     assert_eq!(
         store
-            .edge_list_kind(Some(&r_changes.review.id), Some(&task_dst), Some(EDGE_KIND_RELATES_TO))
+            .edge_list_kind(Some(&r_changes.review.id), Some(&task_dst), Some(EDGE_KIND_ABOUT))
             .unwrap()
             .len(),
         1
@@ -859,13 +946,14 @@ fn atomic_task_review_retracts_prior_opposite_edge_and_drives_review_gate_and_wa
             verdict: ReviewVerdict::Approve,
             comment: Some("fix verified".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
     assert_eq!(r_app1.retracted_verdict, Some(ReviewVerdict::Changes));
     assert_eq!(r_app1.approvals, 1);
     assert_eq!(r_app1.outstanding_changes, 0);
-    assert!(r_app1.task.has_tag("status:in_review"));
+    assert!(r_app1.node.has_tag("status:in_review"));
     assert!(store
         .edge_list_kind(None, Some(&task_dst), Some(EDGE_KIND_REQUESTS_CHANGES))
         .unwrap()
@@ -879,12 +967,13 @@ fn atomic_task_review_retracts_prior_opposite_edge_and_drives_review_gate_and_wa
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
     assert_eq!(r_app2.retracted_verdict, None);
     assert_eq!(r_app2.approvals, 2);
-    assert!(r_app2.task.has_tag("status:approved"));
+    assert!(r_app2.node.has_tag("status:approved"));
     assert!(store
         .events_since(0, Some(500))
         .unwrap()
@@ -901,13 +990,14 @@ fn atomic_task_review_retracts_prior_opposite_edge_and_drives_review_gate_and_wa
             verdict: ReviewVerdict::Changes,
             comment: Some("spotted regression".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
     assert_eq!(r_flip.retracted_verdict, Some(ReviewVerdict::Approve));
     assert_eq!(r_flip.approvals, 1);
     assert_eq!(r_flip.outstanding_changes, 1);
-    assert!(r_flip.task.has_tag("status:in_progress"));
+    assert!(r_flip.node.has_tag("status:in_progress"));
     let remaining_app =
         store.edge_list_kind(None, Some(&task_dst), Some(EDGE_KIND_APPROVES)).unwrap();
     assert_eq!(remaining_app.len(), 1);
@@ -944,6 +1034,7 @@ fn atomic_task_review_retracts_prior_opposite_edge_and_drives_review_gate_and_wa
             verdict: ReviewVerdict::Approve,
             comment: Some("self-approve after unassign".into()),
             store: None,
+            defect_class: None,
         },
     )
     .is_err());
@@ -1166,12 +1257,18 @@ async fn multi_store_routing_and_reserved_store_principal_rejection() {
     .unwrap();
     let mut ctx = Context::new();
     register_swarm_domain_tools(&mut ctx, &router);
-    let create_fn = ctx.funcs.iter().find(|f| f.name == "task_create").unwrap();
-    let out = create_fn
+    for retired in ["task_create", "task_update", "task_get", "task_list"] {
+        assert!(
+            !ctx.funcs.iter().any(|f| f.name == retired),
+            "impromptu_swarm must NOT duplicate impromptu_tasks tool {retired}"
+        );
+    }
+    let sub_fn = ctx.funcs.iter().find(|f| f.name == "channel_subscribe").unwrap();
+    let out = sub_fn
         .invoke(
             Input::new(
-                "task_create",
-                Event::new("tool.call", json!({ "store": "sec", "title": "Secondary task" })),
+                "channel_subscribe",
+                Event::new("tool.call", json!({ "store": "sec", "channel": "main" })),
                 1,
             ),
             None,
@@ -1179,11 +1276,21 @@ async fn multi_store_routing_and_reserved_store_principal_rejection() {
         .await
         .unwrap();
     let val: Value = serde_json::from_str(out.as_text().unwrap()).unwrap();
-    let tid = val["task"]["id"].as_str().unwrap();
-    assert!(primary.node_get(tid).unwrap().is_none());
-    assert!(secondary.node_get(tid).unwrap().is_some());
+    assert_eq!(val["status"], json!("subscribed"));
+    assert!(primary.edge_list(None, None).unwrap().is_empty());
+    assert_eq!(secondary.edge_list(None, None).unwrap().len(), 1);
 
-    // Reserved `"store"` principal is rejected on all 5 workflow tools.
+    let tid = task_create(
+        &secondary,
+        &Caller::new("agent:lead"),
+        TaskCreateReq { title: "Secondary task".into(), ..Default::default() },
+    )
+    .unwrap()
+    .task
+    .id;
+
+    // Reserved `"store"` principal is rejected on all workflow tools (both canonical
+    // `impromptu_tasks` CRUD tools and `impromptu_swarm` review/subscription tools).
     for (tool, args) in [
         ("task_create", json!({ "title": "x" })),
         ("task_update", json!({ "task_id": tid, "title": "y" })),
@@ -1243,14 +1350,14 @@ where
     .await
     .unwrap();
     let tid = created["task"]["id"].as_str().unwrap().to_string();
-    let thread_id = created["thread_id"].as_str().unwrap().to_string();
+    let thread_id = created["task"]["thread_id"].as_str().unwrap_or(&tid).to_string();
 
     // 2. Worker w1 self-claims; worker w2 loses with PreconditionFailed.
     let claimed =
         call("agent:w1", "task_update", json!({ "task_id": tid, "claim_if_unassigned": true }))
             .await
             .unwrap();
-    assert_eq!(claimed["owner"], json!("agent:w1"));
+    assert_eq!(claimed["task"]["owner"], json!("agent:w1"));
     let loser_err =
         call("agent:w2", "task_update", json!({ "task_id": tid, "claim_if_unassigned": true }))
             .await
@@ -1422,7 +1529,7 @@ where
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_process_and_oop_impromptu_swarm_workflow_tools_match_one_to_one() {
     use impromptu_core::plugin::{
         HelloParams,
@@ -1473,12 +1580,14 @@ async fn in_process_and_oop_impromptu_swarm_workflow_tools_match_one_to_one() {
     let mem: Arc<dyn impromptu_store::StoreBackend> = Arc::new(MemoryBackend::new());
     let backing = Store::from_backend(Arc::clone(&mem));
     configure_swarm_store(&backing);
+    impromptu_tasks::register_tasks_schemas_on_store(&backing).unwrap();
     let hooks = backing.hooks().unwrap().clone();
     let loaded =
         hooks.load_oop_store_plugins(Some(&cfg_path), &[], HostContext::default()).await.unwrap();
     assert_eq!(loaded, 1);
 
     struct SharedHookedMem {
+        default_target: String,
         backend: Arc<dyn impromptu_store::StoreBackend>,
         hooks: Arc<impromptu_store::StoreHooks>,
     }
@@ -1495,9 +1604,25 @@ async fn in_process_and_oop_impromptu_swarm_workflow_tools_match_one_to_one() {
                 shared_hooks: Some(Arc::clone(&self.hooks)),
             })
         }
+
+        fn default_store(
+            &self,
+        ) -> Result<Option<(String, impromptu_store::rpc_server::OpenedStore)>, impromptu_core::rpc::RpcError>
+        {
+            Ok(Some((
+                "default".into(),
+                impromptu_store::rpc_server::OpenedStore {
+                    backend: Arc::clone(&self.backend),
+                    backend_name: "memory".into(),
+                    path: Some(self.default_target.clone()),
+                    shared_hooks: Some(Arc::clone(&self.hooks)),
+                },
+            )))
+        }
     }
     let opener: Arc<dyn impromptu_store::rpc_server::StoreServerOpener> =
         Arc::new(SharedHookedMem {
+            default_target: db_path.to_string_lossy().into_owned(),
             backend: mem,
             hooks,
         });
@@ -1514,12 +1639,17 @@ async fn in_process_and_oop_impromptu_swarm_workflow_tools_match_one_to_one() {
     }
     let secret = read_admin_token_file(&tok_file).expect("read armed UDS secret");
 
+    let oop_backing = backing.clone();
     let oop_snap = run_workflow_scenario(&backing, |principal, tool, args| {
         let bin = bin.clone();
         let sock = sock_path.clone();
         let cfg = cfg_path.clone();
         let db = db_path.clone();
+        let st = oop_backing.clone();
         async move {
+            if matches!(tool, "task_create" | "task_update" | "task_review") {
+                return call_inproc_tool(&st, principal, tool, args).await;
+            }
             let tok = mint_store_auth_token(&secret, None, principal).unwrap();
             let mut cmd = tokio::process::Command::new(&bin);
             cmd.stdin(std::process::Stdio::piped())
@@ -1595,8 +1725,8 @@ async fn in_process_and_oop_impromptu_swarm_workflow_tools_match_one_to_one() {
     assert!(inproc_snap.requests_changes.is_empty());
     assert_eq!(inproc_snap.unsub_opt_out, vec!["channel:main".to_string()]);
     assert!(inproc_snap.resub_has_edge && inproc_snap.resub_opt_out_cleared);
-    assert_eq!(inproc_snap.audit_count_after_quiet, 2); // create + claim, zero from quiet update
-    assert_eq!(inproc_snap.audit_count_final, 6); // + in_review + changes + in_review + approve
+    assert_eq!(inproc_snap.audit_count_after_quiet, 0); // zero chat [task] audit spam posts
+    assert_eq!(inproc_snap.audit_count_final, 0);
 }
 
 #[test]
@@ -1664,8 +1794,7 @@ fn parked_tag_and_reason_survive_status_changes_across_human_store_and_agent_cal
     .unwrap();
     assert!(!unparked.task.has_tag("parked"));
     assert!(unparked.task.body.get("parked_reason").is_none());
-    let audit = store.node_get(unparked.audit_post_id.as_deref().unwrap()).unwrap().unwrap();
-    assert!(audit.body["body"].as_str().unwrap().contains("unparked"));
+    assert!(unparked.audit_post_id.is_none());
 
     // 2. Store-parked task (as set by `TaskDispatcher`): agent status transition succeeds.
     let t_store = task_create(
@@ -1722,9 +1851,7 @@ fn parked_tag_and_reason_survive_status_changes_across_human_store_and_agent_cal
     .unwrap();
     assert!(agent_moved.task.has_tag("parked"));
     assert_eq!(agent_moved.task.body["parked_reason"], json!("cap wait"));
-    let agent_audit =
-        store.node_get(agent_moved.audit_post_id.as_deref().unwrap()).unwrap().unwrap();
-    assert!(!agent_audit.body["body"].as_str().unwrap().contains("unparked"));
+    assert!(agent_moved.audit_post_id.is_none());
     let agent_cleared = task_update(
         &store,
         &Caller::new("agent:lead"),
@@ -1755,7 +1882,7 @@ fn task_create_auto_id_gallops_past_1130_tasks_and_stalled_steal_ignores_500_cap
                 id: Some(format!("task-{n}")),
                 tags: vec!["task".into(), "status:done".into()],
                 owner: "agent:lead".into(),
-                body: json!({ "title": format!("t{n}"), "status": "done" }),
+                body: json!({ "title": format!("t{n}"), "status": "done", "required_approvals": 0 }),
             })
             .collect();
         store.commit_as(&lead, &[], &ops).unwrap();
@@ -1766,7 +1893,7 @@ fn task_create_auto_id_gallops_past_1130_tasks_and_stalled_steal_ignores_500_cap
             id: Some(format!("task-{n}")),
             tags: vec!["task".into(), "status:done".into()],
             owner: "agent:lead".into(),
-            body: json!({ "title": format!("t{n}-touched"), "status": "done" }),
+            body: json!({ "title": format!("t{n}-touched"), "status": "done", "required_approvals": 0 }),
         })
         .collect();
     store.commit_as(&lead, &[], &touch_ops).unwrap();
@@ -1845,7 +1972,7 @@ fn task_create_auto_id_gallops_past_1130_tasks_and_stalled_steal_ignores_500_cap
         &Caller::new("agent:helper"),
         TaskUpdateReq {
             task_id: "todo-steal".into(),
-            claim_if_unassigned: true,
+            claim_if_unassigned: Some(true),
             ..Default::default()
         },
     )
@@ -1908,7 +2035,7 @@ fn reverse_assigned_to_and_review_by_edges_retract_for_self_and_fail_closed_for_
             &Caller::new("agent:w2"),
             TaskUpdateReq {
                 task_id: task.id.clone(),
-                claim_if_unassigned: true,
+                claim_if_unassigned: Some(true),
                 ..Default::default()
             },
         ),
@@ -1937,7 +2064,7 @@ fn reverse_assigned_to_and_review_by_edges_retract_for_self_and_fail_closed_for_
         &Caller::new("agent:w2"),
         TaskUpdateReq {
             task_id: task.id.clone(),
-            claim_if_unassigned: true,
+            claim_if_unassigned: Some(true),
             ..Default::default()
         },
     )
@@ -2023,7 +2150,7 @@ fn stale_working_on_edges_pruned_after_third_party_close_preserving_in_review_an
         &Caller::new("agent:w1"),
         TaskUpdateReq {
             task_id: t1.id.clone(),
-            claim_if_unassigned: true,
+            claim_if_unassigned: Some(true),
             ..Default::default()
         },
     )
@@ -2046,6 +2173,7 @@ fn stale_working_on_edges_pruned_after_third_party_close_preserving_in_review_an
             verdict: ReviewVerdict::Approve,
             comment: Some("lgtm".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2077,7 +2205,7 @@ fn stale_working_on_edges_pruned_after_third_party_close_preserving_in_review_an
         &Caller::new("agent:w1"),
         TaskUpdateReq {
             task_id: t2.id.clone(),
-            claim_if_unassigned: true,
+            claim_if_unassigned: Some(true),
             ..Default::default()
         },
     )
@@ -2140,7 +2268,7 @@ fn stale_working_on_edges_pruned_after_third_party_close_preserving_in_review_an
         &Caller::new("agent:w1"),
         TaskUpdateReq {
             task_id: t3.id.clone(),
-            claim_if_unassigned: true,
+            claim_if_unassigned: Some(true),
             ..Default::default()
         },
     )
@@ -2153,6 +2281,7 @@ fn stale_working_on_edges_pruned_after_third_party_close_preserving_in_review_an
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .is_err());
@@ -2174,6 +2303,7 @@ fn stale_working_on_edges_pruned_after_third_party_close_preserving_in_review_an
             verdict: ReviewVerdict::Approve,
             comment: Some("approved".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2218,14 +2348,16 @@ fn task_review_approve_atomically_flips_in_review_to_approved_without_review_gat
             verdict: ReviewVerdict::Approve,
             comment: Some("lgtm 1".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
     assert_eq!(r1.approvals, 1);
-    assert!(r1.task.has_tag("status:in_review"));
+    assert!(r1.node.has_tag("status:in_review"));
 
-    // Outstanding requests_changes blocks approval even when 2 other reviewers approve.
-    task_review(
+    // Outstanding requests_changes bounces `in_review -> in_progress` (even without ReviewGate)
+    // and blocks auto-approval after the worker re-requests review with 2 other approvals.
+    let r2_chg = task_review(
         &store,
         &Caller::new("agent:rev2"),
         TaskReviewReq {
@@ -2233,6 +2365,18 @@ fn task_review_approve_atomically_flips_in_review_to_approved_without_review_gat
             verdict: ReviewVerdict::Changes,
             comment: Some("fix edge case".into()),
             store: None,
+            defect_class: None,
+        },
+    )
+    .unwrap();
+    assert!(r2_chg.node.has_tag("status:in_progress"));
+    task_update(
+        &store,
+        &Caller::new("agent:worker1"),
+        TaskUpdateReq {
+            task_id: tid.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2244,12 +2388,13 @@ fn task_review_approve_atomically_flips_in_review_to_approved_without_review_gat
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
     assert_eq!(r3.approvals, 2);
     assert_eq!(r3.outstanding_changes, 1);
-    assert!(r3.task.has_tag("status:in_review"));
+    assert!(r3.node.has_tag("status:in_review"));
 
     // rev2 retracts changes -> approve: atomically flips in_review -> approved and emits once.
     let r2_ok = task_review(
@@ -2260,14 +2405,15 @@ fn task_review_approve_atomically_flips_in_review_to_approved_without_review_gat
             verdict: ReviewVerdict::Approve,
             comment: Some("fixed".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
     assert_eq!(r2_ok.retracted_verdict, Some(ReviewVerdict::Changes));
     assert_eq!(r2_ok.outstanding_changes, 0);
-    assert!(r2_ok.task.has_tag("status:approved"));
-    assert!(!r2_ok.task.has_tag("status:in_review"));
-    assert_eq!(r2_ok.task.body["status"], json!("approved"));
+    assert!(r2_ok.node.has_tag("status:approved"));
+    assert!(!r2_ok.node.has_tag("status:in_review"));
+    assert_eq!(r2_ok.node.body["status"], json!("approved"));
 
     // Repeated approve is idempotent: stays approved, approvals unchanged, no duplicate event.
     let r2_dup = task_review(
@@ -2278,10 +2424,11 @@ fn task_review_approve_atomically_flips_in_review_to_approved_without_review_gat
             verdict: ReviewVerdict::Approve,
             comment: Some("repeat".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
-    assert!(r2_dup.task.has_tag("status:approved"));
+    assert!(r2_dup.node.has_tag("status:approved"));
     assert_eq!(r2_dup.approvals, 3);
     let approved_events = store
         .events_since(0, Some(200))
@@ -2311,19 +2458,19 @@ fn task_update_sets_validates_and_clears_pending_cl_and_resolution() {
         &Caller::new("agent:w1"),
         TaskUpdateReq {
             task_id: tid.clone(),
-            pending_cl: Some("cl/4701".into()),
+            pending_change: Some(json!("cl/4701")),
             ..Default::default()
         },
     )
     .unwrap();
-    assert_eq!(set_cl.task.body["pending_cl"], json!("cl/4701"));
+    assert_eq!(set_cl.task.body["pending_change"], json!("cl/4701"));
 
     assert!(task_update(
         &store,
         &Caller::new("agent:w1"),
         TaskUpdateReq {
             task_id: tid.clone(),
-            pending_cl: Some("cl/4701 extra".into()),
+            pending_change: Some(json!("cl/4701 extra")),
             ..Default::default()
         },
     )
@@ -2334,8 +2481,8 @@ fn task_update_sets_validates_and_clears_pending_cl_and_resolution() {
         &Caller::new("agent:w1"),
         TaskUpdateReq {
             task_id: tid.clone(),
-            pending_cl: Some(String::new()),
-            resolution: Some("already_shipped".into()),
+            pending_change: Some(Value::Null),
+            resolution: Some(impromptu_tasks::TaskResolution::AlreadyShipped),
             ..Default::default()
         },
     )
@@ -2346,7 +2493,7 @@ fn task_update_sets_validates_and_clears_pending_cl_and_resolution() {
     let cleared_res = task_update(
         &store,
         &Caller::new("agent:w1"),
-        TaskUpdateReq { task_id: tid, resolution: Some(String::new()), ..Default::default() },
+        TaskUpdateReq { task_id: tid, clear_resolution: Some(true), ..Default::default() },
     )
     .unwrap();
     assert!(cleared_res.task.body.get("resolution").is_none());
@@ -2484,7 +2631,7 @@ fn consolidate_main_channel_is_idempotent_preserves_threads_and_emits_zero_spuri
     let r1 = impromptu_swarm::consolidate_main_channel(&store).unwrap();
     assert_eq!(r1.deleted_channel_nodes, 1);
     assert_eq!(r1.migrated_messages, 5);
-    assert_eq!(r1.migrated_tasks_goals, 2);
+    assert_eq!(r1.migrated_tasks_goals, 1);
     assert_eq!(r1.migrated_actors, 1);
     assert_eq!(r1.migrated_subscriptions, 1);
 
@@ -2808,6 +2955,7 @@ fn registered_plugin_channel_routes_tasks_and_replies_while_folding_legacy_to_ma
             verdict: ReviewVerdict::Approve,
             comment: Some("LGTM".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2889,7 +3037,6 @@ fn registered_plugin_channel_routes_tasks_and_replies_while_folding_legacy_to_ma
     )
     .unwrap();
     let fw_ids: BTreeSet<&str> = fw_conv.iter().map(|m| m.id.as_str()).collect();
-    assert!(fw_ids.contains(root_id.as_str()));
     assert!(fw_ids.contains(task_reply.message.id.as_str()));
     assert!(!fw_ids.contains(main_msg.message.id.as_str()));
 
@@ -2982,6 +3129,7 @@ fn registered_plugin_channel_routes_tasks_and_replies_while_folding_legacy_to_ma
             verdict: ReviewVerdict::Approve,
             comment: Some("Still LGTM".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -3007,7 +3155,7 @@ fn registered_plugin_channel_routes_tasks_and_replies_while_folding_legacy_to_ma
 #[test]
 fn task_create_ids_stay_monotonic_after_soft_delete_and_compaction() {
     use impromptu_store::{CommitOp, NodeQuery, ProtectedWrites};
-    use impromptu_swarm::edges::{is_non_post_node, swarm_protected_writes_rules, TASK_SEQ_NODE_ID};
+    use impromptu_swarm::edges::{is_non_post_node, swarm_protected_writes_rules};
 
     let open_configured = |backend: Arc<MemoryBackend>| {
         let mut pw = ProtectedWrites::default();
@@ -3036,7 +3184,7 @@ fn task_create_ids_stay_monotonic_after_soft_delete_and_compaction() {
         )
         .unwrap();
         assert_eq!(created.task.id, format!("task-{}", idx + 1));
-        old_audit_ids.push(created.audit_post_id.unwrap());
+        if let Some(aid) = created.audit_post_id { old_audit_ids.push(aid); }
     }
 
     // Soft-delete all of task-1..=task-5; next auto-allocated ID must be task-6 (never task-1),
@@ -3057,8 +3205,7 @@ fn task_create_ids_stay_monotonic_after_soft_delete_and_compaction() {
     assert_eq!(t6.task.id, "task-6");
     assert_eq!(t6.task.version, 1);
     let t6_edges = store.edge_list(None, Some("node:task-6")).unwrap();
-    assert_eq!(t6_edges.len(), 1, "unexpected edges on task-6: {t6_edges:?}");
-    assert_eq!(t6_edges[0].src, t6.audit_post_id.unwrap());
+    assert!(t6_edges.is_empty(), "unexpected edges on task-6: {t6_edges:?}");
     for old_aid in &old_audit_ids {
         assert!(
             store
@@ -3072,7 +3219,7 @@ fn task_create_ids_stay_monotonic_after_soft_delete_and_compaction() {
     // live (non-deleted) nodes with zero tombstones, orphan edges, or events (matching SQLite
     // compaction with purge_deleted_nodes + purge_orphan_edges + event pruning, since
     // `impromptu_store_sqlite` is private to `plugins/store`).
-    let hwm_node = store.node_get(TASK_SEQ_NODE_ID).unwrap().expect("hwm node");
+    let hwm_node = store.node_get(TASKS_SEQ_NODE_ID).unwrap().expect("hwm node");
     assert_eq!(hwm_node.owner, "human:owner");
     assert!(is_non_post_node(&hwm_node));
     assert!(store.node_delete(&owner, "task-6", None).unwrap());
@@ -3200,7 +3347,7 @@ fn task_create_bootstraps_past_legacy_soft_deleted_tasks_and_dangling_edges() {
                 NodePutReq {
                     id: Some(format!("task-{n}")),
                     tags: vec!["task".into(), "status:done".into()],
-                    body: json!({ "title": format!("legacy-{n}"), "status": "done" }),
+                    body: json!({ "title": format!("legacy-{n}"), "status": "done", "required_approvals": 0 }),
                     expected_version: None,
                 },
             )
@@ -3221,7 +3368,7 @@ fn task_create_bootstraps_past_legacy_soft_deleted_tasks_and_dangling_edges() {
                     actor: "agent:lead".into(),
                     src: "legacy-msg-1".into(),
                     dst: Handle::Node("task-1".into()),
-                    kind: None,
+                    kind: Some("about".into()),
                 },
             ],
         )
@@ -3229,7 +3376,7 @@ fn task_create_bootstraps_past_legacy_soft_deleted_tasks_and_dangling_edges() {
     for n in 1..=3 {
         assert!(store.node_delete(&lead, &format!("task-{n}"), None).unwrap());
     }
-    assert!(store.node_get(impromptu_swarm::edges::TASK_SEQ_NODE_ID).unwrap().is_none());
+    assert!(store.node_get(TASKS_SEQ_NODE_ID).unwrap().is_none());
 
     let t4 = task_create(
         &store,
@@ -3259,7 +3406,7 @@ fn task_create_bootstraps_past_legacy_soft_deleted_tasks_and_dangling_edges() {
                     actor: "agent:lead".into(),
                     src: "legacy-msg-5".into(),
                     dst: Handle::Node("task-5".into()),
-                    kind: None,
+                    kind: Some("about".into()),
                 },
             ],
         )
@@ -3284,7 +3431,7 @@ fn task_create_bootstraps_past_legacy_soft_deleted_tasks_and_dangling_edges() {
             NodePutReq {
                 id: Some("task-5".into()),
                 tags: vec!["task".into(), "status:done".into()],
-                body: json!({ "title": "legacy-5", "status": "done" }),
+                body: json!({ "title": "legacy-5", "status": "done", "required_approvals": 0 }),
                 expected_version: None,
             },
         )
@@ -3753,3 +3900,1490 @@ fn user_channel_crud_validation_migration_idempotency_and_consolidation() {
     assert_eq!(recreated.id, "ux");
     assert_eq!(channel_usage_counts(&store, "ux").unwrap(), Default::default());
 }
+
+#[test]
+fn consolidate_main_channel_preserves_non_channel_nodes_with_bare_channel_tag() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::{
+        channel_create, channel_delete, channel_update, channel_usage_counts,
+        consolidate_main_channel, ChannelCreateReq, ChannelUpdateReq, ConsolidateMainChannelReport,
+        TAG_CHANNEL, TAG_PLUGIN_CHANNEL, TAG_USER_CHANNEL,
+    };
+
+    let (store, clock) = clocked_swarm_store(2_000_000);
+    let owner = Caller::new("human:owner");
+
+    // Seed a valid plugin channel (`imp::flywheel`) and a valid user channel (`design`).
+    store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("channel:imp::flywheel".into()),
+                tags: vec![
+                    TAG_CHANNEL.into(),
+                    TAG_PLUGIN_CHANNEL.into(),
+                    "plugin:flywheel".into(),
+                    "channel:imp::flywheel".into(),
+                ],
+                body: json!({
+                    "name": "imp::flywheel",
+                    "label": "imp::flywheel",
+                    "plugin": "flywheel",
+                    "kind": "agent",
+                    "source": "plugin",
+                    "enabled": true,
+                    "show_in_chat": true,
+                    "visible": true,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    channel_create(
+        &store,
+        &owner,
+        ChannelCreateReq { name: "design".into(), description: Some("Design notes".into()) },
+    )
+    .unwrap();
+
+    // Seed a real task created via `task_create` carrying the bare `"channel"` topic tag.
+    let created_task = task_create(
+        &store,
+        &owner,
+        TaskCreateReq {
+            id: Some("task-49".into()),
+            title: "Keep bare channel topic tag".into(),
+            channel: Some("imp::flywheel".into()),
+            tags: vec![TAG_CHANNEL.into(), "bug".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(created_task.task.has_tag(TAG_CHANNEL));
+    assert!(created_task.task.has_tag("channel:imp::flywheel"));
+
+    // Seed non-`channel:*` entity nodes carrying bare `"channel"` + `"channel:imp::flywheel"`
+    // (plus `channel:main` / unscoped variants and a `channel:*` node carrying an entity tag).
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("msg-ch-1".into()),
+                    tags: vec!["message".into(), TAG_CHANNEL.into(), "channel:imp::flywheel".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"body": "Discussing channel UX", "channel": "imp::flywheel"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("goal-ch-1".into()),
+                    tags: vec![
+                        "goal".into(),
+                        "status:active".into(),
+                        TAG_CHANNEL.into(),
+                        "channel:imp::flywheel".into(),
+                    ],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Channel polish", "status": "active", "channel": "imp::flywheel"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("fb-ch-1".into()),
+                    tags: vec!["feedback".into(), TAG_CHANNEL.into(), "channel:imp::flywheel".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"summary": "Channel switcher feedback", "channel": "imp::flywheel"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("rev-ch-1".into()),
+                    tags: vec!["review".into(), TAG_CHANNEL.into(), "channel:imp::flywheel".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"verdict": "approve", "channel": "imp::flywheel"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("kn-ch-1".into()),
+                    tags: vec!["knowledge".into(), TAG_CHANNEL.into(), "channel:imp::flywheel".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Channel runbook", "channel": "imp::flywheel"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("misc-ch-1".into()),
+                    tags: vec![TAG_CHANNEL.into(), "channel:imp::flywheel".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"note": "Untyped node tagged channel"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-main-ch".into()),
+                    tags: vec![
+                        "task".into(),
+                        "status:todo".into(),
+                        TAG_CHANNEL.into(),
+                        "channel:main".into(),
+                    ],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Main channel task", "channel": "main"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-bare-ch".into()),
+                    tags: vec!["message".into(), TAG_CHANNEL.into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"body": "Unscoped message tagged channel"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("channel:entity-collision".into()),
+                    tags: vec![TAG_CHANNEL.into(), "task".into(), "channel:ops".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Defensive non-channel entity tag guard"}),
+                },
+                // Bare-`"channel"`-tagged members of a preserved user channel (`design`).
+                CommitOp::PutNode {
+                    id: Some("task-design-ch".into()),
+                    tags: vec![
+                        "task".into(),
+                        "status:todo".into(),
+                        TAG_CHANNEL.into(),
+                        "channel:design".into(),
+                    ],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Design channel task", "channel": "design"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-design-ch".into()),
+                    tags: vec!["message".into(), TAG_CHANNEL.into(), "channel:design".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"body": "Design channel message", "channel": "design"}),
+                },
+                // Bare-`"channel"`-tagged members of a legacy channel (`ops`) that should migrate
+                // to `main` (not be deleted or stranded) while keeping their `"channel"` topic tag.
+                CommitOp::PutNode {
+                    id: Some("task-legacy-ch".into()),
+                    tags: vec![
+                        "task".into(),
+                        "status:todo".into(),
+                        TAG_CHANNEL.into(),
+                        "channel:ops".into(),
+                    ],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Legacy ops task", "channel": "ops"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-legacy-ch".into()),
+                    tags: vec!["message".into(), TAG_CHANNEL.into(), "channel:ops".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"body": "Legacy ops message", "channel": "ops"}),
+                },
+                // Genuine legacy/malformed `channel:*` metadata nodes that MUST still be deleted.
+                CommitOp::PutNode {
+                    id: Some("channel:ops".into()),
+                    tags: vec![TAG_CHANNEL.into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"name": "ops"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("channel:main".into()),
+                    tags: vec![TAG_CHANNEL.into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"name": "main"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("channel:bad-user".into()),
+                    tags: vec![TAG_CHANNEL.into(), TAG_USER_CHANNEL.into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"name": "bad-user"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("channel:imp::spoof".into()),
+                    tags: vec![TAG_CHANNEL.into(), TAG_PLUGIN_CHANNEL.into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"name": "imp::spoof", "source": "plugin", "plugin": "other"}),
+                },
+            ],
+        )
+        .unwrap();
+    actor_upsert(
+        &store,
+        &owner,
+        ActorUpsertReq {
+            id: Some("agent:ch-worker".into()),
+            tags: vec!["role:worker".into(), TAG_CHANNEL.into(), "channel:imp::flywheel".into()],
+            meta: Some(json!({"channel": "imp::flywheel"})),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let untouched_ids = [
+        "channel:imp::flywheel",
+        "channel:design",
+        "task-49",
+        "msg-ch-1",
+        "goal-ch-1",
+        "fb-ch-1",
+        "rev-ch-1",
+        "kn-ch-1",
+        "agent:ch-worker",
+        "misc-ch-1",
+        "task-main-ch",
+        "msg-bare-ch",
+        "channel:entity-collision",
+        "task-design-ch",
+        "msg-design-ch",
+    ];
+    let snapshots: Vec<(&str, u64, Vec<String>, Value)> = untouched_ids
+        .iter()
+        .map(|id| {
+            let n = store.node_get(id).unwrap().unwrap();
+            assert!(!n.deleted, "{id} should exist before consolidation");
+            (*id, n.version, n.tags, n.body)
+        })
+        .collect();
+
+    // `GoalSync` auto-creates a goal on `channel:ops` for each human-authored task seeded on
+    // `channel:ops` (`task-legacy-ch` and `channel:entity-collision`); those goals migrate to
+    // `channel:main` alongside `task-legacy-ch`, while `channel:entity-collision` stays untouched.
+    let legacy_ops_goals = store
+        .node_query(impromptu_store::NodeQuery {
+            tags: vec!["goal".into(), "channel:ops".into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .len();
+
+    clock.store(2_005_000, Ordering::SeqCst);
+    let report = consolidate_main_channel(&store).unwrap();
+    assert_eq!(report.deleted_channel_nodes, 4, "report={report:?}");
+    assert_eq!(report.migrated_tasks_goals, 1 + legacy_ops_goals, "report={report:?}");
+    assert_eq!(report.migrated_messages, 1, "report={report:?}");
+    assert_eq!(report.migrated_actors, 0, "report={report:?}");
+
+    for (id, version, tags, body) in snapshots {
+        let after = store.node_get(id).unwrap().unwrap_or_else(|| panic!("{id} missing"));
+        assert!(!after.deleted, "{id} must not be soft-deleted");
+        assert_eq!(after.version, version, "{id} version changed");
+        assert_eq!(after.tags, tags, "{id} tags changed");
+        assert_eq!(after.body, body, "{id} body changed");
+    }
+
+    for stale_id in ["channel:ops", "channel:main", "channel:bad-user", "channel:imp::spoof"] {
+        assert!(
+            store.node_get(stale_id).unwrap().is_none_or(|n| n.deleted),
+            "{stale_id} should be soft-deleted"
+        );
+    }
+
+    for migrated_id in ["task-legacy-ch", "msg-legacy-ch"] {
+        let after = store.node_get(migrated_id).unwrap().unwrap();
+        assert!(!after.deleted, "{migrated_id} must not be deleted");
+        assert!(after.has_tag(TAG_CHANNEL), "{migrated_id} must retain bare channel tag");
+        assert!(after.has_tag("channel:main") && !after.has_tag("channel:ops"));
+        assert_eq!(after.body["channel"], json!("main"));
+    }
+
+    // Consolidation remains idempotent on a second pass.
+    assert_eq!(consolidate_main_channel(&store).unwrap(), ConsolidateMainChannelReport::default());
+
+    // `channel_usage_counts` and rename/delete migrations also treat bare-`"channel"`-tagged
+    // tasks and messages as channel members rather than channel metadata nodes.
+    let counts = channel_usage_counts(&store, "design").unwrap();
+    assert_eq!(counts.task_count, 1);
+    assert_eq!(counts.message_count, 1);
+
+    let renamed = channel_update(
+        &store,
+        &owner,
+        "design",
+        ChannelUpdateReq { name: Some("ux".into()), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(renamed.migrated_tasks, 1);
+    assert_eq!(renamed.migrated_messages, 1);
+    for id in ["task-design-ch", "msg-design-ch"] {
+        let n = store.node_get(id).unwrap().unwrap();
+        assert!(n.has_tag(TAG_CHANNEL) && n.has_tag("channel:ux") && !n.has_tag("channel:design"));
+        assert_eq!(n.body["channel"], json!("ux"));
+    }
+
+    let deleted = channel_delete(&store, &owner, "ux").unwrap();
+    assert!(deleted.deleted);
+    assert_eq!(deleted.moved_tasks, 1);
+    assert_eq!(deleted.moved_messages, 1);
+    for id in ["task-design-ch", "msg-design-ch"] {
+        let n = store.node_get(id).unwrap().unwrap();
+        assert!(n.has_tag(TAG_CHANNEL) && n.has_tag("channel:main") && !n.has_tag("channel:ux"));
+        assert_eq!(n.body["channel"], json!("main"));
+    }
+}
+
+#[test]
+fn task_provenance_bidirectional_round_trips_cas_and_deleted_origins() {
+    use impromptu_swarm::{
+        derived_work_for_message, derived_work_for_messages, origin_message_ids,
+        origin_messages_for, DerivedWorkKind, EDGE_KIND_DERIVED_FROM,
+    };
+
+    let store = in_memory_store();
+    configure_swarm_store(&store);
+    let alice = Caller::new("human:alice");
+    let lead = Caller::new("agent:lead");
+
+    let root = reply_in_store(
+        &store,
+        &alice,
+        ReplyReq { body: "Please add provenance tracking".into(), ..Default::default() },
+    )
+    .unwrap()
+    .message;
+    let reply1 = reply_in_store(
+        &store,
+        &alice,
+        ReplyReq {
+            thread_id: Some(root.id.clone()),
+            body: "Also support multiple follow-ups".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .message;
+    let reply2 = reply_in_store(
+        &store,
+        &alice,
+        ReplyReq {
+            thread_id: Some(root.id.clone()),
+            body: "And show live status on mobile".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .message;
+    let plain = reply_in_store(
+        &store,
+        &alice,
+        ReplyReq { body: "Just chatting".into(), ..Default::default() },
+    )
+    .unwrap()
+    .message;
+
+    // 0-origin task and 0-work message stay clean.
+    let self_task = task_create(
+        &store,
+        &lead,
+        TaskCreateReq { id: Some("t-self".into()), title: "Cron cleanup".into(), ..Default::default() },
+    )
+    .unwrap();
+    assert!(self_task.origin_message_id.is_none());
+    assert!(self_task.origin_thread_id.is_none());
+    assert!(self_task.origins.is_empty());
+    assert!(origin_messages_for(&store, &self_task.task).unwrap().is_empty());
+    assert!(derived_work_for_message(&store, &plain.id).unwrap().is_empty());
+
+    // Subscribe to reply1 to verify `derived_from` is pub/sub-isolated (no spurious fan-out).
+    let mut sub = store.subscribe(&[Handle::Node(reply1.id.clone())]).unwrap();
+
+    // 1:1 creation from a reply derives `origin_thread_id = root.id` and records `derived_from`,
+    // without posting the task's audit message into the human thread.
+    let t1 = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("t-prov-1".into()),
+            title: "Store provenance edges".into(),
+            origin_message_id: Some(format!("node:{}", reply1.id)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(t1.origin_message_id.as_deref(), Some(reply1.id.as_str()));
+    assert_eq!(t1.origin_thread_id.as_deref(), Some(root.id.as_str()));
+    assert_eq!(t1.origins, vec![reply1.id.clone()]);
+    assert_eq!(t1.task.body["origin_message_id"], json!(reply1.id));
+    assert_eq!(t1.task.body["origin_thread_id"], json!(root.id));
+    assert_ne!(t1.thread_id.as_deref(), Some(root.id.as_str()));
+    assert_eq!(
+        store.edge_list_kind(Some("t-prov-1"), None, Some(EDGE_KIND_DERIVED_FROM)).unwrap().len(),
+        1
+    );
+    assert!(sub.try_recv().is_none(), "derived_from must not wake origin message subscribers");
+
+    // 1:N: a second task spawned from the same reply.
+    let t2 = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("t-prov-2".into()),
+            title: "Render provenance pill".into(),
+            origin_message_id: Some(reply1.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let linked = derived_work_for_message(&store, &reply1.id).unwrap();
+    assert_eq!(linked.len(), 2);
+    assert!(linked.iter().all(|w| w.kind == DerivedWorkKind::Task && w.status == "todo"));
+
+    // Live status transitions reflected immediately in `derived_work_for_message` with status rank order.
+    for (status, expected, step) in [
+        (TaskStatus::InProgress, "in_progress", Some("Editing workflow.rs")),
+        (TaskStatus::InReview, "in_review", None),
+        (TaskStatus::Blocked, "blocked", None),
+        (TaskStatus::Done, "done", None),
+    ] {
+        task_update(
+            &store,
+            &lead,
+            TaskUpdateReq {
+                task_id: t1.task.id.clone(),
+                status: Some(status),
+                active_form: step.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let list = derived_work_for_message(&store, &reply1.id).unwrap();
+        let item = list.iter().find(|w| w.id == "t-prov-1").unwrap();
+        assert_eq!(item.status, expected);
+        if let Some(s) = step {
+            assert_eq!(item.active_form.as_deref(), Some(s));
+        }
+        if expected == "blocked" {
+            assert_eq!(list[0].id, "t-prov-1", "blocked sorts ahead of todo");
+        }
+        if expected == "done" {
+            assert_eq!(list[0].id, "t-prov-2", "todo sorts ahead of done");
+        }
+    }
+
+    // N:1: attaching follow-up messages preserves the original primary `origin_message_id`.
+    let cur_t1 = store.node_get("t-prov-1").unwrap().unwrap();
+    let stale_err = task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: "t-prov-1".into(),
+            add_origins: vec![reply2.id.clone()],
+            expected_version: Some(cur_t1.version.saturating_sub(1)),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(stale_err, CommitError::PreconditionFailed(_)), "got {stale_err:?}");
+    assert_eq!(origin_message_ids(&store, "t-prov-1").unwrap(), vec![reply1.id.clone()]);
+
+    let updated = task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: "t-prov-1".into(),
+            origin_message_id: Some(reply2.id.clone()),
+            add_origins: vec![root.id.clone(), reply2.id.clone()],
+            expected_version: Some(cur_t1.version),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(updated.origin_message_id.as_deref(), Some(reply1.id.as_str()));
+    assert_eq!(updated.origin_thread_id.as_deref(), Some(root.id.as_str()));
+    assert_eq!(updated.origins.len(), 3);
+    assert_eq!(updated.origins[0], reply1.id);
+    assert_eq!(derived_work_for_message(&store, &reply2.id).unwrap()[0].id, "t-prov-1");
+
+    // Backfill an existing 0-origin task.
+    let backfilled = task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: "t-self".into(),
+            origin_message_id: Some(reply2.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(backfilled.origin_message_id.as_deref(), Some(reply2.id.as_str()));
+    assert_eq!(backfilled.origin_thread_id.as_deref(), Some(root.id.as_str()));
+
+    // Validation: missing, non-message, self-ref, and add+remove conflict are rejected.
+    for bad in ["msg-does-not-exist", "t-prov-1"] {
+        let err = task_create(
+            &store,
+            &lead,
+            TaskCreateReq {
+                title: "Bad origin".into(),
+                origin_message_id: Some(bad.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, CommitError::Validation(_)), "bad={bad}: {err:?}");
+    }
+    let conflict = task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: "t-prov-1".into(),
+            add_origins: vec![plain.id.clone()],
+            remove_origins: vec![plain.id.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(conflict, CommitError::Validation(_)));
+
+    // Deleting an origin message after linking yields `deleted: true` without breaking updates,
+    // and removing the primary origin promotes the next remaining origin.
+    store.node_delete(&alice, &reply1.id, None).unwrap();
+    let del_err = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            title: "Deleted origin".into(),
+            origin_message_id: Some(reply1.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(del_err, CommitError::Validation(_)));
+
+    let t1_node = store.node_get("t-prov-1").unwrap().unwrap();
+    let origins = origin_messages_for(&store, &t1_node).unwrap();
+    assert_eq!(origins.len(), 3);
+    assert_eq!(origins[0].message_id, reply1.id);
+    assert!(origins[0].primary && origins[0].deleted);
+    assert_eq!(origins[0].thread_id.as_deref(), Some(root.id.as_str()));
+    assert!(origins[1..].iter().all(|o| !o.primary && !o.deleted && o.snippet.is_some()));
+
+    let promoted = task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: "t-prov-1".into(),
+            remove_origins: vec![reply1.id.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(promoted.origin_message_id.as_deref(), Some(reply1.id.as_str()));
+    assert_eq!(promoted.origin_thread_id.as_deref(), Some(root.id.as_str()));
+    assert_eq!(promoted.origins.len(), 2);
+
+    // Superseded and deleted tasks are excluded from `derived_work_for_messages`,
+    // and batching works across > MAX_SNAPSHOT_READS (64) message IDs.
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(t2.task.id.clone()),
+                tags: vec![TAG_TASK.into(), "status:todo".into(), "superseded".into()],
+                body: t2.task.body.clone(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let mut batch_ids: Vec<String> = (0..75).map(|i| format!("msg-empty-{i}")).collect();
+    batch_ids.push(reply2.id.clone());
+    batch_ids.push(reply1.id.clone());
+    let batch = derived_work_for_messages(&store, &batch_ids).unwrap();
+    assert!(!batch.contains_key(&plain.id));
+    assert!(!batch.contains_key(&reply1.id));
+    assert_eq!(batch.get(&reply2.id).unwrap().len(), 2);
+}
+
+fn create_in_review_task(store: &Store, title: &str, reviewer: &str) -> String {
+    let created = task_create(
+        store,
+        &Caller::new("agent:lead"),
+        TaskCreateReq {
+            title: title.into(),
+            owner: Some("agent:w1".into()),
+            reviewers: vec![reviewer.into()],
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    created.task.id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_review_defect_class_validation_persistence_dedup_retraction_and_shift_left() {
+    use impromptu_store::backend::normalize_tag;
+    use impromptu_tasks::{
+        defect_rollup_node_id, review_defect_rollup, DefectClass, DefectRollupQuery,
+        DEFAULT_SHIFT_LEFT_THRESHOLD, DEFAULT_SHIFT_LEFT_WINDOW_MS, EVENT_REVIEW_DEFECT_RECORDED,
+        EVENT_REVIEW_SHIFT_LEFT, TAG_DEFECT_ROLLUP,
+    };
+
+    // Every typed DefectClass maps to an already-canonical normalized `defect:<class>` tag,
+    // and `plugin.toml` stays in 1:1 sync with `DefectClass::ALL`.
+    let expected_variants: Vec<&str> = DefectClass::ALL.iter().map(|d| d.as_str()).collect();
+    for dc in DefectClass::ALL {
+        assert_eq!(normalize_tag(&dc.tag()).unwrap(), dc.tag());
+    }
+    let manifest: Value = impromptu_core::config::parse_toml_str(&raw_plugin_toml()).unwrap();
+    assert!(!manifest["tools"].as_array().unwrap().iter().any(|t| t["name"].as_str() == Some("task_review")), "task_review moved to single-owner plugins/tasks/plugin.toml");
+    let tasks_manifest: Value =
+        impromptu_core::config::parse_toml_str(impromptu_tasks::TASKS_PLUGIN_TOML).unwrap();
+    let tr_tool = tasks_manifest["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"].as_str() == Some("task_review"))
+        .expect("task_review in plugins/tasks/plugin.toml");
+    let manifest_enum: Vec<&str> = tr_tool["parameters"]["properties"]["defect_class"]["anyOf"][0]
+        ["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(manifest_enum, expected_variants);
+
+    let t0 = 1_700_000_000_000i64;
+    let (store, clock) = clocked_swarm_store(t0);
+    let t1 = create_in_review_task(&store, "First defect task", "agent:rev1");
+    let t2 = create_in_review_task(&store, "Second defect task", "agent:rev1");
+    let t3 = create_in_review_task(&store, "Third defect task", "agent:rev2");
+    let t_plain = create_in_review_task(&store, "Legacy task without defect_class", "agent:rev1");
+
+    // 1. Invalid `defect_class` value and `defect_class` on `verdict="approve"` are rejected cleanly
+    //    without writing a review node or verdict edge.
+    let bad_enum = call_inproc_tool(
+        &store,
+        "agent:rev1",
+        "task_review",
+        json!({ "task_id": t1, "verdict": "changes", "defect_class": "not_a_real_class" }),
+    )
+    .await
+    .expect_err("invalid defect_class must be rejected");
+    assert!(bad_enum.contains("not_a_real_class"), "unexpected error: {bad_enum}");
+
+    let bad_approve = call_inproc_tool(
+        &store,
+        "agent:rev1",
+        "task_review",
+        json!({ "task_id": t1, "verdict": "approve", "defect_class": "missing_test" }),
+    )
+    .await
+    .expect_err("defect_class on approve must be rejected");
+    assert!(bad_approve.contains("changes"), "unexpected error: {bad_approve}");
+    assert!(store
+        .node_query(impromptu_store::NodeQuery {
+            tags: vec![TAG_REVIEW.into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
+
+    // 2. Omitting `defect_class` remains 100% backward-compatible (no defect tag, rollup, or event).
+    let plain = call_inproc_tool(
+        &store,
+        "agent:rev1",
+        "task_review",
+        json!({ "task_id": t_plain, "verdict": "changes", "comment": "needs tweak" }),
+    )
+    .await
+    .unwrap();
+    assert!(plain.get("defect_class").is_none());
+    assert!(plain.get("shift_left").is_none());
+    assert!(!plain["review"]["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t.as_str().unwrap().starts_with("defect:")));
+    assert!(review_defect_rollup(&store, DefectRollupQuery::default()).unwrap().is_empty());
+
+    // 3. First `changes` with `defect_class = missing_test` persists tag/body/event/rollup,
+    //    does NOT yet emit `review.shift_left` (1 < 2).
+    clock.store(t0 + 1_000, Ordering::SeqCst);
+    let r1 = task_review(
+        &store,
+        &Caller::new("agent:rev1"),
+        TaskReviewReq {
+            task_id: t1.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("add edge-case test".into()),
+            defect_class: Some(DefectClass::MissingTest),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(r1.defect_class, Some(DefectClass::MissingTest));
+    assert!(r1.shift_left.is_none());
+    assert!(r1.review.has_tag("defect:missing_test"));
+    assert_eq!(r1.review.body["defect_class"], json!("missing_test"));
+    let r1_rev = r1.review.body["task_revision"].as_str().unwrap().to_string();
+    assert!(r1.node.has_tag("status:in_progress"), "ReviewGate flipped t1 back to in_progress");
+
+    // 4. Re-submitting `changes` from the same reviewer on the same task revision (even after
+    //    ReviewGate bumped `task.version` for `in_review -> in_progress`) does NOT double-count.
+    clock.store(t0 + 2_000, Ordering::SeqCst);
+    let r1_dup = task_review(
+        &store,
+        &Caller::new("agent:rev1"),
+        TaskReviewReq {
+            task_id: t1.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("clarifying same missing test".into()),
+            defect_class: Some(DefectClass::MissingTest),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(r1_dup.review.body["task_revision"].as_str(), Some(r1_rev.as_str()));
+    assert!(r1_dup.shift_left.is_none());
+    let rollups = review_defect_rollup(&store, DefectRollupQuery::default()).unwrap();
+    assert_eq!(rollups.len(), 1);
+    assert_eq!(rollups[0].count, 1);
+    assert!(!rollups[0].shift_left);
+
+    let events_after_dup = store.events_since(0, Some(500)).unwrap();
+    let recorded: Vec<_> =
+        events_after_dup.iter().filter(|e| e.kind == EVENT_REVIEW_DEFECT_RECORDED).collect();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].payload["defect_class"], json!("missing_test"));
+    assert_eq!(recorded[0].payload["defect_tag"], json!("defect:missing_test"));
+    assert_eq!(recorded[0].payload["duplicate"], json!(false));
+    assert_eq!(recorded[1].payload["duplicate"], json!(true));
+    assert_eq!(recorded[1].payload["window_count"], json!(1));
+    assert!(!events_after_dup.iter().any(|e| e.kind == EVENT_REVIEW_SHIFT_LEFT));
+
+    // 5. Retracting `t1`'s `changes` with a subsequent `approve` clears active change-request
+    //    blocking while preserving historical defect telemetry for shift-left counting.
+    clock.store(t0 + 3_000, Ordering::SeqCst);
+    task_update(
+        &store,
+        &Caller::new("agent:w1"),
+        TaskUpdateReq {
+            task_id: t1.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r1_app = task_review(
+        &store,
+        &Caller::new("agent:rev1"),
+        TaskReviewReq {
+            task_id: t1.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("test added".into()),
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(r1_app.retracted_verdict, Some(ReviewVerdict::Changes));
+    assert_eq!(r1_app.outstanding_changes, 0);
+    assert!(r1_app.node.has_tag("status:approved"));
+    assert!(store
+        .edge_list_kind(None, Some(&Handle::Node(t1.clone()).as_str()), Some(EDGE_KIND_REQUESTS_CHANGES))
+        .unwrap()
+        .is_empty());
+    assert_eq!(review_defect_rollup(&store, DefectRollupQuery::default()).unwrap()[0].count, 1);
+
+    // 6. Second distinct occurrence on `t2` (via tool JSON) crosses threshold (>= 2) and emits
+    //    `review.shift_left` + updates queryable `swarm:defect_rollup:missing_test`.
+    clock.store(t0 + 4_000, Ordering::SeqCst);
+    let r2 = call_inproc_tool(
+        &store,
+        "agent:rev1",
+        "task_review",
+        json!({
+            "task_id": t2,
+            "verdict": "changes",
+            "comment": "missing regression test",
+            "defect_class": "missing_test",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r2["defect_class"], json!("missing_test"));
+    assert_eq!(r2["shift_left"]["count"], json!(2));
+    assert_eq!(r2["shift_left"]["threshold"], json!(DEFAULT_SHIFT_LEFT_THRESHOLD));
+    assert_eq!(r2["shift_left"]["shift_left"], json!(true));
+    assert_eq!(r2["shift_left"]["task_ids"], json!([t1, t2]));
+
+    // Re-submitting on `t2` at the same revision must NOT emit a second `review.shift_left`.
+    clock.store(t0 + 5_000, Ordering::SeqCst);
+    let r2_dup = task_review(
+        &store,
+        &Caller::new("agent:rev1"),
+        TaskReviewReq {
+            task_id: t2.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("same revision follow-up".into()),
+            defect_class: Some(DefectClass::MissingTest),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert!(r2_dup.shift_left.is_none());
+
+    let rollup_id = defect_rollup_node_id(DefectClass::MissingTest);
+    let rollup_node = store.node_get(&rollup_id).unwrap().expect("rollup node persisted");
+    assert!(rollup_node.has_tag(TAG_DEFECT_ROLLUP));
+    assert!(rollup_node.has_tag("state"));
+    assert_eq!(rollup_node.body["count"], json!(2));
+    assert_eq!(rollup_node.body["shift_left"], json!(true));
+
+    let shift_events: Vec<_> = store
+        .events_since(0, Some(1000))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EVENT_REVIEW_SHIFT_LEFT)
+        .collect();
+    assert_eq!(shift_events.len(), 1);
+    assert_eq!(shift_events[0].target, format!("node:{rollup_id}"));
+    assert_eq!(shift_events[0].payload["defect_class"], json!("missing_test"));
+    assert_eq!(shift_events[0].payload["count"], json!(2));
+    assert_eq!(shift_events[0].payload["trigger_task_id"], json!(t2));
+
+    // 7. Re-reviewing `t2` after worker moves it back to `in_review` (new task revision) counts as
+    //    a distinct 3rd occurrence.
+    clock.store(t0 + 6_000, Ordering::SeqCst);
+    task_update(
+        &store,
+        &Caller::new("agent:w1"),
+        TaskUpdateReq {
+            task_id: t2.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r2_new_rev = task_review(
+        &store,
+        &Caller::new("agent:rev1"),
+        TaskReviewReq {
+            task_id: t2.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("still missing negative test".into()),
+            defect_class: Some(DefectClass::MissingTest),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(r2_new_rev.shift_left.as_ref().map(|s| s.count), Some(3));
+
+    // 8. Window expiry: advancing past `DEFAULT_SHIFT_LEFT_WINDOW_MS` drops stale occurrences so
+    //    a fresh single occurrence on `t3` has count 1 and does not trigger `review.shift_left`.
+    clock.store(t0 + 6_000 + DEFAULT_SHIFT_LEFT_WINDOW_MS + 1, Ordering::SeqCst);
+    assert!(review_defect_rollup(&store, DefectRollupQuery::default()).unwrap().is_empty());
+    let r3 = task_review(
+        &store,
+        &Caller::new("agent:rev2"),
+        TaskReviewReq {
+            task_id: t3.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("fresh window defect".into()),
+            defect_class: Some(DefectClass::MissingTest),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert!(r3.shift_left.is_none());
+    let after_expiry = review_defect_rollup(&store, DefectRollupQuery::default()).unwrap();
+    assert_eq!(after_expiry.len(), 1);
+    assert_eq!(after_expiry[0].count, 1);
+    assert_eq!(after_expiry[0].task_ids, vec![t3]);
+
+    // 9. Query validation rejects negative window_ms and zero threshold.
+    assert!(
+        review_defect_rollup(
+            &store,
+            DefectRollupQuery { window_ms: Some(-1), ..Default::default() }
+        )
+        .is_err_and(|e| e.starts_with("Validation:"))
+    );
+    assert!(
+        review_defect_rollup(
+            &store,
+            DefectRollupQuery { threshold: Some(0), ..Default::default() }
+        )
+        .is_err_and(|e| e.starts_with("Validation:"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_review_defect_rollup_concurrent_cas_and_dedup() {
+    use impromptu_tasks::{defect_rollup_node_id, DefectClass, EVENT_REVIEW_SHIFT_LEFT};
+
+    let t0 = 1_700_000_000_000i64;
+    let (store, clock) = clocked_swarm_store(t0);
+    let ta = create_in_review_task(&store, "Concurrent A", "agent:rev1");
+    let tb = create_in_review_task(&store, "Concurrent B", "agent:rev2");
+    let tc = create_in_review_task(&store, "Single hygiene", "human:owner");
+    let td = create_in_review_task(&store, "Agent after human hygiene", "agent:rev1");
+
+    // 1. Concurrent reviews of the same `defect_class` on different tasks serialize cleanly on the
+    //    CAS-guarded rollup node so the 2nd committer sees count == 2 and emits `review.shift_left`.
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for (tid, reviewer) in [(ta.clone(), "agent:rev1"), (tb.clone(), "agent:rev2")] {
+        let st = store.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            task_review(
+                &st,
+                &Caller::new(reviewer),
+                TaskReviewReq {
+                    task_id: tid,
+                    verdict: ReviewVerdict::Changes,
+                    comment: Some("boundary leak".into()),
+                    defect_class: Some(DefectClass::Boundary),
+                    store: None,
+                },
+            )
+        }));
+    }
+    let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap().unwrap()).collect();
+    let triggered: Vec<usize> =
+        outcomes.iter().filter_map(|o| o.shift_left.as_ref().map(|s| s.count)).collect();
+    assert_eq!(triggered, vec![2]);
+    assert_eq!(
+        store
+            .events_since(0, Some(500))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EVENT_REVIEW_SHIFT_LEFT
+                && e.payload["defect_class"] == json!("boundary"))
+            .count(),
+        1
+    );
+
+    // 2. Human-created rollup node can be updated by a subsequent agent reviewer without owner
+    //    takeover or privileged-tag-removal errors under `ProtectedWrites`.
+    clock.store(t0 + 1_000, Ordering::SeqCst);
+    task_review(
+        &store,
+        &Caller::new("human:owner"),
+        TaskReviewReq {
+            task_id: tc.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("unused helper".into()),
+            defect_class: Some(DefectClass::Hygiene),
+            store: None,
+        },
+    )
+    .unwrap();
+
+    // 3. Second hygiene review by agent advances human-owned rollup node.
+    clock.store(t0 + 2_000, Ordering::SeqCst);
+    let h2 = task_review(
+        &store,
+        &Caller::new("agent:rev1"),
+        TaskReviewReq {
+            task_id: td,
+            verdict: ReviewVerdict::Changes,
+            comment: Some("duplicate helper".into()),
+            defect_class: Some(DefectClass::Hygiene),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(h2.shift_left.as_ref().map(|s| s.count), Some(2));
+    assert_eq!(
+        store.node_get(&defect_rollup_node_id(DefectClass::Hygiene)).unwrap().unwrap().owner,
+        "human:owner"
+    );
+
+    // 4. Without `ReviewGate` installed (task.version unchanged), re-submitting `changes` from the
+    //    same reviewer on the same task revision is also deduplicated.
+    let raw_store = in_memory_store();
+    configure_swarm_store(&raw_store);
+    let tr = create_in_review_task(&raw_store, "No hook task", "agent:rev1");
+    let first = task_review(
+        &raw_store,
+        &Caller::new("agent:rev1"),
+        TaskReviewReq {
+            task_id: tr.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("first".into()),
+            defect_class: Some(DefectClass::Safety),
+            store: None,
+        },
+    )
+    .unwrap();
+    let second = task_review(
+        &raw_store,
+        &Caller::new("agent:rev1"),
+        TaskReviewReq {
+            task_id: tr,
+            verdict: ReviewVerdict::Changes,
+            comment: Some("retry".into()),
+            defect_class: Some(DefectClass::Safety),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(first.review.body["task_revision"], second.review.body["task_revision"]);
+    assert!(second.shift_left.is_none());
+}
+
+#[test]
+fn task_create_and_node_readiness_delegate_to_impromptu_tasks_with_shared_seq_and_subtask_blocking() {
+    let store = in_memory_store();
+    store.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
+    store.install_hook_plugin(&impromptu_swarm::Swarm::default()).unwrap();
+
+    let lead = Caller::new("human:lead");
+    let worker = Caller::new("agent:w1");
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("human:lead".into()),
+                tags: vec!["kind:human".into(), "role:owner".into()],
+                body: json!({}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(impromptu_tasks::TASKS_MIGRATION_V1_NODE_ID.into()),
+                tags: vec!["meta".into()],
+                body: json!({"v": 1}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(impromptu_tasks::TASKS_DAG_EPOCH_NODE_ID.into()),
+                tags: vec!["meta".into()],
+                body: json!({"v": 1}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // Alternating `impromptu_tasks::create_task_in_store` and `swarm::task_create` shares
+    // `tasks:seq` monotonically with zero ID collisions.
+    let t1 = impromptu_tasks::create_task_in_store(
+        &store,
+        &lead,
+        impromptu_tasks::TaskCreateReq {
+            title: "Direct tasks parent".into(),
+            ..Default::default()
+        }
+    )
+    .unwrap();
+    assert_eq!(t1.node.id, "task-1");
+
+    let t2 = task_create(
+        &store,
+        &worker,
+        TaskCreateReq {
+            title: "Swarm child".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(t2.task.id, "task-2");
+
+    let t3 = impromptu_tasks::create_task_in_store(
+        &store,
+        &lead,
+        impromptu_tasks::TaskCreateReq {
+            title: "Blocker".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(t3.node.id, "task-3");
+
+    // Parent `task-1` depends_on `task-3` -> `task-2` (`subtask_of` `task-1`) must be
+    // reported unready by `swarm::node_readiness` via `impromptu_tasks::compute_task_readiness`.
+    impromptu_tasks::link_task_in_store(
+        &store,
+        &lead,
+        impromptu_tasks::TaskLinkReq {
+            task_id: t2.task.id.clone(),
+            parent_id: Some(t1.node.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    impromptu_tasks::link_task_in_store(
+        &store,
+        &lead,
+        impromptu_tasks::TaskLinkReq {
+            task_id: t1.node.id.clone(),
+            add_depends_on: vec![t3.node.id.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let readiness = impromptu_swarm::node_readiness(&store, &t2.task.id).unwrap();
+    assert!(!readiness.ready, "subtask of blocked parent must be unready: {readiness:?}");
+    assert!(readiness.blocking.iter().any(|b| b.node_id == t3.node.id), "{readiness:?}");
+
+    store
+        .edge_put_kind(
+            &Caller::new("rev1"),
+            "agent:rev1",
+            &Handle::Node(t3.node.id.clone()),
+            "approves",
+        )
+        .unwrap();
+    impromptu_tasks::update_task_in_store(
+        &store,
+        &lead,
+        &impromptu_tasks::TasksConfig::default(),
+        impromptu_tasks::TaskUpdateReq {
+            task_id: t3.node.id.clone(),
+            status: Some(impromptu_tasks::TaskStatus::Done),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let readiness_after = impromptu_swarm::node_readiness(&store, &t2.task.id).unwrap();
+    assert!(readiness_after.ready, "subtask must become ready once parent blocker finishes: {readiness_after:?}");
+
+    // 4. swarm::task_create(goal_id = "<existing live task>") atomically writes `subtask_of` +
+    //    bumps `tasks:dag_epoch` + populates `parent_id` on `task.created` even with `goal_sync` off,
+    //    while `goal_id = "new"` stays a no-op (zero wrapper creation).
+    let ep_before = impromptu_tasks::read_dag_epoch_state(
+        store.node_get(impromptu_tasks::TASKS_DAG_EPOCH_NODE_ID).unwrap().as_ref(),
+    )
+    .0;
+    let before_seq = store.head_seq().unwrap();
+    let child_via_goal_id = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            title: "Child attached via goal_id".into(),
+            goal_id: Some(t1.node.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !store
+            .edge_list_kind(
+                Some(&child_via_goal_id.task.id),
+                Some(&Handle::Node(t1.node.id.clone()).as_str()),
+                Some(impromptu_tasks::EDGE_KIND_SUBTASK_OF),
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let ep_after = impromptu_tasks::read_dag_epoch_state(
+        store.node_get(impromptu_tasks::TASKS_DAG_EPOCH_NODE_ID).unwrap().as_ref(),
+    )
+    .0;
+    assert!(ep_after > ep_before, "goal_id attachment must bump dag_epoch");
+    let created_ev = store
+        .events_since(before_seq, None)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == impromptu_tasks::EVENT_TASK_CREATED && e.target == child_via_goal_id.task.id)
+        .expect("task.created event emitted");
+    assert_eq!(created_ev.payload["parent_id"], json!(t1.node.id));
+
+    let standalone_new = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            title: "Standalone new".into(),
+            goal_id: Some("new".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        store
+            .edge_list_kind(
+                Some(&standalone_new.task.id),
+                None,
+                Some(impromptu_tasks::EDGE_KIND_SUBTASK_OF),
+            )
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tasks_review_single_owner_parity_approved_event_waiting_defer_strict_schema_and_bare_caller()
+{
+    use impromptu_store::{NodeKind, NodeSchema};
+    use impromptu_swarm::review_gate::{ReviewGate, EVENT_TASK_APPROVED};
+    use impromptu_swarm::{
+        goal_upsert, set_waiting_on_typed, GoalUpsertReq, SetWaitingOnReq, WaitingGraphSchemas,
+        EDGE_KIND_AWAITS, EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED,
+    };
+    use impromptu_tasks::{
+        create_task_in_store, review_task_in_store, DefectClass, TaskEngine,
+        EVENT_REVIEW_DEFECT_RECORDED, EVENT_REVIEW_SHIFT_LEFT, TASKS_PLUGIN_TOML,
+    };
+
+    // 1. Manifest parity: `plugins/tasks/plugin.toml` declares every lifecycle event emitted by
+    //    `review_task_in_store` in both `lifecycle_emits` and `[capabilities].emit_allow`.
+    let manifest: Value = impromptu_core::config::parse_toml_str(TASKS_PLUGIN_TOML).unwrap();
+    let lifecycle: Vec<&str> = manifest["lifecycle_emits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let emit_allow: Vec<&str> = manifest["capabilities"]["emit_allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for ev in [
+        EVENT_TASK_APPROVED,
+        EVENT_REVIEW_DEFECT_RECORDED,
+        EVENT_REVIEW_SHIFT_LEFT,
+        EVENT_WAIT_OPENED,
+        EVENT_WAIT_RESOLVED,
+        "message",
+    ] {
+        assert!(lifecycle.contains(&ev), "missing {ev} in tasks lifecycle_emits");
+        assert!(emit_allow.contains(&ev), "missing {ev} in tasks capabilities.emit_allow");
+    }
+
+    // 2. Production `TaskEngine::new` auto-registers `TasksSchemaProvider` idempotently and
+    //    co-registers cleanly with `configure_swarm_store` (`SwarmSchemaProvider` +
+    //    `WaitingGraphSchemas`) under strict `enforce_registered_schemas = true` (including
+    //    `goal_upsert_via_tasks`, `commit_review_with_defect`, `task.approved`, `waiting:*` +
+    //    `awaits` edges, live `thread_id` audit note, and bare caller principals).
+    let store = Arc::new(in_memory_store());
+    configure_swarm_store(&store);
+    let _engine = TaskEngine::new(Arc::clone(&store));
+    store.register_schema_provider(&WaitingGraphSchemas).unwrap();
+    for kind in ["actor", "agent", "human", "state"] {
+        let _ = store.register_node_schema(NodeSchema::new(NodeKind::new(kind).unwrap()));
+    }
+    store
+        .install_hook_plugin(&impromptu_tasks::TaskDag::default())
+        .unwrap();
+    store
+        .install_hook_plugin(&ReviewGate {
+            default_required_approvals: 2,
+            ..ReviewGate::default()
+        })
+        .unwrap();
+    // Register a human actor so bare "alice" resolves to `human:alice`.
+    store
+        .node_put(
+            &Caller::new("human:alice"),
+            NodePutReq {
+                id: Some("human:alice".into()),
+                tags: vec!["actor".into(), "human".into()],
+                body: json!({ "id": "alice" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store.set_enforce_registered_schemas(true).unwrap();
+
+    // `goal_upsert` (backed by `goal_upsert_via_tasks`) passes under strict co-registered
+    // Swarm + Tasks schemas.
+    let goal = goal_upsert(
+        &store,
+        &Caller::new("agent:lead"),
+        GoalUpsertReq {
+            title: Some("Ship M3 single-owner tasks".into()),
+            summary: Some("Verify strict co-registered schemas".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(goal.goal.body["title"], json!("Ship M3 single-owner tasks"));
+
+    // Seed a live root thread message + an `in_review` task without explicit `required_approvals`.
+    let root = store
+        .node_put(
+            &Caller::new("agent:lead"),
+            NodePutReq {
+                id: Some("thread-r2".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({ "body": "Task root thread", "channel": "main" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let created = create_task_in_store(
+        &store,
+        &Caller::new("agent:worker1"),
+        TaskCreateReq {
+            title: "Strict review parity".into(),
+            owner: Some("agent:worker1".into()),
+            status: Some(TaskStatus::InReview),
+            thread_id: Some(root.id.clone()),
+            channel: Some("main".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tid = created.task.id.clone();
+    set_waiting_on_typed(
+        &store,
+        &Caller::new("agent:worker1"),
+        SetWaitingOnReq {
+            node_id: tid.clone(),
+            add: vec!["agent:rev1".into(), "role:reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 3. `changes` + `defect_class` from bare caller `"rev1"` passes strict schema (`ApprovesEdge`
+    //    / `RequestsChangesEdge` `from_actors` + `ReviewGraphNode` `task_revision`/`task_version`/
+    //    `task_post_version`), clears `waiting:agent:rev1` + `waiting:role:reviewer`, opens
+    //    `waiting:agent:worker1` + `awaits` edge, posts thread audit note, and bounces to
+    //    `in_progress`.
+    let bare_rev1 = Caller { principal: "rev1".into() };
+    let bare_alice = Caller { principal: "alice".into() };
+    let chg = review_task_in_store(
+        &store,
+        &bare_rev1,
+        TaskReviewReq {
+            task_id: tid.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("fix edge case".into()),
+            defect_class: Some(DefectClass::Correctness),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(chg.edge.src, "agent:rev1");
+    assert_eq!(chg.task.status, TaskStatus::InProgress);
+    assert!(!chg.node.has_tag("waiting:agent:rev1"));
+    assert!(!chg.node.has_tag("waiting:role:reviewer"));
+    assert!(chg.node.has_tag("waiting:agent:worker1"));
+    let awaits: Vec<String> = store
+        .edge_list_kind(Some(&tid), None, Some(EDGE_KIND_AWAITS))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.dst)
+        .collect();
+    assert_eq!(awaits, vec!["agent:worker1".to_string()]);
+    let aid = chg.audit_post_id.expect("live thread audit post id");
+    let audit_node = store.node_get(&aid).unwrap().unwrap();
+    assert!(audit_node.body["body"].as_str().unwrap().contains("[defect:correctness]"));
+    assert_eq!(
+        store
+            .edge_list_kind(Some(&aid), None, Some("replies_to"))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Move back to `in_review` and arm reviewer waits for 2-reviewer quorum via `ReviewGate`.
+    impromptu_tasks::update_task_in_store(
+        &store,
+        &Caller::new("agent:worker1"),
+        &TasksConfig::default(),
+        TaskUpdateReq {
+            task_id: tid.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    set_waiting_on_typed(
+        &store,
+        &Caller::new("agent:worker1"),
+        SetWaitingOnReq {
+            node_id: tid.clone(),
+            remove: vec!["agent:worker1".into()],
+            add: vec!["agent:rev1".into(), "human:alice".into(), "role:reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 4. 1st approve (bare `"rev1"`) retracts prior `requests_changes`, defers auto-approve to
+    //    `ReviewGate` (`default_required_approvals = 2`) without veto, clears `waiting:agent:rev1`,
+    //    and preserves `waiting:role:reviewer` + `waiting:human:alice`.
+    let r1 = review_task_in_store(
+        &store,
+        &bare_rev1,
+        TaskReviewReq {
+            task_id: tid.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("LGTM 1/2".into()),
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(r1.retracted_verdict, Some(ReviewVerdict::Changes));
+    assert_eq!(r1.approvals, 1);
+    assert_eq!(r1.outstanding_changes, 0);
+    assert!(!r1.quorum_met);
+    assert_eq!(r1.task.status, TaskStatus::InReview);
+    assert!(!r1.node.has_tag("waiting:agent:rev1"));
+    assert!(r1.node.has_tag("waiting:role:reviewer"));
+    assert!(r1.node.has_tag("waiting:human:alice"));
+    assert!(
+        store
+            .events_since(0, Some(500))
+            .unwrap()
+            .iter()
+            .all(|e| e.kind != EVENT_TASK_APPROVED || e.target != tid),
+        "1/2 approval must not emit task.approved prematurely"
+    );
+
+    // 5. 2nd approve (bare `"alice"` -> `human:alice`) meets `2/2` quorum, transitions
+    //    `in_review -> approved`, bumps `updated_at_ms`, clears `waiting:human:alice` +
+    //    `waiting:role:reviewer` + all `awaits` edges, and emits `task.approved` + `wait.resolved`.
+    let r2 = review_task_in_store(
+        &store,
+        &bare_alice,
+        TaskReviewReq {
+            task_id: tid.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("LGTM 2/2".into()),
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(r2.edge.src, "human:alice");
+    assert_eq!(r2.approvals, 2);
+    assert!(r2.quorum_met);
+    assert_eq!(r2.task.status, TaskStatus::Approved);
+    assert!(r2.node.body["updated_at_ms"].as_i64().is_some_and(|ts| ts > 0));
+    assert!(!r2.node.has_tag("waiting:human:alice"));
+    assert!(!r2.node.has_tag("waiting:role:reviewer"));
+    assert!(store
+        .edge_list_kind(Some(&tid), None, Some(EDGE_KIND_AWAITS))
+        .unwrap()
+        .is_empty());
+
+    let evs = store.events_since(0, Some(500)).unwrap();
+    let approved_evs: Vec<_> = evs
+        .iter()
+        .filter(|e| e.kind == EVENT_TASK_APPROVED && e.target == tid)
+        .collect();
+    assert_eq!(approved_evs.len(), 1, "expected exactly 1 task.approved event");
+    assert_eq!(approved_evs[0].payload["task_id"], json!(tid));
+    assert_eq!(approved_evs[0].payload["owner"], json!("agent:worker1"));
+    assert_eq!(
+        approved_evs[0].payload["approvers"],
+        json!(["agent:rev1", "human:alice"])
+    );
+    assert!(evs.iter().any(|e| {
+        e.kind == EVENT_WAIT_RESOLVED
+            && e.target == tid
+            && e.payload["wait_target"] == json!("role:reviewer")
+            && e.payload["reason"] == json!("reviewed")
+            && e.payload["wake_via_lifecycle"] == json!(true)
+    }));
+    assert!(evs.iter().any(|e| {
+        e.kind == EVENT_WAIT_OPENED
+            && e.target == tid
+            && e.payload["wait_target"] == json!("agent:worker1")
+            && e.payload["reason"] == json!("changes_requested")
+            && e.payload["wake_via_lifecycle"] == json!(true)
+    }));
+}
+
+

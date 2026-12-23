@@ -36,25 +36,36 @@ subdirectory via `bash verifiers/<stage>.sh`.
         `core/Cargo.toml` dependency allowlist), `plugins/store/` domain
         neutrality, and `plugins/*` cross-plugin isolation (only leaf helper
         `store` may be shared across non-app plugins).
-    -   Enforces protected-directory edit gating (`core/`, `imp/` — unlock with
-        `IMPROMPTU_OWNER_APPROVED_CORE=1`) and per-directory `README.md` sync
-        when running inside a Git checkout.
-    -   Enforces TypeScript-only frontend rules (`ui/` + `plugins/*/ui/`),
+    -   Enforces fail-closed protected-directory edit gating (`core/`, `imp/` —
+        unlock with `IMPROMPTU_OWNER_APPROVED_CORE=1`) across both `.git` and
+        `.jj` (including non-colocated) workspaces.
+    -   Enforces TypeScript-only frontend rules (`ui/` + `plugins/*/ui/`,
+        except the Node CLI build wrapper `ui/tools/build_ui.mjs`),
         `@imp/{theme,core,components}` isolation, supply chain / CSP invariants,
         unified `flywheel` UI feature-map sync, and fail-closed headless Chrome
         CDP coverage & skip guards (`#10a-#10h`: `frontend-esm`, `frontend-dag`,
         `shell-generic`, `token-and-primitive-purity`, `api-and-door-parity`,
         `feature-map-sync`, `bundle-and-supply-chain`,
         `ui-cdp-coverage-and-guard`, plus `<select>` CSS invariants).
-    -   Enforces harness decoupling, performance, door coverage, and skill-path
-        freshness (`#11a-#11i`: `boundary-imp-no-ui`,
+    -   Enforces harness decoupling, performance, door coverage, skill-path
+        freshness, living-spec integrity, structural doc parity, and lean
+        dependency budgets (`#11a-#11p`: `boundary-imp-no-ui`,
         `boundary-provider-neutral`, `boundary-env-channel`,
         `plugin-manifest-sync` incl. `"plugins/*"` glob & `rpc_version = 1`,
         `perf-callback-state-view` banning hot-path `state = "full"` /
         `include_state = true`, `boundary-store-domain`, `security-door-class`
-        incl. networked package-install ban, `docs-skill-paths`, and
-        `ui-skills-inventory-sync`). Validated end-to-end by the 3-agent
+        incl. networked package-install ban, `docs-skill-paths`,
+        `ui-skills-inventory-sync`, `agents-md-sync`, `oss-leak-guard` across
+        `specs/**/*.md` + `release-workflow-paths`, `specs-index-sync`
+        validating `specs/*.md` YAML frontmatter and 1:1 `specs/README.md`
+        bijection, `md-path-allowlist`, `crate-inventory-sync`,
+        `docs-generated-parity`, `docs-dead-paths`, and `dep-budget` enforcing
+        zero `package.json`/npm deps plus the audited `Cargo.toml`
+        external-crate ceiling). Validated end-to-end by the 3-agent
         zero-collision litmus test (`imp/tests/parallel_litmus_test.rs`).
+    -   Enforces the monotonic OSS architecture ratchet (`G1-G11` via
+        `imp inspect arch --check` against `verifiers/arch_ratchet.toml`) when
+        present alongside `imp/Cargo.toml`.
     -   Enforces zero `Mock*`/`MOCK_` in production `src/`, zero
         `#[allow(dead_code)]` or `#[allow(clippy::...)]` in production `src/`,
         zero `Authorization:` / `Bearer` secrets in subprocess `argv`, zero
@@ -96,15 +107,28 @@ subdirectory via `bash verifiers/<stage>.sh`.
      when `UI_CLASS == "none"` unless `--ui`, `--full-ui`, or `--require-cdp`
      / `IMP_REQUIRE_CDP=1` is passed, and auto-enforcing `IMP_REQUIRE_CDP=1`
      with `--ui` or `--full-ui` when UI changes are detected), validates
-     `imp --help`, `--verbose`/`-v` flag parsing, and `imp plugin schema`, and
-     runs `./verifiers/pre_push_audit.sh --skip-tests` when present.
+     `imp --help`, `--verbose`/`-v` flag parsing, and `imp plugin schema`, runs
+     `verifiers/test_create_plugin.py` (deterministic scaffold and drift tests
+     for `skills/create-plugin/` across `asset`, `oop` shell/Rust, and `inproc`
+     flavors, `--with-ui`/`--with-skill`, `imp plugin {check,compat,test}`,
+     Rust compile/test checks, and `SKILL.md` budgets), and runs
+     `./verifiers/pre_push_audit.sh --skip-tests` when present.
 
 4. **Stage 3 — `verifiers/mutants.sh`**:
    - Re-runs `verifiers/doctor.sh --strict` and `cargo test --workspace` to
      verify boundary and behavioral assertions.
    - When `cargo-mutants` is installed (or `REQUIRE_CARGO_MUTANTS=1`), runs
-     `cargo mutants` (`--in-diff` when uncommitted Git changes exist, or
-     workspace/passed target args).
+     `cargo mutants` (`--in-diff` when pending Git or Jujutsu `.jj` Rust changes
+     exist — stripping any ancestor `.jj` subdirectory prefix — `--list` when
+     clean, or `--workspace`/passed target args otherwise; covered by
+     `verifiers/test_mutants.sh`).
+
+- **Installer & release workflow test — `verifiers/test_install.sh`**:
+  Hermetic end-to-end checks for root `install.sh` (POSIX syntax, partial-pipe
+  safety, `SHA256SUMS` verification/rejection, OS/arch + Rosetta mapping,
+  prerequisite detection and non-root safety, atomic idempotent upgrades,
+  `PATH` setup, and token-safe GitHub API downloads) plus static contract
+  checks for `.github/workflows/release.yml`.
 
 ## Environment Overrides
 

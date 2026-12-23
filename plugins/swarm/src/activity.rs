@@ -17,15 +17,19 @@ use crate::actor_bridge::watchdog::{
     ephemeral_for_tasks, is_paged_out_wakeable_actor, EVENT_AGENT_PAGE_IN_FAILED, META_LAST_TURN_MS,
 };
 use crate::actors::{
-    actor_get, actor_patch_meta, agent_list, canonical_actor_id, classify_actor_lifecycle,
-    eval_actor_liveness, strip_agent_prefix, Actor, ActorLifecycle,
+    actor_get, actor_patch_meta, canonical_actor_id, classify_actor_lifecycle, eval_actor_liveness,
+    strip_agent_prefix, Actor, ActorLifecycle, TAG_ACTOR, TAG_AGENT,
 };
 use crate::attention_cap::EVENT_WAKE_DELIVER;
 use crate::conversation::MESSAGE_TAG;
-use crate::edges::{is_non_post_node, DEFAULT_STALE_AFTER_SECS, EDGE_KIND_REPLIES_TO};
+use crate::edges::{
+    is_non_post_node, DEFAULT_STALE_AFTER_SECS, EDGE_KIND_REPLIES_TO, EDGE_KIND_WORKING_ON,
+};
 use crate::process::{now_epoch_ms, opt_trimmed};
 use crate::store_util::sanitize_state_segment;
-use impromptu_store::{Caller, CommitOp, Edge, Node, NodeQuery, Store, STORE_PRINCIPAL};
+use impromptu_store::{
+    Caller, CommitOp, Edge, Node, Store, StoreRead, StoreReadResult, STORE_PRINCIPAL,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -480,7 +484,7 @@ fn collect_object_trigger_nodes(v: &Value, keys: &[&str], out: &mut Vec<String>)
 /// Extracts specific triggering node IDs (preferring `message_id`/`node_id` and coalesced `items`
 /// over `thread_id` so thread-reply turns stay anchored to the reply) plus an optional
 /// `thread_id` fallback hint.
-fn extract_explicit_trigger_refs(payload: &Value) -> (Vec<String>, Option<String>) {
+pub(crate) fn extract_explicit_trigger_refs(payload: &Value) -> (Vec<String>, Option<String>) {
     const TOP_KEYS: &[&str] = &["message_id", "node_id", "task_id"];
     const INNER_KEYS: &[&str] = &["message_id", "node_id", "src", "task_id", "id"];
     let mut nodes = Vec::new();
@@ -677,6 +681,12 @@ fn resolve_actor_target_from_refs(
                     return Some(target);
                 }
             }
+        }
+    }
+    if let Some(raw) = actor.meta.get(crate::goal_pm::META_ORIGIN_THREAD_ID).and_then(Value::as_str)
+    {
+        if let Some(target) = resolve_message_target_cached(store, raw, cache) {
+            return Some(target);
         }
     }
     None
@@ -1152,6 +1162,17 @@ pub fn record_turn_end(
     actor_patch_meta(store, &Caller::new(clean), clean, patch, None)
 }
 
+/// Clears live active-turn metadata after a turn is interrupted by graceful shutdown or
+/// `force_stop` **without** advancing `meta.consumed_wake_seq` or `meta.last_turn_done_ms`, since
+/// the uncommitted wake remains eligible for replay on restart.
+pub fn clear_interrupted_turn(store: &Store, principal: &str) -> Result<Option<Actor>, String> {
+    let clean = strip_agent_prefix(principal);
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    actor_patch_meta(store, &Caller::new(clean), clean, clear_active_turn_patch(), None)
+}
+
 #[derive(Clone, Debug)]
 struct LiveAgentEntry {
     handle: String,
@@ -1311,7 +1332,66 @@ pub fn collect_activity_snapshot(
     now_ms: i64,
     opts: ThreadActivityOpts,
 ) -> Result<ActivitySnapshot, String> {
-    let actors = agent_list(store, None, None)?;
+    let mut init_reads = vec![
+        StoreRead::Nodes {
+            owner: None,
+            tags: vec![TAG_ACTOR.into(), TAG_AGENT.into()],
+            any_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            limit: None,
+        },
+        StoreRead::Edges {
+            src: None,
+            dst: None,
+            kind: Some(EDGE_KIND_WORKING_ON.into()),
+        },
+    ];
+    if opts.pending_wake_ttl_ms > 0 {
+        init_reads.push(StoreRead::Nodes {
+            owner: None,
+            tags: vec![TAG_SWARM_WAKE.into()],
+            any_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            limit: None,
+        });
+    }
+    let snap = store.read_snapshot(init_reads)?;
+    let head_seq = snap.seq;
+    let mut snap_iter = snap.results.into_iter();
+    let actor_nodes = match snap_iter.next() {
+        Some(StoreReadResult::Nodes(rows)) => rows,
+        other => return Err(format!("unexpected actor Nodes result: {other:?}")),
+    };
+    if actor_nodes.is_empty() {
+        return Ok(ActivitySnapshot::default());
+    }
+    let wo_edges = match snap_iter.next() {
+        Some(StoreReadResult::Edges(rows)) => rows,
+        other => return Err(format!("unexpected working_on Edges result: {other:?}")),
+    };
+    let wake_nodes = if opts.pending_wake_ttl_ms > 0 {
+        match snap_iter.next() {
+            Some(StoreReadResult::Nodes(rows)) => rows,
+            other => return Err(format!("unexpected swarm_wake Nodes result: {other:?}")),
+        }
+    } else {
+        Vec::new()
+    };
+    let mut wo_best: BTreeMap<String, (i64, String)> = BTreeMap::new();
+    for e in wo_edges {
+        let Some(target) = e.dst.strip_prefix("node:") else { continue };
+        if wo_best.get(&e.src).is_none_or(|(ts, _)| e.created_at >= *ts) {
+            wo_best.insert(e.src, (e.created_at, target.to_string()));
+        }
+    }
+    let actors: Vec<Actor> = actor_nodes
+        .into_iter()
+        .filter(|n| !n.deleted)
+        .map(|n| {
+            let wo = wo_best.get(&n.id).map(|(_, v)| v.clone());
+            Actor::from_node(&n, wo)
+        })
+        .collect();
     if actors.is_empty() {
         return Ok(ActivitySnapshot::default());
     }
@@ -1481,7 +1561,6 @@ pub fn collect_activity_snapshot(
     }
 
     // Scan trailing StoreEvents for `worker.error` clears and direct/unprojected `wake.deliver`s.
-    let head_seq = store.head_seq()?;
     let since = head_seq.saturating_sub(RECENT_EVENT_SCAN_LIMIT);
     let recent_events = store.events_since(since, Some(RECENT_EVENT_SCAN_LIMIT as usize))?;
     let mut last_err: HashMap<String, (u64, i64)> = HashMap::new();
@@ -1577,10 +1656,6 @@ pub fn collect_activity_snapshot(
         }
 
         // 2. Projected `swarm_wake` state nodes (covers wakes past the 256-event tail window).
-        let wake_nodes = store.node_query(NodeQuery {
-            tags: vec![TAG_SWARM_WAKE.into()],
-            ..Default::default()
-        })?;
         for node in wake_nodes {
             if node.deleted {
                 continue;

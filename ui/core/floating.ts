@@ -62,435 +62,141 @@ export interface FloatingPosition {
   readonly arrowY: number | null;
 }
 
-type LogicalSide = 'top' | 'bottom' | 'start' | 'end';
-type Align = 'center' | 'start' | 'end';
+type LS = 'top' | 'bottom' | 'start' | 'end';
+type Al = 'center' | 'start' | 'end';
+interface Host extends Element { readonly safeWorkRect?: DOMRectReadOnly | { readonly value: DOMRectReadOnly } }
 
-const DEFAULT_PLACEMENT: Placement = 'bottom-start';
-const DEFAULT_OFFSET_PX = 6;
-const SAFE_PADDING_PX = 8;
-const ARROW_EDGE_PADDING_PX = 8;
-
-interface SafeWorkRectHost extends Element {
-  readonly safeWorkRect?: DOMRectReadOnly | { readonly value: DOMRectReadOnly };
-}
-
-function makeDomRect(x: number, y: number, width: number, height: number): DOMRectReadOnly {
-  const w = Math.max(0, width);
-  const h = Math.max(0, height);
-  if (typeof DOMRectReadOnly === 'function') {
-    return new DOMRectReadOnly(x, y, w, h);
-  }
-  return {
-    x,
-    y,
-    width: w,
-    height: h,
-    top: y,
-    right: x + w,
-    bottom: y + h,
-    left: x,
-    toJSON() {
-      return { x, y, width: w, height: h, top: y, right: x + w, bottom: y + h, left: x };
-    },
-  };
-}
-
-function clamp(value: number, min: number, max: number): number {
-  if (max <= min) return min;
-  return Math.min(max, Math.max(min, value));
-}
-
-function roundHalf(value: number): number {
-  const r = Math.round(value * 2) / 2;
-  return r === 0 ? 0 : r;
-}
-
-function parsePlacement(placement: Placement): { side: LogicalSide; align: Align } {
-  const dash = placement.indexOf('-');
-  if (dash === -1) {
-    return { side: placement as LogicalSide, align: 'center' };
-  }
-  return {
-    side: placement.slice(0, dash) as LogicalSide,
-    align: placement.slice(dash + 1) as Align,
-  };
-}
-
-function composePlacement(side: LogicalSide, align: Align): Placement {
-  return align === 'center' ? side : `${side}-${align}`;
-}
-
-function oppositeSide(side: LogicalSide): LogicalSide {
-  switch (side) {
-    case 'top':
-      return 'bottom';
-    case 'bottom':
-      return 'top';
-    case 'start':
-      return 'end';
-    case 'end':
-      return 'start';
-  }
-}
-
-function toPhysicalSide(side: LogicalSide, rtl: boolean): PhysicalSide {
-  if (side === 'start') return rtl ? 'right' : 'left';
-  if (side === 'end') return rtl ? 'left' : 'right';
-  return side;
-}
-
-function readPxVar(style: CSSStyleDeclaration, name: string): number {
-  const raw = style.getPropertyValue(name).trim();
-  if (raw === '') return 0;
-  const parsed = Number.parseFloat(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-}
-
-function isRtlContext(el: Element | null, win: Window | null): boolean {
-  if (!el) return false;
-  if (win && typeof win.getComputedStyle === 'function') {
-    const dir = win.getComputedStyle(el).direction;
-    if (dir === 'rtl') return true;
-    if (dir === 'ltr') return false;
-  }
-  return el.closest('[dir]')?.getAttribute('dir') === 'rtl';
-}
-
-function isRectObject(val: unknown): val is DOMRectReadOnly {
-  return (
-    typeof val === 'object' &&
-    val !== null &&
-    typeof (val as DOMRectReadOnly).left === 'number' &&
-    typeof (val as DOMRectReadOnly).top === 'number' &&
-    typeof (val as DOMRectReadOnly).width === 'number' &&
-    typeof (val as DOMRectReadOnly).height === 'number'
-  );
-}
+const OPP: Record<LS, LS> = { top: 'bottom', bottom: 'top', start: 'end', end: 'start' },
+  SEL = '[data-safe-work-rect]', TO = '--imp-transform-origin', INF = Infinity,
+  mx = Math.max, mn = Math.min, fl = Math.floor, F = Number.isFinite, pf = parseFloat,
+  mkR = (x: number, y: number, W: number, H: number): DOMRectReadOnly => {
+    let w = mx(0, W), h = mx(0, H);
+    if (typeof DOMRectReadOnly === 'function') return new DOMRectReadOnly(x, y, w, h);
+    let r = { x, y, width: w, height: h, top: y, right: x + w, bottom: y + h, left: x };
+    return { ...r, toJSON: () => ({ ...r }) };
+  },
+  clp = (v: number, a: number, b: number): number => b <= a ? a : mn(b, mx(a, v)),
+  rh = (v: number): number => Math.round(v * 2) / 2 || 0,
+  phys = (s: LS, rtl: boolean): PhysicalSide => s === 'start' ? (rtl ? 'right' : 'left') : s === 'end' ? (rtl ? 'left' : 'right') : s,
+  isV = (s: PhysicalSide): boolean => s === 'top' || s === 'bottom',
+  isR = (v: unknown): v is DOMRectReadOnly => !!v && typeof v === 'object' && ['left', 'top', 'width', 'height'].every((k) => typeof (v as Record<string, unknown>)[k] === 'number'),
+  pPx = (r: string): number => { if (!r) return INF; let n = r.endsWith('px') ? pf(r) : -1; return F(n) ? n : -1; },
+  ms = (el: HTMLElement): { width: number; height: number } => {
+    let width = el.offsetWidth, height = el.offsetHeight;
+    if (width > 0 || height > 0) return { width, height };
+    let r = el.getBoundingClientRect();
+    return { width: r.width, height: r.height };
+  },
+  on = (t: EventTarget | null | undefined, e: string, fn: (ev: Event) => void, o: AddEventListenerOptions): void => { t?.addEventListener(e, fn, o); };
 
 /**
  * Resolves the active `safeWorkRect` from an enclosing `[data-safe-work-rect]` host or `visualViewport`
  * minus `--imp-reserve-{top,bottom,start,end}`, `--imp-inset-{top,right,bottom,left}`, and `--imp-inset-kb`.
  */
-export function resolveSafeWorkRect(context?: Element | null): DOMRectReadOnly {
-  const doc = context?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
-  const win = doc?.defaultView ?? (typeof window !== 'undefined' ? window : null);
-  if (!doc || !win) return makeDomRect(0, 0, 0, 0);
-
-  const shell = (context?.closest?.('[data-safe-work-rect]') ??
-    doc.querySelector('[data-safe-work-rect]')) as SafeWorkRectHost | null;
-  if (shell?.safeWorkRect !== undefined) {
-    const candidate = shell.safeWorkRect;
-    if (isRectObject(candidate)) return candidate;
-    if (typeof candidate === 'object' && candidate !== null && isRectObject(candidate.value)) {
-      return candidate.value;
-    }
-  }
-
-  const vv = win.visualViewport;
-  const vpLeft = vv?.offsetLeft ?? 0;
-  const vpTop = vv?.offsetTop ?? 0;
-  const vpWidth = vv?.width ?? win.innerWidth;
-  const vpHeight = vv?.height ?? win.innerHeight;
-  const vpRight = vpLeft + vpWidth;
-  const vpBottom = vpTop + vpHeight;
-
-  const source = shell ?? doc.documentElement;
-  const style = win.getComputedStyle(source);
-  const rtl = style.direction === 'rtl';
-
-  const reserveTop = readPxVar(style, '--imp-reserve-top');
-  const reserveBottom = readPxVar(style, '--imp-reserve-bottom');
-  const reserveStart = readPxVar(style, '--imp-reserve-start');
-  const reserveEnd = readPxVar(style, '--imp-reserve-end');
-  const reserveLeft = rtl ? reserveEnd : reserveStart;
-  const reserveRight = rtl ? reserveStart : reserveEnd;
-
-  const insetTop = readPxVar(style, '--imp-inset-top');
-  const insetRight = readPxVar(style, '--imp-inset-right');
-  const insetBottom = readPxVar(style, '--imp-inset-bottom');
-  const insetLeft = readPxVar(style, '--imp-inset-left');
-
-  // Avoid double-counting keyboard height already deducted from `visualViewport.height`.
-  const kbVar = readPxVar(style, '--imp-inset-kb');
-  const vvShrink = Math.max(0, win.innerHeight - vpBottom);
-  const extraKb = Math.max(0, kbVar - vvShrink);
-
-  const left = vpLeft + Math.max(reserveLeft, insetLeft);
-  const top = vpTop + Math.max(reserveTop, insetTop);
-  const right = vpRight - Math.max(reserveRight, insetRight);
-  const bottom = vpBottom - Math.max(reserveBottom, insetBottom) - extraKb;
-
-  return makeDomRect(left, top, right - left, bottom - top);
+export function resolveSafeWorkRect(ctx?: Element | null): DOMRectReadOnly {
+  let d = ctx?.ownerDocument ?? (typeof document !== 'undefined' ? document : null),
+    w = d?.defaultView ?? (typeof window !== 'undefined' ? window : null);
+  if (!d || !w) return mkR(0, 0, 0, 0);
+  let sh = (ctx?.closest?.(SEL) ?? d.querySelector(SEL)) as Host | null, h = sh?.safeWorkRect;
+  if (isR(h)) return h;
+  if (h && typeof h === 'object' && isR(h.value)) return h.value;
+  let vv = w.visualViewport, vL = vv?.offsetLeft ?? 0, vT = vv?.offsetTop ?? 0,
+    vR = vL + (vv?.width ?? w.innerWidth), vB = vT + (vv?.height ?? w.innerHeight),
+    st = w.getComputedStyle(sh ?? d.documentElement), rtl = st.direction === 'rtl',
+    px = (k: string): number => { let n = pf(st.getPropertyValue('--imp-' + k)); return F(n) && n > 0 ? n : 0; },
+    rs = px('reserve-start'), re = px('reserve-end'),
+    kb = mx(0, px('inset-kb') - mx(0, w.innerHeight - vB)),
+    l = vL + mx(rtl ? re : rs, px('inset-left')), t = vT + mx(px('reserve-top'), px('inset-top'));
+  return mkR(l, t, vR - mx(rtl ? rs : re, px('inset-right')) - l, vB - mx(px('reserve-bottom'), px('inset-bottom')) - kb - t);
 }
 
 /** Pure deterministic Top-Layer placement solver (flip, shift, clamp, arrow, `--imp-transform-origin`). */
-export function computeFloatingPosition(input: ComputeFloatingInput): FloatingPosition {
-  const { anchorRect: anchor, safeRect: safe } = input;
-  const floatW = Math.max(0, input.floatingSize.width);
-  const floatH = Math.max(0, input.floatingSize.height);
-  const offset = input.offset ?? DEFAULT_OFFSET_PX;
-  const doFlip = input.flip ?? true;
-  const doShift = input.shift ?? true;
-  const rtl = input.rtl ?? false;
-  const rawPad = Math.max(0, input.padding ?? SAFE_PADDING_PX);
-
-  const padX = safe.width >= rawPad * 2 ? rawPad : 0;
-  const padY = safe.height >= rawPad * 2 ? rawPad : 0;
-  const minX = safe.left + padX;
-  const maxX = safe.right - padX;
-  const minY = safe.top + padY;
-  const maxY = safe.bottom - padY;
-  const innerW = Math.max(0, maxX - minX);
-  const innerH = Math.max(0, maxY - minY);
-
-  const parsed = parsePlacement(input.placement ?? DEFAULT_PLACEMENT);
-  let logicalSide = parsed.side;
-  const align = parsed.align;
-
-  const spaceFor = (phys: PhysicalSide): number => {
-    switch (phys) {
-      case 'top':
-        return anchor.top - offset - minY;
-      case 'bottom':
-        return maxY - (anchor.bottom + offset);
-      case 'left':
-        return anchor.left - offset - minX;
-      case 'right':
-        return maxX - (anchor.right + offset);
-    }
-  };
-
-  let side = toPhysicalSide(logicalSide, rtl);
-  const needed = side === 'top' || side === 'bottom' ? floatH : floatW;
-  const primarySpace = spaceFor(side);
-
-  if (doFlip && needed > primarySpace) {
-    const altLogical = oppositeSide(logicalSide);
-    const altPhysical = toPhysicalSide(altLogical, rtl);
-    if (spaceFor(altPhysical) > primarySpace) {
-      logicalSide = altLogical;
-      side = altPhysical;
-    }
+export function computeFloatingPosition(i: ComputeFloatingInput): FloatingPosition {
+  let { anchorRect: a, safeRect: s, arrowSize: ar, floatingSize: fs } = i,
+    off = i.offset ?? 6, sh = i.shift ?? !0, rtl = i.rtl ?? !1, rp = mx(0, i.padding ?? 8),
+    px = s.width >= rp * 2 ? rp : 0, py = s.height >= rp * 2 ? rp : 0,
+    x0 = s.left + px, x1 = s.right - px, y0 = s.top + py, y1 = s.bottom - py,
+    iw = mx(0, x1 - x0), ih = mx(0, y1 - y0),
+    [ls, al = 'center'] = (i.placement ?? 'bottom-start').split('-') as [LS, Al?],
+    sp: Record<PhysicalSide, number> = { top: a.top - off - y0, bottom: y1 - a.bottom - off, left: a.left - off - x0, right: x1 - a.right - off },
+    side = phys(ls, rtl), vt = isV(side), fw = mx(0, fs.width), fh = mx(0, fs.height);
+  if ((i.flip ?? !0) && (vt ? fh : fw) > sp[side]) {
+    let o = OPP[ls], op = phys(o, rtl);
+    if (sp[op] > sp[side]) { ls = o; side = op; }
   }
-
-  const chosenSpace = spaceFor(side);
-  const isVertical = side === 'top' || side === 'bottom';
-
-  const maxWidth = isVertical
-    ? innerW
-    : chosenSpace > 0
-      ? Math.min(innerW, chosenSpace)
-      : innerW;
-  const maxHeight = !isVertical
-    ? innerH
-    : chosenSpace > 0
-      ? Math.min(innerH, chosenSpace)
-      : innerH;
-
-  const effW = Math.min(floatW, maxWidth);
-  const effH = Math.min(floatH, maxHeight);
-
-  let x: number;
-  let y: number;
-
-  if (isVertical) {
-    y = side === 'bottom' ? anchor.bottom + offset : anchor.top - offset - effH;
-    if (align === 'start') {
-      x = rtl ? anchor.right - effW : anchor.left;
-    } else if (align === 'end') {
-      x = rtl ? anchor.left : anchor.right - effW;
-    } else {
-      x = anchor.left + (anchor.width - effW) * 0.5;
-    }
-  } else {
-    x = side === 'right' ? anchor.right + offset : anchor.left - offset - effW;
-    if (align === 'start') {
-      y = anchor.top;
-    } else if (align === 'end') {
-      y = anchor.bottom - effH;
-    } else {
-      y = anchor.top + (anchor.height - effH) * 0.5;
-    }
-  }
-
-  if (doShift) {
-    x = clamp(x, minX, maxX - effW);
-    y = clamp(y, minY, maxY - effH);
-  } else {
-    // Even without cross-axis padding shift, never escape the outer `safeWorkRect`.
-    x = clamp(x, safe.left, safe.right - effW);
-    y = clamp(y, safe.top, safe.bottom - effH);
-  }
-
-  const anchorCenterX = anchor.left + anchor.width * 0.5;
-  const anchorCenterY = anchor.top + anchor.height * 0.5;
-
-  let originX: number;
-  let originY: number;
-  if (side === 'bottom') {
-    originX = clamp(anchorCenterX - x, 0, effW);
-    originY = 0;
-  } else if (side === 'top') {
-    originX = clamp(anchorCenterX - x, 0, effW);
-    originY = effH;
-  } else if (side === 'right') {
-    originX = 0;
-    originY = clamp(anchorCenterY - y, 0, effH);
-  } else {
-    originX = effW;
-    originY = clamp(anchorCenterY - y, 0, effH);
-  }
-
-  let arrowX: number | null = null;
-  let arrowY: number | null = null;
-  if (input.arrowSize) {
-    const aw = Math.max(0, input.arrowSize.width);
-    const ah = Math.max(0, input.arrowSize.height);
-    if (isVertical) {
-      const pad = Math.min(ARROW_EDGE_PADDING_PX, Math.max(0, (effW - aw) * 0.5));
-      arrowX = roundHalf(clamp(anchorCenterX - x - aw * 0.5, pad, effW - aw - pad));
-    } else {
-      const pad = Math.min(ARROW_EDGE_PADDING_PX, Math.max(0, (effH - ah) * 0.5));
-      arrowY = roundHalf(clamp(anchorCenterY - y - ah * 0.5, pad, effH - ah - pad));
-    }
-  }
-
+  let ch = sp[side], mw = !vt && ch > 0 ? mn(iw, ch) : iw, mh = vt && ch > 0 ? mn(ih, ch) : ih,
+    ew = mn(fw, mw), eh = mn(fh, mh),
+    rx = vt ? (al === 'center' ? a.left + (a.width - ew) * 0.5 : (al === 'start') !== rtl ? a.left : a.right - ew) : side === 'right' ? a.right + off : a.left - off - ew,
+    ry = vt ? (side === 'bottom' ? a.bottom + off : a.top - off - eh) : al === 'start' ? a.top : al === 'end' ? a.bottom - eh : a.top + (a.height - eh) * 0.5,
+    x = clp(rx, sh ? x0 : s.left, (sh ? x1 : s.right) - ew),
+    y = clp(ry, sh ? y0 : s.top, (sh ? y1 : s.bottom) - eh),
+    cx = a.left + a.width * 0.5, cy = a.top + a.height * 0.5,
+    ox = vt ? clp(cx - x, 0, ew) : side === 'right' ? 0 : ew,
+    oy = vt ? (side === 'bottom' ? 0 : eh) : clp(cy - y, 0, eh),
+    ap = (c: number, st: number, n: number, r: number): number => { let z = mx(0, r), p = mn(8, mx(0, (n - z) * 0.5)); return rh(clp(c - st - z * 0.5, p, n - z - p)); };
   return {
-    x: roundHalf(x),
-    y: roundHalf(y),
-    placement: composePlacement(logicalSide, align),
-    side,
-    maxWidth: Math.max(0, Math.floor(maxWidth)),
-    maxHeight: Math.max(0, Math.floor(maxHeight)),
-    transformOrigin: `${roundHalf(originX)}px ${roundHalf(originY)}px`,
-    arrowX,
-    arrowY,
+    x: rh(x), y: rh(y), placement: al === 'center' ? ls : `${ls}-${al}`, side,
+    maxWidth: mx(0, fl(mw)), maxHeight: mx(0, fl(mh)),
+    transformOrigin: `${rh(ox)}px ${rh(oy)}px`,
+    arrowX: ar && vt ? ap(cx, x, ew, ar.width) : null,
+    arrowY: ar && !vt ? ap(cy, y, eh, ar.height) : null,
   };
-}
-
-function measureUnscaled(el: HTMLElement): { width: number; height: number } {
-  const ow = el.offsetWidth;
-  const oh = el.offsetHeight;
-  if (ow > 0 || oh > 0) {
-    return { width: ow, height: oh };
-  }
-  const rect = el.getBoundingClientRect();
-  return { width: rect.width, height: rect.height };
 }
 
 /** Positions a Top-Layer `popover="manual"` surface against `anchor` and keeps it live until `signal` aborts. */
-export function attachFloating(
-  anchor: HTMLElement,
-  floating: HTMLElement,
-  opts: FloatingOptions,
-): { update(): void } {
-  const { signal } = opts;
-  if (signal.aborted) {
-    return { update: () => {} };
-  }
-
-  const doc = floating.ownerDocument;
-  const win = doc.defaultView;
-  let rafId: number | null = null;
-
-  // Override UA Top-Layer `[popover] { inset: 0; margin: auto }` centering while preserving CSS `transform`.
-  floating.style.position = 'fixed';
-  floating.style.inset = 'auto';
-  floating.style.margin = '0';
-
-  const update = (): void => {
-    if (signal.aborted || !anchor.isConnected || !floating.isConnected) return;
-
-    const safe = opts.safeRect ? opts.safeRect() : resolveSafeWorkRect(anchor);
-    const anchorRect = anchor.getBoundingClientRect();
-    const rtl = isRtlContext(anchor, win);
-
-    // Reset prior viewport clamp in the same task before measuring so reopening room flips accurately.
-    floating.style.maxInlineSize = '';
-    floating.style.maxBlockSize = '';
-    if (opts.matchWidth) {
-      const innerMax = Math.max(0, safe.width - (safe.width >= SAFE_PADDING_PX * 2 ? SAFE_PADDING_PX * 2 : 0));
-      const matched = Math.min(anchorRect.width, innerMax);
-      floating.style.inlineSize = `${roundHalf(matched)}px`;
-    }
-
-    const floatingSize = measureUnscaled(floating);
-    const arrowSize = opts.arrow ? measureUnscaled(opts.arrow) : undefined;
-
-    const pos = computeFloatingPosition({
-      anchorRect,
-      floatingSize,
-      safeRect: safe,
-      rtl,
-      ...(opts.placement !== undefined ? { placement: opts.placement } : {}),
-      ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
-      ...(opts.flip !== undefined ? { flip: opts.flip } : {}),
-      ...(opts.shift !== undefined ? { shift: opts.shift } : {}),
-      ...(arrowSize !== undefined ? { arrowSize } : {}),
-    });
-
-    floating.style.left = `${pos.x}px`;
-    floating.style.top = `${pos.y}px`;
-    floating.style.maxInlineSize = `${pos.maxWidth}px`;
-    floating.style.maxBlockSize = `${pos.maxHeight}px`;
-    floating.style.setProperty('--imp-transform-origin', pos.transformOrigin);
-    floating.dataset.placement = pos.placement;
-    floating.dataset.side = pos.side;
-
-    if (opts.arrow) {
-      opts.arrow.style.position = 'absolute';
-      opts.arrow.style.left = pos.arrowX !== null ? `${pos.arrowX}px` : '';
-      opts.arrow.style.top = pos.arrowY !== null ? `${pos.arrowY}px` : '';
-      opts.arrow.dataset.side = pos.side;
-    }
-  };
-
-  const schedule = (): void => {
-    if (signal.aborted || rafId !== null) return;
-    if (win && typeof win.requestAnimationFrame === 'function') {
-      rafId = win.requestAnimationFrame(() => {
-        rafId = null;
-        update();
-      });
-    } else {
-      update();
-    }
-  };
-
-  let observer: ResizeObserver | null = null;
-  if (typeof ResizeObserver === 'function') {
-    observer = new ResizeObserver(schedule);
-    observer.observe(anchor);
-    observer.observe(floating);
-    const shell = anchor.closest('[data-safe-work-rect]');
-    if (shell) observer.observe(shell);
-  }
-
-  if (win) {
-    win.addEventListener('scroll', schedule, { capture: true, passive: true, signal });
-    win.addEventListener('resize', schedule, { passive: true, signal });
-    const vv = win.visualViewport;
-    if (vv) {
-      vv.addEventListener('resize', schedule, { passive: true, signal });
-      vv.addEventListener('scroll', schedule, { passive: true, signal });
-    }
-  }
-
-  signal.addEventListener(
-    'abort',
-    () => {
-      if (rafId !== null && win && typeof win.cancelAnimationFrame === 'function') {
-        win.cancelAnimationFrame(rafId);
-        rafId = null;
+export function attachFloating(a: HTMLElement, f: HTMLElement, o: FloatingOptions): { update(): void } {
+  let { signal: sig, arrow: ar } = o;
+  if (sig.aborted) return { update: () => {} };
+  let d = f.ownerDocument, w = d.defaultView, s = f.style, ds = f.dataset, raf: number | null = null,
+    set = (k: 'left' | 'top' | 'maxInlineSize' | 'maxBlockSize' | 'inlineSize', v: number): void => { let t = v + 'px'; if (s[k] !== t) s[k] = t; },
+    update = (): void => {
+      if (sig.aborted || !a.isConnected || !f.isConnected) return;
+      let sr = o.safeRect ? o.safeRect() : resolveSafeWorkRect(a),
+        rc = a.getBoundingClientRect(), dr = w?.getComputedStyle?.(a).direction,
+        rtl = dr === 'rtl' || (dr !== 'ltr' && a.closest('[dir]')?.getAttribute('dir') === 'rtl');
+      if (o.matchWidth) set('inlineSize', rh(mn(rc.width, mx(0, sr.width - (sr.width >= 16 ? 16 : 0)))));
+      let as = ar ? ms(ar) : undefined,
+        slv = (floatingSize: { readonly width: number; readonly height: number }) => computeFloatingPosition({ ...o, anchorRect: rc, floatingSize, safeRect: sr, rtl, ...(as ? { arrowSize: as } : {}) }),
+        pw = pPx(s.maxInlineSize), ph = pPx(s.maxBlockSize), sz = ms(f), p = slv(sz),
+        sv: [Element, number, number][] = [];
+      if (pw < INF || ph < INF) {
+        let pb = slv({ width: INF, height: INF }), fp = pb.side !== p.side, vt = isV(p.side),
+          nw = pw < INF && (mx(p.maxWidth, pb.maxWidth) > pw || (!vt && fp)),
+          nh = ph < INF && sz.height >= ph - 1 && (mx(p.maxHeight, pb.maxHeight) > ph || (vt && fp));
+        if (nw || nh) {
+          for (let e of [f, ...f.querySelectorAll('*')]) if (e.scrollTop || e.scrollLeft) sv.push([e, e.scrollTop, e.scrollLeft]);
+          if (nw) s.maxInlineSize = '';
+          if (nh) s.maxBlockSize = '';
+          p = slv(ms(f));
+        }
       }
-      if (observer !== null) {
-        observer.disconnect();
-        observer = null;
+      set('left', p.x); set('top', p.y); set('maxInlineSize', p.maxWidth); set('maxBlockSize', p.maxHeight);
+      if (s.getPropertyValue(TO) !== p.transformOrigin) s.setProperty(TO, p.transformOrigin);
+      if (ds.placement !== p.placement) ds.placement = p.placement;
+      if (ds.side !== p.side) ds.side = p.side;
+      for (let [e, t, l] of sv) { if (e.scrollTop !== t) e.scrollTop = t; if (e.scrollLeft !== l) e.scrollLeft = l; }
+      if (ar) {
+        let st = ar.style;
+        st.position = 'absolute';
+        st.left = p.arrowX !== null ? p.arrowX + 'px' : '';
+        st.top = p.arrowY !== null ? p.arrowY + 'px' : '';
+        ar.dataset.side = p.side;
       }
     },
-    { once: true },
-  );
-
+    sch = (): void => {
+      if (sig.aborted || raf !== null) return;
+      if (w?.requestAnimationFrame) raf = w.requestAnimationFrame(() => { raf = null; update(); });
+      else update();
+    },
+    ro = typeof ResizeObserver === 'function' ? new ResizeObserver(sch) : null;
+  s.position = 'fixed'; s.inset = 'auto'; s.margin = '0';
+  if (ro) { ro.observe(a); ro.observe(f); let sh = a.closest(SEL); if (sh) ro.observe(sh); }
+  if (w) {
+    let po = { passive: !0, signal: sig }, vv = w.visualViewport;
+    on(w, 'scroll', (e) => { let t = e.target, n = t as Node | null; if (t === d || t === w || (n?.nodeType && n !== a && !f.contains(n) && n.contains(a))) sch(); }, { capture: !0, ...po });
+    on(w, 'resize', sch, po); on(vv, 'resize', sch, po); on(vv, 'scroll', sch, po);
+  }
+  on(sig, 'abort', () => { if (raf !== null) w?.cancelAnimationFrame?.(raf); raf = null; ro?.disconnect(); ro = null; }, { once: !0 });
   update();
   return { update };
 }

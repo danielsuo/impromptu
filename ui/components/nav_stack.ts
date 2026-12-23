@@ -1,9 +1,10 @@
 // Cohort-S Component #98: <imp-nav-stack> — mobile live-child push/pop stack w/ RTL edge swipe-back, CloseWatcher & keepAlive (ui/SPEC.md §§3.1, 7.3 #98).
 import { type DrivableHandle, type JsonObject, attachDrivable } from '../core/drivable';
-import { getActiveModalRoot, getResponderChain, hasOpenOverlay, isElementInert, isElementVisible, registerEscapePreemptor } from '../core/focus';
+import { getActiveModalRoot, getResponderChain, hasOpenOverlay, isEditableElement, isElementInert, isElementVisible, registerEscapePreemptor } from '../core/focus';
 import { APP_EDGE_BACK_MAX_PX, OS_EDGE_GUARD_PX, attachDrag } from '../core/gesture';
 import { type SpringController, isReducedMotion, spring } from '../core/motion';
 import { emitEvent, moveChild } from './element';
+import { shouldSuppressAutoFocus } from './omnibox_helpers';
 
 export const IMP_NAV_STACK_TAG = 'imp-nav-stack' as const;
 export type NavPopReason = 'swipe' | 'escape' | 'close-watcher' | 'popstate' | 'command' | 'programmatic';
@@ -62,8 +63,12 @@ function isBlocked(host: HTMLElement): boolean {
   return false;
 }
 function focusInto(view: HTMLElement, pref?: HTMLElement | null): void {
-  if (pref?.isConnected && !isElementInert(pref) && isElementVisible(pref)) { pref.focus({ preventScroll: true }); return; }
-  const t = view.querySelector<HTMLElement>('[autofocus]') ?? [...view.querySelectorAll<HTMLElement>(FOCUSABLE)].find(isElementVisible);
+  const skipEdit = shouldSuppressAutoFocus(view.ownerDocument?.defaultView);
+  const ok = (el: HTMLElement | null | undefined): el is HTMLElement =>
+    Boolean(el?.isConnected && !isElementInert(el) && isElementVisible(el) && (!skipEdit || (!isEditableElement(el) && !el.closest?.('imp-omnibox, imp-composer'))));
+  if (ok(pref)) { pref.focus({ preventScroll: true }); return; }
+  const af = view.querySelector<HTMLElement>('[autofocus]');
+  const t = (ok(af) ? af : null) ?? [...view.querySelectorAll<HTMLElement>(FOCUSABLE)].find(ok);
   if (t) t.focus({ preventScroll: true }); else { if (!view.hasAttribute('tabindex')) view.tabIndex = -1; view.focus({ preventScroll: true }); }
 }
 

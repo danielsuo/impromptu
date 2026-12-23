@@ -1,14 +1,13 @@
-//! Thin `core::emit::EmitRouter` bridge, `emit_event` tool, `[net-events]` config, and OOP
+//! Thin `core::emit::EmitRouter` bridge, `[net-events]` config, and OOP
 //! `impromptu-net` RPC bridge (`net/emit`, `net/probe`, `net/serve`). All `http(s)://` and
-//! `unix://` transport & `axum` serving live exclusively in `plugins/net/`.
+//! `unix://` transport, `emit_event` tool, & `axum` serving live exclusively in `plugins/net/`.
 
 use impromptu_core::emit::{EmitRouter, EmitStatus};
 use impromptu_core::{lock_or_recover, Context, Event, Func, Output};
 use impromptu_core::config::{config_path, try_load_config_section};
 use impromptu_core::plugin::{load_plugins_from_config, load_plugins_from_roots, resolve_bare_plugin_exe, Capability, CapabilitySet, PluginSpec};
 use impromptu_turn::plugin::ExecPlugins;
-use impromptu_turn::JsonSchema;
-use impromptu_turn::{ContextToolExt, ContextTurnExt, EventPartsExt, FuncToolExt, InputTurnExt};
+use impromptu_turn::{ContextTurnExt, EventPartsExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::future::Future;
@@ -129,80 +128,6 @@ pub fn load_net_config(ctx: &Context) -> NetEventsConfig {
 
 fn trimmed(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|s| !s.is_empty())
-}
-
-fn parse_priority(v: &Value) -> i32 {
-    match v {
-        Value::Number(n) => n.as_i64().unwrap_or(0).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-        Value::Bool(true) => 1,
-        _ => 0,
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct EmitEventArgs {
-    #[serde(default)]
-    target: Option<String>,
-    #[serde(default)]
-    targets: Vec<String>,
-    kind: String,
-    #[serde(default)]
-    payload: Value,
-    #[serde(default)]
-    priority: Value,
-    #[serde(default)]
-    delay_ms: Option<u64>,
-}
-
-pub fn emit_event_tool(router: &Arc<EventRouter>) -> Func {
-    let router = router.router.clone();
-    let desc = "Emit an event to self (optionally delayed by delay_ms) or to registered target URIs (e.g. agent://, unix://, http(s)://, peer://).";
-    Func::tool_typed::<EmitEventArgs, _, _>("emit_event", desc, move |a, inp| {
-        let router = router.clone();
-        async move {
-            let ev = Event::new(a.kind, a.payload).with_priority(parse_priority(&a.priority));
-            let mut explicit: Vec<String> = a
-                .targets
-                .into_iter()
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty())
-                .collect();
-            if let Some(t) = trimmed(a.target.as_deref()) {
-                if !explicit.iter().any(|x| x == t) {
-                    explicit.push(t.to_string());
-                }
-            }
-            let target_refs: Vec<&str> = explicit.iter().map(String::as_str).collect();
-            let targets = (!target_refs.is_empty()).then_some(target_refs.as_slice());
-            let state = inp.ctx.as_ref().map(|c| c.state_fn()).unwrap_or_default();
-            let receipts = if let Some(ms) = a.delay_ms.filter(|&d| d > 0) {
-                router
-                    .emit_delayed(
-                        ev,
-                        targets,
-                        Duration::from_millis(ms),
-                        inp.turn(),
-                        state,
-                        inp.ctx,
-                    )
-                    .await?
-            } else {
-                router.emit(ev, targets, inp.turn(), state, inp.ctx).await?
-            };
-            let first = receipts.first();
-            let status = first.map(|r| emit_status_str(r.status)).unwrap_or("queued");
-            let target = first.map(|r| r.target.as_str()).unwrap_or("self");
-            let mut out = json!({"status": status, "target": target});
-            if receipts.len() > 1 {
-                out["receipts"] = json!(receipts);
-            }
-            if let Some(ms) = a.delay_ms.filter(|&d| d > 0) {
-                out["delay_ms"] = json!(ms);
-            }
-            Ok(Output::text(out.to_string()))
-        }
-    })
 }
 
 fn cached_builtin_net_spec() -> Option<PluginSpec> {
@@ -390,7 +315,6 @@ pub fn wire_client(
     ctx: &mut Context,
     cfg: &NetEventsConfig,
     event_router: &Arc<EventRouter>,
-    emit_tool: bool,
 ) {
     let to_secs = cfg.timeout_secs.unwrap_or(10).max(1);
     let def = trimmed(cfg.outbound_bearer_token.as_deref()).map(String::from);
@@ -406,9 +330,7 @@ pub fn wire_client(
         ctx.emit_handler(scheme, handler.clone());
         event_router.router.register(scheme, handler);
     }
-    if cfg.emit_tool || emit_tool {
-        ctx.tool(emit_event_tool(event_router));
-    }
+    ctx.extensions.insert(Arc::clone(&event_router.router));
     let er_obs = event_router.clone();
     ctx.on("net-events.lifecycle", ["turn.start", "app.shutdown"], move |i, _| {
         let is_child = i.ctx().is_some_and(|c| c.trusted().contains_key("spawn_id"));

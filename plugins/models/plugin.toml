@@ -304,7 +304,7 @@ reads = ["models", "quota_buckets", "quota_samples", "usage", "agents", "config"
 [[ui.chrome]]
 id = "quota"
 region = "bottom-nav"
-order = 10
+order = 50
 icon = "gauge"
 aria_label = "Quota"
 widget = "models.quota_pill"

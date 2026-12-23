@@ -7,6 +7,9 @@
 //! delegations (`<= 30m`), and periodic `cron.tick` expiry sweeps. Every state transition emits an
 //! atomic Store audit event (`elevation.*`).
 
+use crate::inbox::{
+    InboxItemKind, InboxItemStatus, InboxNode, InboxSubjectEdge, INBOX_KIND_ELEVATION_REQUEST,
+};
 use crate::rbac::{InstructionProvenance, TenancyMode, TrustedContext};
 use crate::tool_access::tool_access_aod::{
     eval_tool_grants_at, is_tool_tier3_in_store, GrantEvalVerdict, SessionGrantCache,
@@ -14,7 +17,7 @@ use crate::tool_access::tool_access_aod::{
 use crate::policy::{RuntimeAllowFn, RuntimeGrantQuery};
 use impromptu_turn::DoorClass;
 use impromptu_store::{
-    next_numbered_id, store_table, Caller, CommitOp, Filter, Precondition, SqlVal, Store,
+    next_numbered_id, store_table, Caller, CommitOp, Filter, Handle, Precondition, SqlVal, Store,
     StoreRecord, TableQuery, VersionedRow,
 };
 use serde::{Deserialize, Serialize};
@@ -499,6 +502,10 @@ pub struct ElevationsConfig {
     pub enabled: bool,
     #[serde(default = "default_lead_roles")]
     pub lead_roles: BTreeSet<String>,
+    /// Explicit self-serve & bounded one-shot delegation capability override for this agent.
+    /// When `None`, falls back to checking whether the actor's role is in `lead_roles`.
+    #[serde(default)]
+    pub self_serve: Option<bool>,
     #[serde(default)]
     pub self_serve_groups: BTreeSet<String>,
     #[serde(default = "default_ttl_ms")]
@@ -512,6 +519,7 @@ impl Default for ElevationsConfig {
         Self {
             enabled: true,
             lead_roles: default_lead_roles(),
+            self_serve: None,
             self_serve_groups: BTreeSet::new(),
             default_ttl_ms: DEFAULT_ELEVATION_TTL_MS,
             default_one_shot_ttl_ms: DEFAULT_ONE_SHOT_ELEVATION_TTL_MS,
@@ -592,6 +600,13 @@ impl ElevationsConfig {
         actor_role
             .and_then(|r| normalize_role_name(r).ok())
             .is_some_and(|norm| self.lead_roles.contains(&norm))
+    }
+
+    /// Returns whether an actor with `actor_role` may activate `self_serve_groups` and grant
+    /// bounded one-shot delegations, honoring explicit `[plugins.elevations].self_serve` before
+    /// falling back to `lead_roles`.
+    pub fn can_self_serve(&self, actor_role: Option<&str>) -> bool {
+        self.self_serve.unwrap_or_else(|| self.is_lead_role(actor_role))
     }
 
     pub fn is_self_serve(&self, group: &PowerGroup) -> bool {
@@ -773,6 +788,9 @@ fn store_actor_allows_lead_role(
     principal: &str,
     config: &ElevationsConfig,
 ) -> Result<bool, String> {
+    if let Some(explicit) = config.self_serve {
+        return Ok(explicit);
+    }
     let Some(node) = lookup_actor_node(store, principal)? else {
         return Ok(true);
     };
@@ -781,16 +799,67 @@ fn store_actor_allows_lead_role(
         .iter()
         .filter_map(|t| t.trim().strip_prefix("role:"))
         .collect();
-    Ok(roles.is_empty() || roles.into_iter().any(|r| config.is_lead_role(Some(r))))
+    Ok(roles.is_empty() || roles.into_iter().any(|r| config.can_self_serve(Some(r))))
 }
 
 pub fn ensure_elevations_table(store: &Store) -> Result<(), String> {
     store.ensure_table(&Elevation::SCHEMA)
 }
 
+/// Canonical Store inbox node ID tracking a pending human-approval wait for `elevation_id`.
+pub fn elevation_inbox_node_id(elevation_id: &str) -> String {
+    format!("inbox_elev_{elevation_id}")
+}
+
+fn append_elevation_inbox_resolution(
+    store: &Store,
+    elevation_id: &str,
+    actor: &str,
+    status: &str,
+    now_ms: i64,
+    pre: &mut Vec<Precondition>,
+    ops: &mut Vec<CommitOp>,
+) -> Result<(), String> {
+    let inbox_id = elevation_inbox_node_id(elevation_id);
+    let Some(node) = store
+        .node_get(&inbox_id)
+        .map_err(|e| e.to_string())?
+        .filter(|n| !n.deleted)
+    else {
+        return Ok(());
+    };
+    if node.body["status"].as_str() != Some("pending") {
+        return Ok(());
+    }
+    pre.push(Precondition::NodeVersion {
+        id: node.id.clone(),
+        expected: node.version,
+    });
+    let mut inbox = InboxNode::from_node_compat(&node)?;
+    let next_status = InboxItemStatus::parse(status)?;
+    inbox.payload.insert("resolved_by".into(), json!(actor));
+    inbox.payload.insert("resolved_at".into(), json!(now_ms));
+    let (next_tags, next_body) = inbox.transition_tags_and_body(&node.tags, next_status)?;
+    ops.push(CommitOp::PutNode {
+        id: Some(node.id.clone()),
+        tags: next_tags,
+        owner: node.owner.clone(),
+        body: next_body,
+    });
+    Ok(())
+}
+
+fn tenancy_owner_handles(tenancy: &TenancyMode) -> Vec<String> {
+    match tenancy {
+        TenancyMode::SingleUser { owner } => vec![owner.clone()],
+        TenancyMode::MultiUser { owners, .. } => owners.iter().cloned().collect(),
+    }
+}
+
 fn insert_elevation_record(
     store: &Store,
     actor: &str,
+    tenancy: &TenancyMode,
     mut rec: Elevation,
     self_serve: bool,
 ) -> Result<Elevation, String> {
@@ -799,42 +868,88 @@ fn insert_elevation_record(
     ensure_elevations_table(store)?;
     let caller = Caller::new(actor);
     let one_shot = rec.is_one_shot();
+    let is_pending = rec.parsed_status() == Some(ElevationStatus::Pending);
     for _ in 0..MAX_CAS_RETRIES {
         let existing = store
             .table_query::<Elevation>(TableQuery::new())
             .map_err(|e| e.to_string())?;
         let id = next_numbered_id("el-", existing.iter().map(|e| e.id.as_str()));
         rec.id = id.clone();
-        let ops = [
+        let pending_inbox = is_pending.then(|| {
+            let inbox_id = elevation_inbox_node_id(&id);
+            let owner_handles = tenancy_owner_handles(tenancy);
+            (inbox_id, owner_handles)
+        });
+        let mut event_payload = json!({
+            "id": rec.id,
+            "principal": rec.principal,
+            "initiating_principal": rec.initiating_principal,
+            "power_group": rec.power_group,
+            "scopes": rec.scopes,
+            "status": rec.status,
+            "ttl_ms": rec.ttl_ms,
+            "reason": rec.reason,
+            "request_message_id": rec.request_message_id,
+            "self_serve": self_serve,
+            "one_shot": one_shot,
+            "target_host": rec.target_host,
+            "action": rec.one_shot_action,
+            "approved_by": rec.approved_by,
+            "expires_at": rec.expires_at,
+        });
+        if let Some((ref inbox_id, ref owner_handles)) = pending_inbox {
+            let mut handles = owner_handles.clone();
+            handles.push(format!("node:{inbox_id}"));
+            event_payload["inbox_node_id"] = json!(inbox_id);
+            event_payload["handles"] = json!(handles);
+        }
+        let mut ops = vec![
             CommitOp::table_put(actor, &rec, false)?,
             CommitOp::EmitEvent {
                 kind: ELEVATION_REQUESTED_EVENT.into(),
                 actor: actor.to_string(),
                 target: id.clone(),
-                payload: json!({
-                    "id": rec.id,
-                    "principal": rec.principal,
-                    "initiating_principal": rec.initiating_principal,
-                    "power_group": rec.power_group,
-                    "scopes": rec.scopes,
-                    "status": rec.status,
-                    "ttl_ms": rec.ttl_ms,
-                    "reason": rec.reason,
-                    "request_message_id": rec.request_message_id,
-                    "self_serve": self_serve,
-                    "one_shot": one_shot,
-                    "target_host": rec.target_host,
-                    "action": rec.one_shot_action,
-                    "approved_by": rec.approved_by,
-                    "expires_at": rec.expires_at,
-                }),
+                payload: event_payload,
             },
         ];
-        let pre = [Precondition::TableVersion {
+        let mut pre = vec![Precondition::TableVersion {
             table: ELEVATIONS_TABLE.into(),
-            pk: SqlVal::Text(id),
+            pk: SqlVal::Text(id.clone()),
             expected: 0,
         }];
+        if let Some((inbox_id, owner_handles)) = pending_inbox {
+            pre.push(Precondition::NodeVersion {
+                id: inbox_id.clone(),
+                expected: 0,
+            });
+            let inbox = InboxNode::pending(InboxItemKind::ElevationRequest)
+                .with_field("kind", json!(INBOX_KIND_ELEVATION_REQUEST))
+                .with_field("elevation_id", json!(rec.id))
+                .with_field("principal", json!(rec.principal))
+                .with_field("requested_by", json!(rec.requested_by))
+                .with_field("initiating_principal", json!(rec.initiating_principal))
+                .with_field("power_group", json!(rec.power_group))
+                .with_field("scopes", rec.scopes.clone())
+                .with_field("reason", json!(rec.reason))
+                .with_field("ttl_ms", json!(rec.ttl_ms))
+                .with_field("request_message_id", json!(rec.request_message_id))
+                .with_field("handles", json!(owner_handles))
+                .with_field("created_at", json!(rec.created_at));
+            ops.push(CommitOp::put_typed_node(
+                Some(inbox_id.clone()),
+                &caller.principal,
+                &inbox,
+            )?);
+            if let Some(ref msg_id) = rec.request_message_id {
+                if store.node_get(msg_id)?.is_some_and(|n| !n.deleted) {
+                    ops.push(CommitOp::put_typed_edge::<InboxSubjectEdge>(
+                        &caller.principal,
+                        inbox_id,
+                        Handle::Node(msg_id.clone()),
+                    )?);
+                }
+            }
+        }
         match store.commit_as(&caller, &pre, &ops) {
             Ok(_) => return Ok(rec),
             Err(impromptu_store::CommitError::PreconditionFailed(_)) => continue,
@@ -902,7 +1017,7 @@ pub fn request_elevation(
         req.ttl_ms,
         now_ms,
     );
-    insert_elevation_record(store, ctx.acting_principal(), rec, false)
+    insert_elevation_record(store, ctx.acting_principal(), ctx.tenancy(), rec, false)
 }
 
 /// Submits a message-cited AoD elevation request or bounded one-shot delegation under `config`:
@@ -950,7 +1065,7 @@ pub fn submit_elevation_request(
         clean_scopes.push(s.to_string());
     }
 
-    let is_lead = cfg.is_lead_role(actor_role) && store_actor_allows_lead_role(store, actor, &cfg)?;
+    let is_lead = cfg.can_self_serve(actor_role) && store_actor_allows_lead_role(store, actor, &cfg)?;
 
     if let Some(raw_one_shot) = req.one_shot {
         let can_delegate =
@@ -1001,7 +1116,7 @@ pub fn submit_elevation_request(
         rec.approved_by = Some(actor.to_string());
         rec.approved_at = Some(now_ms);
         rec.expires_at = Some(expires_at);
-        return insert_elevation_record(store, actor, rec, false);
+        return insert_elevation_record(store, actor, ctx.tenancy(), rec, false);
     }
 
     let raw_pg = req
@@ -1040,7 +1155,7 @@ pub fn submit_elevation_request(
         rec.approved_at = Some(now_ms);
         rec.expires_at = Some(exp);
     }
-    insert_elevation_record(store, actor, rec, self_serve)
+    insert_elevation_record(store, actor, ctx.tenancy(), rec, self_serve)
 }
 
 /// Approves a `Pending` elevation via CAS (`Pending` -> `Active`), sets `expires_at = now_ms +
@@ -1090,7 +1205,13 @@ pub fn approve_elevation(
     next.approved_at = Some(now_ms);
     next.expires_at = Some(expires_at);
 
-    let ops = [
+    let commit_caller = impromptu_store::Caller::new(approver.acting_principal());
+    let mut pre = vec![Precondition::TableVersion {
+        table: ELEVATIONS_TABLE.into(),
+        pk: SqlVal::Text(next.id.clone()),
+        expected: cur.version,
+    }];
+    let mut ops = vec![
         CommitOp::table_put(approver.acting_principal(), &next, false)?,
         CommitOp::EmitEvent {
             kind: ELEVATION_APPROVED_EVENT.into(),
@@ -1098,6 +1219,7 @@ pub fn approve_elevation(
             target: next.id.clone(),
             payload: json!({
                 "id": next.id,
+                "inbox_node_id": elevation_inbox_node_id(&next.id),
                 "principal": next.principal,
                 "power_group": next.power_group,
                 "approved_by": next.approved_by,
@@ -1105,17 +1227,16 @@ pub fn approve_elevation(
             }),
         },
     ];
-    store
-        .commit_as(
-            &impromptu_store::Caller::new(approver.acting_principal()),
-            &[Precondition::TableVersion {
-                table: ELEVATIONS_TABLE.into(),
-                pk: SqlVal::Text(next.id.clone()),
-                expected: cur.version,
-            }],
-            &ops,
-        )
-        .map_err(String::from)?;
+    append_elevation_inbox_resolution(
+        store,
+        &next.id,
+        &commit_caller.principal,
+        "approved",
+        now_ms,
+        &mut pre,
+        &mut ops,
+    )?;
+    store.commit_as(&commit_caller, &pre, &ops).map_err(String::from)?;
     Ok(next)
 }
 
@@ -1174,7 +1295,13 @@ pub fn drop_elevation(
     next.drop_reason = Some(reason.trim().to_string());
     next.dropped_at = Some(now_ms);
 
-    let ops = [
+    let commit_caller = impromptu_store::Caller::new(caller.acting_principal());
+    let mut pre = vec![Precondition::TableVersion {
+        table: ELEVATIONS_TABLE.into(),
+        pk: SqlVal::Text(next.id.clone()),
+        expected: cur.version,
+    }];
+    let mut ops = vec![
         CommitOp::table_put(caller.acting_principal(), &next, false)?,
         CommitOp::EmitEvent {
             kind: ELEVATION_DROPPED_EVENT.into(),
@@ -1182,6 +1309,7 @@ pub fn drop_elevation(
             target: next.id.clone(),
             payload: json!({
                 "id": next.id,
+                "inbox_node_id": elevation_inbox_node_id(&next.id),
                 "principal": next.principal,
                 "power_group": next.power_group,
                 "dropped_by": next.dropped_by,
@@ -1189,17 +1317,16 @@ pub fn drop_elevation(
             }),
         },
     ];
-    store
-        .commit_as(
-            &impromptu_store::Caller::new(caller.acting_principal()),
-            &[Precondition::TableVersion {
-                table: ELEVATIONS_TABLE.into(),
-                pk: SqlVal::Text(next.id.clone()),
-                expected: cur.version,
-            }],
-            &ops,
-        )
-        .map_err(String::from)?;
+    append_elevation_inbox_resolution(
+        store,
+        &next.id,
+        &commit_caller.principal,
+        "dropped",
+        now_ms,
+        &mut pre,
+        &mut ops,
+    )?;
+    store.commit_as(&commit_caller, &pre, &ops).map_err(String::from)?;
     Ok(next)
 }
 
@@ -1217,7 +1344,12 @@ pub fn sweep_expired_elevations(store: &Store, now_ms: i64) -> Result<Vec<String
             let mut next = cur.record.clone();
             next.status = ElevationStatus::Expired.as_str().into();
             let sweeper = impromptu_store::store_caller();
-            let ops = [
+            let mut pre = vec![Precondition::TableVersion {
+                table: ELEVATIONS_TABLE.into(),
+                pk: SqlVal::Text(next.id.clone()),
+                expected: cur.version,
+            }];
+            let mut ops = vec![
                 CommitOp::table_put(&sweeper.principal, &next, false)?,
                 CommitOp::EmitEvent {
                     kind: ELEVATION_EXPIRED_EVENT.into(),
@@ -1225,24 +1357,36 @@ pub fn sweep_expired_elevations(store: &Store, now_ms: i64) -> Result<Vec<String
                     target: next.id.clone(),
                     payload: json!({
                         "id": next.id,
+                        "inbox_node_id": elevation_inbox_node_id(&next.id),
                         "principal": next.principal,
                         "power_group": next.power_group,
                         "expires_at": next.expires_at,
                     }),
                 },
             ];
-            if store
-                .commit_as(
-                    &sweeper,
-                    &[Precondition::TableVersion {
-                        table: ELEVATIONS_TABLE.into(),
-                        pk: SqlVal::Text(next.id.clone()),
-                        expected: cur.version,
-                    }],
-                    &ops,
-                )
-                .is_ok()
-            {
+            let base_pre_len = pre.len();
+            let base_ops_len = ops.len();
+            let _ = append_elevation_inbox_resolution(
+                store,
+                &next.id,
+                &sweeper.principal,
+                "expired",
+                now_ms,
+                &mut pre,
+                &mut ops,
+            );
+            let has_inbox_ops = ops.len() > base_ops_len;
+            let committed = match store.commit_as(&sweeper, &pre, &ops) {
+                Ok(_) => true,
+                Err(
+                    impromptu_store::CommitError::PermissionDenied(_)
+                    | impromptu_store::CommitError::PreconditionFailed(_),
+                ) if has_inbox_ops => store
+                    .commit_as(&sweeper, &pre[..base_pre_len], &ops[..base_ops_len])
+                    .is_ok(),
+                Err(_) => false,
+            };
+            if committed {
                 expired_ids.push(next.id);
             }
         }
@@ -1399,6 +1543,7 @@ pub fn consume_one_shot_elevation(
             target: next.id.clone(),
             payload: json!({
                 "id": next.id,
+                "inbox_node_id": elevation_inbox_node_id(&next.id),
                 "principal": next.principal,
                 "power_group": next.power_group,
                 "target_host": next.target_host,

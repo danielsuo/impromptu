@@ -6,14 +6,14 @@ use crate::config::{
     TURN_STATE_KEY,
 };
 use crate::contract;
-use crate::policy::{self, TurnErrorGuardState, TurnRetry, TURN_ERROR_GUARD_KEY, TURN_RETRY_NAME};
-use impromptu_core::config::{resolve_config_path, try_load_config_section};
 use crate::plugin::{
-    CallbackDecl, CallbackMode, ConfigReloadParams, ConfigReloadResult, EmitMsg,
-    EventHandleResult, EventParams, GroupConfigEntry, PluginBuilder, StateMeta, StateView,
+    CallbackDecl, CallbackMode, ConfigReloadParams, ConfigReloadResult, EmitMsg, EventHandleResult,
+    EventParams, GroupConfigEntry, PluginBuilder, StateMeta, StateView,
 };
-use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use crate::policy::{self, TurnErrorGuardState, TurnRetry, TURN_ERROR_GUARD_KEY, TURN_RETRY_NAME};
 use crate::StatePatch;
+use impromptu_core::config::{resolve_config_path, try_load_config_section};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -87,10 +87,7 @@ impl TurnRuntime {
             }
             return Ok(active);
         }
-        let turn_en = group_configs
-            .get(contract::PLUGIN_NAME)
-            .map(|g| g.enabled)
-            .unwrap_or(true);
+        let turn_en = group_configs.get(contract::PLUGIN_NAME).map(|g| g.enabled).unwrap_or(true);
         let turn_override = match group_configs.get(contract::PLUGIN_NAME) {
             Some(entry) if !entry.config.is_null() && entry.config != json!({}) => {
                 let mut clean = entry.config.clone();
@@ -104,21 +101,14 @@ impl TurnRuntime {
             }
             _ => None,
         };
-        let retry_en = turn_en
-            && group_configs
-                .get(TURN_RETRY_NAME)
-                .map(|g| g.enabled)
-                .unwrap_or(true);
+        let retry_en =
+            turn_en && group_configs.get(TURN_RETRY_NAME).map(|g| g.enabled).unwrap_or(true);
         let next_retry = if retry_en {
-            let raw = group_configs
-                .get(TURN_RETRY_NAME)
-                .map(|g| &g.config)
-                .unwrap_or(&Value::Null);
+            let raw = group_configs.get(TURN_RETRY_NAME).map(|g| &g.config).unwrap_or(&Value::Null);
             let mut rp = TurnRetry::from_config_value(raw)
                 .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
-            let explicit_rp_retries = raw
-                .as_object()
-                .is_some_and(|m| m.contains_key("max_model_retries"));
+            let explicit_rp_retries =
+                raw.as_object().is_some_and(|m| m.contains_key("max_model_retries"));
             if !explicit_rp_retries {
                 if let Some(ref tc) = turn_override {
                     rp.max_model_retries = tc.max_model_retries;
@@ -158,12 +148,31 @@ impl TurnRuntime {
                     .map_err(|e| format!("failed to encode [turn] config: {e}"))?;
                     let plugin_ov = try_load_config_section::<Value>(p, "plugins.turn")?;
                     if let (Some(dst), Some(src)) = (base.as_object_mut(), plugin_ov.as_object()) {
+                        let base_effort = dst
+                            .get("effort")
+                            .and_then(Value::as_str)
+                            .map(crate::ReasoningEffort::parse)
+                            .transpose()?;
                         for (k, v) in src {
+                            if v.is_null() && dst.contains_key(k) {
+                                continue;
+                            }
                             dst.insert(k.clone(), v.clone());
                         }
+                        if let Some(be) = base_effort {
+                            if let Some(ov_str) = dst.get("effort").and_then(Value::as_str) {
+                                let ov_ef = crate::ReasoningEffort::parse(ov_str)?;
+                                let clamped = be.min(ov_ef);
+                                dst.insert(
+                                    "effort".into(),
+                                    Value::String(clamped.as_str().to_string()),
+                                );
+                            }
+                        }
                     }
-                    serde_json::from_value::<TurnConfig>(base)
-                        .map_err(|e| format!("invalid [turn]/[plugins.turn] in {}: {e}", p.display()))
+                    serde_json::from_value::<TurnConfig>(base).map_err(|e| {
+                        format!("invalid [turn]/[plugins.turn] in {}: {e}", p.display())
+                    })
                 })();
                 match merged {
                     Ok(config) => Self::new(config),
@@ -218,20 +227,18 @@ impl TurnRuntime {
                         extract_turn_error_text(payload),
                         DEFAULT_ERROR_MAX_CHARS,
                     );
-                    let (consecutive_errors, suppressed) =
-                        if let Some(policy) = st.retry_policy.clone() {
-                            guard_updated = true;
-                            let out = st.err_guard.record_error(
-                                &summary,
-                                policy::now_epoch_ms(),
-                                &policy,
-                            );
-                            st.fields.insert("consecutive_errors".into(), json!(out.0));
-                            st.fields.insert("last_error_suppressed".into(), json!(out.1));
-                            out
-                        } else {
-                            (1, false)
-                        };
+                    let (consecutive_errors, suppressed) = if let Some(policy) =
+                        st.retry_policy.clone()
+                    {
+                        guard_updated = true;
+                        let out =
+                            st.err_guard.record_error(&summary, policy::now_epoch_ms(), &policy);
+                        st.fields.insert("consecutive_errors".into(), json!(out.0));
+                        st.fields.insert("last_error_suppressed".into(), json!(out.1));
+                        out
+                    } else {
+                        (1, false)
+                    };
                     if !suppressed {
                         let turn = payload["turn"].as_u64().unwrap_or(0);
                         let step = payload["step"].as_u64().unwrap_or(0);
@@ -327,11 +334,7 @@ pub fn plugin_builder(runtime: TurnRuntime) -> PluginBuilder {
         })
 }
 
-pub async fn run_plugin_io<R, W>(
-    reader: R,
-    writer: W,
-    runtime: TurnRuntime,
-) -> Result<(), String>
+pub async fn run_plugin_io<R, W>(reader: R, writer: W, runtime: TurnRuntime) -> Result<(), String>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,

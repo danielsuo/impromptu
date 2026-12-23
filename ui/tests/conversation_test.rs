@@ -124,7 +124,11 @@ async fn conversation_routes_require_auth_when_remote_token_configured() {
 
 #[tokio::test]
 async fn viewer_username_bootstrap_header_override_and_wake_router_human_post() {
-    let u = Ui::start_cfg("viewer_user.db", |c| c.with_human_user("cfguser")).await;
+    let u = Ui::start_cfg("viewer_user.db", |mut c| {
+        c.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+        c.with_human_user("cfguser")
+    })
+    .await;
 
     // 1. Default shell, /api/state, and /api/ui/plugins expose configured user_name + viewer.
     let shell_default = raw_http(u.addr, "GET", "/", &[], None).await;

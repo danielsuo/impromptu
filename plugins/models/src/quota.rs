@@ -14,14 +14,14 @@ use std::collections::BTreeMap;
 pub const QUOTA_SAMPLE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub const MAX_QUOTA_SAMPLES_PER_BUCKET: usize = 1500;
 pub const MAX_QUOTA_QUERY_LIMIT: usize = 100_000;
-/// Default freshness SLA (`15m`) for `QuotaBucketMeta.staleAfterMs` (`todo/WORKBENCH.md` §4.2).
+/// Default freshness SLA (`15m`) for `QuotaBucketMeta.staleAfterMs` (`specs/workbench.md` §4.2).
 pub const DEFAULT_QUOTA_STALE_AFTER_MS: i64 = 900_000;
-/// Extended freshness SLA (`45m`) for coarse background quota adapters (`todo/WORKBENCH.md` §4.2).
+/// Extended freshness SLA (`45m`) for coarse background quota adapters (`specs/workbench.md` §4.2).
 pub const COARSE_QUOTA_STALE_AFTER_MS: i64 = 2_700_000;
 const PRUNE_BATCH_LIMIT: usize = 5000;
 const STORE_QUERY_PAGE_LIMIT: usize = 5000;
 
-/// Normalized OSS-pure quota governance regime (`todo/WORKBENCH.md` §4.2).
+/// Normalized OSS-pure quota governance regime (`specs/workbench.md` §4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaRegime {
@@ -169,12 +169,14 @@ impl GuardrailDim {
     }
 }
 
-/// Three-axis fair-share guardrail dimensions (`qps`, `input_tps`, `output_tps`).
+/// Three- or four-axis fair-share guardrail dimensions (`qps`, `input_tps`, optional `uncached_input_tps`, `output_tps`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaGuardrailDims {
     pub qps: GuardrailDim,
     pub input_tps: GuardrailDim,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncached_input_tps: Option<GuardrailDim>,
     pub output_tps: GuardrailDim,
 }
 
@@ -183,12 +185,20 @@ impl QuotaGuardrailDims {
         Ok(Self {
             qps: self.qps.normalized()?,
             input_tps: self.input_tps.normalized()?,
+            uncached_input_tps: self
+                .uncached_input_tps
+                .map(GuardrailDim::normalized)
+                .transpose()?,
             output_tps: self.output_tps.normalized()?,
         })
     }
 
     pub fn max_proximity(&self) -> f64 {
-        self.qps.proximity.max(self.input_tps.proximity).max(self.output_tps.proximity)
+        self.qps
+            .proximity
+            .max(self.input_tps.proximity)
+            .max(self.uncached_input_tps.as_ref().map_or(0.0, |d| d.proximity))
+            .max(self.output_tps.proximity)
     }
 }
 
@@ -201,6 +211,10 @@ pub struct GuardrailSeriesPoint {
     pub pool_qps: f64,
     pub mine_in_tps: f64,
     pub pool_in_tps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mine_uncached_in_tps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_uncached_in_tps: Option<f64>,
     pub mine_out_tps: f64,
     pub pool_out_tps: f64,
 }
@@ -213,6 +227,14 @@ impl GuardrailSeriesPoint {
             validate_non_neg_finite("guardrail.series24h.mineInTps", self.mine_in_tps)?;
         self.pool_in_tps =
             validate_non_neg_finite("guardrail.series24h.poolInTps", self.pool_in_tps)?;
+        self.mine_uncached_in_tps = validate_opt_non_neg_finite(
+            "guardrail.series24h.mineUncachedInTps",
+            self.mine_uncached_in_tps,
+        )?;
+        self.pool_uncached_in_tps = validate_opt_non_neg_finite(
+            "guardrail.series24h.poolUncachedInTps",
+            self.pool_uncached_in_tps,
+        )?;
         self.mine_out_tps =
             validate_non_neg_finite("guardrail.series24h.mineOutTps", self.mine_out_tps)?;
         self.pool_out_tps =
@@ -224,33 +246,9 @@ impl GuardrailSeriesPoint {
 /// Canonical trailing-5-minute evaluation window (`300_000 ms`) for `metrics5m` and quota dials.
 pub const TRAILING_5M_WINDOW_MS: i64 = 5 * 60 * 1_000;
 
-/// Canonical window key in `QuotaGuardrail.windows`
-/// (`'w5m' | 'w1h' | 'w6h' | 'w24h' | 'w7d' | 'peak_hour'`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SlotWindowKey {
-    W5m,
-    W1h,
-    W6h,
-    W24h,
-    W7d,
-    PeakHour,
-}
+pub use impromptu_turn::QuotaWindow;
 
-impl SlotWindowKey {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::W5m => "w5m",
-            Self::W1h => "w1h",
-            Self::W6h => "w6h",
-            Self::W24h => "w24h",
-            Self::W7d => "w7d",
-            Self::PeakHour => "peak_hour",
-        }
-    }
-}
-
-/// Vendor-neutral mine-vs-pool summary for one [`SlotWindowKey`] in `QuotaGuardrail.windows`.
+/// Vendor-neutral mine-vs-pool summary for one [`QuotaWindow`] in `QuotaGuardrail.windows`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct SlotWindowSummary {
@@ -268,6 +266,12 @@ pub struct SlotWindowSummary {
     pub pool_errors_429: Option<f64>,
     pub mine_tokens_in: f64,
     pub pool_tokens_in: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mine_tokens_cached: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mine_uncached_in: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_uncached_in: Option<f64>,
     pub mine_tokens_out: f64,
     pub pool_tokens_out: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -300,6 +304,18 @@ impl SlotWindowSummary {
             validate_non_neg_finite("guardrail.windows.mineTokensIn", self.mine_tokens_in)?;
         self.pool_tokens_in =
             validate_non_neg_finite("guardrail.windows.poolTokensIn", self.pool_tokens_in)?;
+        self.mine_tokens_cached = validate_opt_non_neg_finite(
+            "guardrail.windows.mineTokensCached",
+            self.mine_tokens_cached,
+        )?;
+        self.mine_uncached_in = validate_opt_non_neg_finite(
+            "guardrail.windows.mineUncachedIn",
+            self.mine_uncached_in,
+        )?;
+        self.pool_uncached_in = validate_opt_non_neg_finite(
+            "guardrail.windows.poolUncachedIn",
+            self.pool_uncached_in,
+        )?;
         self.mine_tokens_out =
             validate_non_neg_finite("guardrail.windows.mineTokensOut", self.mine_tokens_out)?;
         self.pool_tokens_out =
@@ -386,7 +402,7 @@ impl QuotaSourceLink {
     }
 }
 
-/// Shared-slot / fair-share guardrail telemetry embedded in [`QuotaBucketMeta`] (`todo/WORKBENCH.md` §4.2).
+/// Shared-slot / fair-share guardrail telemetry embedded in [`QuotaBucketMeta`] (`specs/workbench.md` §4.2).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QuotaGuardrail {
@@ -404,7 +420,7 @@ pub struct QuotaGuardrail {
     #[serde(default, rename = "series24h", skip_serializing_if = "Vec::is_empty")]
     pub series_24h: Vec<GuardrailSeriesPoint>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub windows: BTreeMap<SlotWindowKey, SlotWindowSummary>,
+    pub windows: BTreeMap<QuotaWindow, SlotWindowSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<GuardrailHealth>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -671,7 +687,7 @@ impl QuotaDialSignal {
     }
 }
 
-/// Normalized OSS-pure `quota_buckets.meta` contract (`todo/WORKBENCH.md` §4.2).
+/// Normalized OSS-pure `quota_buckets.meta` contract (`specs/workbench.md` §4.2).
 ///
 /// Downstream provider adapters (both OSS `plugins/models/src/gemini` and private adapters) map
 /// their native quota, slot, guardrail, and 429-tracking signals into this single typed structure.
@@ -1291,6 +1307,117 @@ impl QuotaBucket {
         self.remaining_fraction
     }
 
+    /// Returns the tightest fresh normalized headroom fraction in `0.0..=1.0` across
+    /// `circuitOpenUntilMs`, windowed `remaining_fraction`, `guardrail` QPS/TPS proximity,
+    /// `utilizationPct15m`, `dial`, and `metrics5m`.
+    ///
+    /// Returns `None` for `no_limit` / `unmetered` buckets and when every signal is absent,
+    /// stale, or from an expired reset window (never fabricating `0%` or `100%`).
+    pub fn effective_headroom_fraction(&self, now_ms: i64) -> Option<f64> {
+        if self.no_limit {
+            return None;
+        }
+        let meta = self.typed_meta();
+        if matches!(meta.regime, Some(QuotaRegime::Unmetered)) {
+            return None;
+        }
+        if meta.circuit_open_until_ms.is_some_and(|u| u > now_ms) {
+            return Some(0.0);
+        }
+        let stale_after_ms = meta.effective_stale_after_ms();
+        let bucket_fresh =
+            self.updated_ms > 0 && now_ms.saturating_sub(self.updated_ms) <= stale_after_ms;
+        let mut tightest: Option<f64> = None;
+        let mut record = |candidate: f64| {
+            if candidate.is_finite() {
+                let clamped = candidate.clamp(0.0, 1.0);
+                tightest = Some(tightest.map_or(clamped, |prev| prev.min(clamped)));
+            }
+        };
+
+        if !self.is_reset_window_expired(now_ms) {
+            let rem_valid = match self.reset_time_ms {
+                Some(rt) => rt > now_ms,
+                None => bucket_fresh,
+            };
+            if rem_valid {
+                if let Some(rem) = self.remaining_fraction.filter(|f| f.is_finite()) {
+                    record(rem);
+                }
+            }
+        }
+
+        if let Some(ref g) = meta.guardrail {
+            let guardrail_fresh = if g.updated_ms > 0 {
+                now_ms.saturating_sub(g.updated_ms) <= stale_after_ms
+            } else {
+                bucket_fresh
+            };
+            if guardrail_fresh {
+                if g.would_trigger {
+                    record(0.0);
+                }
+                for dim in [&g.dims.qps, &g.dims.input_tps, &g.dims.output_tps]
+                    .into_iter()
+                    .chain(g.dims.uncached_input_tps.as_ref())
+                {
+                    if dim.proximity.is_finite()
+                        && dim.proximity >= 0.0
+                        && (dim.effective_ceiling > 0.0 || dim.proximity > 0.0)
+                    {
+                        record(1.0 - dim.proximity);
+                    }
+                }
+            }
+        }
+
+        if bucket_fresh {
+            if let Some(util) = meta.utilization_pct_15m.filter(|u| u.is_finite() && *u >= 0.0) {
+                record(1.0 - util / 100.0);
+            }
+        }
+
+        if let Some(ref dial) = meta.dial {
+            let dial_stale_after = dial.stale_after_ms.filter(|&ms| ms > 0).unwrap_or(stale_after_ms);
+            let dial_fresh = match dial.ts_ms {
+                Some(ts) if ts > 0 => now_ms.saturating_sub(ts) <= dial_stale_after,
+                Some(_) => false,
+                None => bucket_fresh,
+            };
+            if dial_fresh {
+                if let Some(ratio) = dial.ratio.filter(|r| r.is_finite() && *r >= 0.0) {
+                    record(1.0 - ratio);
+                } else if dial.cap == Some(0.0) {
+                    record(0.0);
+                } else if let (Some(val), Some(cap)) = (dial.value, dial.cap) {
+                    if val.is_finite() && val >= 0.0 && cap.is_finite() && cap > 0.0 {
+                        record(1.0 - val / cap);
+                    }
+                }
+            }
+        }
+
+        for metric in &meta.metrics_5m {
+            let metric_fresh = match metric.ts_ms {
+                Some(ts) if ts > 0 => now_ms.saturating_sub(ts) <= stale_after_ms,
+                Some(_) => false,
+                None => bucket_fresh,
+            };
+            if !metric_fresh {
+                continue;
+            }
+            if metric.is_blocked_level() {
+                record(0.0);
+            } else if let Some(ratio) =
+                metric.usage_of_level_ratio().filter(|r| r.is_finite() && *r >= 0.0)
+            {
+                record(1.0 - ratio);
+            }
+        }
+
+        tightest
+    }
+
     /// Returns the active normalized pre-dispatch block deadline (`Some(until_ms)` with
     /// `until_ms > now_ms`) when this bucket is actively in 429 cooldown, exhausted within an
     /// unexpired reset window, or flagged `guardrail.wouldTrigger` on a fresh sample.
@@ -1779,7 +1906,7 @@ pub const QUOTA_BURN_WINDOW_LABEL: &str = "1h post-reset";
 const MIN_BURN_SPAN_MS: i64 = 60_000;
 
 /// Stateful post-reset trailing-1h quota burn rate estimator shared across
-/// `store_sync`, `/api/models`, and `/api/quota/history`.
+/// `store_sync`, `/api/quota/summary`, and `/api/usage/series`.
 #[derive(Debug, Clone, Default)]
 pub struct BucketBurnState {
     pub seg_start: Option<(i64, f64)>,
@@ -1843,7 +1970,7 @@ impl BucketBurnState {
 }
 
 /// Canonical 1h post-reset burn rate (%/hr, 2 decimals) used identically by
-/// `store_sync`, `/api/models`, and `/api/quota/history`.
+/// `store_sync`, `/api/quota/summary`, and `/api/usage/series`.
 pub fn compute_burn_pct_per_hr_1h(samples: &[QuotaSample], now_ms: i64) -> Option<f64> {
     let cutoff = now_ms.saturating_sub(QUOTA_BURN_WINDOW_MS);
     let mut pts: Vec<(i64, f64)> = samples

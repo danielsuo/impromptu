@@ -32,7 +32,7 @@ permanently deleted.
     `Telemetry`, `Tape`, `Models`, `Turn`).
 -   **Agent composition runtime & thin CLI (`imp/`)**: See
     `../imp/README.md` (`impromptu` + `imp` binary).
--   **Workflows above `core/`**: See `../docs/WORKFLOWS.md`.
+-   **Workflows above `core/`**: See `../specs/workflows.md`.
 
 ## Design Principles: Recursion, Symmetry, Primitives & Composition
 
@@ -78,10 +78,11 @@ than special-cased hierarchies or asymmetrical ad-hoc protocols.
     `src/watch.rs`, `src/rpc/`: LLM-free config loading/path resolution,
     process-group supervision, contract metadata, secret redaction, file
     watching, and JSON-RPC 2.0 transport/schema validation.
--   `src/plugin/`: LLM-free plugin runtime substrate — `protocol.rs` (DTOs,
-    `ToolDecl` with validated `door` slug, `EmitMsg` with raw JSON `parts`),
-    `lifecycle.rs` (`Hello*`, `ConfigReload*`, `ToolsList*`, `ToolCall*`,
-    `Event*`, `StateGet*`, `PingResult`, envelopes), `manifest.rs`
+-   `src/plugin/`: LLM-free plugin runtime substrate
+    (`IMP_BUILD_REV`/`build_rev` via `format_build_info_json`) — `protocol.rs`
+    (DTOs, `ToolDecl` with validated `door` slug, `EmitMsg` with raw JSON
+    `parts`), `lifecycle.rs` (`Hello*`, `ConfigReload*`, `ToolsList*`,
+    `ToolCall*`, `Event*`, `StateGet*`, `PingResult`, envelopes), `manifest.rs`
     (`PluginManifest<T>`, `PluginSpec<T>`, group config resolution, table/group
     validation), `inproc.rs` (`BuiltinRegistry` duplex factory registry),
     `peer.rs` (`PluginPeerSlot`, `serve_*`), `builder.rs` (generic

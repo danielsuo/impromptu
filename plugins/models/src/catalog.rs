@@ -2,8 +2,8 @@
 
 use crate::{
     append_quota_sample, ensure_model_tables, ensure_quota_tables, telemetry_store,
-    upsert_models_for_provider, CatalogBucketEntry, CatalogDelta, CatalogModelEntry,
-    CatalogSampleEntry, CatalogUsageEvent, Model, ModelMeta, QuotaBucket, QuotaSample,
+    upsert_models_for_provider, CatalogBucketEntry, CatalogDelta, CatalogHealthEvent,
+    CatalogModelEntry, Model, ModelMeta, QuotaBucket, QuotaSample,
 };
 use impromptu_turn::plugin::{ModelErrorKind, ModelRpcError};
 use impromptu_store::{epoch_now_ms, Caller, Store};
@@ -151,25 +151,6 @@ fn entry_to_bucket(
     .normalized()
 }
 
-fn entry_to_sample(s: &CatalogSampleEntry, now_ms: i64) -> Result<QuotaSample, String> {
-    QuotaSample {
-        id: if s.id.trim().is_empty() {
-            format!("{}:{}", s.bucket_key, if s.ts_ms > 0 { s.ts_ms } else { now_ms })
-        } else {
-            s.id.clone()
-        },
-        bucket_key: s.bucket_key.clone(),
-        ts_ms: if s.ts_ms > 0 { s.ts_ms } else { now_ms },
-        remaining_fraction: s.remaining_fraction,
-        errors_429: s.errors_429,
-        tokens_in: s.tokens_in,
-        tokens_cached: s.tokens_cached,
-        tokens_out: s.tokens_out,
-        ..Default::default()
-    }
-    .normalized()
-}
-
 const KNOWN_ENV_LANES: &[&str] = &["prod", "daily", "staging", "canary", "dev", "preview", "nightly"];
 
 fn is_known_env_lane(segment: &str) -> bool {
@@ -228,10 +209,10 @@ fn split_provider_and_env_target(
     (None, bare.to_string())
 }
 
-fn resolve_usage_target(
+fn resolve_health_target(
     store: &Store,
     provider: &str,
-    ev: &CatalogUsageEvent,
+    ev: &CatalogHealthEvent,
 ) -> (String, String, Option<Model>) {
     let (env_opt, bare) =
         split_provider_and_env_target(provider, &ev.model_id, &ev.bare_model, &ev.surface);
@@ -300,17 +281,17 @@ fn resolve_usage_target(
     (canonical_id, bare, None)
 }
 
-fn apply_usage_event(
+fn apply_health_event(
     store: &Store,
     caller: &Caller,
     default_provider: &str,
-    ev: &CatalogUsageEvent,
+    ev: &CatalogHealthEvent,
     stats: &mut CatalogApplyStats,
 ) -> Result<(), String> {
     let provider =
         if ev.provider.trim().is_empty() { default_provider } else { ev.provider.trim() };
     let ts_ms = if ev.ts_ms > 0 { ev.ts_ms } else { epoch_now_ms() };
-    let (target_id, bare, existing_model) = resolve_usage_target(store, provider, ev);
+    let (target_id, bare, existing_model) = resolve_health_target(store, provider, ev);
     let ts = telemetry_store(store)?;
     ensure_quota_tables(&ts)?;
     let (bkey_opt, bid_opt, remaining_fraction) = match &ev.quota {
@@ -402,19 +383,16 @@ fn apply_usage_event(
                 .cooldown_until
                 .or_else(|| ev.is_429.then_some(ts_ms.saturating_add(60_000)));
             let default_bid = if bare.trim().is_empty() { target_id.as_str() } else { bare.as_str() };
-            let resolved_bk = match existing_bk {
+            let (resolved_bk, existing_bucket) = match existing_bk {
                 Some(bk) => {
-                    let exists = ts
-                        .table_get::<QuotaBucket>(bk.as_str())
-                        .ok()
-                        .flatten()
-                        .is_some();
-                    (exists || ev.is_429).then_some(bk)
+                    let cur = ts.table_get::<QuotaBucket>(bk.as_str()).ok().flatten();
+                    let keep = cur.is_some() || ev.is_429;
+                    (keep.then_some(bk), cur)
                 }
                 None if ev.is_429 => {
                     let bid = existing_bid.as_deref().unwrap_or(default_bid);
                     let surf = ev.surface.trim();
-                    Some(if surf.is_empty() || surf.eq_ignore_ascii_case(provider) {
+                    let bk = if surf.is_empty() || surf.eq_ignore_ascii_case(provider) {
                         format!("{provider}:{bid}")
                     } else if surf
                         .as_bytes()
@@ -425,50 +403,62 @@ fn apply_usage_event(
                         format!("{surf}:{bid}")
                     } else {
                         format!("{provider}:{surf}:{bid}")
-                    })
+                    };
+                    (Some(bk), None)
                 }
-                None => None,
+                None => (None, None),
             };
             let mut active_bid = existing_bid;
             if let Some(bk) = resolved_bk.as_ref() {
                 let bid_val = active_bid.get_or_insert_with(|| default_bid.to_string()).clone();
-                ts.table_upsert_cas::<QuotaBucket>(caller, bk.clone(), None, true, |cur| {
-                    let mut c = cur.unwrap_or_else(|| QuotaBucket {
-                        bucket_key: bk.clone(),
-                        provider: provider.to_string(),
-                        surface: ev.surface.clone(),
-                        bucket_id: bid_val.clone(),
-                        display_name: format!("{provider} ({bid_val})"),
-                        sharing_scope: "isolated".into(),
-                        updated_ms: ts_ms,
-                        ..Default::default()
-                    });
-                    if let Some(r) = rem_429 {
-                        c.remaining_fraction = Some(r);
-                    }
-                    if let Some(rt) = reset_429 {
-                        c.reset_time_ms = Some(rt);
-                    }
-                    let mut meta = c.typed_meta();
-                    if ev.is_429 {
-                        meta.circuit_open_until_ms = reset_429;
-                        if meta.errors_429_tracked.is_none() {
-                            meta.errors_429_tracked = Some(true);
+                // Skip no-op `quota_buckets` writes on healthy/non-429 turns without quota headers
+                // when no circuit breaker needs clearing; otherwise every turn bumps the bucket
+                // version and hard-invalidates UI observatory SWR caches.
+                let needs_bucket_write = ev.is_429
+                    || reset_429.is_some()
+                    || (ev.error.is_none()
+                        && existing_bucket
+                            .as_ref()
+                            .is_some_and(|b| b.typed_meta().circuit_open_until_ms.is_some()));
+                if needs_bucket_write {
+                    ts.table_upsert_cas::<QuotaBucket>(caller, bk.clone(), None, true, |cur| {
+                        let mut c = cur.unwrap_or_else(|| QuotaBucket {
+                            bucket_key: bk.clone(),
+                            provider: provider.to_string(),
+                            surface: ev.surface.clone(),
+                            bucket_id: bid_val.clone(),
+                            display_name: format!("{provider} ({bid_val})"),
+                            sharing_scope: "isolated".into(),
+                            updated_ms: ts_ms,
+                            ..Default::default()
+                        });
+                        if let Some(r) = rem_429 {
+                            c.remaining_fraction = Some(r);
                         }
-                        if meta.pool_kind.is_none() {
-                            meta.pool_kind = Some(crate::quota::QuotaPoolKind::Model);
+                        if let Some(rt) = reset_429 {
+                            c.reset_time_ms = Some(rt);
                         }
-                        if meta.stale_after_ms.is_none() {
-                            meta.stale_after_ms = Some(crate::quota::DEFAULT_QUOTA_STALE_AFTER_MS);
+                        let mut meta = c.typed_meta();
+                        if ev.is_429 {
+                            meta.circuit_open_until_ms = reset_429;
+                            if meta.errors_429_tracked.is_none() {
+                                meta.errors_429_tracked = Some(true);
+                            }
+                            if meta.pool_kind.is_none() {
+                                meta.pool_kind = Some(crate::quota::QuotaPoolKind::Model);
+                            }
+                            if meta.stale_after_ms.is_none() {
+                                meta.stale_after_ms = Some(crate::quota::DEFAULT_QUOTA_STALE_AFTER_MS);
+                            }
+                        } else if ev.error.is_none() {
+                            meta.circuit_open_until_ms = None;
                         }
-                    } else if ev.error.is_none() {
-                        meta.circuit_open_until_ms = None;
-                    }
-                    c.set_typed_meta(&meta)?;
-                    c.updated_ms = ts_ms;
-                    c.normalized()
-                })?;
-                stats.buckets_upserted += 1;
+                        c.set_typed_meta(&meta)?;
+                        c.updated_ms = ts_ms;
+                        c.normalized()
+                    })?;
+                    stats.buckets_upserted += 1;
+                }
             }
             (resolved_bk, active_bid, rem_429)
         }
@@ -487,10 +477,13 @@ fn apply_usage_event(
             stats.samples_appended += 1;
         }
     }
-    store.table_upsert_cas::<Model>(caller, target_id.clone(), None, true, |existing| {
-        Ok(merge_usage_row(
-            existing,
-            UsageMergeCtx {
+    // Avoid rewriting an unchanged `models` row on every healthy turn (which churns the Store WAL
+    // stamp and forces silent-write cache misses); still refresh `updated_at` once past half TTL
+    // so usage-only models never silently expire.
+    let skip_model_write = existing_model.as_ref().is_some_and(|prev| {
+        let candidate = merge_health_row(
+            Some(prev.clone()),
+            HealthMergeCtx {
                 provider,
                 target_id: &target_id,
                 bare: &bare,
@@ -500,24 +493,53 @@ fn apply_usage_event(
                 bid: bid_opt.as_deref(),
             },
         )
-        .normalized())
-    })?;
+        .normalized();
+        if &candidate != prev {
+            return false;
+        }
+        let refresh_after_ms =
+            prev.ttl_ms.filter(|&t| t > 0).map_or(300_000, |t| (t / 2).clamp(1, 300_000));
+        store
+            .table_get_versioned::<Model>(target_id.as_str())
+            .ok()
+            .flatten()
+            .is_some_and(|vr| {
+                &vr.record == prev && ts_ms.saturating_sub(vr.updated_at) < refresh_after_ms
+            })
+    });
+    if !skip_model_write {
+        store.table_upsert_cas::<Model>(caller, target_id.clone(), None, true, |existing| {
+            Ok(merge_health_row(
+                existing,
+                HealthMergeCtx {
+                    provider,
+                    target_id: &target_id,
+                    bare: &bare,
+                    ev,
+                    ts_ms,
+                    bkey: bkey_opt.as_deref(),
+                    bid: bid_opt.as_deref(),
+                },
+            )
+            .normalized())
+        })?;
+    }
     stats.usage_applied += 1;
     Ok(())
 }
 
-struct UsageMergeCtx<'a> {
+struct HealthMergeCtx<'a> {
     provider: &'a str,
     target_id: &'a str,
     bare: &'a str,
-    ev: &'a CatalogUsageEvent,
+    ev: &'a CatalogHealthEvent,
     ts_ms: i64,
     bkey: Option<&'a str>,
     bid: Option<&'a str>,
 }
 
-fn merge_usage_row(existing: Option<Model>, ctx: UsageMergeCtx<'_>) -> Model {
-    let UsageMergeCtx { provider, target_id, bare, ev, ts_ms, bkey, bid } = ctx;
+fn merge_health_row(existing: Option<Model>, ctx: HealthMergeCtx<'_>) -> Model {
+    let HealthMergeCtx { provider, target_id, bare, ev, ts_ms, bkey, bid } = ctx;
     let prev_avail = existing.as_ref().is_some_and(|r| r.available);
     let mut row = existing.unwrap_or_else(|| Model {
         id: target_id.to_string(),
@@ -661,14 +683,20 @@ pub fn apply_catalog_delta(
             None => Ok(incoming.clone()),
         })?;
         stats.buckets_upserted += 1;
+        if !b.no_limit && b.remaining_fraction.is_some() {
+            let sample = QuotaSample {
+                id: format!("{}:{now_ms}", incoming.bucket_key),
+                bucket_key: incoming.bucket_key.clone(),
+                ts_ms: now_ms,
+                remaining_fraction: b.remaining_fraction,
+                ..Default::default()
+            };
+            append_quota_sample(store, caller, sample, now_ms)?;
+            stats.samples_appended += 1;
+        }
     }
-    for s in &delta.samples {
-        let sample = entry_to_sample(s, now_ms)?;
-        append_quota_sample(store, caller, sample, now_ms)?;
-        stats.samples_appended += 1;
-    }
-    for ev in &delta.usage_events {
-        apply_usage_event(store, caller, prov, ev, &mut stats)?;
+    for ev in &delta.health_events {
+        apply_health_event(store, caller, prov, ev, &mut stats)?;
     }
     Ok(stats)
 }
@@ -686,8 +714,7 @@ pub fn apply_catalog_delta_value(
     if val.get("provider").and_then(Value::as_str).is_some()
         && (val.get("models").is_some()
             || val.get("buckets").is_some()
-            || val.get("samples").is_some()
-            || val.get("usage_events").is_some())
+            || val.get("health_events").is_some())
     {
         let delta: CatalogDelta =
             serde_json::from_value(val.clone()).map_err(|e| format!("invalid CatalogDelta: {e}"))?;
@@ -707,7 +734,7 @@ pub(crate) fn record_reply_delta(
     let delta = CatalogDelta {
         provider: provider.to_string(),
         discovered_at_ms: now,
-        usage_events: vec![CatalogUsageEvent {
+        health_events: vec![CatalogHealthEvent {
             model_id: model_id.to_string(),
             bare_model: bare,
             provider: provider.to_string(),
@@ -741,7 +768,7 @@ pub(crate) fn record_error_delta(
     let delta = CatalogDelta {
         provider: provider.to_string(),
         discovered_at_ms: now,
-        usage_events: vec![CatalogUsageEvent {
+        health_events: vec![CatalogHealthEvent {
             model_id: model_id.to_string(),
             bare_model: bare,
             provider: provider.to_string(),
@@ -931,13 +958,7 @@ mod tests {
                 remaining_fraction: Some(0.8),
                 ..Default::default()
             }],
-            samples: vec![CatalogSampleEntry {
-                bucket_key: "alpha:prod:b1".into(),
-                ts_ms: 1_000_000,
-                remaining_fraction: Some(0.8),
-                ..Default::default()
-            }],
-            usage_events: vec![],
+            health_events: vec![],
         };
         let st = apply_catalog_delta(&store, &caller, &delta).unwrap();
         assert_eq!((st.models_upserted, st.buckets_upserted, st.samples_appended), (1, 1, 1));
@@ -948,7 +969,7 @@ mod tests {
         let usage_delta = CatalogDelta {
             provider: "alpha".into(),
             discovered_at_ms: 1_001_000,
-            usage_events: vec![CatalogUsageEvent {
+            health_events: vec![CatalogHealthEvent {
                 model_id: "alpha:m1".into(),
                 bare_model: "m1".into(),
                 provider: "alpha".into(),
@@ -1099,7 +1120,7 @@ mod tests {
         let utf8_delta = CatalogDelta {
             provider: "a".into(),
             discovered_at_ms: 1_000_500,
-            usage_events: vec![CatalogUsageEvent {
+            health_events: vec![CatalogHealthEvent {
                 model_id: "a:model-utf8".into(),
                 bare_model: "model-utf8".into(),
                 provider: "a".into(),
@@ -1165,5 +1186,17 @@ mod tests {
         record_completion_ok(&store, "gamma", "gamma:m1", serde_json::Map::new()).await;
         let ok_m = store.table_get::<Model>("gamma:m1").unwrap().unwrap();
         assert!(ok_m.available);
+
+        // Subsequent healthy completions without quota headers must not churn `models` or
+        // `quota_buckets` versions (which would hard-invalidate UI observatory SWR caches).
+        let m_v1 = store.table_get_versioned::<Model>("gamma:m1").unwrap().unwrap().version;
+        let bk = ok_m.typed_meta().bucket_key.clone().expect("bucket_key linked after 429");
+        let ts = crate::telemetry_store(&store).unwrap();
+        let b_v1 = ts.table_get_versioned::<QuotaBucket>(bk.as_str()).unwrap().unwrap().version;
+        record_completion_ok(&store, "gamma", "gamma:m1", serde_json::Map::new()).await;
+        let m_v2 = store.table_get_versioned::<Model>("gamma:m1").unwrap().unwrap().version;
+        let b_v2 = ts.table_get_versioned::<QuotaBucket>(bk.as_str()).unwrap().unwrap().version;
+        assert_eq!(m_v2, m_v1, "healthy no-op completion should not bump models version");
+        assert_eq!(b_v2, b_v1, "healthy no-op completion should not bump quota_buckets version");
     }
 }

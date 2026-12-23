@@ -5,9 +5,11 @@
 //! runtimes.
 
 use crate::backend::{
-    validate_sibling_filename, CommitError, CommitMeta, CommitOp, CommitResult, Handle,
+    default_query_incoming_tree, default_query_tagged_page, validate_sibling_filename, CommitError,
+    CommitMeta, CommitOp, CommitResult, Handle, IncomingTreeQuery, IncomingTreeResult,
     OpCompletion, OpReserveResult, OpStatusRecord, Precondition, StoreBackend, StoreEvent,
-    StoreFileAction, StoreFileResult, StoreRead, StoreReadResult,
+    StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, TaggedPageQuery,
+    TaggedPageResult,
 };
 use crate::daemon::active_shared_socket_for_db;
 pub use crate::daemon::{
@@ -25,15 +27,17 @@ use crate::pubsub::{PublishHub, StoreSubscription};
 use crate::rpc::{
     rpc_error_to_commit, StoreCloseParams, StoreCloseResult, StoreCommitParams,
     StoreCompleteOpParams, StoreDropTableParams, StoreDropTableResult, StoreEnsureTableParams,
-    StoreFailOpUnknownParams, StoreFileActionParams, StoreOpStatusParams, StoreOpStatusResult,
-    StoreOpenParams, StoreOpenResult, StoreOpenSiblingParams, StoreOpenSiblingResult,
-    StorePruneEventsParams, StorePruneEventsResult, StoreReadParams, StoreReserveOpParams,
-    StoreSimulateScratchParams, StoreTryReadTableParams, StoreTryReadTableResult, StoreWatchEnded,
-    StoreWatchParams, METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_COMPLETE_OP,
-    METHOD_STORE_DROP_TABLE, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FAIL_OP_UNKNOWN,
-    METHOD_STORE_FILE_ACTION, METHOD_STORE_OPEN, METHOD_STORE_OPEN_SIBLING, METHOD_STORE_OP_STATUS,
-    METHOD_STORE_PRUNE_EVENTS, METHOD_STORE_READ, METHOD_STORE_RESERVE_OP,
-    METHOD_STORE_SIMULATE_SCRATCH, METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH, RPC_VERSION,
+    StoreFailOpUnknownParams, StoreFileActionParams, StoreIncomingTreeParams, StoreOpStatusParams,
+    StoreOpStatusResult, StoreOpenParams, StoreOpenResult, StoreOpenSiblingParams,
+    StoreOpenSiblingResult, StorePruneEventsParams, StorePruneEventsResult, StoreReadParams,
+    StoreReserveOpParams, StoreSimulateScratchParams, StoreTaggedPageParams,
+    StoreTryReadTableParams, StoreTryReadTableResult, StoreWatchEnded, StoreWatchParams,
+    METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_COMPLETE_OP, METHOD_STORE_DROP_TABLE,
+    METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FAIL_OP_UNKNOWN, METHOD_STORE_FILE_ACTION,
+    METHOD_STORE_INCOMING_TREE, METHOD_STORE_OPEN, METHOD_STORE_OPEN_SIBLING,
+    METHOD_STORE_OP_STATUS, METHOD_STORE_PRUNE_EVENTS, METHOD_STORE_READ, METHOD_STORE_RESERVE_OP,
+    METHOD_STORE_SIMULATE_SCRATCH, METHOD_STORE_TAGGED_PAGE, METHOD_STORE_TRY_READ_TABLE,
+    METHOD_STORE_WATCH, RPC_VERSION,
 };
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
 use crate::store::{Store, StoreOpener, StoreTarget};
@@ -204,6 +208,14 @@ enum DriverCmd {
     PruneEvents {
         params: StorePruneEventsParams,
         reply: std_mpsc::SyncSender<Result<u64, String>>,
+    },
+    TaggedPage {
+        params: StoreTaggedPageParams,
+        reply: std_mpsc::SyncSender<Result<Option<TaggedPageResult>, String>>,
+    },
+    IncomingTree {
+        params: StoreIncomingTreeParams,
+        reply: std_mpsc::SyncSender<Result<Option<IncomingTreeResult>, String>>,
     },
     Shutdown,
 }
@@ -1303,6 +1315,28 @@ impl StoreBackend for RpcStoreBackend {
         self.roundtrip(|reply| DriverCmd::Read { params, reply })
     }
 
+    fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
+        let params = StoreTaggedPageParams {
+            store_id: self.store_id.clone(),
+            req: req.clone(),
+        };
+        match self.roundtrip(|reply| DriverCmd::TaggedPage { params, reply })? {
+            Some(res) => Ok(res),
+            None => default_query_tagged_page(self, req),
+        }
+    }
+
+    fn query_incoming_tree(&self, req: &IncomingTreeQuery) -> Result<IncomingTreeResult, String> {
+        let params = StoreIncomingTreeParams {
+            store_id: self.store_id.clone(),
+            req: req.clone(),
+        };
+        match self.roundtrip(|reply| DriverCmd::IncomingTree { params, reply })? {
+            Some(res) => Ok(res),
+            None => default_query_incoming_tree(self, req),
+        }
+    }
+
     fn try_read_table_spec(
         &self,
         spec: &TableSpec,
@@ -2131,6 +2165,48 @@ async fn driver_loop(
                                 })
                                 .await;
                             let _ = reply.send(res.map_err(|e| e.message));
+                        });
+                    }
+                    DriverCmd::TaggedPage { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        tokio::spawn(async move {
+                            let logical_id = params.store_id.clone();
+                            let req = params.req.clone();
+                            let res: Result<TaggedPageResult, RpcError> =
+                                call_store_with_reconnect(&c, &logical_id, METHOD_STORE_TAGGED_PAGE, |rid| {
+                                    StoreTaggedPageParams {
+                                        store_id: rid.to_string(),
+                                        req: req.clone(),
+                                    }
+                                })
+                                .await;
+                            let out = match res {
+                                Ok(v) => Ok(Some(v)),
+                                Err(e) if e.code == RpcErrorCode::MethodNotFound.code() => Ok(None),
+                                Err(e) => Err(e.message),
+                            };
+                            let _ = reply.send(out);
+                        });
+                    }
+                    DriverCmd::IncomingTree { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        tokio::spawn(async move {
+                            let logical_id = params.store_id.clone();
+                            let req = params.req.clone();
+                            let res: Result<IncomingTreeResult, RpcError> =
+                                call_store_with_reconnect(&c, &logical_id, METHOD_STORE_INCOMING_TREE, |rid| {
+                                    StoreIncomingTreeParams {
+                                        store_id: rid.to_string(),
+                                        req: req.clone(),
+                                    }
+                                })
+                                .await;
+                            let out = match res {
+                                Ok(v) => Ok(Some(v)),
+                                Err(e) if e.code == RpcErrorCode::MethodNotFound.code() => Ok(None),
+                                Err(e) => Err(e.message),
+                            };
+                            let _ = reply.send(out);
                         });
                     }
                     DriverCmd::TryReadTable { params, reply } => {

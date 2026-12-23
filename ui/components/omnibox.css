@@ -21,7 +21,7 @@
       display: none;
     }
 
-    :scope[mode='modal'] {
+    :scope:is([mode='modal'], [mode='search']) {
       display: contents;
     }
 
@@ -30,11 +30,13 @@
       inline-size: 100%;
     }
 
-    :scope[mode='modal'] .imp-omnibox-frame {
+    :scope:is([mode='modal'], [mode='search']) .imp-omnibox-frame {
       position: fixed;
       inset-block-start: min(14dvh, calc(var(--imp-space-16) + var(--imp-reserve-top, 0px)));
+      inset-block-end: auto;
       inset-inline-start: 0;
       inset-inline-end: 0;
+      margin-block: 0;
       margin-inline: auto;
       inline-size: min(36rem, calc(100vi - 2 * var(--imp-space-4)));
       padding: 0;
@@ -43,7 +45,29 @@
       overflow: visible;
     }
 
-    :scope[mode='modal'] .imp-omnibox-frame[hidden] {
+    :scope[mode='search'] .imp-omnibox-frame {
+      inset-block-start: calc(var(--imp-reserve-top, 0px) + var(--imp-space-2));
+    }
+
+    :scope[mode='search'] .imp-omnibox-input {
+      white-space: pre;
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+
+    :scope[mode='search'] .imp-omnibox-input::highlight(imp-search-tag),
+    :scope[mode='search'] .imp-omnibox-input > p::highlight(imp-search-tag) {
+      background-color: var(--imp-accent-soft);
+      color: var(--imp-on-accent-soft);
+    }
+
+    :scope[mode='search'] .imp-omnibox-actions {
+      align-self: center;
+    }
+
+    :scope:is([mode='modal'], [mode='search']) .imp-omnibox-frame[hidden] {
       display: none;
     }
 
@@ -67,7 +91,7 @@
       box-shadow: var(--imp-shadow-1);
     }
 
-    :scope[mode='modal'] .imp-omnibox-bar {
+    :scope:is([mode='modal'], [mode='search']) .imp-omnibox-bar {
       background-color: var(--imp-surface-overlay);
       box-shadow: var(--imp-shadow-3);
     }
@@ -341,6 +365,11 @@
         background-color: var(--imp-accent-hover);
         border-color: var(--imp-accent-hover);
       }
+
+      :scope[mode='search'] .imp-omnibox-send:not(:disabled):hover {
+        background-color: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
     }
 
     .imp-omnibox-send[data-pressed]:not(:disabled) {
@@ -519,6 +548,9 @@
       line-height: 1.2;
       text-transform: uppercase;
       user-select: none;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .imp-omnibox-group-hdr[data-first] {
@@ -585,6 +617,14 @@
       white-space: nowrap;
     }
 
+    .imp-omnibox-option[data-tag-option] .imp-omnibox-option-label {
+      align-self: flex-start;
+      padding-inline: var(--imp-space-1);
+      border-radius: var(--imp-radius-sm);
+      background-color: var(--imp-accent-soft);
+      color: var(--imp-on-accent-soft);
+    }
+
     .imp-omnibox-option-desc {
       min-inline-size: 0;
       color: var(--imp-fg-muted);
@@ -620,7 +660,11 @@
       background-color: var(--imp-surface-3);
       color: var(--imp-fg-muted);
       font-size: var(--imp-fs-xs);
+      font-variant-numeric: tabular-nums lining-nums;
       line-height: 1.3;
+      max-inline-size: min(10rem, 36vi);
+      overflow: hidden;
+      text-overflow: ellipsis;
       white-space: nowrap;
     }
 
@@ -709,7 +753,10 @@
       }
 
       .imp-omnibox-filter-chip[data-active],
-      .imp-omnibox-mark {
+      .imp-omnibox-mark,
+      .imp-omnibox-option[data-tag-option] .imp-omnibox-option-label,
+      :scope[mode='search'] .imp-omnibox-input::highlight(imp-search-tag),
+      :scope[mode='search'] .imp-omnibox-input > p::highlight(imp-search-tag) {
         background-color: Highlight;
         color: HighlightText;
       }

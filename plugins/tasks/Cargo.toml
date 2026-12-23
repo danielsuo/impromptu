@@ -1,0 +1,34 @@
+[package]
+name = "impromptu_tasks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-tasks"
+path = "src/bin/impromptu_tasks.rs"
+
+[[test]]
+name = "tasks_test"
+path = "tests/tasks_test.rs"
+
+[[test]]
+name = "oop_parity_test"
+path = "tests/oop_parity_test.rs"
+
+[dependencies]
+impromptu_core.workspace = true
+impromptu_store.workspace = true
+impromptu_turn.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }

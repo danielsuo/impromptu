@@ -9,9 +9,80 @@ use impromptu_store::{
     in_memory_store, watch_since, Caller, Handle, NodePutReq, Store, StoreEvent, StoreWatchFilter,
     EVENT_STORE_COMMIT_AFTER,
 };
-use impromptu_swarm::edges::{
-    channel_subscribe, channel_unsubscribe, task_create, ChannelSubReq, TaskCreateReq,
-};
+use impromptu_swarm::edges::{channel_subscribe, channel_unsubscribe, ChannelSubReq};
+use impromptu_tasks::{TaskCreateReq, TaskStatus, TaskUpdateReq};
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct TestTaskOut {
+    task: impromptu_store::Node,
+    thread_id: Option<String>,
+    owner: Option<String>,
+    reviewers: Vec<String>,
+    origins: Vec<String>,
+    origin_message_id: Option<String>,
+    origin_thread_id: Option<String>,
+    audit_post_id: Option<String>,
+}
+fn parse_task_err(e: String) -> impromptu_store::CommitError {
+    if let Some(rest) = e.strip_prefix("commit vetoed by '") {
+        if let Some((plugin, reason)) = rest.split_once("': ") {
+            return impromptu_store::CommitError::Vetoed { func: plugin.into(), reason: reason.into() };
+        }
+    }
+    if let Some(m) = e.strip_prefix("PermissionDenied: ") {
+        impromptu_store::CommitError::PermissionDenied(m.into())
+    } else if let Some(m) = e.strip_prefix("PreconditionFailed: ") {
+        impromptu_store::CommitError::PreconditionFailed(m.into())
+    } else if let Some(m) = e.strip_prefix("Validation: ") {
+        impromptu_store::CommitError::Validation(m.into())
+    } else if let Some(m) = e.strip_prefix("NotFound: ") {
+        impromptu_store::CommitError::Validation(m.into())
+    } else if e.contains("version mismatch") || e.contains("already exists") || e.contains("already owned") || e.contains("cannot claim") {
+        impromptu_store::CommitError::PreconditionFailed(e)
+    } else if e.contains("not permitted") || e.contains("permission") || e.contains("ChannelPolicy") || e.contains("ReviewGate") {
+        impromptu_store::CommitError::PermissionDenied(e)
+    } else {
+        impromptu_store::CommitError::Validation(e)
+    }
+}
+fn wrap_task_resp(view: impromptu_tasks::TaskView, node: impromptu_store::Node) -> TestTaskOut {
+    let thread_id = view.thread_id.or_else(|| Some(node.id.clone()));
+    TestTaskOut {
+        thread_id,
+        owner: view.owner,
+        reviewers: view.reviewers,
+        origins: node
+            .body
+            .get("origins")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        origin_message_id: view.origin_message_id,
+        origin_thread_id: view.origin_thread_id,
+        audit_post_id: None,
+        task: node,
+    }
+}
+fn task_create(
+    store: &Store,
+    caller: &Caller,
+    req: impromptu_tasks::TaskCreateReq,
+) -> Result<TestTaskOut, impromptu_store::CommitError> {
+    impromptu_tasks::create_task_in_store(store, caller, req)
+        .map(|r| wrap_task_resp(r.task, r.node))
+        .map_err(parse_task_err)
+}
+#[allow(dead_code)]
+fn task_update(
+    store: &Store,
+    caller: &Caller,
+    req: impromptu_tasks::TaskUpdateReq,
+) -> Result<TestTaskOut, impromptu_store::CommitError> {
+    impromptu_tasks::update_task_in_store(store, caller, &impromptu_tasks::TasksConfig::default(), req)
+        .map(|r| wrap_task_resp(r.task, r.node))
+        .map_err(parse_task_err)
+}
+
 use impromptu_swarm::wake_router::{
     parse_actor_wake_mode, WakeDelivery, WakeMode, EDGE_LEADS, EVENT_WAKE_PREVIEW,
     PREVIEW_TARGET_PREFIX,
@@ -204,7 +275,7 @@ async fn prose_role_lead_in_routine_task_thread_reply_emits_preview_without_waki
         },
     )
     .unwrap();
-    let created_tid = created.thread_id.clone().expect("task_create returns thread_id");
+    let created_tid = created.task.id.clone();
     // (c) S0.1 `task_create` attached to an existing thread root.
     put_node(
         &st,
@@ -218,7 +289,7 @@ async fn prose_role_lead_in_routine_task_thread_reply_emits_preview_without_waki
         &agent("lead"),
         TaskCreateReq {
             title: "Attached task".into(),
-            thread_id: Some("th-attached".into()),
+            origin_message_id: Some("th-attached".into()),
             channel: Some("ui".into()),
             ..Default::default()
         },
@@ -1390,9 +1461,7 @@ async fn human_omnibox_messages_wake_immediately_without_coalescing_and_trace_st
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_lead_worker_reviewer_changes_approve_done_wake_cycle() {
-    use impromptu_swarm::edges::{
-        task_review, task_update, ReviewVerdict, TaskReviewReq, TaskStatus, TaskUpdateReq,
-    };
+    use impromptu_tasks::{review_task_in_store as task_review, ReviewVerdict, TaskReviewReq};
     use impromptu_swarm::review_gate::{ReviewGate, ReviewMode};
     use impromptu_swarm::Swarm;
 
@@ -1485,6 +1554,7 @@ async fn full_lead_worker_reviewer_changes_approve_done_wake_cycle() {
             verdict: ReviewVerdict::Approve,
             comment: Some("LGTM myself".into()),
             store: None,
+            defect_class: None,
         },
     );
     assert!(self_rev.is_err(), "worker1 self-review must be rejected");
@@ -1499,10 +1569,11 @@ async fn full_lead_worker_reviewer_changes_approve_done_wake_cycle() {
             verdict: ReviewVerdict::Changes,
             comment: Some("Missing test for b == 0".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
-    assert!(ch.task.has_tag("status:in_progress"));
+    assert!(ch.node.has_tag("status:in_progress"));
     flush_cron(&st).await;
     let evs = st.events_since(before, None).unwrap();
     assert_eq!(
@@ -1537,10 +1608,11 @@ async fn full_lead_worker_reviewer_changes_approve_done_wake_cycle() {
             verdict: ReviewVerdict::Approve,
             comment: Some("Verified".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
-    assert!(app.task.has_tag("status:approved"));
+    assert!(app.node.has_tag("status:approved"));
     flush_cron(&st).await;
     let evs = st.events_since(before, None).unwrap();
     assert!(
@@ -1584,6 +1656,7 @@ async fn full_lead_worker_reviewer_changes_approve_done_wake_cycle() {
             verdict: ReviewVerdict::Approve,
             comment: Some("Looks good".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -1716,9 +1789,7 @@ fn commit_promoted_human_feedback(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn standing_mode_promoted_human_feedback_wakes_lead_once_and_coalesces_mentions() {
     use impromptu_store::CommitOp;
-    use impromptu_swarm::edges::{
-        task_review, task_update, ReviewVerdict, TaskReviewReq, TaskStatus, TaskUpdateReq,
-    };
+    use impromptu_tasks::{review_task_in_store as task_review, ReviewVerdict, TaskReviewReq};
     use impromptu_swarm::Swarm;
 
     let st = in_memory_store();
@@ -1894,6 +1965,7 @@ async fn standing_mode_promoted_human_feedback_wakes_lead_once_and_coalesces_men
             verdict: ReviewVerdict::Approve,
             comment: Some("LGTM".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2261,7 +2333,7 @@ async fn paged_out_reviewer_is_assigned_and_woken_while_unrespawnable_actors_sta
     use impromptu_swarm::actor_bridge::{
         EVENT_AGENT_PAGED_IN, EVENT_AGENT_PAGED_OUT, EVENT_AGENT_RETIRED,
     };
-    use impromptu_swarm::edges::{task_update, TaskStatus, TaskUpdateReq, EDGE_KIND_REVIEW_BY};
+    use impromptu_swarm::edges::EDGE_KIND_REVIEW_BY;
     use impromptu_swarm::review_gate::{ReviewGate, ReviewMode};
     use impromptu_swarm::{
         actor_patch_meta, delivered_wake_node_id, Swarm, META_MANUALLY_STOPPED, TAG_OFFLINE,
@@ -2915,3 +2987,61 @@ async fn channel_posted_human_feedback_wakes_lead_once_in_plugin_channel() {
 
     assert_no_after_errors(&st);
 }
+
+#[tokio::test]
+async fn r2_wake_router_routes_task_needs_decision_and_decided_signals() {
+    let st = immediate_store();
+    register_agent(&st, "worker1", &["worker"], None);
+    register_agent(&st, "lead", &["lead"], None);
+    let created = task_create(
+        &st,
+        &agent("lead"),
+        TaskCreateReq {
+            title: "Decision wake task".into(),
+            owner: Some("worker1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tid = created.task.id;
+
+    let before_dec = st.head_seq().unwrap();
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[impromptu_store::CommitOp::EmitEvent {
+            kind: "task.needs_decision".into(),
+            target: tid.clone(),
+            payload: json!({
+                "task_id": tid,
+                "requested_by": "agent:lead",
+                "question": "Pick option?"
+            }),
+            actor: "agent:lead".into(),
+        }],
+    )
+    .unwrap();
+    let evs_nd = st.events_since(before_dec, None).unwrap();
+    assert_eq!(delivered_targets(&evs_nd), vec!["agent:worker1"]);
+
+    let before_res = st.head_seq().unwrap();
+    st.commit_as(
+        &human("owner"),
+        &[],
+        &[impromptu_store::CommitOp::EmitEvent {
+            kind: "task.decided".into(),
+            target: tid.clone(),
+            payload: json!({
+                "task_id": tid,
+                "resolved_by": "human:owner",
+                "answer": "option A"
+            }),
+            actor: "human:owner".into(),
+        }],
+    )
+    .unwrap();
+    let evs_dec = st.events_since(before_res, None).unwrap();
+    assert_eq!(delivered_targets(&evs_dec), vec!["agent:lead", "agent:worker1"]);
+    assert_no_after_errors(&st);
+}
+

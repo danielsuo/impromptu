@@ -5,13 +5,20 @@
 //! `task.unblocked`, `task.approved`, and `review.changes_requested`, honoring self-suppression,
 //! [`WakeMode`] (`mentions_only` vs `hybrid`), and sticky opt-outs.
 
+use crate::activity::EVENT_WORKER_ERROR;
 use crate::actor_bridge::watchdog::{
     is_actor_node_wakeable, EVENT_AGENT_ERROR, EVENT_AGENT_PAGED_IN, EVENT_AGENT_PAGED_OUT,
     EVENT_AGENT_PAGE_IN_FAILED, EVENT_AGENT_RETIRED,
 };
 use crate::actors::{canonical_actor_id, TAG_ACTOR, TAG_AGENT, TAG_HUMAN};
 use crate::conversation::{BRANCH_TAG, MESSAGE_TAG};
-use crate::edges::{is_non_post_node, is_valid_plugin_channel_name, EVENT_KIND_MESSAGE};
+use crate::edges::{is_non_post_node, EVENT_KIND_MESSAGE};
+use crate::goal_pm::{
+    body_to_targets_other_owner, is_lead_target_state, is_pm_shepherd_actor_state, is_same_actor,
+    is_scoped_pm_shepherd_node, resolve_active_pm_for_node_state, resolve_active_pm_for_task_state,
+    resolve_event_goal_shepherd, GoalShepherd, ShepherdCandidateView, ShepherdRouteCtx,
+    ShepherdTargetCache, ShepherdWakeAction, EVENT_GOAL_PM_RECEIPT, PM_PEEL_OFF_MARKER, ROLE_PM,
+};
 use crate::review_gate::{
     EDGE_ASSIGNED_TO, EDGE_REVIEW_BY, EDGE_WORKING_ON, EVENT_REVIEW_CHANGES_REQUESTED,
     EVENT_TASK_APPROVED,
@@ -20,8 +27,14 @@ use crate::store_util::{
     has_tag, parse_after_event, read_edges, read_node, read_nodes, read_state_typed,
     sanitize_state_segment, status_of,
 };
-use crate::task_dag::EVENT_TASK_UNBLOCKED;
-use crate::task_dispatch::{TaskDispatchConfig, TAG_PARKED};
+use crate::edges::EVENT_TASK_UNBLOCKED;
+use crate::task_dispatch::{
+    TaskDispatchConfig, EVENT_TASK_DISPATCH_RESUME, EVENT_TASK_PROMOTED, TAG_PARKED,
+};
+use crate::waiting::{
+    node_wait_requester, reconcile_waiting_after_commit, WaitTarget, WaitTargetKind,
+    EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED,
+};
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::{
     is_human_principal, is_store_principal, CommitOp, Handle, Node, StoreAfterCommit, StoreEvent,
@@ -32,6 +45,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+
+use crate::wake_router_mode::{
+    actor_opt_outs, is_valid_tag_segment, normalize_channel_scope, normalize_scope, scope_edge_dst,
+    strip_prefix_ci,
+};
+pub use crate::wake_router_mode::{parse_actor_wake_mode, WakeMode};
+
+const EVENT_TASK_DECIDED: &str = "task.decided";
+const EVENT_TASK_NEEDS_DECISION: &str = "task.needs_decision";
 
 pub const WAKE_ROUTER_NAME: &str = "wake_router";
 pub const EVENT_WAKE_DISPATCH: &str = "wake.dispatch";
@@ -47,6 +69,8 @@ const PRIMARY_LEAD_ID: &str = "agent:lead";
 const PRIMARY_CHANNEL_SCOPE: &str = "channel:main";
 const TAG_FEEDBACK: &str = "feedback";
 const TAG_LOCK: &str = "lock";
+const TAG_FLYWHEEL_BINDING: &str = "flywheel_binding";
+const FLYWHEEL_BINDING_PREFIX: &str = "flywheel_binding:";
 const TAG_SOURCE_HUMAN_FEEDBACK: &str = "source:human_feedback";
 const SOURCE_AUTO_AUDIT: &str = "auto_audit";
 const NODE_QUERY_MAX_LIMIT: usize = 500;
@@ -55,7 +79,8 @@ const NON_HUMAN_POST_TAGS: &[&str] = &["channel", "task", "goal", "idea", "revie
 const ESCALATION_MARKERS: &[&str] =
     &["[blocker]", "[escalation]", "[security]", "[needs-signoff]", "[scope-change]", "[time-box]"];
 
-const LEAD_ESCALATION_PREFIX_MARKERS: &[&str] = &["[needs-decision]", "[blocked-on:"];
+const LEAD_ESCALATION_PREFIX_MARKERS: &[&str] =
+    &["[needs-decision]", "[blocked-on:", PM_PEEL_OFF_MARKER];
 
 const LEAD_ESCALATION_PHRASES: &[&str] = &["blocker", "ruling", "sign-off", "scope change"];
 
@@ -63,55 +88,23 @@ fn default_true() -> bool {
     true
 }
 
-/// Per-actor wake subscription mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WakeMode {
-    /// Default mode: wake only on direct mentions, explicit `notify`, role/channel-lead routing,
-    /// and task/review transitions (never on passive `subscribes` edges).
-    #[default]
-    MentionsOnly,
-    /// Opt-in mode: also wake on `subscribes` edges unless suppressed by sticky opt-out.
-    Hybrid,
-}
-
-impl WakeMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::MentionsOnly => "mentions_only",
-            Self::Hybrid => "hybrid",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "mentions_only" => Ok(Self::MentionsOnly),
-            "hybrid" => Ok(Self::Hybrid),
-            other => {
-                Err(format!("invalid wake_mode '{other}': expected 'mentions_only' or 'hybrid'"))
-            }
-        }
-    }
-
-    pub const fn allows_subscriptions(self) -> bool {
-        matches!(self, Self::Hybrid)
-    }
-
-    const fn from_mentions_only(mentions_only: bool) -> Self {
-        if mentions_only {
-            Self::MentionsOnly
-        } else {
-            Self::Hybrid
-        }
-    }
-}
-
 /// Delivery disposition produced by [`WakeRouter`] for a routed candidate.
 ///
 /// Ordered so [`WakeDelivery::Wake`] outranks [`WakeDelivery::Preview`] when collapsing multiple
 /// surviving candidates targeting the same actor.
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum WakeDelivery {
@@ -227,19 +220,6 @@ struct MentionSources {
     prose_direct: BTreeSet<String>,
     prose_roles: BTreeSet<String>,
     prose: String,
-}
-
-#[derive(Debug, Default)]
-struct OptOutSet {
-    /// Set when `/meta/opt_out` or `/meta/unsubscribed` is malformed so indirect wakes fail closed.
-    all: bool,
-    scopes: BTreeSet<String>,
-}
-
-impl OptOutSet {
-    fn matches_any(&self, scopes: &[String]) -> bool {
-        self.all || (!self.scopes.is_empty() && scopes.iter().any(|s| self.scopes.contains(s)))
-    }
 }
 
 #[derive(Debug)]
@@ -360,13 +340,21 @@ impl Plugin for WakeRouter {
                             }
                             _ => Vec::new(),
                         };
-                        cfg.finalize_candidates(cands, &sf).await
+                        let mut out = cfg.finalize_candidates(cands, &sf).await?;
+                        if inp.event.kind == EVENT_STORE_COMMIT_AFTER {
+                            if let Some(wait_ev) =
+                                reconcile_waiting_after_commit(&inp.event.payload, &sf).await?
+                            {
+                                out = out.with_emit(wait_ev);
+                            }
+                        }
+                        Ok(out)
                     }
                 },
             ),
-            "Route mentions, role broadcasts, assignments, reviews, subscriptions, and DAG unblocks to wake.dispatch for humans and agents.",
+            "Route mentions, role broadcasts, assignments, reviews, subscriptions, waits, and DAG unblocks to wake.dispatch for humans and agents.",
             &[EVENT_WAKE_DISPATCH],
-            &["node:*", "nodes?*", "edges?*", "swarm.wake.cursor.*"],
+            &["node:*", "nodes?*", "edges?*", "tag_entries:*", "swarm.wake.cursor.*"],
             &["swarm.wake.cursor.*"],
             &["store"],
         ));
@@ -388,6 +376,8 @@ impl WakeRouter {
             "node.tags_added" => self.collect_tags_added(&ev, sf).await,
             "edge.put" => self.collect_edge_put(&ev, sf).await,
             EVENT_TRACE_FEEDBACK_PROMOTED => self.collect_feedback_promoted(&ev, sf).await,
+            EVENT_WAIT_OPENED => self.collect_wait_opened(&ev, sf).await,
+            EVENT_WAIT_RESOLVED => self.collect_wait_resolved(&ev, sf).await,
             _ => self.collect_custom_event(&ev, sf).await,
         }
     }
@@ -404,6 +394,8 @@ impl WakeRouter {
             || has_tag(&node.tags, TAG_ACTOR)
             || has_tag(&node.tags, "state")
             || has_tag(&node.tags, TAG_LOCK)
+            || has_tag(&node.tags, TAG_FLYWHEEL_BINDING)
+            || node.id.starts_with(FLYWHEEL_BINDING_PREFIX)
             || ((is_store_principal(&ev.actor) || is_human_principal(&ev.actor))
                 && node.version > 1
                 && node.body.get("_consolidated_at_version").and_then(Value::as_u64)
@@ -418,6 +410,11 @@ impl WakeRouter {
         let urgent = is_urgent_prose(&node.tags, &node.body, &mentions.prose);
         let summary = summarize_text(&text, &node.id);
         let is_human_author = is_human_principal(&ev.actor);
+        let shepherd = if is_isolated_branch(&node) {
+            None
+        } else {
+            resolve_active_pm_for_node_state(&node.id, false, sf).await?
+        };
         let ctx = CandidateCtx {
             scopes: &scopes,
             node_id: &node.id,
@@ -452,8 +449,13 @@ impl WakeRouter {
                 }
             }
         }
+        let is_pm_author = shepherd.as_ref().is_some_and(|s| is_same_actor(&s.pm_id, &ev.actor))
+            || is_pm_shepherd_actor_state(&ev.actor, sf).await?;
+        let redirect_lead_to_pm = shepherd.is_some() && !is_human_author && !is_pm_author;
         for role in &mentions.explicit_roles {
-            for target in expand_role(role, sf).await? {
+            for target in
+                expand_role_for_scope(role, shepherd.as_ref(), redirect_lead_to_pm, sf).await?
+            {
                 has_resolved_target |= !is_same_actor(&target, &ev.actor);
                 out.push(ctx.wake(target, format!("role:{role}"), CandidateOrigin::ExplicitNotify));
             }
@@ -463,21 +465,21 @@ impl WakeRouter {
                 if mentions.explicit_roles.contains(role) {
                     continue;
                 }
-                let (delivery, escalated) = if role == ROLE_LEAD {
-                    let escalated = urgent || has_lead_escalation(&node.body, &mentions.prose);
+                let (delivery, escalated) = if role == ROLE_LEAD && !redirect_lead_to_pm {
+                    let escalated =
+                        urgent || is_pm_author || has_lead_escalation(&node.body, &mentions.prose);
                     let preview_only = !is_human_author
                         && !escalated
                         && is_task_thread_reply(&node, &scopes, sf).await?;
-                    let delivery = if preview_only {
-                        WakeDelivery::Preview
-                    } else {
-                        WakeDelivery::Wake
-                    };
+                    let delivery =
+                        if preview_only { WakeDelivery::Preview } else { WakeDelivery::Wake };
                     (delivery, escalated)
                 } else {
                     (WakeDelivery::Wake, false)
                 };
-                for target in expand_role(role, sf).await? {
+                for target in
+                    expand_role_for_scope(role, shepherd.as_ref(), redirect_lead_to_pm, sf).await?
+                {
                     has_resolved_target |= !is_same_actor(&target, &ev.actor);
                     out.push(ctx.build(
                         target,
@@ -536,14 +538,20 @@ impl WakeRouter {
             && !has_resolved_target
             && is_human_post_node(&node, &text, event_version)
         {
-            let mut channel_targets = BTreeSet::new();
-            for ch_scope in scopes.iter().filter(|s| s.starts_with("channel:")) {
-                for target in resolve_channel_human_post_targets(ch_scope, sf).await? {
-                    channel_targets.insert(target);
+            if let Some(ref s) = shepherd {
+                // Option B direct thread ownership: unmentioned human follow-ups on a thread owned
+                // by an active `pm-<id>` wake strictly that shepherd instead of the channel lead.
+                out.push(ctx.wake(s.pm_id.clone(), "human_post", CandidateOrigin::ChannelLead));
+            } else {
+                let mut channel_targets = BTreeSet::new();
+                for ch_scope in scopes.iter().filter(|s| s.starts_with("channel:")) {
+                    for target in resolve_channel_human_post_targets(ch_scope, sf).await? {
+                        channel_targets.insert(target);
+                    }
                 }
-            }
-            for target in channel_targets {
-                out.push(ctx.wake(target, "human_post", CandidateOrigin::ChannelLead));
+                for target in channel_targets {
+                    out.push(ctx.wake(target, "human_post", CandidateOrigin::ChannelLead));
+                }
             }
         }
 
@@ -561,7 +569,9 @@ impl WakeRouter {
         let mut subscribers = BTreeSet::new();
         for scope in &scopes {
             let scope_dst = scope_edge_dst(scope);
-            for e in read_edges(sf, &format!("edges?dst={scope_dst}&kind={EDGE_SUBSCRIBES}")).await? {
+            for e in
+                read_edges(sf, &format!("edges?dst={scope_dst}&kind={EDGE_SUBSCRIBES}")).await?
+            {
                 subscribers.insert(e.src);
             }
         }
@@ -569,6 +579,21 @@ impl WakeRouter {
             for target in resolve_actor_ref(&sub, sf).await? {
                 out.push(ctx.wake(target, "subscription", CandidateOrigin::Subscription));
             }
+        }
+
+        if let Some(ref s) = shepherd {
+            let targets_other_owner =
+                body_to_targets_other_owner(&node.body, s, redirect_lead_to_pm, sf).await?;
+            let rctx = ShepherdRouteCtx {
+                shepherd: s,
+                is_human_author,
+                from_pm: is_pm_author,
+                actor: &ev.actor,
+                targets_other_owner,
+            };
+            out = apply_goal_shepherd_routing(out, rctx, sf).await?;
+        } else {
+            out = drop_non_owning_scoped_pm_subscriptions(out, sf).await?;
         }
 
         Ok(out)
@@ -579,9 +604,12 @@ impl WakeRouter {
         ev: &StoreEvent,
         sf: &StateFn,
     ) -> Result<Vec<WakeCandidate>, String> {
+        // `node_tags_delta_payload` stores newly added tags in `delta` and the full
+        // post-commit tag set in `tags`; inspect `delta` so adding unrelated tags
+        // (such as `waiting:*`) to an already-`in_review` task does not re-wake reviewers.
         let added: Vec<&str> = ev
             .payload
-            .get("tags")
+            .get("delta")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -793,12 +821,218 @@ impl WakeRouter {
             .collect())
     }
 
+    async fn collect_wait_opened(
+        &self,
+        ev: &StoreEvent,
+        sf: &StateFn,
+    ) -> Result<Vec<WakeCandidate>, String> {
+        if ev.payload.get("wake_via_lifecycle").and_then(Value::as_bool) == Some(true) {
+            return Ok(Vec::new());
+        }
+        let Some(raw_target) = ev.payload.get("wait_target").and_then(Value::as_str) else {
+            return Ok(Vec::new());
+        };
+        let Ok(target) = WaitTarget::parse(raw_target) else {
+            return Ok(Vec::new());
+        };
+        if !target.wakes_on_open() {
+            return Ok(Vec::new());
+        }
+        let node_id = ev
+            .payload
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ev.target.trim());
+        if node_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let node = read_node(sf, node_id).await?.filter(|n| !n.deleted);
+        let scopes = node.as_ref().map_or_else(|| vec![node_id.to_string()], node_scopes);
+        let fallback = format!("waiting on {target}: {node_id}");
+        let summary = ev
+            .payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("{fallback} ({r})"))
+            .unwrap_or_else(|| {
+                node.as_ref()
+                    .map(|n| summarize_text(&extract_text(&n.body), &fallback))
+                    .unwrap_or(fallback)
+            });
+        let actor = ev
+            .payload
+            .get("requester")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ev.actor.as_str());
+        let ctx = CandidateCtx {
+            scopes: &scopes,
+            node_id,
+            actor,
+            source_seq: ev.seq,
+            summary: &summary,
+            urgent: false,
+        };
+        let shepherd = resolve_active_pm_for_node_state(node_id, true, sf).await?;
+        let is_human_author = is_human_principal(actor);
+        let is_pm_author = shepherd.as_ref().is_some_and(|s| is_same_actor(&s.pm_id, actor))
+            || is_pm_shepherd_actor_state(actor, sf).await?;
+        let redirect_lead_to_pm = shepherd.is_some() && !is_human_author && !is_pm_author;
+        let mut out = Vec::new();
+        match target.kind() {
+            WaitTargetKind::Role => {
+                let origin = if is_pm_author && target.id().eq_ignore_ascii_case(ROLE_LEAD) {
+                    CandidateOrigin::ExplicitNotify
+                } else {
+                    CandidateOrigin::RoleBroadcast
+                };
+                for dest in
+                    expand_role_for_scope(target.id(), shepherd.as_ref(), redirect_lead_to_pm, sf)
+                        .await?
+                {
+                    out.push(ctx.wake(dest, "wait_opened", origin));
+                }
+            }
+            WaitTargetKind::Human | WaitTargetKind::Agent => {
+                let raw = target.as_target_string();
+                if redirect_lead_to_pm
+                    && !is_same_actor(&raw, actor)
+                    && is_lead_target_state(&raw, sf).await?
+                {
+                    if let Some(ref s) = shepherd {
+                        out.push(ctx.wake(s.pm_id.clone(), "wait_opened", CandidateOrigin::Direct));
+                    }
+                } else {
+                    for dest in resolve_actor_ref(&raw, sf).await? {
+                        if !is_same_actor(&dest, actor) {
+                            out.push(ctx.wake(dest, "wait_opened", CandidateOrigin::Direct));
+                        }
+                    }
+                }
+            }
+            WaitTargetKind::External => {}
+        }
+        if let Some(ref s) = shepherd {
+            let rctx = ShepherdRouteCtx {
+                shepherd: s,
+                is_human_author,
+                from_pm: is_pm_author,
+                actor,
+                targets_other_owner: false,
+            };
+            out = apply_goal_shepherd_routing(out, rctx, sf).await?;
+        }
+        Ok(out)
+    }
+
+    async fn collect_wait_resolved(
+        &self,
+        ev: &StoreEvent,
+        sf: &StateFn,
+    ) -> Result<Vec<WakeCandidate>, String> {
+        if ev.payload.get("wake_via_lifecycle").and_then(Value::as_bool) == Some(true) {
+            return Ok(Vec::new());
+        }
+        let node_id = ev
+            .payload
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ev.target.trim());
+        if node_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let node = read_node(sf, node_id).await?.filter(|n| !n.deleted);
+        let requester = ev
+            .payload
+            .get("requester")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_store_principal(s))
+            .map(str::to_string)
+            .or_else(|| node.as_ref().and_then(node_wait_requester));
+        let Some(requester) = requester else {
+            return Ok(Vec::new());
+        };
+        let resolved_by = ev
+            .payload
+            .get("resolved_by")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ev.actor.as_str());
+        let scopes = node.as_ref().map_or_else(|| vec![node_id.to_string()], node_scopes);
+        let wait_target = ev.payload.get("wait_target").and_then(Value::as_str).unwrap_or("target");
+        let reason = ev.payload.get("reason").and_then(Value::as_str).unwrap_or("cleared");
+        let summary = format!("wait resolved ({wait_target}, {reason}): {node_id}");
+        let ctx = CandidateCtx {
+            scopes: &scopes,
+            node_id,
+            actor: resolved_by,
+            source_seq: ev.seq,
+            summary: &summary,
+            urgent: false,
+        };
+        let mut out = Vec::new();
+        for dest in resolve_actor_ref(&requester, sf).await? {
+            if !is_same_actor(&dest, resolved_by) {
+                out.push(ctx.wake(dest, "wait_resolved", CandidateOrigin::Direct));
+            }
+        }
+        if let Some(ref s) = resolve_active_pm_for_node_state(node_id, true, sf).await? {
+            // Route resolved waits on a PM-owned goal/thread (e.g. a wait opened by `lead` before
+            // handoff) to the active `pm-<id>` rather than `lead`, unless `pm-<id>` itself
+            // resolved it.
+            let from_pm = is_same_actor(&s.pm_id, resolved_by)
+                || is_pm_shepherd_actor_state(resolved_by, sf).await?;
+            let rctx = ShepherdRouteCtx {
+                shepherd: s,
+                is_human_author: false,
+                from_pm,
+                actor: resolved_by,
+                targets_other_owner: false,
+            };
+            out = apply_goal_shepherd_routing(out, rctx, sf).await?;
+        }
+        Ok(out)
+    }
+
     async fn collect_custom_event(
         &self,
         ev: &StoreEvent,
         sf: &StateFn,
     ) -> Result<Vec<WakeCandidate>, String> {
         let k = ev.kind.as_str();
+        if k == EVENT_TASK_NEEDS_DECISION {
+            return self
+                .collect_from_task_signal_with_meta(
+                    &ev.payload,
+                    "task_needs_decision",
+                    false,
+                    Some(ev.seq),
+                    Some(&ev.actor),
+                    sf,
+                )
+                .await;
+        }
+        if k == EVENT_TASK_DECIDED {
+            return self
+                .collect_from_task_signal_with_meta(
+                    &ev.payload,
+                    "task_decided",
+                    true,
+                    Some(ev.seq),
+                    Some(&ev.actor),
+                    sf,
+                )
+                .await;
+        }
         if k.starts_with("node.")
             || k.starts_with("edge.")
             || k.starts_with("table.")
@@ -823,7 +1057,7 @@ impl WakeRouter {
         let prose = strip_markdown_code(&text);
         let urgent = is_urgent_prose(&[], &ev.payload, &prose);
         let summary = summarize_text(&text, &ev.kind);
-        let ref_node_id = ["node_id", "thread_id", "message_id"]
+        let ref_node_id = ["node_id", "task_id", "goal_id", "scope_id", "thread_id", "message_id"]
             .into_iter()
             .find_map(|key| {
                 ev.payload.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
@@ -833,14 +1067,14 @@ impl WakeRouter {
         if ref_node_id != ev.target {
             scopes.push(ref_node_id.to_string());
         }
-        // `agent.page_in_failed` is an automated supervisor escalation emitted under the
-        // supervisor's principal (often `agent:lead` alerting `role:lead`). Attribute
-        // self-suppression to the failed `actor_id` so the failed actor never self-wakes while a
-        // lead hosting its own `ActorBridge` still receives the alert.
-        let suppressed_actor = (k == EVENT_AGENT_PAGE_IN_FAILED)
+        // `agent.page_in_failed` and `goal.pm_receipt` are automated supervisor events often
+        // emitted under `agent:lead` targeting `role:lead`. Attribute self-suppression to the
+        // subject `actor_id`/`pm_id`/`principal` so it never self-wakes while `lead` receives it.
+        let suppressed_actor = matches!(k, EVENT_AGENT_PAGE_IN_FAILED | EVENT_GOAL_PM_RECEIPT)
             .then(|| {
                 ev.payload
-                    .get("actor_id")
+                    .get("pm_id")
+                    .or_else(|| ev.payload.get("actor_id"))
                     .or_else(|| ev.payload.get("principal"))
                     .and_then(Value::as_str)
                     .and_then(|raw| canonical_actor_id(raw).ok())
@@ -869,26 +1103,114 @@ impl WakeRouter {
                 }
             }
         }
+        let is_global_circuit = k == EVENT_TASK_DISPATCH_RESUME
+            || ev.payload.get("global_circuit_open").and_then(Value::as_bool) == Some(true);
+        let is_receipt = k == EVENT_GOAL_PM_RECEIPT;
+        if is_receipt
+            && !raw_targets.iter().any(|t| {
+                t.starts_with("role:") || t.starts_with("agent:") || t.starts_with("human:")
+            })
+        {
+            let recipient = ev
+                .payload
+                .get("recipient")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(crate::goal_pm::TAG_ROLE_LEAD);
+            raw_targets.insert(recipient.to_string());
+        }
+        let receipt_escalated = is_receipt
+            && (urgent || ev.payload.get("escalation").and_then(Value::as_bool) == Some(true));
+        let receipt_delivery = if is_receipt && !receipt_escalated {
+            WakeDelivery::Preview
+        } else {
+            WakeDelivery::Wake
+        };
+        let shepherd = if is_receipt {
+            None
+        } else {
+            resolve_event_goal_shepherd(ev, ref_node_id, sf).await?
+        };
         let mut out = Vec::new();
+        if k == EVENT_TASK_PROMOTED {
+            if let Some(ref s) = shepherd {
+                out.push(ctx.wake(s.pm_id.clone(), format!("event:{k}"), CandidateOrigin::Direct));
+            }
+        }
+        let is_human_author = is_human_principal(&ev.actor);
+        let is_pm_author = shepherd.as_ref().is_some_and(|s| is_same_actor(&s.pm_id, wake_actor))
+            || is_pm_shepherd_actor_state(wake_actor, sf).await?;
+        let redirect_lead_to_pm =
+            !is_global_circuit && shepherd.is_some() && !is_human_author && !is_pm_author;
         for raw_target in raw_targets {
             if let Some(role) = raw_target.strip_prefix("role:") {
-                for target in expand_role(role, sf).await? {
+                let pm_lead_handoff =
+                    !is_receipt && is_pm_author && role.trim().eq_ignore_ascii_case(ROLE_LEAD);
+                let origin = if pm_lead_handoff {
+                    CandidateOrigin::ExplicitNotify
+                } else {
+                    CandidateOrigin::RoleBroadcast
+                };
+                let escalated = receipt_escalated || pm_lead_handoff;
+                for target in
+                    expand_role_for_scope(role, shepherd.as_ref(), redirect_lead_to_pm, sf).await?
+                {
                     if suppressed_actor.as_deref() == Some(target.as_str()) {
                         continue;
                     }
-                    out.push(ctx.wake(
+                    out.push(ctx.build(
                         target,
                         format!("role:{role}"),
-                        CandidateOrigin::RoleBroadcast,
+                        origin,
+                        receipt_delivery,
+                        escalated,
                     ));
                 }
-            } else if raw_target.starts_with("agent:") || raw_target.starts_with("human:") {
+            } else if raw_target.starts_with("agent:")
+                || raw_target.starts_with("human:")
+                || (k == EVENT_WORKER_ERROR
+                    && redirect_lead_to_pm
+                    && is_lead_target_state(&raw_target, sf).await?)
+            {
+                if redirect_lead_to_pm && is_lead_target_state(&raw_target, sf).await? {
+                    if let Some(ref s) = shepherd {
+                        if suppressed_actor.as_deref() != Some(s.pm_id.as_str()) {
+                            out.push(ctx.build(
+                                s.pm_id.clone(),
+                                format!("event:{k}"),
+                                CandidateOrigin::Direct,
+                                receipt_delivery,
+                                receipt_escalated,
+                            ));
+                        }
+                        continue;
+                    }
+                }
                 for target in resolve_actor_ref(&raw_target, sf).await? {
                     if suppressed_actor.as_deref() == Some(target.as_str()) {
                         continue;
                     }
-                    out.push(ctx.wake(target, format!("event:{k}"), CandidateOrigin::Direct));
+                    out.push(ctx.build(
+                        target,
+                        format!("event:{k}"),
+                        CandidateOrigin::Direct,
+                        receipt_delivery,
+                        receipt_escalated,
+                    ));
                 }
+            }
+        }
+        if let Some(ref s) = shepherd {
+            if !is_global_circuit {
+                let rctx = ShepherdRouteCtx {
+                    shepherd: s,
+                    is_human_author,
+                    from_pm: is_pm_author,
+                    actor: wake_actor,
+                    targets_other_owner: false,
+                };
+                out = apply_goal_shepherd_routing(out, rctx, sf).await?;
             }
         }
         Ok(out)
@@ -901,6 +1223,19 @@ impl WakeRouter {
         include_working_on: bool,
         sf: &StateFn,
     ) -> Result<Vec<WakeCandidate>, String> {
+        self.collect_from_task_signal_with_meta(payload, reason, include_working_on, None, None, sf)
+            .await
+    }
+
+    async fn collect_from_task_signal_with_meta(
+        &self,
+        payload: &Value,
+        reason: &str,
+        include_working_on: bool,
+        fallback_seq: Option<u64>,
+        fallback_actor: Option<&str>,
+        sf: &StateFn,
+    ) -> Result<Vec<WakeCandidate>, String> {
         let task_id = payload
             .get("task_id")
             .or_else(|| payload.get("node_id"))
@@ -910,15 +1245,24 @@ impl WakeRouter {
         if task_id.is_empty() {
             return Ok(Vec::new());
         }
-        let source_seq = payload.get("source_seq").and_then(Value::as_u64).unwrap_or(0);
-        let actor =
-            payload.get("reviewer").and_then(Value::as_str).unwrap_or(STORE_PRINCIPAL).to_string();
+        let source_seq =
+            payload.get("source_seq").and_then(Value::as_u64).or(fallback_seq).unwrap_or(0);
+        let actor = payload
+            .get("reviewer")
+            .or_else(|| payload.get("requested_by"))
+            .or_else(|| payload.get("resolved_by"))
+            .and_then(Value::as_str)
+            .or(fallback_actor)
+            .unwrap_or(STORE_PRINCIPAL)
+            .to_string();
         let node = read_node(sf, task_id).await?;
         let scopes = node.as_ref().map(node_scopes).unwrap_or_else(|| vec![task_id.to_string()]);
         let urgent = node.as_ref().is_some_and(|n| is_urgent_prose(&n.tags, &n.body, ""));
 
         let mut raw_targets = BTreeSet::new();
-        for e in read_edges(sf, &format!("edges?dst=node:{task_id}&kind={EDGE_ASSIGNED_TO}")).await? {
+        for e in
+            read_edges(sf, &format!("edges?dst=node:{task_id}&kind={EDGE_ASSIGNED_TO}")).await?
+        {
             raw_targets.insert(e.src);
         }
         for e in read_edges(sf, &format!("edges?src={task_id}&kind={EDGE_ASSIGNED_TO}")).await? {
@@ -937,6 +1281,7 @@ impl WakeRouter {
             .or_else(|| node.as_ref().map(|n| n.owner.as_str()))
             .map(str::trim)
             .filter(|o| !o.is_empty() && *o != STORE_PRINCIPAL);
+        let shepherd = resolve_active_pm_for_task_state(task_id, sf).await?;
         // On `changes_requested`, route strictly to the active assignee(s) when present so the
         // task creator (e.g. `agent:lead`) isn't spuriously woken on every review iteration.
         if reason != "changes_requested" || raw_targets.is_empty() {
@@ -944,11 +1289,15 @@ impl WakeRouter {
                 raw_targets.insert(owner.to_string());
             }
         }
-        // When a human-created task reaches `approved`, also wake the primary lead so standing
-        // swarms close it out cleanly.
-        if reason == "task_approved" && creator.is_some_and(is_human_principal) {
-            for lead in resolve_primary_leads(sf).await? {
-                raw_targets.insert(lead);
+        // When a task reaches `approved`, wake its active `pm-<id>` shepherd (if any); otherwise,
+        // for human-created tasks, wake the primary lead so standing swarms close it out cleanly.
+        if reason == "task_approved" {
+            if let Some(ref s) = shepherd {
+                raw_targets.insert(s.pm_id.clone());
+            } else if creator.is_some_and(is_human_principal) {
+                for lead in resolve_primary_leads(sf).await? {
+                    raw_targets.insert(lead);
+                }
             }
         }
 
@@ -963,6 +1312,12 @@ impl WakeRouter {
         };
         let mut out = Vec::new();
         for raw in raw_targets {
+            if let Some(ref s) = shepherd {
+                if is_lead_target_state(&raw, sf).await? {
+                    out.push(ctx.wake(s.pm_id.clone(), reason, CandidateOrigin::Direct));
+                    continue;
+                }
+            }
             for target in resolve_actor_ref(&raw, sf).await? {
                 out.push(ctx.wake(target, reason, CandidateOrigin::Direct));
             }
@@ -991,6 +1346,7 @@ impl WakeRouter {
         let mut out = Output::default();
         let mut preview_ops = Vec::new();
         let mut thread_id_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut sender_peers_cache: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
         for (target, target_cands) in grouped {
             let Some(actor_node) = read_node(sf, &target).await? else {
                 continue;
@@ -999,6 +1355,7 @@ impl WakeRouter {
                 continue;
             }
             let is_human = has_tag(&actor_node.tags, TAG_HUMAN) || target.starts_with("human:");
+            let target_roles = roles_from_actor_node(&actor_node);
             let default_mentions_only = if is_human {
                 self.default_human_mentions_only
             } else {
@@ -1014,6 +1371,15 @@ impl WakeRouter {
 
             let mut winner: Option<WakeCandidate> = None;
             for c in target_cands {
+                if !is_human && !is_human_principal(&c.actor) && c.actor != STORE_PRINCIPAL {
+                    if let Some(peers) =
+                        resolve_sender_allowed_peers(&c.actor, sf, &mut sender_peers_cache).await?
+                    {
+                        if !crate::spawn::is_peer_allowed_roles(&peers, &target, &target_roles) {
+                            continue;
+                        }
+                    }
+                }
                 if !c.origin.is_direct() && !wake_mode.allows_subscriptions() {
                     continue;
                 }
@@ -1129,128 +1495,6 @@ fn is_actor_wakeable(node: &Node) -> bool {
     !crate::role_fork::is_fork_node(node) && is_actor_node_wakeable(node)
 }
 
-fn is_same_actor(canonical_target: &str, raw_actor: &str) -> bool {
-    let a = raw_actor.trim();
-    if a.is_empty() || a == STORE_PRINCIPAL {
-        return false;
-    }
-    if a == canonical_target {
-        return true;
-    }
-    if !a.contains(':') {
-        return canonical_actor_id(a).ok().as_deref() == Some(canonical_target);
-    }
-    false
-}
-
-/// Parses an actor node's effective [`WakeMode`] from `/meta/wake_mode` and `/meta/mentions_only`,
-/// returning an error on unknown, wrong-typed, or conflicting values so callers can fail closed.
-pub fn parse_actor_wake_mode(
-    actor_node: &Node,
-    default_mentions_only: bool,
-) -> Result<WakeMode, String> {
-    let explicit_mode = match actor_node.body.pointer("/meta/wake_mode").filter(|v| !v.is_null()) {
-        None => None,
-        Some(Value::String(s)) => Some(WakeMode::parse(s)?),
-        Some(other) => {
-            return Err(format!(
-                "invalid /meta/wake_mode on '{}': expected string, got {other}",
-                actor_node.id
-            ));
-        }
-    };
-    let flag_mode = match actor_node.body.pointer("/meta/mentions_only").filter(|v| !v.is_null()) {
-        None => None,
-        Some(Value::Bool(b)) => Some(WakeMode::from_mentions_only(*b)),
-        Some(other) => {
-            return Err(format!(
-                "invalid /meta/mentions_only on '{}': expected bool, got {other}",
-                actor_node.id
-            ));
-        }
-    };
-    match (explicit_mode, flag_mode) {
-        (Some(a), Some(b)) if a != b => Err(format!(
-            "conflicting /meta/wake_mode ('{}') and /meta/mentions_only ('{}') on '{}'",
-            a.as_str(),
-            b.as_str(),
-            actor_node.id
-        )),
-        (Some(m), _) | (None, Some(m)) => Ok(m),
-        (None, None) => Ok(WakeMode::from_mentions_only(default_mentions_only)),
-    }
-}
-
-fn actor_opt_outs(node: &Node) -> OptOutSet {
-    let mut out = OptOutSet::default();
-    for ptr in ["/meta/opt_out", "/meta/unsubscribed"] {
-        let Some(val) = node.body.pointer(ptr).filter(|v| !v.is_null()) else {
-            continue;
-        };
-        let Some(arr) = val.as_array() else {
-            out.all = true;
-            continue;
-        };
-        for item in arr {
-            let Some(raw) = item.as_str() else {
-                out.all = true;
-                continue;
-            };
-            if let Some(norm) = normalize_scope(raw) {
-                out.scopes.insert(norm);
-            }
-        }
-    }
-    out
-}
-
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    (s.len() >= prefix.len()
-        && s.is_char_boundary(prefix.len())
-        && s[..prefix.len()].eq_ignore_ascii_case(prefix))
-    .then(|| &s[prefix.len()..])
-}
-
-fn is_safe_query_value(s: &str) -> bool {
-    !s.is_empty() && !s.chars().any(|c| c.is_control() || matches!(c, '&' | '=' | '?' | '%' | ','))
-}
-
-fn is_valid_tag_segment(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '/' | '-'))
-}
-
-fn normalize_channel_scope(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    let s = s.strip_prefix("node:").unwrap_or(s).trim();
-    let s = strip_prefix_ci(s, "channel:").unwrap_or(s).trim();
-    let ch = s.trim_start_matches('#').trim().to_ascii_lowercase();
-    if is_valid_plugin_channel_name(&ch) {
-        return Some(format!("channel:{ch}"));
-    }
-    is_valid_tag_segment(&ch).then(|| PRIMARY_CHANNEL_SCOPE.to_string())
-}
-
-fn normalize_scope(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    let s = s.strip_prefix("node:").unwrap_or(s).trim();
-    if s.is_empty() {
-        return None;
-    }
-    if s.starts_with('#') || strip_prefix_ci(s, "channel:").is_some() {
-        return normalize_channel_scope(s);
-    }
-    is_safe_query_value(s).then(|| s.to_string())
-}
-
-fn scope_edge_dst(scope: &str) -> String {
-    if Handle::parse(scope).is_ok() {
-        scope.to_string()
-    } else {
-        format!("node:{scope}")
-    }
-}
-
 fn body_str<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
     body.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
@@ -1293,8 +1537,8 @@ async fn resolve_wake_thread_id(node_id: &str, sf: &StateFn) -> Result<Option<St
                 if matches!(e.kind.trim(), "replies_to" | "reply_to" | "parent")
                     && e.dst.starts_with("node:")
                 {
-                    if let Some(dst) = crate::activity::normalize_node_ref(&e.dst)
-                        .filter(|id| id != &cur.id)
+                    if let Some(dst) =
+                        crate::activity::normalize_node_ref(&e.dst).filter(|id| id != &cur.id)
                     {
                         next_id = Some(dst);
                         break;
@@ -1446,7 +1690,7 @@ fn is_human_feedback_task(node: &Node) -> bool {
     has_tag(&node.tags, "task") && has_tag(&node.tags, TAG_SOURCE_HUMAN_FEEDBACK)
 }
 
-fn is_automated_feedback_label(raw: &str) -> bool {
+pub(crate) fn is_automated_feedback_label(raw: &str) -> bool {
     let low = raw.trim().to_ascii_lowercase();
     matches!(low.as_str(), "auto_audit" | "auto-audit" | "audit" | "automated" | "cron")
         || low.starts_with("demo-audit")
@@ -1455,7 +1699,7 @@ fn is_automated_feedback_label(raw: &str) -> bool {
         || low.starts_with("impromptu_demo_audit")
 }
 
-fn is_auto_audit_feedback(node: &Node) -> bool {
+pub(crate) fn is_auto_audit_feedback(node: &Node) -> bool {
     node.tags.iter().any(|t| {
         let trimmed = t.trim();
         is_automated_feedback_label(trimmed.strip_prefix("source:").unwrap_or(trimmed))
@@ -1567,7 +1811,8 @@ async fn resolve_primary_leads(sf: &StateFn) -> Result<Vec<String>, String> {
     let primary_dst = format!("node:{PRIMARY_CHANNEL_SCOPE}");
 
     if leads.iter().any(|id| id == PRIMARY_LEAD_ID) {
-        let bound = read_edges(sf, &format!("edges?src={PRIMARY_LEAD_ID}&kind={EDGE_LEADS}")).await?;
+        let bound =
+            read_edges(sf, &format!("edges?src={PRIMARY_LEAD_ID}&kind={EDGE_LEADS}")).await?;
         let scoped_elsewhere = bound.iter().any(|e| e.dst != primary_dst);
         if !scoped_elsewhere {
             return Ok(vec![PRIMARY_LEAD_ID.to_string()]);
@@ -1963,6 +2208,97 @@ async fn resolve_actor_ref(raw: &str, sf: &StateFn) -> Result<Vec<String>, Strin
     Ok(Vec::new())
 }
 
+async fn drop_non_owning_scoped_pm_subscriptions(
+    cands: Vec<WakeCandidate>,
+    sf: &StateFn,
+) -> Result<Vec<WakeCandidate>, String> {
+    let mut cache = ShepherdTargetCache::default();
+    let mut out = Vec::with_capacity(cands.len());
+    for c in cands {
+        if c.origin == CandidateOrigin::Subscription && cache.is_scoped_pm(&c.target, sf).await? {
+            continue;
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
+/// Applies Option B per-task `pm-task-<id>` (or legacy `pm-<id>`) wake isolation to candidates:
+/// - Human authors: explicit `@lead` / `role:lead` mentions and `to`/`notify` keep waking `lead`;
+///   indirect `ChannelLead` routes to `pm-<id>` and `lead` `Subscription` wakes are suppressed.
+/// - The owning `pm-<id>` itself: explicit `lead` targets (cross-task escalations) pass through;
+///   `lead` `Subscription` wakes on routine in-thread replies are suppressed.
+/// - All other authors (workers, reviewers, `store`, supervisor escalations): `lead` targets
+///   redirect to `pm-<id>` (upgrading preview-gated `@role:lead` handoffs to direct wakes), while
+///   dropping self-authored `lead` `Subscription` candidates.
+/// - Single-default-PM & peel-off policy ([`ShepherdRouteCtx::decide`]): spun-off `role:pm`
+///   shepherds also pass explicit `lead` targets straight through and never receive passive
+///   `Subscription`/`ChannelLead` wakes; the default PM's passive `Subscription` wake is dropped
+///   when a sibling PM posts or when another PM or `lead` is explicitly addressed.
+async fn apply_goal_shepherd_routing(
+    cands: Vec<WakeCandidate>,
+    ctx: ShepherdRouteCtx<'_>,
+    sf: &StateFn,
+) -> Result<Vec<WakeCandidate>, String> {
+    let mut cache = ShepherdTargetCache::default();
+    let mut suppress_default_pm_sub = ctx.targets_other_owner
+        || (ctx.from_pm && !is_same_actor(&ctx.shepherd.pm_id, ctx.actor));
+    if !suppress_default_pm_sub {
+        for c in &cands {
+            let explicit = matches!(
+                c.origin,
+                CandidateOrigin::Direct
+                    | CandidateOrigin::ExplicitNotify
+                    | CandidateOrigin::RoleBroadcast
+            );
+            if explicit && ctx.is_other_owner_target(&c.target, &mut cache, sf).await? {
+                suppress_default_pm_sub = true;
+                break;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(cands.len());
+    for mut c in cands {
+        let view = ShepherdCandidateView {
+            target: &c.target,
+            is_subscription: c.origin == CandidateOrigin::Subscription,
+            is_channel_lead: c.origin == CandidateOrigin::ChannelLead,
+            is_self_target: is_same_actor(&c.target, &c.actor),
+            is_mention: c.reason == "mention",
+        };
+        match ctx.decide(view, suppress_default_pm_sub, &mut cache, sf).await? {
+            ShepherdWakeAction::Keep => out.push(c),
+            ShepherdWakeAction::Drop => {}
+            ShepherdWakeAction::Redirect { promote_wake } => {
+                c.target = ctx.shepherd.pm_id.clone();
+                if promote_wake {
+                    c.delivery = WakeDelivery::Wake;
+                    if c.origin == CandidateOrigin::RoleBroadcast {
+                        c.origin = CandidateOrigin::Direct;
+                    }
+                }
+                out.push(c);
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn expand_role_for_scope(
+    role: &str,
+    shepherd: Option<&GoalShepherd>,
+    redirect_lead: bool,
+    sf: &StateFn,
+) -> Result<Vec<String>, String> {
+    let r = role.trim().to_ascii_lowercase();
+    if let Some(s) = shepherd {
+        if r == ROLE_PM || (redirect_lead && r == ROLE_LEAD) {
+            return Ok(vec![s.pm_id.clone()]);
+        }
+    }
+    expand_role(&r, sf).await
+}
+
 async fn expand_role(role: &str, sf: &StateFn) -> Result<Vec<String>, String> {
     let r = role.trim().to_ascii_lowercase();
     if !is_valid_tag_segment(&r) {
@@ -1970,7 +2306,11 @@ async fn expand_role(role: &str, sf: &StateFn) -> Result<Vec<String>, String> {
     }
     let nodes =
         read_nodes(sf, &format!("nodes?tags=actor,role:{r}&limit={NODE_QUERY_MAX_LIMIT}")).await?;
-    Ok(nodes.into_iter().filter(is_actor_wakeable).map(|n| n.id).collect())
+    Ok(nodes
+        .into_iter()
+        .filter(|n| is_actor_wakeable(n) && !(r == ROLE_PM && is_scoped_pm_shepherd_node(n)))
+        .map(|n| n.id)
+        .collect())
 }
 
 async fn collect_reviewers(task_id: &str, sf: &StateFn) -> Result<Vec<String>, String> {
@@ -1986,4 +2326,65 @@ async fn collect_reviewers(task_id: &str, sf: &StateFn) -> Result<Vec<String>, S
         }
     }
     Ok(out.into_iter().collect())
+}
+
+fn roles_from_actor_node(node: &Node) -> Vec<String> {
+    let mut roles = Vec::new();
+    let mut push_role = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !roles.iter().any(|r: &String| r.eq_ignore_ascii_case(trimmed)) {
+            roles.push(trimmed.to_string());
+        }
+    };
+    for t in &node.tags {
+        if let Some(rest) = t.get(..5).filter(|p| p.eq_ignore_ascii_case("role:")).map(|_| &t[5..])
+        {
+            push_role(rest);
+        }
+    }
+    if let Some(extra) = node.body.get("handles").and_then(Value::as_array) {
+        for h in extra.iter().filter_map(Value::as_str) {
+            if let Some(rest) =
+                h.get(..5).filter(|p| p.eq_ignore_ascii_case("role:")).map(|_| &h[5..])
+            {
+                push_role(rest);
+            }
+        }
+    }
+    if let Some(spec_role) = node.body.pointer("/spec/role").and_then(Value::as_str) {
+        push_role(spec_role);
+    }
+    roles
+}
+
+async fn resolve_sender_allowed_peers(
+    sender: &str,
+    sf: &StateFn,
+    cache: &mut BTreeMap<String, Option<Vec<String>>>,
+) -> Result<Option<Vec<String>>, String> {
+    if let Some(cached) = cache.get(sender) {
+        return Ok(cached.clone());
+    }
+    let key = if sender.starts_with("agent:") {
+        sender.to_string()
+    } else {
+        format!("agent:{}", crate::strip_agent_prefix(sender))
+    };
+    let resolved = match read_node(sf, &key).await? {
+        Some(node) => match node.body.pointer("/spec/allowed_peers").filter(|v| !v.is_null()) {
+            Some(ap_val) => {
+                match serde_json::from_value::<Vec<String>>(ap_val.clone()).and_then(|raw| {
+                    crate::spawn::normalize_allowed_peers_list(&raw, "actor.spec.allowed_peers")
+                        .map_err(|e| serde_json::Error::io(std::io::Error::other(e)))
+                }) {
+                    Ok(list) => Some(list),
+                    Err(_) => Some(Vec::new()),
+                }
+            }
+            None => None,
+        },
+        None => None,
+    };
+    cache.insert(sender.to_string(), resolved.clone());
+    Ok(resolved)
 }

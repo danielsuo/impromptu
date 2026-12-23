@@ -1,19 +1,14 @@
 name = "feedback"
 version = "0.1.0"
 rpc_version = 1
-description = "Human UI feedback persistence, UiBlob attachment validation, P0 flywheel promotion, and closed-loop resolution sync."
+description = "Human UI feedback persistence, listing, and UiBlob attachment validation."
 cmd = ["impromptu-feedback"]
 handshake = true
 handshake_timeout_ms = 5000
-consumes = ["turn.start", "store.commit.after"]
+consumes = ["turn.start"]
 
 [capabilities]
-allow = ["tools", "events.blocking", "events.emit"]
-emit_allow = [
-    "store.commit.apply",
-    "trace.feedback_promoted",
-    "trace.feedback_resolved",
-]
+allow = ["tools", "events.blocking"]
 allow_in_subagent = true
 
 [[groups]]
@@ -21,15 +16,12 @@ name = "feedback"
 scope = "agent"
 kind = "capability"
 default_enabled = true
-description = "Feedback domain tools and turn.start reconciliation for UI feedback nodes."
+description = "Feedback domain tools and turn.start surfacing for UI feedback nodes."
 tools = [
     "feedback_submit",
     "feedback_list",
-    "feedback_promote",
-    "feedback_resolve",
 ]
 on = ["turn.start"]
-emits = ["trace.feedback_promoted", "trace.feedback_resolved"]
 
 [[groups.callbacks]]
 pattern = "turn.start"
@@ -41,81 +33,23 @@ on_timeout = "fail_open"
 [groups.config_schema]
 type = "object"
 additionalProperties = false
-
-[groups.config_schema.properties.auto_promote]
-type = "boolean"
-default = true
-description = "Automatically promote open human UI feedback nodes into P0 flywheel tasks."
-
-[groups.config_schema.properties.sync_on_turn_start]
-type = "boolean"
-default = true
-description = "Reconcile unpromoted open feedback and completed tasks on turn.start."
-
-[groups.config_schema.properties.default_priority]
-type = "integer"
-minimum = 0
-maximum = 4
-default = 0
-description = "Priority assigned to promoted feedback tasks (0 = P0 highest)."
+"x-section" = "plugins.feedback"
 
 [groups.config_schema.properties.default_scopes]
 type = "array"
 default = []
-description = "Fallback file scopes applied when feedback context omits explicit scopes."
+description = "Fallback file scopes applied when feedback submission omits explicit scopes."
 
 [groups.config_schema.properties.default_scopes.items]
 type = "string"
 
 [groups.config_schema.properties.store_id]
 type = ["string", "null"]
-description = "Optional Store ID bound to feedback tools and turn_start sync."
-
-[[groups]]
-name = "feedback_flywheel"
-scope = "store"
-kind = "policy"
-default_enabled = true
-description = "Auto-promote open feedback nodes to P0 tasks and resolve feedback when linked tasks complete."
-requires = ["store"]
-on = ["store.commit.after"]
-emits = ["trace.feedback_promoted", "trace.feedback_resolved"]
-state_reads = ["node:*", "nodes?*", "edges?*"]
-
-[[groups.callbacks]]
-pattern = "store.commit.after"
-mode = "blocking"
-state = "full"
-
-[groups.config_schema]
-type = "object"
-additionalProperties = false
-
-[groups.config_schema.properties.enabled]
-type = "boolean"
-default = true
-description = "Enable automatic Store-scope feedback promotion and completion back-sync."
-
-[groups.config_schema.properties.auto_promote]
-type = "boolean"
-default = true
-description = "Automatically promote newly committed open feedback nodes to P0 tasks."
-
-[groups.config_schema.properties.auto_resolve_on_task_done]
-type = "boolean"
-default = true
-description = "Automatically resolve originating feedback when linked tasks reach done/resolved."
-
-[groups.config_schema.properties.default_priority]
-type = "integer"
-minimum = 0
-maximum = 4
-default = 0
-description = "Priority assigned to auto-promoted feedback tasks (0 = P0 highest)."
+description = "Optional Store ID bound to feedback tools and turn.start surfacing."
 
 [[tools]]
 name = "feedback_submit"
-description = "Submit human UI feedback with validated UiBlob attachments and optional immediate P0 flywheel task promotion."
+description = "Submit human UI feedback with validated UiBlob attachments into Store."
 door = "two_way"
 
 [tools.parameters]
@@ -161,9 +95,6 @@ default = []
 [tools.parameters.properties.scopes.items]
 type = "string"
 
-[tools.parameters.properties.promote]
-type = ["boolean", "null"]
-
 [tools.parameters.properties.store_id]
 type = ["string", "null"]
 
@@ -187,73 +118,6 @@ type = ["string", "null"]
 type = ["integer", "null"]
 minimum = 1
 maximum = 500
-
-[tools.parameters.properties.store_id]
-type = ["string", "null"]
-
-[[tools]]
-name = "feedback_promote"
-description = "Idempotently promote a Store feedback node into a TaskDispatcher-compatible P0 task linked by promotes/addresses edges."
-door = "two_way"
-
-[tools.parameters]
-type = "object"
-additionalProperties = false
-required = ["id"]
-
-[tools.parameters.properties.id]
-type = "string"
-minLength = 1
-
-[tools.parameters.properties.priority]
-type = ["integer", "null"]
-minimum = 0
-maximum = 4
-
-[tools.parameters.properties.scopes]
-type = "array"
-default = []
-
-[tools.parameters.properties.scopes.items]
-type = "string"
-
-[tools.parameters.properties.acceptance]
-type = "array"
-default = []
-
-[tools.parameters.properties.acceptance.items]
-type = "string"
-
-[tools.parameters.properties.store_id]
-type = ["string", "null"]
-
-[[tools]]
-name = "feedback_resolve"
-description = "Update feedback status (default resolved) or sync completion from a linked task ID back onto originating feedback."
-door = "two_way"
-
-[tools.parameters]
-type = "object"
-additionalProperties = false
-required = ["id"]
-
-[tools.parameters.properties.id]
-type = "string"
-minLength = 1
-
-[tools.parameters.properties.status]
-type = ["string", "null"]
-enum = ["open", "triaged", "resolved", "archived"]
-
-[tools.parameters.properties.triage_note]
-type = ["string", "null"]
-
-[tools.parameters.properties.resolved_by_task]
-type = ["string", "null"]
-
-[tools.parameters.properties.expected_version]
-type = ["integer", "null"]
-minimum = 1
 
 [tools.parameters.properties.store_id]
 type = ["string", "null"]

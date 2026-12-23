@@ -8,11 +8,18 @@ import { defineButton } from '@imp/components/button.js';
 import { defineCallout } from '@imp/components/callout.js';
 import { defineField } from '@imp/components/field.js';
 import { defineInput } from '@imp/components/input.js';
+import { shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
 import { defineStack } from '@imp/components/stack.js';
-import { isElementVisible } from '@imp/core/focus.js';
-import { computed, effect } from '@imp/core/reactive.js';
-import { navigateSwarm, queryNodes, readRouteParam } from './bus.js';
-import { CHANNEL_QUERY_TAGS, CHANNEL_TAG_PREFIX, MAIN_CHANNEL, PLUGIN_CHANNEL_PREFIX, USER_CHANNEL_TAG, buildChatBreadcrumbSegments, buildRoutedAboutIndex, buildVisibleChannels, createChannelListController, filterMessagesForChannel, isValidUserChannelId, normalizeChannelParam, projectPluginChannels, projectUserChannels, resolveActiveChannel, resolveHiddenChannelFallback, resolveMessageChannel, resolveNodeChannel, resolveSendChannel, } from './channels.js';
+import { showToast } from '@imp/components/toast.js';
+import { isEditableElement, isElementVisible } from '@imp/core/focus.js';
+import { copyText } from '@imp/core/format.js';
+import { LOADING_DELAY_MS } from '@imp/core/motion.js';
+import { batch, computed, effect } from '@imp/core/reactive.js';
+import { focusOmniboxInput, navigateSwarm, queryNodes, readRouteParam } from './bus.js';
+import { CHANNEL_QUERY_TAGS, CHANNEL_TAG_PREFIX, MAIN_CHANNEL, PLUGIN_CHANNEL_PREFIX, USER_CHANNEL_TAG, buildRoutedAboutIndex, buildVisibleChannels, createBusUnreadTracker, createChannelListController, filterMessagesForChannel, isValidUserChannelId, normalizeChannelParam, parseUserChannelNode, projectPluginChannels, projectUserChannels, resolveActiveChannel, resolveHiddenChannelFallback, resolveMessageChannel, resolveNodeChannel, resolveRenamedChannelTarget, resolveSendChannel, } from './channels.js';
+import { acquireChannelMuteStore, buildChannelLink } from './channel_mute.js';
+export { buildChannelLink };
+import { createChannelHttpRequester, getSwarmOutboxState, wrapChannelsApiWithOutbox } from './outbox.js';
 /** Maximum byte/character length for a canonical user channel name (matches backend `MAX_CHANNEL_LEN`). */
 export const MAX_USER_CHANNEL_LEN = 64;
 /** Maximum Unicode scalar length for an optional user channel topic/description. */
@@ -105,111 +112,56 @@ function parseChannelRecord(raw) {
     const source = srcRaw === 'builtin' || srcRaw === 'plugin' || srcRaw === 'user' ? srcRaw : 'user';
     const createdBy = asStr(raw['created_by']);
     const renamedFrom = asStr(raw['renamed_from']);
-    return {
+    const out = {
         id,
         label: asStr(raw['label']) || id,
         description: asStr(raw['description']),
         source,
-        ...(typeof raw['editable'] === 'boolean' ? { editable: raw['editable'] } : {}),
-        ...(typeof raw['version'] === 'number' && Number.isFinite(raw['version']) ? { version: raw['version'] } : {}),
-        ...(typeof raw['created_at'] === 'number' && Number.isFinite(raw['created_at']) ? { created_at: raw['created_at'] } : {}),
-        ...(typeof raw['updated_at'] === 'number' && Number.isFinite(raw['updated_at']) ? { updated_at: raw['updated_at'] } : {}),
-        ...(createdBy ? { created_by: createdBy } : {}),
-        ...(renamedFrom ? { renamed_from: renamedFrom } : {}),
-        ...(typeof raw['renamed_at'] === 'number' && Number.isFinite(raw['renamed_at']) ? { renamed_at: raw['renamed_at'] } : {}),
-        ...(typeof raw['message_count'] === 'number' && Number.isFinite(raw['message_count']) ? { message_count: raw['message_count'] } : {}),
-        ...(typeof raw['task_count'] === 'number' && Number.isFinite(raw['task_count']) ? { task_count: raw['task_count'] } : {}),
-        ...(typeof raw['subscription_count'] === 'number' && Number.isFinite(raw['subscription_count']) ? { subscription_count: raw['subscription_count'] } : {}),
+        ...(typeof raw['editable'] === 'boolean' && { editable: raw['editable'] }),
+        ...(createdBy && { created_by: createdBy }),
+        ...(renamedFrom && { renamed_from: renamedFrom }),
     };
+    for (const k of ['version', 'created_at', 'updated_at', 'renamed_at', 'message_count', 'task_count', 'subscription_count']) {
+        if (Number.isFinite(raw[k]))
+            out[k] = raw[k];
+    }
+    return out;
 }
-/** Creates the default `fetch`-backed client for `/api/channels` and `/api/channels/{id}`. */
+/** Creates the `ImpClient`-backed `/api/channels` client. */
 export function createChannelsApiClient(opts) {
-    const buildUrl = (path) => {
-        const sid = (opts?.getStoreId?.() ?? '').trim();
-        if (!sid || sid === 'default')
-            return path;
-        return `${path}?store_id=${encodeURIComponent(sid)}`;
-    };
-    const request = async (method, path, body, signal) => {
-        const fn = opts?.fetchFn ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
-        if (!fn)
-            return { ok: false, status: 0, error: 'Network client unavailable.' };
-        let res;
-        try {
-            res = await fn(buildUrl(path), {
-                method,
-                credentials: 'same-origin',
-                cache: 'no-store',
-                headers: body ? { 'content-type': 'application/json', accept: 'application/json' } : { accept: 'application/json' },
-                ...(body ? { body: JSON.stringify(body) } : {}),
-                ...(signal ? { signal } : {}),
-            });
-        }
-        catch (err) {
-            const msg = err instanceof Error && err.name === 'AbortError'
-                ? 'Request cancelled.'
-                : (err instanceof Error && err.message ? err.message : 'Network request failed.');
-            return { ok: false, status: 0, error: msg };
-        }
-        let text = '';
-        let parsed = null;
-        try {
-            text = await res.text();
-            if (text)
-                parsed = JSON.parse(text);
-        }
-        catch {
-            parsed = null;
-        }
-        if (!res.ok) {
-            const errMsg = (isObj(parsed) && (asStr(parsed['error']) || asStr(parsed['message'])))
-                || text.trim()
-                || `Request failed (${res.status}).`;
-            return { ok: false, status: res.status, error: errMsg };
-        }
-        return { ok: true, status: res.status, data: isObj(parsed) ? parsed : {} };
+    const chPath = (id) => `/api/channels/${encodeURIComponent(id)}`;
+    const req = createChannelHttpRequester(opts);
+    const asCh = (r) => {
+        if (!r.ok)
+            return r;
+        const data = parseChannelRecord(r.data['channel']);
+        return data
+            ? { ...r, data }
+            : { ok: false, status: r.status, error: 'Malformed channel response.' };
     };
     return {
-        async getChannel(id, signal) {
-            const r = await request('GET', `/api/channels/${encodeURIComponent(id)}`, undefined, signal);
-            if (!r.ok)
-                return r;
-            const ch = parseChannelRecord(r.data['channel']);
-            if (!ch)
-                return { ok: false, status: r.status, error: 'Malformed channel response.' };
-            return { ok: true, status: r.status, data: ch };
-        },
-        async createChannel(input, signal) {
-            const body = { name: input.name };
-            if (input.description !== undefined)
-                body['description'] = input.description;
-            const r = await request('POST', '/api/channels', body, signal);
-            if (!r.ok)
-                return r;
-            const ch = parseChannelRecord(r.data['channel']);
-            if (!ch)
-                return { ok: false, status: r.status, error: 'Malformed channel response.' };
-            return { ok: true, status: r.status, data: ch };
-        },
+        getChannel: async (id, signal) => asCh(await req('GET', chPath(id), undefined, signal)),
+        createChannel: async (input, signal) => asCh(await req('POST', '/api/channels', {
+            name: input.name,
+            ...(input.description !== undefined && { description: input.description }),
+            ...(input.client_op_id && { client_op_id: input.client_op_id }),
+        }, signal)),
         async updateChannel(id, patch, signal) {
-            const body = {};
-            if (patch.name !== undefined)
-                body['name'] = patch.name;
-            if (patch.description !== undefined)
-                body['description'] = patch.description;
-            if (patch.expected_version !== undefined)
-                body['expected_version'] = patch.expected_version;
-            const r = await request('PATCH', `/api/channels/${encodeURIComponent(id)}`, body, signal);
+            const r = await req('PATCH', chPath(id), {
+                ...(patch.name !== undefined && { name: patch.name }),
+                ...(patch.description !== undefined && { description: patch.description }),
+                ...(patch.expected_version !== undefined && { expected_version: patch.expected_version }),
+                ...(patch.client_op_id && { client_op_id: patch.client_op_id }),
+            }, signal);
             if (!r.ok)
                 return r;
-            const ch = parseChannelRecord(r.data['channel']);
-            if (!ch)
-                return { ok: false, status: r.status, error: 'Malformed channel response.' };
+            const ch = asCh(r);
+            if (!ch.ok)
+                return ch;
             return {
-                ok: true,
-                status: r.status,
+                ...r,
                 data: {
-                    channel: ch,
+                    channel: ch.data,
                     previous_id: normalizeChannelParam(asStr(r.data['previous_id'])) || normalizeChannelParam(id),
                     renamed: r.data['renamed'] === true,
                     changed: r.data['changed'] === true,
@@ -220,7 +172,7 @@ export function createChannelsApiClient(opts) {
             };
         },
         async deleteChannel(id, signal) {
-            const r = await request('DELETE', `/api/channels/${encodeURIComponent(id)}`, undefined, signal);
+            const r = await req('DELETE', chPath(id), undefined, signal);
             if (!r.ok)
                 return r;
             return {
@@ -305,7 +257,8 @@ export function reconcileChannelOverlay(items, overlay, complete) {
     for (const [id, up] of overlay.upserts) {
         const cur = byId.get(id);
         const upAt = nodeUpdatedAt(up);
-        const caughtUp = Boolean(cur && (cur.version > up.version || (cur.version === up.version && nodeUpdatedAt(cur) >= upAt)));
+        const curValid = Boolean(cur && parseUserChannelNode(cur));
+        const caughtUp = Boolean(complete && cur && curValid && (cur.version > up.version || (cur.version === up.version && nodeUpdatedAt(cur) >= upAt)));
         const renamedAway = !cur && (renamedFromAt.get(id) ?? -Infinity) >= upAt;
         if (caughtUp || renamedAway) {
             if (!nextUp)
@@ -341,7 +294,7 @@ export function mergeChannelNodes(items, overlay) {
         if (del && n.version <= del.version && nAt <= del.updatedAt)
             continue;
         const up = overlay.upserts.get(n.id);
-        if (up && (up.version > n.version || (up.version === n.version && nodeUpdatedAt(up) > nAt))) {
+        if (up && (!parseUserChannelNode(n) || up.version > n.version || (up.version === n.version && nodeUpdatedAt(up) > nAt))) {
             out.push(up);
             seen.add(n.id);
             continue;
@@ -358,13 +311,35 @@ export function mergeChannelNodes(items, overlay) {
 function isEditableUserChannel(ch) {
     return ch.source === 'user' && isValidUserChannelId(ch.id);
 }
+/** Builds scoped row-menu actions; Edit/Delete are strictly limited to mutable user channels. */
+export function buildChannelRowMenuItems(channel, opts) {
+    const items = [];
+    if (opts.onMarkRead) {
+        items.push({ id: 'mark-read', label: 'Mark as read', disabled: !((opts.unread ?? 0) > 0), onSelect: opts.onMarkRead });
+    }
+    if (opts.onToggleMute) {
+        items.push({ id: 'toggle-mute', label: opts.muted ? 'Unmute channel' : 'Mute channel', onSelect: opts.onToggleMute });
+    }
+    if (opts.onCopyLink) {
+        items.push({ id: 'copy-link', label: 'Copy link', onSelect: opts.onCopyLink });
+    }
+    if (isEditableUserChannel(channel) && (opts.onEdit || opts.onDelete)) {
+        if (items.length > 0)
+            items.push({ kind: 'separator' });
+        if (opts.onEdit)
+            items.push({ id: 'edit', label: 'Edit channel\u2026', onSelect: opts.onEdit });
+        if (opts.onDelete)
+            items.push({ id: 'delete', label: 'Delete channel\u2026', tone: 'danger', onSelect: opts.onDelete });
+    }
+    return items;
+}
 function focusInput(el) {
     const inner = el.querySelector('input');
     (inner ?? el).focus({ preventScroll: true });
 }
 /**
  * Lazily mounts compact `<imp-dialog>` (create/edit & delete-confirm) and `<imp-menu>`
- * (per-row Edit/Delete) overlays for user-created channels. Zero DOM is attached until first use.
+ * (scoped per-row channel actions) overlays. Zero DOM is attached until first use.
  */
 export function createChannelCrudController(doc, sig, deps) {
     let mounted = false;
@@ -397,22 +372,66 @@ export function createChannelCrudController(doc, sig, deps) {
     const restoreFocus = (el) => {
         if (!el || sig.aborted || !el.isConnected || !isElementVisible(el))
             return;
+        if (shouldSuppressAutoFocus(doc.defaultView) && (isEditableElement(el) || Boolean(el.closest?.('imp-omnibox, imp-composer'))))
+            return;
         el.focus({ preventScroll: true });
+    };
+    let formBusyTimer = null;
+    let formBusyShown = false;
+    let delBusyTimer = null;
+    let delBusyShown = false;
+    const clearFormBusyTimer = () => {
+        if (formBusyTimer !== null) {
+            clearTimeout(formBusyTimer);
+            formBusyTimer = null;
+        }
+    };
+    const clearDelBusyTimer = () => {
+        if (delBusyTimer !== null) {
+            clearTimeout(delBusyTimer);
+            delBusyTimer = null;
+        }
+    };
+    const setFormControlsDisabled = (disabled) => {
+        if (nameInput)
+            nameInput.disabled = disabled;
+        if (descInput)
+            descInput.disabled = disabled;
+        if (cancelBtn)
+            cancelBtn.disabled = disabled;
     };
     const setFormBusy = (busy) => {
         formBusy = busy;
-        if (formDlg)
+        clearFormBusyTimer();
+        if (formDlg) {
+            formDlg.loading = busy;
             formDlg.dismissible = !busy;
-        if (nameInput)
-            nameInput.disabled = busy;
-        if (descInput)
-            descInput.disabled = busy;
-        if (cancelBtn)
-            cancelBtn.disabled = busy;
-        if (submitBtn) {
-            submitBtn.loading = busy;
-            submitBtn.disabled = busy;
         }
+        if (submitBtn)
+            submitBtn.loading = busy;
+        if (busy) {
+            formBusyShown = false;
+            // Defer disabled-opacity dimming past LOADING_DELAY_MS so fast creates do not flash.
+            formBusyTimer = setTimeout(() => {
+                formBusyTimer = null;
+                if (!sig.aborted && formBusy) {
+                    formBusyShown = true;
+                    setFormControlsDisabled(true);
+                }
+            }, LOADING_DELAY_MS);
+        }
+        else {
+            formBusyShown = false;
+            setFormControlsDisabled(false);
+        }
+    };
+    const finishFormBusyForExit = () => {
+        const shown = formBusyShown || Boolean(submitBtn?.hasAttribute('data-loading-shown'));
+        formBusy = false;
+        clearFormBusyTimer();
+        // Cancel pending <120ms busy transitions immediately; keep already-visible busy chrome steady through exit.
+        if (!shown)
+            setFormBusy(false);
     };
     const setFormError = (msg) => {
         if (!formErr || !formErrText)
@@ -422,14 +441,36 @@ export function createChannelCrudController(doc, sig, deps) {
     };
     const setDelBusy = (busy) => {
         delBusy = busy;
-        if (delDlg)
+        clearDelBusyTimer();
+        if (delDlg) {
+            delDlg.loading = busy;
             delDlg.dismissible = !busy;
-        if (delCancelBtn)
-            delCancelBtn.disabled = busy;
-        if (delConfirmBtn) {
-            delConfirmBtn.loading = busy;
-            delConfirmBtn.disabled = busy;
         }
+        if (delConfirmBtn)
+            delConfirmBtn.loading = busy;
+        if (busy) {
+            delBusyShown = false;
+            delBusyTimer = setTimeout(() => {
+                delBusyTimer = null;
+                if (!sig.aborted && delBusy) {
+                    delBusyShown = true;
+                    if (delCancelBtn)
+                        delCancelBtn.disabled = true;
+                }
+            }, LOADING_DELAY_MS);
+        }
+        else {
+            delBusyShown = false;
+            if (delCancelBtn)
+                delCancelBtn.disabled = false;
+        }
+    };
+    const finishDelBusyForExit = () => {
+        const shown = delBusyShown || Boolean(delConfirmBtn?.hasAttribute('data-loading-shown'));
+        delBusy = false;
+        clearDelBusyTimer();
+        if (!shown)
+            setDelBusy(false);
     };
     const setDelError = (msg) => {
         if (!delErr || !delErrText)
@@ -445,7 +486,7 @@ export function createChannelCrudController(doc, sig, deps) {
         delImpactText.textContent = formatChannelDeleteImpact(counts);
     };
     const submitForm = async () => {
-        if (sig.aborted || formBusy || !formDlg || !nameField || !nameInput || !descField || !descInput)
+        if (sig.aborted || formBusy || !formDlg?.open || !nameField || !nameInput || !descField || !descInput)
             return;
         nameField.error = '';
         descField.error = '';
@@ -475,8 +516,8 @@ export function createChannelCrudController(doc, sig, deps) {
             const res = await deps.api.createChannel({ name: nameCheck.value, description: descCheck.value }, sig);
             if (sig.aborted)
                 return;
-            setFormBusy(false);
             if (!res.ok) {
+                setFormBusy(false);
                 if (res.status === 409 || (res.status === 400 && /name/i.test(res.error))) {
                     nameField.error = res.error;
                     focusInput(nameInput);
@@ -490,9 +531,18 @@ export function createChannelCrudController(doc, sig, deps) {
                 }
                 return;
             }
+            // Keep exit-frame visuals steady; clear already-shown busy chrome once the dialog finishes exiting.
+            finishFormBusyForExit();
             formReturnFocus = null;
-            formDlg.close('programmatic');
-            deps.onCreated(res.data);
+            const afterExit = deps.onCreated(res.data);
+            formDlg.close('programmatic', {
+                restoreFocus: false,
+                onExited: () => {
+                    if (!sig.aborted && formDlg && !formDlg.open)
+                        setFormBusy(false);
+                    afterExit?.();
+                },
+            });
             return;
         }
         const prev = current;
@@ -503,8 +553,8 @@ export function createChannelCrudController(doc, sig, deps) {
         }, sig);
         if (sig.aborted)
             return;
-        setFormBusy(false);
         if (!res.ok) {
+            setFormBusy(false);
             if (res.status === 409 && /already exists/i.test(res.error)) {
                 nameField.error = res.error;
                 focusInput(nameInput);
@@ -522,13 +572,19 @@ export function createChannelCrudController(doc, sig, deps) {
             }
             return;
         }
+        finishFormBusyForExit();
         if (res.data.renamed)
             formReturnFocus = null;
-        formDlg.close('programmatic');
+        formDlg.close('programmatic', {
+            onExited: () => {
+                if (!sig.aborted && formDlg && !formDlg.open)
+                    setFormBusy(false);
+            },
+        });
         deps.onUpdated(res.data, prev);
     };
     const confirmDelete = async () => {
-        if (sig.aborted || delBusy || !delDlg || !delTarget)
+        if (sig.aborted || delBusy || !delDlg?.open || !delTarget)
             return;
         const target = delTarget;
         setDelError('');
@@ -536,13 +592,19 @@ export function createChannelCrudController(doc, sig, deps) {
         const res = await deps.api.deleteChannel(target.id, sig);
         if (sig.aborted)
             return;
-        setDelBusy(false);
         if (!res.ok) {
+            setDelBusy(false);
             setDelError(res.error);
             return;
         }
+        finishDelBusyForExit();
         delReturnFocus = null;
-        delDlg.close('programmatic');
+        delDlg.close('programmatic', {
+            onExited: () => {
+                if (!sig.aborted && delDlg && !delDlg.open)
+                    setDelBusy(false);
+            },
+        });
         deps.onDeleted(res.data, target);
     };
     const ensureMounted = () => {
@@ -610,6 +672,10 @@ export function createChannelCrudController(doc, sig, deps) {
         actions.append(cb, sb);
         stack.append(fe, nf, df, actions);
         form.appendChild(stack);
+        form.addEventListener('beforeinput', (ev) => {
+            if (formBusy)
+                ev.preventDefault();
+        }, { signal: sig });
         fd.appendChild(form);
         ni.addEventListener('imp-input', () => {
             if (nf.error)
@@ -798,6 +864,8 @@ export function createChannelCrudController(doc, sig, deps) {
             rowMenu.hide();
     };
     const closeAll = () => {
+        clearFormBusyTimer();
+        clearDelBusyTimer();
         delReqSeq += 1;
         formReturnFocus = null;
         delReturnFocus = null;
@@ -822,7 +890,7 @@ export function createChannelCrudController(doc, sig, deps) {
         openEdit: (channel, trigger) => openForm('edit', channel, trigger),
         openDelete,
         openRowMenu: (anchor, channel) => {
-            if (sig.aborted || !isEditableUserChannel(channel))
+            if (sig.aborted)
                 return;
             ensureMounted();
             if (!rowMenu)
@@ -831,10 +899,34 @@ export function createChannelCrudController(doc, sig, deps) {
                 rowMenu.hide();
                 return;
             }
-            const items = [
-                { id: 'edit', label: 'Edit channel\u2026', onSelect: () => openForm('edit', channel, anchor) },
-                { id: 'delete', label: 'Delete channel\u2026', tone: 'danger', onSelect: () => openDelete(channel, anchor) },
-            ];
+            const muted = Boolean(deps.isMuted?.(channel.id));
+            const items = buildChannelRowMenuItems(channel, {
+                unread: deps.getUnread?.(channel.id) ?? 0,
+                muted,
+                ...(deps.onMarkRead ? { onMarkRead: () => deps.onMarkRead?.(channel) } : {}),
+                ...(deps.onSetMuted ? { onToggleMute: () => deps.onSetMuted?.(channel, !muted) } : {}),
+                onCopyLink: () => {
+                    if (deps.onCopyLink) {
+                        deps.onCopyLink(channel);
+                        return;
+                    }
+                    void copyText(buildChannelLink(channel.id, doc.defaultView?.location?.href)).then((ok) => {
+                        if (sig.aborted)
+                            return;
+                        showToast({
+                            message: ok ? `Copied link to #${channel.label}` : 'Could not copy channel link',
+                            tone: ok ? 'neutral' : 'warn',
+                            durationMs: 2_500,
+                            document: doc,
+                        });
+                    });
+                },
+                onEdit: () => openForm('edit', channel, anchor),
+                onDelete: () => openDelete(channel, anchor),
+            });
+            if (items.length === 0)
+                return;
+            rowMenu.setAttribute('aria-label', `Channel options for #${channel.label}`);
             rowMenu.items = items;
             rowMenu.show(anchor);
         },
@@ -842,10 +934,7 @@ export function createChannelCrudController(doc, sig, deps) {
         closeAll,
     };
 }
-/**
- * Wires the shared channel query, pre-SSE overlay reconciliation, slide-over channel drawer,
- * lightweight CRUD controller, live rename/delete URL fallback, and Chat breadcrumb for `swarm.feed`.
- */
+/** Wires channel query, overlay sync, drawer, CRUD, URL fallback, and breadcrumb for `swarm.feed`. */
 export function bindFeedChannels(opts) {
     const { doc, host, ctx, bus, paramsSig, inChatSig, activeThreadSig, taskQuery } = opts;
     const sig = ctx.signal;
@@ -856,23 +945,30 @@ export function bindFeedChannels(opts) {
     const userChannels = computed(() => projectUserChannels(nodes.value));
     const visible = computed(() => buildVisibleChannels(registered.value, userChannels.value));
     const active = computed(() => resolveActiveChannel(requested.value, visible.value));
-    const routedAbout = computed(() => buildRoutedAboutIndex(taskQuery.value.items, registered.value, userChannels.value));
-    const api = opts.api ?? createChannelsApiClient({
-        getStoreId: () => {
-            const fromOpt = opts.getStoreId?.().trim();
-            if (fromOpt)
-                return fromOpt;
-            const p = paramsSig.peek()['store_id'];
-            return typeof p === 'string' ? p.trim() : '';
-        },
+    let chSeen = false;
+    const resolving = computed(() => {
+        const comp = chQuery.value.completeness;
+        const done = comp === 'complete' || comp === 'stale-offline';
+        if (done)
+            chSeen = true;
+        const reqNorm = normalizeChannelParam(requested.value);
+        const isMain = !reqNorm || reqNorm === MAIN_CHANNEL;
+        if (isMain ? (chSeen || nodes.value.length > 0) : active.value === reqNorm)
+            return false;
+        return !done;
     });
+    const routedAbout = computed(() => buildRoutedAboutIndex(taskQuery.value.items, registered.value, userChannels.value));
+    const api = opts.api ?? wrapChannelsApiWithOutbox(createChannelsApiClient({
+        ...(opts.client && { client: opts.client }),
+        getStoreId: () => opts.getStoreId?.().trim() || asStr(paramsSig.peek()['store_id']),
+    }), getSwarmOutboxState(bus), channelRecordToNode);
     const emptyMsgs = new Map();
     let readMessages = () => emptyMsgs;
     let prevUserChannels;
     let pendingRename = null;
     let menuActiveId = '';
+    let openMenuId = '';
     let lastFallbackReq = '';
-    let lastCrumbSig = '';
     const applyOverlay = (upsert, remove) => {
         const cur = bus.channelOverlay.peek();
         const upserts = new Map(cur.upserts);
@@ -894,9 +990,14 @@ export function bindFeedChannels(opts) {
         if (nextOverlay !== cur)
             bus.channelOverlay.value = nextOverlay;
     };
+    const mutes = acquireChannelMuteStore(bus);
     const crud = createChannelCrudController(doc, sig, {
         api,
         getExistingIds: () => visible.peek().map((c) => c.id),
+        getUnread: (channelId) => Math.max(list.getUnread(channelId), opts.getFeedUnread?.(channelId) ?? 0),
+        isMuted: (channelId) => mutes.isMuted(channelId),
+        onMarkRead: (channel) => list.markRead(channel.id),
+        onSetMuted: (channel, muted) => { mutes.setMuted(channel.id, muted); },
         getLocalCounts: (channelId) => {
             const reg = registered.peek();
             const users = userChannels.peek();
@@ -920,9 +1021,23 @@ export function bindFeedChannels(opts) {
             return { messageCount, taskCount, subscriptionCount: 0 };
         },
         onCreated: (rec) => {
-            applyOverlay(rec);
-            list.close('programmatic');
-            navigateSwarm(doc, bus, ctx, { view: 'chat', channel: rec.id, thread: '' });
+            const targetId = normalizeChannelParam(rec.id) || rec.id.trim();
+            batch(() => {
+                applyOverlay(rec);
+                const vis = visible.peek();
+                if (bus.activeChannel.peek() !== targetId)
+                    bus.activeChannel.value = targetId;
+                list.syncCrumb(targetId, vis);
+                navigateSwarm(doc, bus, ctx, { view: 'chat', channel: targetId === MAIN_CHANNEL ? '' : targetId, thread: '' });
+                opts.onChannelCreated?.(targetId, rec);
+                list.update(vis, targetId, inChatSig.peek(), undefined, false);
+                list.close('programmatic', false);
+            });
+            return () => {
+                if (sig.aborted || !inChatSig.peek() || list.isOpen || active.peek() !== targetId)
+                    return;
+                focusOmniboxInput(ctx, doc, sig);
+            };
         },
         onUpdated: (payload, prev) => {
             const nextId = payload.channel.id;
@@ -930,7 +1045,11 @@ export function bindFeedChannels(opts) {
             const wasViewing = renamed && (active.peek() === prev.id || normalizeChannelParam(requested.peek()) === prev.id);
             if (wasViewing)
                 pendingRename = { from: prev.id, to: nextId };
-            applyOverlay(payload.channel, renamed ? prev : undefined);
+            batch(() => {
+                if (renamed)
+                    mutes.rename(prev.id, nextId);
+                applyOverlay(payload.channel, renamed ? prev : undefined);
+            });
             if (wasViewing && bus.route.peek().channel !== nextId) {
                 navigateSwarm(doc, bus, ctx, { view: 'chat', channel: nextId }, { replace: true });
             }
@@ -948,7 +1067,10 @@ export function bindFeedChannels(opts) {
             if (pendingRename?.from === prev.id || pendingRename?.to === prev.id)
                 pendingRename = null;
             prevUserChannels?.delete(prev.id);
-            applyOverlay(null, prev);
+            batch(() => {
+                mutes.setMuted(prev.id, false);
+                applyOverlay(null, prev);
+            });
             if (wasViewing || sseAlreadyReset) {
                 list.close('programmatic');
                 if (wasViewing) {
@@ -961,28 +1083,37 @@ export function bindFeedChannels(opts) {
             }
         },
     });
+    const flt = opts.filter;
     const list = createChannelListController(doc, host, {
         signal: sig,
-        ...(opts.getScroller ? { getScroller: opts.getScroller } : {}),
+        bus,
+        unreadTracker: createBusUnreadTracker(bus, ctx.state, sig),
+        ...(opts.onChannelMarkedRead ? { onMarkRead: opts.onChannelMarkedRead } : {}),
+        ...(flt ? { unreadToggle: { isActive: () => flt.shortcutsSig.peek().unread, onToggle: () => { flt.box.toggleShortcut('unread'); } } } : {}),
         onSelect: (nextId) => {
-            navigateSwarm(doc, bus, ctx, {
-                view: 'chat',
-                channel: nextId === MAIN_CHANNEL ? '' : nextId,
-                thread: '',
+            batch(() => {
+                list.syncCrumb(nextId, visible.peek());
+                navigateSwarm(doc, bus, ctx, {
+                    view: 'chat',
+                    channel: nextId === MAIN_CHANNEL ? '' : nextId,
+                    thread: '',
+                });
             });
         },
         onCreate: (trigger) => crud.openCreate(trigger),
         onRowMenu: (anchor, channel) => {
             menuActiveId = active.peek() === channel.id ? channel.id : '';
+            openMenuId = channel.id;
             crud.openRowMenu(anchor, channel);
         },
-        onClose: () => crud.closeMenu(),
+        onClose: () => { openMenuId = ''; crud.closeMenu(); },
     });
     return {
         registered,
         userChannels,
         visible,
         active,
+        resolving,
         routedAbout,
         filter: (messages) => filterMessagesForChannel(messages, active.value, registered.value, routedAbout.value, userChannels.value),
         emptyDescription: (channelId) => {
@@ -1021,13 +1152,23 @@ export function bindFeedChannels(opts) {
                 const reqNorm = normalizeChannelParam(req);
                 const act = active.value;
                 const openThreadId = activeThreadSig.value.trim();
-                const chComplete = chQuery.value.completeness === 'complete';
-                if (bus.activeChannel.peek() !== act)
+                const cq = chQuery.value;
+                const chComplete = cq.completeness === 'complete';
+                const isResolving = resolving.value;
+                if (!isResolving && bus.activeChannel.peek() !== act)
                     bus.activeChannel.value = act;
                 const inChat = inChatSig.value;
                 if (!inChat)
                     crud.closeAll();
-                list.update(vis, act, inChat, opts.pinnedSig?.value, Boolean(openThreadId));
+                batch(() => {
+                    if (chComplete && !cq.hasMore)
+                        mutes.reconcile(users, (id) => resolveRenamedChannelTarget(id, prevUserChannels, users), prevUserChannels);
+                    list.update(vis, act, inChat, undefined, Boolean(openThreadId), chComplete && !isResolving);
+                });
+                if (openMenuId && !vis.some((c) => c.id === openMenuId)) {
+                    openMenuId = '';
+                    crud.closeMenu();
+                }
                 if (pendingRename && (reqNorm !== pendingRename.from || !vis.some((c) => c.id === pendingRename.to))) {
                     pendingRename = null;
                 }
@@ -1048,20 +1189,12 @@ export function bindFeedChannels(opts) {
                 else if (!fb) {
                     lastFallbackReq = '';
                 }
-                if (openThreadId) {
-                    lastCrumbSig = '';
+                if (openThreadId || isResolving) {
+                    list.syncCrumb(null);
                 }
                 else {
-                    const activeLabel = vis.find((c) => c.id === act)?.label ?? act;
-                    const segs = buildChatBreadcrumbSegments(act, vis.length, null, activeLabel);
-                    const crumbSig = `${vis.length > 1 ? 1 : 0}\0${act}\0${activeLabel}`;
-                    if (crumbSig !== lastCrumbSig) {
-                        lastCrumbSig = crumbSig;
-                        host.dispatchEvent(new CustomEvent('imp-workbench-detail', {
-                            bubbles: true,
-                            detail: { view: 'chat', keys: [`channel:${act}`], segments: segs },
-                        }));
-                    }
+                    void flt?.shortcutsSig.value;
+                    list.syncCrumb(act, vis);
                 }
             }, { signal: sig, owner: ctx.owner });
         },

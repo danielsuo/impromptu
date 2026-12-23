@@ -27,15 +27,19 @@ const {
   resolveEnterKeyHint, saveTargetDraft, scoreFuzzyQuery, watchEnterNewline,
 } = await import('../components/omnibox.ts');
 const {
-  OMNIBOX_FILTER_PILLS, createOmniboxVersionedCache,
-  groupAndCapOmniboxResults, matchOmniboxTrigger,
-  scoreOmniboxCandidate, splitOmniboxLabelSpans,
+  OMNIBOX_FILTER_PILLS, buildPageSearchTagItems, createOmniboxVersionedCache,
+  deleteTextareaRange, groupAndCapOmniboxResults, isInsideMarkdownCode,
+  isRangeAfterText, matchOmniboxTrigger, matchSearchTagBackspaceRange, matchTokenBackspaceRange,
+  normalizeApplicableSearchQuery, parsePageSearchQuery, pickInitialOmniboxIndex,
+  resolveOmniboxInlineInsert, sanitizeNodeSearchTag, scoreOmniboxCandidate,
+  scorePageSearchCandidate, spliceOmniboxInsert, splitOmniboxLabelSpans,
 } = await import('../components/omnibox_helpers.ts');
 const {
   isSafeMarkdownUrl, matchBlockMarkdownTrigger, matchFenceOpenLine,
   matchInlineMarkdownTrigger, parseInlineMarkdown, parseMarkdownBlocks,
 } = await import('../components/omnibox_markdown.ts');
-const { normalizeMessageTime } = await import('../components/message.ts');
+const { ImpMessage, normalizeMessageTime } = await import('../components/message.ts');
+const { attachMessageSelectScope, attachSurfaceLongPress, isUnoccupiedSurface, selectMessageBody, syncMessageAuthor } = await import('../components/message_helpers.ts');
 const { hasIcon } = await import('../components/icon.ts');
 const { eventToStroke } = await import('../core/key.ts');
 
@@ -73,12 +77,12 @@ describe('Phase 2 M4-B — static boundaries, LOC, bundle size & prod manifest',
       /\b(?:channel_read|channel_post|task_create|kanban|swarm|board_id|task_id)\b/i,
       /\bfetch\s*\(|new\s+(?:WebSocket|EventSource)\b/,
     ];
-    for (const name of [...M4B, 'omnibox_helpers', 'omnibox_markdown'] as const) {
+    for (const name of [...M4B, 'omnibox_helpers', 'omnibox_markdown', 'omnibox_search', 'message_helpers'] as const) {
       const tsPath = join(UI_DIR, 'components', `${name}.ts`);
       const ts = readFileSync(tsPath, 'utf8');
       for (const re of forbidden) assert.equal(re.test(ts), false, `${name}.ts matched forbidden ${re}`);
     }
-    for (const helper of ['omnibox_helpers', 'omnibox_markdown'] as const) {
+    for (const helper of ['omnibox_helpers', 'omnibox_markdown', 'omnibox_search', 'message_helpers'] as const) {
       const jsPath = join(UI_DIR, 'components', 'dist', `${helper}.js`);
       assert.ok(existsSync(jsPath), `missing ${jsPath}`);
       const gz = gzipSync(readFileSync(jsPath), { level: 9 }).byteLength;
@@ -141,6 +145,11 @@ describe('Phase 2 M4-B — static boundaries, LOC, bundle size & prod manifest',
       assert.ok(paths.some((p) => p.endsWith(`components/${name}.css`) || p.endsWith(`/${name}.css`)), `missing ${name}.css in manifest`);
       assert.ok(paths.some((p) => p.endsWith(`components/dist/${name}.js`) || p.endsWith(`components/${name}.js`)), `missing ${name}.js in manifest`);
     }
+    assert.ok(manifest.assets['ui/components/message_helpers.js'], 'missing ui/components/message_helpers.js in manifest');
+    assert.ok(manifest.assets['ui/components/omnibox_search.js'], 'missing ui/components/omnibox_search.js in manifest');
+    const embedded = readFileSync(join(ROOT_DIR, 'ui/dist/embedded_assets.in'), 'utf8');
+    assert.ok(embedded.includes('"ui/components/message_helpers.js"'), 'missing ui/components/message_helpers.js in embedded_assets.in');
+    assert.ok(embedded.includes('"ui/components/omnibox_search.js"'), 'missing ui/components/omnibox_search.js in embedded_assets.in');
   });
 });
 
@@ -224,7 +233,7 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     for (const name of M4B) {
       for (const rel of [`components/${name}.ts`, `gallery/fixtures/${name}.fixture.ts`]) {
         const src = readFileSync(join(UI_DIR, rel), 'utf8');
-        for (const m of src.matchAll(/(?:makeIcon\([^,]+,\s*|makeBadge\((?:[^,]+,){4}\s*|icon:\s*)'([a-z0-9-]+)'/g)) {
+        for (const m of src.matchAll(/(?:makeIcon\([^,)]+,\s*|makeBadge\((?:[^,)]+,){4}\s*|icon:\s*)'([a-z0-9-]+)'/g)) {
           assert.equal(hasIcon(m[1]!), true, `${rel} references unregistered icon glyph '${m[1]}'`);
         }
       }
@@ -510,5 +519,968 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     const omniCss = readFileSync(join(UI_DIR, 'components', 'omnibox.css'), 'utf8');
     assert.match(omniCss, /\.imp-omnibox-input\s*>\s*ul\s*\{\s*list-style:\s*disc inside;/);
     assert.match(omniCss, /\.imp-omnibox-input\s*>\s*ol\s*\{\s*list-style:\s*decimal inside;/);
+  });
+
+  it('task-75: resolves Backspace token-body deletion ranges for all active triggers and rejects non-tokens/code', () => {
+    const omni = new Set(['?', '/', '@'] as const);
+    const comp = new Set(['@', '/'] as const);
+    const apply = (s: string, caret = s.length, allowed: ReadonlySet<'?' | '/' | '@'> = omni, inlineSlash = false): string | null => {
+      const r = matchTokenBackspaceRange(s, caret, caret, allowed, inlineSlash);
+      return r ? `${s.slice(0, r.start)}${s.slice(r.end)}` : null;
+    };
+
+    // Active omnibox triggers: @, /, ? (including hyphenated, dotted, and namespaced identifiers).
+    assert.equal(apply('@worker'), '@');
+    assert.equal(apply('@w'), '@');
+    assert.equal(apply('@worker-task-1'), '@');
+    assert.equal(apply('@role:worker'), '@');
+    assert.equal(apply('@imp::flywheel'), '@');
+    assert.equal(apply('hi @worker-task-1'), 'hi @');
+    assert.equal(apply('hi\u00a0@worker'), 'hi\u00a0@');
+    assert.equal(apply('line1\n@worker'), 'line1\n@');
+    assert.equal(apply('1. @worker'), '1. @');
+    assert.equal(apply('hi @worker there', 10), 'hi @ there');
+    assert.equal(apply('hi @worker, thanks', 10), 'hi @, thanks');
+    assert.equal(apply('hi @worker: thanks', 10), 'hi @: thanks');
+    assert.equal(apply('hi @worker. done', 10), 'hi @. done');
+    assert.equal(apply('/help'), '/');
+    assert.equal(apply('/mark-read'), '/');
+    assert.equal(apply('/theme dark', 6), '/ dark');
+    assert.equal(apply('?split'), '?');
+    assert.equal(apply('?imp::flywheel'), '?');
+    // Inline slash is active only in <imp-composer> (inlineSlash = true).
+    assert.equal(apply('see /help', 9, omni, false), null);
+    assert.equal(apply('see /help', 9, comp, true), 'see /');
+    assert.equal(apply('hi @role:lead', 13, comp, true), 'hi @');
+    assert.equal(apply('?split', 6, comp, true), null);
+    // Unregistered @ provider stays inert in standalone omnibox.
+    assert.equal(apply('@worker', 7, new Set(['?', '/'] as const)), null);
+
+    // Bare trigger (second Backspace), trailing space, trailing punctuation, and arguments delete 1 char normally.
+    for (const s of ['', '@', '/', '?', 'hi @', '@worker ', '@worker\u00a0', '/help ', '?split ', '@worker,', '@worker.', '@worker:', '/theme dark', '?split dual', '? split', '1. ', '- ', '> ', '# ']) {
+      assert.equal(apply(s), null, `expected normal Backspace for ${JSON.stringify(s)}`);
+    }
+    // Mid-token caret and non-collapsed selection stay untouched.
+    assert.equal(apply('@worker', 4), null);
+    assert.equal(apply('@worker-task-1', 7), null);
+    assert.equal(apply('@role:worker', 5), null);
+    assert.equal(apply('@imp::flywheel', 4), null);
+    assert.equal(apply('@a.b', 2), null);
+    assert.equal(apply('/foo/bar', 4), null);
+    assert.equal(matchTokenBackspaceRange('@worker', 4, 7, omni), null);
+    assert.equal(matchTokenBackspaceRange('@worker', 0, 7, omni), null);
+
+    // Emails, URLs, paths, doubled sigils, and retired/inert legacy triggers (#, :, >) stay untouched.
+    const legacy = new Set(['?', '/', '@', '#', ':', '>']) as unknown as ReadonlySet<'?' | '/' | '@'>;
+    for (const s of ['user@example.com', 'https://a.b/path', 'http://x:8080', 'foo/bar', './foo', '../bar', '/usr/local/bin', '//comment', '@@worker', '???', '///', '/help\nmore', '#main', '#imp::flywheel', ':split', '>open']) {
+      assert.equal(apply(s, s.length, legacy, false), null, `expected non-match (omnibox) for ${JSON.stringify(s)}`);
+      assert.equal(apply(s, s.length, legacy, true), null, `expected non-match (composer) for ${JSON.stringify(s)}`);
+    }
+
+    // Markdown inline code spans (closed & unclosed same-line) and fenced code blocks (``` / ~~~).
+    assert.equal(apply('`@worker`'), null);
+    assert.equal(apply('`@worker'), null);
+    assert.equal(apply('`foo @worker'), null);
+    assert.equal(apply('`foo @worker`', 12), null);
+    assert.equal(apply('``foo @worker'), null);
+    assert.equal(apply('```\n@worker'), null);
+    assert.equal(apply('```ts\n@worker\n```', 13), null);
+    assert.equal(apply('~~~\n/help', 9, comp, true), null);
+    assert.equal(apply('`a` @worker'), '`a` @');
+    assert.equal(apply('``a`b`` @worker'), '``a`b`` @');
+    assert.equal(apply('it`s\n@worker'), 'it`s\n@');
+    assert.equal(apply('```\ncode\n```\n@worker'), '```\ncode\n```\n@');
+    assert.equal(isInsideMarkdownCode('foo `bar\n@worker`', 9), true);
+    assert.equal(isInsideMarkdownCode('plain text', 5), false);
+
+    // DOM text-boundary guard & textarea deletion helper (execCommand preferred, setRangeText fallback).
+    const txt = (v: string, prev: unknown = null) => ({ nodeType: 3, nodeValue: v, previousSibling: prev });
+    assert.equal(isRangeAfterText({ startContainer: txt('@worker'), startOffset: 7 } as unknown as Range), true);
+    assert.equal(isRangeAfterText({ startContainer: txt(' hi', txt('@worker')), startOffset: 0 } as unknown as Range), true);
+    assert.equal(isRangeAfterText({ startContainer: txt(' hi', null), startOffset: 0 } as unknown as Range), false);
+    assert.equal(isRangeAfterText({ startContainer: txt('\u200B'), startOffset: 1 } as unknown as Range), false);
+    assert.equal(isRangeAfterText({ startContainer: txt('\u200Bfoo'), startOffset: 1 } as unknown as Range), false);
+    assert.equal(isRangeAfterText({ startContainer: { nodeType: 1, childNodes: [{ nodeType: 1 }] }, startOffset: 1 } as unknown as Range), false);
+    assert.equal(isRangeAfterText({ startContainer: { nodeType: 1, childNodes: [txt('@worker')] }, startOffset: 1 } as unknown as Range), true);
+
+    const makeTa = (execOk: boolean) => {
+      const ta = {
+        value: 'hi @worker',
+        selectionStart: 10,
+        selectionEnd: 10,
+        ownerDocument: null as unknown as Document,
+        setSelectionRange(s: number, e: number) { ta.selectionStart = s; ta.selectionEnd = e; },
+        setRangeText(rep: string, s: number, e: number) {
+          ta.value = `${ta.value.slice(0, s)}${rep}${ta.value.slice(e)}`;
+          ta.selectionStart = ta.selectionEnd = s + rep.length;
+        },
+      };
+      ta.ownerDocument = {
+        activeElement: ta,
+        execCommand(cmd: string) {
+          if (!execOk || cmd !== 'delete') return false;
+          ta.setRangeText('', ta.selectionStart, ta.selectionEnd);
+          return true;
+        },
+      } as unknown as Document;
+      return ta;
+    };
+    const taExec = makeTa(true);
+    assert.equal(deleteTextareaRange(taExec as unknown as HTMLTextAreaElement, 4, 10), true);
+    assert.equal(taExec.value, 'hi @');
+    assert.equal(taExec.selectionStart, 4);
+    const taFallback = makeTa(false);
+    assert.equal(deleteTextareaRange(taFallback as unknown as HTMLTextAreaElement, 4, 10), false);
+    assert.equal(taFallback.value, 'hi @');
+    assert.equal(taFallback.selectionStart, 4);
+  });
+
+  it('task-79: separates unoccupied message-row surface from text glyphs/interactive children and cancels long-press cleanly', async () => {
+    type Rect = { left: number; top: number; right: number; bottom: number; width: number; height: number };
+    const mkRect = (left: number, top: number, right: number, bottom: number): Rect => ({
+      left, top, right, bottom, width: right - left, height: bottom - top,
+    });
+    const matchSimple = (el: FakeEl, raw: string): boolean => {
+      const s = raw.trim();
+      if (!s) return false;
+      if (s === '*') return true;
+      if (s.includes('>')) {
+        const [pSel, cSel] = s.split('>') as [string, string];
+        return Boolean(el.parentElement && matchSimple(el.parentElement, pSel) && matchSimple(el, cSel));
+      }
+      if (s === '[contenteditable]:not([contenteditable="false"])') {
+        return el.attrs.has('contenteditable') && el.attrs.get('contenteditable') !== 'false';
+      }
+      const attrEq = /^\[([^=\]]+)="([^"]*)"\]$/.exec(s);
+      if (attrEq) return el.attrs.get(attrEq[1]!) === attrEq[2];
+      const tagAttr = /^([a-z0-9-]+)?\[([^=\]]+)\]$/.exec(s);
+      if (tagAttr) return (!tagAttr[1] || el.tag === tagAttr[1]) && el.attrs.has(tagAttr[2]!);
+      if (s.startsWith('.')) return el.classes.has(s.slice(1));
+      return el.tag === s.toLowerCase();
+    };
+    type Listener = (ev: Record<string, unknown>) => void;
+    class FakeBus {
+      private readonly map = new Map<string, Set<Listener>>();
+      addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let set = this.map.get(type);
+        if (!set) { set = new Set(); this.map.set(type, set); }
+        set.add(fn);
+        opts?.signal?.addEventListener('abort', () => set!.delete(fn), { once: true });
+      }
+      emit(type: string, init: Record<string, unknown> = {}): { defaultPrevented: boolean; stopped: boolean } {
+        let defaultPrevented = false;
+        let stopped = false;
+        let stopImm = false;
+        const ev: Record<string, unknown> = {
+          ...init,
+          preventDefault: () => { defaultPrevented = true; },
+          stopPropagation: () => { stopped = true; },
+          stopImmediatePropagation: () => { stopped = true; stopImm = true; },
+        };
+        for (const fn of Array.from(this.map.get(type) ?? [])) {
+          fn(ev);
+          if (stopImm) break;
+        }
+        return { defaultPrevented, stopped };
+      }
+      count(type: string): number { return this.map.get(type)?.size ?? 0; }
+    }
+    class FakeText {
+      readonly nodeType = 3;
+      readonly nodeValue: string;
+      readonly rects: Rect[];
+      parentElement: FakeEl | null = null;
+      constructor(nodeValue: string, rects: Rect[]) {
+        this.nodeValue = nodeValue;
+        this.rects = rects;
+      }
+    }
+    class FakeEl extends FakeBus {
+      readonly nodeType = 1;
+      readonly ownerDocument: FakeDoc;
+      readonly tag: string;
+      readonly rects: Rect[];
+      readonly classes = new Set<string>();
+      readonly attrs = new Map<string, string>();
+      readonly dataset: Record<string, string> = {};
+      readonly childNodes: Array<FakeEl | FakeText> = [];
+      parentElement: FakeEl | null = null;
+      isConnected = true;
+      constructor(
+        ownerDocument: FakeDoc,
+        tag: string,
+        rects: Rect[] = [],
+        opts?: { cls?: string; attrs?: Record<string, string> },
+      ) {
+        super();
+        this.ownerDocument = ownerDocument;
+        this.tag = tag;
+        this.rects = rects;
+        if (opts?.cls) for (const c of opts.cls.split(/\s+/)) if (c) this.classes.add(c);
+        if (opts?.attrs) for (const [k, v] of Object.entries(opts.attrs)) this.attrs.set(k, v);
+      }
+      add<T extends FakeEl | FakeText>(child: T): T {
+        child.parentElement = this;
+        this.childNodes.push(child);
+        return child;
+      }
+      contains(node: unknown): boolean {
+        let cur = node as FakeEl | FakeText | null;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      }
+      matches(sel: string): boolean { return sel.split(',').some((part) => matchSimple(this, part)); }
+      closest(sel: string): FakeEl | null {
+        let cur: FakeEl | null = this;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+      getClientRects(): Rect[] { return this.rects; }
+    }
+    let selText = '';
+    let selAnchor: unknown = null;
+    let selCleared = 0;
+    const win = Object.assign(new FakeBus(), {
+      getSelection: () => ({
+        isCollapsed: selText.length === 0,
+        rangeCount: selText.length > 0 || selAnchor ? 1 : 0,
+        anchorNode: selAnchor,
+        focusNode: selAnchor,
+        toString: () => selText,
+        removeAllRanges: () => { selText = ''; selAnchor = null; selCleared += 1; },
+      }),
+    });
+    class FakeDoc extends FakeBus {
+      hidden = false;
+      readonly defaultView = win;
+      createRange(): { setStart: (n: FakeText, o: number) => void; setEnd: (n: FakeText, o: number) => void; getClientRects: () => Rect[] } {
+        let cur: FakeText | null = null;
+        return {
+          setStart: (n) => { cur = n; },
+          setEnd: () => undefined,
+          getClientRects: () => cur?.rects ?? [],
+        };
+      }
+    }
+
+    const doc = new FakeDoc();
+    const host = new FakeEl(doc, 'div', [mkRect(0, 0, 400, 300)]);
+    const row = host.add(new FakeEl(doc, 'article', [mkRect(0, 0, 400, 140)], { cls: 'row' }));
+    const header = row.add(new FakeEl(doc, 'div', [mkRect(50, 8, 380, 28)], { cls: 'imp-message-header' }));
+    const author = header.add(new FakeEl(doc, 'span', [mkRect(50, 8, 110, 28)], { cls: 'imp-message-author' }));
+    const authorBadge = header.add(new FakeEl(doc, 'imp-badge', [mkRect(114, 10, 152, 26)], { cls: 'imp-message-author-badge', attrs: { 'data-part': 'author-badge' } }));
+    const avatar = row.add(new FakeEl(doc, 'imp-avatar', [mkRect(12, 8, 36, 32)], { cls: 'imp-message-avatar' }));
+    const prov = header.add(new FakeEl(doc, 'span', [mkRect(160, 8, 210, 28)], { attrs: { 'data-part': 'provenance' } }));
+    const md = row.add(new FakeEl(doc, 'imp-markdown', [mkRect(50, 32, 380, 110)], { cls: 'imp-message-body' }));
+    const p = md.add(new FakeEl(doc, 'p', [mkRect(50, 32, 380, 72)]));
+    // Wrapped 2-line paragraph: line 1 full-ish (50..340), line 2 short (50..130).
+    p.add(new FakeText('  Hello wrapped\nshort  ', [mkRect(50, 32, 340, 50), mkRect(50, 52, 130, 70)]));
+    const link = p.add(new FakeEl(doc, 'a', [mkRect(140, 52, 180, 70)], { attrs: { href: 'https://example.com' } }));
+    const code = md.add(new FakeEl(doc, 'imp-code-block', [mkRect(50, 80, 380, 108)]));
+    const atts = row.add(new FakeEl(doc, 'div', [mkRect(50, 112, 380, 136)], { attrs: { 'data-slot': 'attachments' } }));
+    const attItem = atts.add(new FakeEl(doc, 'div', [mkRect(50, 112, 120, 136)]));
+    const outside = new FakeEl(doc, 'div', [mkRect(0, 200, 100, 220)]);
+
+    const hit = (t: unknown, x: number, y: number): boolean =>
+      isUnoccupiedSurface(row as unknown as Element, t as EventTarget, x, y);
+
+    // Unoccupied surfaces -> true.
+    assert.equal(hit(row, 4, 20), true, 'row padding');
+    assert.equal(hit(header, 300, 18), true, 'header trailing gap');
+    assert.equal(hit(p, 260, 60), true, 'trailing whitespace beside short wrapped line 2');
+    assert.equal(hit(md, 200, 76), true, 'gap between paragraph and code block');
+    assert.equal(hit(atts, 240, 124), true, 'empty space beside attachment');
+
+    // Text glyphs (incl. padding) & distinct/interactive targets -> false.
+    assert.equal(hit(p, 100, 40), false, 'line 1 text glyph');
+    assert.equal(hit(p, 100, 60), false, 'line 2 text glyph');
+    assert.equal(hit(p, 133, 60), false, 'within horizontal text jitter pad');
+    assert.equal(hit(p, 142, 60), false, 'inline link child rect');
+    assert.equal(hit(link, 160, 60), false, 'link element');
+    assert.equal(hit(author, 80, 18), false, 'author label');
+    assert.equal(hit(authorBadge, 130, 18), false, 'author badge');
+    assert.equal(hit(avatar, 24, 20), false, 'avatar');
+    assert.equal(hit(prov, 180, 18), false, 'provenance chip');
+    assert.equal(hit(code, 200, 90), false, 'code block');
+    assert.equal(hit(attItem, 80, 120), false, 'attachment child');
+    assert.equal(hit(outside, 10, 210), false, 'outside root');
+    assert.equal(hit(row, Number.NaN, 10), false, 'non-finite coords');
+
+    // Delegated long-press lifecycle.
+    const ac = new AbortController();
+    const fired: Array<{ x: number; y: number; pt: string }> = [];
+    const handle = attachSurfaceLongPress(host as unknown as HTMLElement, {
+      signal: ac.signal,
+      rowSelector: '.row',
+      pressingDataKey: 'rxPressing',
+      delayMs: 25,
+      moveSlopPx: 9,
+      contextMenuGuardMs: 0,
+      postSuppressMs: 200,
+      onLongPress: (ev) => fired.push({ x: ev.clientX, y: ev.clientY, pt: ev.pointerType }),
+    });
+    const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+    const down = (target: FakeEl, x: number, y: number, extra: Record<string, unknown> = {}): void => {
+      const init = { target, clientX: x, clientY: y, pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, ...extra };
+      doc.emit('pointerdown', init);
+      host.emit('pointerdown', init);
+    };
+
+    // Ignored: mouse, text glyph, author.
+    down(row, 4, 20, { pointerType: 'mouse' });
+    down(p, 100, 40);
+    down(author, 80, 18);
+    assert.equal(row.dataset['rxPressing'], undefined);
+    assert.equal(host.emit('selectstart').defaultPrevented, false, 'text hold must not block selectstart');
+    await sleep(40);
+    assert.equal(fired.length, 0);
+
+    // Cancelled: slop, scroll, second finger, multi-touch touchstart, pointercancel, selectionchange, blur.
+    down(row, 4, 20, { pointerId: 2 });
+    assert.equal(row.dataset['rxPressing'], 'true');
+    doc.emit('pointermove', { pointerId: 2, clientX: 4, clientY: 32 });
+    assert.equal(row.dataset['rxPressing'], undefined);
+
+    down(row, 4, 20, { pointerId: 3 });
+    doc.emit('scroll');
+    assert.equal(row.dataset['rxPressing'], undefined);
+
+    down(row, 4, 20, { pointerId: 4 });
+    down(row, 10, 20, { pointerId: 5, isPrimary: false });
+    assert.equal(row.dataset['rxPressing'], undefined);
+
+    down(row, 4, 20, { pointerId: 6 });
+    doc.emit('touchstart', { touches: [{}, {}] });
+    assert.equal(row.dataset['rxPressing'], undefined);
+
+    down(row, 4, 20, { pointerId: 7 });
+    doc.emit('pointercancel', { pointerId: 7 });
+    assert.equal(row.dataset['rxPressing'], undefined);
+
+    down(row, 4, 20, { pointerId: 8 });
+    selText = 'Hello'; selAnchor = p;
+    doc.emit('selectionchange');
+    assert.equal(row.dataset['rxPressing'], undefined);
+    selText = ''; selAnchor = null;
+
+    down(row, 4, 20, { pointerId: 9 });
+    win.emit('blur');
+    assert.equal(row.dataset['rxPressing'], undefined);
+    await sleep(40);
+    assert.equal(fired.length, 0);
+
+    // Fires on trailing whitespace of short <p> line, preserves out-of-host caret, suppresses selectstart/contextmenu/ghost click.
+    selAnchor = outside;
+    down(p, 260, 60, { pointerId: 10 });
+    assert.equal(host.emit('selectstart').defaultPrevented, true);
+    assert.equal(host.emit('contextmenu').defaultPrevented, true);
+    await sleep(40);
+    assert.deepEqual(fired, [{ x: 260, y: 60, pt: 'touch' }]);
+    assert.equal(selCleared, 0, 'out-of-host selection must stay untouched');
+    // Stray in-host selection while still holding after fire is cleared.
+    selText = 'short'; selAnchor = p;
+    doc.emit('selectionchange');
+    assert.equal(selCleared, 1);
+    assert.equal(row.dataset['rxPressing'], 'true', 'stays owned until pointerup');
+    doc.emit('pointerup', { pointerId: 10 });
+    assert.equal(row.dataset['rxPressing'], undefined);
+    assert.equal(host.emit('contextmenu').defaultPrevented, true, 'post-lift contextmenu suppressed');
+    assert.equal(host.emit('click').defaultPrevented, true, 'single ghost click suppressed');
+    assert.equal(host.emit('click').defaultPrevented, false, 'subsequent click passes through');
+    handle.clearClickSuppression();
+
+    ac.abort();
+    assert.equal(doc.count('pointermove'), 0);
+    assert.equal(host.count('pointerdown'), 0);
+  });
+
+  it('syncMessageAuthor upgrades author/avatar to isolated buttons, preserves DOM, and reverts cleanly', () => {
+    type Listener = (ev: Record<string, unknown>) => void;
+    class NodeEl {
+      readonly tagName: string;
+      readonly ownerDocument: Doc;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly children: NodeEl[] = [];
+      readonly listeners = new Map<string, Set<Listener>>();
+      parentElement: NodeEl | null = null;
+      className = '';
+      textContent = '';
+      type = '';
+      constructor(tag: string, doc: Doc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get parentNode(): NodeEl | null { return this.parentElement; }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      insertBefore(ch: NodeEl, ref: NodeEl | null): NodeEl {
+        ch.remove();
+        ch.parentElement = this;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, ch); else this.children.push(ch);
+        return ch;
+      }
+      appendChild(ch: NodeEl): NodeEl { return this.insertBefore(ch, null); }
+      replaceChild(next: NodeEl, old: NodeEl): NodeEl {
+        const i = this.children.indexOf(old);
+        if (i >= 0) { old.parentElement = null; next.remove(); next.parentElement = this; this.children[i] = next; }
+        return old;
+      }
+      remove(): void {
+        if (!this.parentElement) return;
+        const i = this.parentElement.children.indexOf(this);
+        if (i >= 0) this.parentElement.children.splice(i, 1);
+        this.parentElement = null;
+      }
+      addEventListener(t: string, fn: Listener, opts?: { signal?: AbortSignal }): void {
+        let s = this.listeners.get(t);
+        if (!s) { s = new Set(); this.listeners.set(t, s); }
+        s.add(fn);
+        opts?.signal?.addEventListener('abort', () => s!.delete(fn), { once: true });
+      }
+      dispatch(t: string, extra: Record<string, unknown> = {}): { stopped: boolean; prevented: boolean } {
+        const ev: Record<string, unknown> = {
+          ...extra,
+          stopped: false,
+          prevented: false,
+          stopPropagation() { ev['stopped'] = true; },
+          preventDefault() { ev['prevented'] = true; },
+        };
+        let cur: NodeEl | null = this;
+        while (cur && !ev['stopped']) {
+          for (const fn of [...(cur.listeners.get(t) ?? [])]) fn(ev);
+          cur = cur.parentElement;
+        }
+        return { stopped: Boolean(ev['stopped']), prevented: Boolean(ev['prevented']) };
+      }
+    }
+    class Doc {
+      createElement(tag: string): NodeEl { return new NodeEl(tag, this); }
+    }
+    const doc = new Doc();
+    const row = doc.createElement('article');
+    const host = row.appendChild(doc.createElement('imp-message'));
+    const av = host.appendChild(doc.createElement('imp-avatar'));
+    av.className = 'imp-message-avatar';
+    const head = host.appendChild(doc.createElement('div'));
+    const span = head.appendChild(doc.createElement('span'));
+    span.className = 'imp-message-author';
+    span.dataset['part'] = 'author';
+
+    let rowHits = 0;
+    let activations = 0;
+    row.addEventListener('click', () => { rowHits++; });
+    row.addEventListener('keydown', () => { rowHits++; });
+    row.addEventListener('keyup', () => { rowHits++; });
+
+    const ac = new AbortController();
+    const run = (el: NodeEl, author: string, active: boolean): NodeEl =>
+      syncMessageAuthor(
+        host as unknown as HTMLElement,
+        av as unknown as HTMLElement,
+        el as unknown as HTMLElement,
+        author,
+        active,
+        ac.signal,
+        () => { activations++; },
+      ) as unknown as NodeEl;
+
+    // Non-interactive (e.g. system/store) keeps plain span and unwrapped avatar.
+    const inert = run(span, 'system', false);
+    assert.equal(inert, span);
+    assert.equal(inert.tagName, 'SPAN');
+    assert.equal(av.parentElement, host);
+
+    // Interactive upgrades both controls and preserves DOM identity across steady-state SSE syncs.
+    const btn = run(inert, 'alice', true);
+    const avBtn = av.parentElement!;
+    assert.equal(btn.tagName, 'BUTTON');
+    assert.equal(btn.type, 'button');
+    assert.equal(btn.getAttribute('aria-label'), 'View alice profile');
+    assert.equal(avBtn.tagName, 'BUTTON');
+    assert.equal(avBtn.dataset['part'], 'avatar-btn');
+    assert.equal(avBtn.getAttribute('aria-label'), 'View alice profile');
+    assert.equal(av.getAttribute('aria-hidden'), 'true');
+    assert.equal(run(btn, 'alice', true), btn, 'steady-state sync preserves author button node');
+    assert.equal(av.parentElement, avBtn, 'steady-state sync preserves avatar wrapper node');
+
+    // Click, Enter, and Space activate once without bubbling to parent message row.
+    assert.equal(btn.dispatch('click').stopped, true);
+    assert.equal(av.dispatch('click').stopped, true);
+    assert.deepEqual(btn.dispatch('keydown', { key: 'Enter' }), { stopped: true, prevented: true });
+    assert.deepEqual(btn.dispatch('keydown', { key: 'Enter', repeat: true }), { stopped: true, prevented: true });
+    assert.deepEqual(avBtn.dispatch('keydown', { key: ' ' }), { stopped: true, prevented: true });
+    assert.deepEqual(avBtn.dispatch('keyup', { key: ' ' }), { stopped: true, prevented: true });
+    assert.deepEqual(btn.dispatch('keydown', { key: 'Enter', isComposing: true }), { stopped: false, prevented: false });
+    assert.equal(activations, 4);
+    assert.equal(rowHits, 1, 'only the ignored composing keydown bubbles to parent row');
+
+    // Empty author or disabling reverts cleanly to non-interactive span + unwrapped avatar.
+    const reverted = run(btn, '', true);
+    assert.equal(reverted.tagName, 'SPAN');
+    assert.equal(reverted.textContent, 'Unknown');
+    assert.equal(av.parentElement, host);
+    assert.equal(av.getAttribute('aria-hidden'), null);
+    ac.abort();
+    assert.equal(btn.listeners.get('click')?.size ?? 0, 0);
+
+    // <imp-message> observes and trims `author-badge` and removes it when blank.
+    assert.ok(ImpMessage.observedAttributes.includes('author-badge'));
+    const attrs = new Map<string, string>();
+    const stub = Object.assign(Object.create(ImpMessage.prototype) as InstanceType<typeof ImpMessage>, {
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      removeAttribute: (k: string) => { attrs.delete(k); },
+    });
+    assert.equal(stub.authorBadge, '');
+    stub.authorBadge = '  Agent  ';
+    assert.equal(stub.authorBadge, 'Agent');
+    assert.equal(attrs.get('author-badge'), 'Agent');
+    stub.authorBadge = '   ';
+    assert.equal(stub.authorBadge, '');
+    assert.equal(attrs.has('author-badge'), false);
+  });
+
+  it('task-234: scopes platform Mod+A and native Select All selectionchange to message body with 0 re-entrancy or leaks', () => {
+    const css = readFileSync(join(UI_DIR, 'components', 'message.css'), 'utf8');
+    assert.match(css, /\.imp-message-body\s*\{[^}]*user-select:\s*contain;/);
+    assert.match(css, /:scope\s*>\s*\[data-slot='actions'\]\s*\{[^}]*user-select:\s*none;/);
+    assert.match(css, /\.imp-message-footer\s*\{[^}]*user-select:\s*none;/);
+
+    type Listener = (ev: Record<string, unknown>) => void;
+    const toAttr = (k: string): string => `data-${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+    class Emitter {
+      readonly listeners = new Map<string, Set<Listener>>();
+      addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let s = this.listeners.get(type);
+        if (!s) { s = new Set(); this.listeners.set(type, s); }
+        s.add(fn);
+        opts?.signal?.addEventListener('abort', () => { s!.delete(fn); if (!s!.size) this.listeners.delete(type); }, { once: true });
+      }
+      emit(type: string, init: Record<string, unknown> = {}): Record<string, unknown> {
+        const ev: Record<string, unknown> = {
+          type, defaultPrevented: false,
+          preventDefault() { ev['defaultPrevented'] = true; },
+          ...init,
+        };
+        for (const fn of [...(this.listeners.get(type) ?? [])]) fn(ev);
+        return ev;
+      }
+      count(): number {
+        let n = 0;
+        for (const s of this.listeners.values()) n += s.size;
+        return n;
+      }
+    }
+    class FNode {
+      readonly nodeType: number;
+      readonly tagName: string;
+      readonly ownerDocument: FDoc;
+      readonly childNodes: FNode[] = [];
+      readonly attrs = new Map<string, string>();
+      readonly style: Record<string, string> = {};
+      readonly dataset: Record<string, string>;
+      parentElement: FNode | null = null;
+      nodeValue: string | null;
+      className = '';
+      hidden = false;
+      inert = false;
+      disabled = false;
+      type = '';
+      constructor(doc: FDoc, nodeType: number, tag: string, text: string | null = null) {
+        this.ownerDocument = doc;
+        this.nodeType = nodeType;
+        this.tagName = tag.toUpperCase();
+        this.nodeValue = text;
+        const attrs = this.attrs;
+        this.dataset = new Proxy<Record<string, string>>({}, {
+          get: (_t, p) => (typeof p === 'string' ? attrs.get(toAttr(p)) : undefined),
+          set: (_t, p, v) => { if (typeof p === 'string') attrs.set(toAttr(p), String(v)); return true; },
+        });
+      }
+      get isConnected(): boolean { return this.ownerDocument.contains(this); }
+      get classList() { return { contains: (c: string) => this.className.split(/\s+/).includes(c) }; }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      append<T extends FNode>(...kids: T[]): T {
+        for (const k of kids) { k.parentElement = this; this.childNodes.push(k); }
+        return kids[0]!;
+      }
+      contains(n: FNode | null): boolean {
+        for (let c = n; c; c = c.parentElement) if (c === this) return true;
+        return false;
+      }
+      matches(sel: string): boolean {
+        if (this.nodeType !== 1) return false;
+        return sel.split(',').some((raw) => {
+          const s = raw.trim();
+          if (s.startsWith('[') && s.endsWith(']')) return this.attrs.has(s.slice(1, -1));
+          return this.tagName === s.toUpperCase();
+        });
+      }
+      closest(sel: string): FNode | null {
+        for (let c: FNode | null = this; c; c = c.parentElement) if (c.matches(sel)) return c;
+        return null;
+      }
+      querySelectorAll(sel: string): FNode[] {
+        const out: FNode[] = [];
+        const walk = (n: FNode): void => {
+          for (const ch of n.childNodes) { if (ch.matches(sel)) out.push(ch); walk(ch); }
+        };
+        walk(this);
+        return out;
+      }
+    }
+    const pointPath = (n: FNode, off: number): number[] => {
+      const p: number[] = [];
+      for (let c: FNode = n; c.parentElement; c = c.parentElement) p.unshift(c.parentElement.childNodes.indexOf(c));
+      p.push(off);
+      return p;
+    };
+    const cmpPt = (an: FNode, ao: number, bn: FNode, bo: number): number => {
+      const a = pointPath(an, ao), b = pointPath(bn, bo);
+      const len = Math.min(a.length, b.length);
+      for (let i = 0; i < len; i++) if (a[i]! !== b[i]!) return a[i]! < b[i]! ? -1 : 1;
+      return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+    };
+    class FRange {
+      startContainer!: FNode; startOffset = 0; endContainer!: FNode; endOffset = 0;
+      setStart(n: FNode, o: number): void { this.startContainer = n; this.startOffset = o; }
+      setEnd(n: FNode, o: number): void { this.endContainer = n; this.endOffset = o; }
+      setStartBefore(n: FNode): void { const p = n.parentElement!; this.setStart(p, p.childNodes.indexOf(n)); }
+      setEndAfter(n: FNode): void { const p = n.parentElement!; this.setEnd(p, p.childNodes.indexOf(n) + 1); }
+      comparePoint(n: FNode, o: number): number {
+        if (cmpPt(n, o, this.startContainer, this.startOffset) < 0) return -1;
+        if (cmpPt(n, o, this.endContainer, this.endOffset) > 0) return 1;
+        return 0;
+      }
+    }
+    class FDoc extends Emitter {
+      readonly body: FNode;
+      readonly defaultView: Emitter & { getSelection: () => typeof sel; getComputedStyle: (el: FNode) => Record<string, string> };
+      activeElement: FNode | null;
+      constructor() {
+        super();
+        this.body = new FNode(this, 1, 'body');
+        this.activeElement = this.body;
+        const win = Object.assign(new Emitter(), {
+          getSelection: () => sel,
+          getComputedStyle: (el: FNode) => el.style,
+        });
+        this.defaultView = win;
+      }
+      el(tag: string, attrs: Record<string, string> = {}, style: Record<string, string> = {}): FNode {
+        const n = new FNode(this, 1, tag);
+        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+        Object.assign(n.style, style);
+        return n;
+      }
+      txt(s: string): FNode { return new FNode(this, 3, '#text', s); }
+      contains(n: FNode | null): boolean { return this.body.contains(n); }
+      createRange(): FRange { return new FRange(); }
+    }
+
+    let syncFire = true;
+    let setCalls = 0;
+    let curRange: FRange | null = null;
+    const sel = {
+      anchorNode: null as FNode | null, anchorOffset: 0,
+      focusNode: null as FNode | null, focusOffset: 0,
+      get rangeCount(): number { return curRange ? 1 : 0; },
+      get isCollapsed(): boolean { return !curRange || (curRange.startContainer === curRange.endContainer && curRange.startOffset === curRange.endOffset); },
+      getRangeAt: (_i: number): FRange => curRange!,
+      setBaseAndExtent(an: FNode, ao: number, fn: FNode, fo: number): void {
+        setCalls++;
+        this.anchorNode = an; this.anchorOffset = ao; this.focusNode = fn; this.focusOffset = fo;
+        const r = new FRange();
+        if (cmpPt(an, ao, fn, fo) <= 0) { r.setStart(an, ao); r.setEnd(fn, fo); }
+        else { r.setStart(fn, fo); r.setEnd(an, ao); }
+        curRange = r;
+        if (syncFire) doc.emit('selectionchange');
+      },
+      removeAllRanges(): void { curRange = null; this.anchorNode = null; this.focusNode = null; if (syncFire) doc.emit('selectionchange'); },
+    };
+    const doc = new FDoc();
+    const mkMsg = (author: string, bodyText: string, extra?: { wrappedNone?: boolean }) => {
+      const wrap = doc.el('div');
+      wrap.className = 'imp-feed-item';
+      const art = doc.el('article', {}, extra?.wrappedNone ? { userSelect: 'none' } : {});
+      const msg = doc.el('imp-message');
+      const head = doc.el('div', { 'data-imp-chrome': '', 'data-part': 'header' });
+      const headTxt = head.append(doc.txt(author));
+      const md = doc.el('imp-markdown', { 'data-imp-chrome': '', 'data-part': 'markdown' }, extra?.wrappedNone ? { userSelect: 'text' } : {});
+      const bodyTxt = md.append(doc.txt(bodyText));
+      const act = doc.el('button', { 'data-slot': 'actions' });
+      act.append(doc.txt('Copy'));
+      const foot = doc.el('div', { 'data-imp-chrome': '', 'data-part': 'footer' });
+      foot.append(doc.txt('2 replies'));
+      msg.append(head, md, act, foot);
+      art.append(msg);
+      wrap.append(art);
+      return { wrap, msg, headTxt, md, bodyTxt, act };
+    };
+
+    const m1 = mkMsg('Alice', 'First body', { wrappedNone: true });
+    const m2 = mkMsg('Bob', 'Second body');
+    const compactWrap = doc.el('div', { 'data-imp-select-scope': '' }, { userSelect: 'none' });
+    const compactMd = doc.el('imp-markdown', {}, { userSelect: 'text' });
+    const compactTxt = compactMd.append(doc.txt('Compact reply'));
+    const compactRef = doc.el('button'); compactRef.append(doc.txt('ref-1'));
+    compactWrap.append(compactMd, compactRef);
+    const omni = doc.el('imp-omnibox');
+    const omniCe = doc.el('div', { contenteditable: 'true' });
+    const omniTxt = omniCe.append(doc.txt('draft'));
+    omni.append(omniCe);
+    const outsideBtn = doc.el('button');
+    outsideBtn.append(doc.txt('Nav'));
+    doc.body.append(m1.wrap, m2.wrap, compactWrap, omni);
+
+    const withPlatform = (platform: string, fn: () => void): void => {
+      const prev = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      Object.defineProperty(globalThis, 'navigator', { value: { platform, userAgent: platform }, configurable: true });
+      try { fn(); } finally {
+        if (prev) Object.defineProperty(globalThis, 'navigator', prev);
+        else delete (globalThis as Record<string, unknown>)['navigator'];
+      }
+    };
+
+    // Ref-counted per-document attach: duplicate signal and second signal share one listener set.
+    const ac1 = new AbortController(), ac2 = new AbortController();
+    attachMessageSelectScope(doc as unknown as Document, ac1.signal);
+    const baseDoc = doc.count(), baseWin = doc.defaultView.count();
+    attachMessageSelectScope(doc as unknown as Document, ac1.signal);
+    attachMessageSelectScope(doc as unknown as Document, ac2.signal);
+    assert.equal(doc.count(), baseDoc);
+    assert.equal(doc.defaultView.count(), baseWin);
+
+    // Platform Mod+A: macOS/iOS uses Cmd+A (ignores Ctrl+A); Linux/Windows uses Ctrl+A (ignores Meta+A).
+    sel.setBaseAndExtent(m2.bodyTxt, 2, m2.bodyTxt, 2);
+    withPlatform('MacIntel', () => {
+      const ctrl = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: doc.body });
+      assert.equal(ctrl['defaultPrevented'], false);
+      assert.equal(sel.isCollapsed, true);
+      const cmd = doc.emit('keydown', { key: 'a', ctrlKey: false, metaKey: true, altKey: false, shiftKey: false, target: doc.body });
+      assert.equal(cmd['defaultPrevented'], true);
+      assert.equal(curRange?.startContainer, m2.bodyTxt);
+      assert.equal(curRange?.startOffset, 0);
+      assert.equal(curRange?.endOffset, 'Second body'.length);
+    });
+    sel.setBaseAndExtent(m2.bodyTxt, 1, m2.bodyTxt, 4);
+    withPlatform('Linux x86_64', () => {
+      const meta = doc.emit('keydown', { key: 'a', ctrlKey: false, metaKey: true, altKey: false, shiftKey: false, target: doc.body });
+      assert.equal(meta['defaultPrevented'], false);
+      const ctrl = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: doc.body });
+      assert.equal(ctrl['defaultPrevented'], true);
+      assert.equal(curRange?.startOffset, 0);
+      assert.equal(curRange?.endOffset, 'Second body'.length);
+    });
+
+    // Native OS/menu Select All from first message under user-select:none chrome (ending inside trailing omnibox).
+    sel.setBaseAndExtent(m1.bodyTxt, 0, m1.bodyTxt, 5);
+    setCalls = 0;
+    sel.setBaseAndExtent(m1.bodyTxt, 0, omniTxt, 5);
+    doc.emit('selectionchange'); // duplicate async notification must be a no-op
+    assert.equal(setCalls, 2, '1 native selectAll + 1 clamp, zero re-entrancy');
+    assert.equal(curRange?.startContainer, m1.bodyTxt);
+    assert.equal(curRange?.endContainer, m1.bodyTxt);
+    assert.equal(curRange?.endOffset, 'First body'.length);
+
+    // Native Select All inside compact [data-imp-select-scope] excludes user-select:none ref chip.
+    sel.setBaseAndExtent(compactTxt, 2, compactTxt, 6);
+    sel.setBaseAndExtent(m1.bodyTxt, 0, compactTxt, 'Compact reply'.length);
+    assert.equal(curRange?.startContainer, compactTxt);
+    assert.equal(curRange?.endContainer, compactTxt);
+    assert.equal(curRange?.endOffset, 'Compact reply'.length);
+
+    // Single-handle drag from m1 into middle of m2 stays unclamped; subsequent Mod+A stays native.
+    sel.setBaseAndExtent(m1.bodyTxt, 0, m1.bodyTxt, 5);
+    sel.setBaseAndExtent(m1.bodyTxt, 0, m2.bodyTxt, 4);
+    assert.equal(curRange?.endContainer, m2.bodyTxt);
+    assert.equal(curRange?.endOffset, 4);
+    withPlatform('Linux x86_64', () => {
+      const ev = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: m1.wrap });
+      assert.equal(ev['defaultPrevented'], false);
+    });
+
+    // Mouse drag across entire document stays unclamped; Shift+click stays unclamped.
+    sel.setBaseAndExtent(m2.bodyTxt, 1, m2.bodyTxt, 1);
+    doc.emit('pointerdown', { pointerType: 'mouse', button: 0, clientX: 10, clientY: 10, target: m2.bodyTxt });
+    sel.setBaseAndExtent(m1.bodyTxt, 0, compactTxt, 'Compact reply'.length);
+    assert.equal(curRange?.startContainer, m1.bodyTxt);
+    assert.equal(curRange?.endContainer, compactTxt);
+    doc.emit('pointerup', { pointerType: 'mouse', button: 0, clientX: 10, clientY: 10, target: compactTxt });
+
+    // Tabbing to m2's .imp-feed-item overrides stale caret in m1; focusing outside or omnibox preserves native Select All.
+    sel.setBaseAndExtent(m1.bodyTxt, 2, m1.bodyTxt, 2);
+    doc.activeElement = m2.wrap;
+    doc.emit('focusin', { target: m2.wrap });
+    withPlatform('Linux x86_64', () => {
+      const ev = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: m2.wrap });
+      assert.equal(ev['defaultPrevented'], true);
+      assert.equal(curRange?.startContainer, m2.bodyTxt);
+
+      doc.body.append(outsideBtn);
+      doc.activeElement = outsideBtn;
+      doc.emit('focusin', { target: outsideBtn });
+      const outEv = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: outsideBtn });
+      assert.equal(outEv['defaultPrevented'], false);
+
+      doc.activeElement = omniCe;
+      doc.emit('focusin', { target: omniCe });
+      sel.setBaseAndExtent(omniTxt, 0, omniTxt, 5);
+      const edEv = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: omniCe });
+      assert.equal(edEv['defaultPrevented'], false);
+      assert.equal(curRange?.startContainer, omniTxt);
+    });
+
+    // Shift+click extension outside the message stays unclamped.
+    doc.activeElement = doc.body;
+    sel.setBaseAndExtent(m1.bodyTxt, 0, m1.bodyTxt, 0);
+    doc.emit('pointerdown', { pointerType: 'mouse', button: 0, shiftKey: true, clientX: 50, clientY: 90, target: outsideBtn });
+    doc.emit('pointerup', { pointerType: 'mouse', button: 0, shiftKey: true, clientX: 50, clientY: 90, target: outsideBtn });
+    sel.setBaseAndExtent(m1.bodyTxt, 0, outsideBtn.childNodes[0]!, 3);
+    assert.equal(curRange?.endContainer, outsideBtn.childNodes[0]!);
+
+    // Direct helper returns false on empty message body and true when selectable text exists.
+    syncFire = false;
+    const emptyMsg = doc.body.append(doc.el('imp-message'));
+    assert.equal(selectMessageBody(emptyMsg as unknown as HTMLElement), false);
+    assert.equal(selectMessageBody(m1.msg as unknown as HTMLElement), true);
+    assert.equal(curRange?.startContainer, m1.bodyTxt);
+
+    // Zero leaked listeners once the final signal aborts.
+    ac1.abort();
+    assert.equal(doc.count(), baseDoc);
+    ac2.abort();
+    assert.equal(doc.count(), 0);
+    assert.equal(doc.defaultView.count(), 0);
+  });
+
+  it('task-222: parses/sanitizes # search tags, builds AND-narrowed completions, splices & Backspaces to #', () => {
+    // Sanitization preserves real tags (incl. namespaces) and drops secret/internal/invalid tags.
+    assert.equal(sanitizeNodeSearchTag('UI'), 'ui');
+    assert.equal(sanitizeNodeSearchTag('#Status:In_Progress'), 'status:in_progress');
+    assert.equal(sanitizeNodeSearchTag('priority:1'), 'priority:1');
+    assert.equal(sanitizeNodeSearchTag('channel:imp::flywheel'), 'channel:imp::flywheel');
+    assert.equal(sanitizeNodeSearchTag('role:eng/reviewer'), 'role:eng/reviewer');
+    for (const bad of [
+      '', '#', '##dup', 'status:', 'has space', '_hidden', 'wl:lease', 'internal:flag',
+      'secret', 'secret:abc', 'env:api_key', 'token:xyz', 'password:1', 'auth:bearer',
+      'state:raw', 'telemetry:cpu', 'quota:pool', 'hook:pre', 'ui_state', 'redacted',
+      'foo:private-key', 'custom:blocked',
+    ]) {
+      assert.equal(sanitizeNodeSearchTag(bad, { prefixes: ['custom:'] }), null, `expected excluded: ${bad}`);
+    }
+
+    // Query parsing: caret-aware active # token vs committed tags vs plain-prefix token.
+    const pHash = parsePageSearchQuery('#unread #st layout', 11);
+    assert.deepEqual(pHash.tags, ['unread']);
+    assert.equal(pHash.text, 'layout');
+    assert.deepEqual(pHash.activeTag, { query: 'st', full: 'st', start: 8, end: 11 });
+    assert.equal(pHash.plainToken, null);
+
+    const pCommitted = parsePageSearchQuery('#unread #UI #unread layout', -1);
+    assert.deepEqual(pCommitted.tags, ['unread', 'ui']);
+    assert.equal(pCommitted.text, 'layout');
+    assert.equal(pCommitted.activeTag, null);
+    assert.equal(normalizeApplicableSearchQuery('#'), '');
+    assert.equal(normalizeApplicableSearchQuery('  #unread  #UI  layout '), '#unread #ui layout');
+
+    const pPlain = parsePageSearchQuery('#ui unr', 7);
+    assert.deepEqual(pPlain.tags, ['ui']);
+    assert.equal(pPlain.text, 'unr');
+    assert.equal(pPlain.textWithoutPlain, '');
+    assert.deepEqual(pPlain.plainToken, { text: 'unr', start: 4, end: 7 });
+
+    // Live AND-narrowed completions + plain-prefix non-hijacking selection.
+    const items = [
+      { id: 'm1', label: 'Fix layout grid', tags: ['unread', 'ui', 'status:in_progress'] },
+      { id: 'm2', label: 'Fix layout header', tags: ['ui'] },
+      { id: 'm3', label: 'Discuss unread badge copy', tags: ['bug'] },
+      { id: 'm4', label: 'Ship review', tags: ['unread', 'waiting:agent:alice', 'waiting:role:eng/reviewer'] },
+    ];
+    const declared = [
+      { tag: 'unread', description: 'Unread', icon: 'inbox', alwaysShow: true },
+      { tag: 'working', description: 'Working', icon: 'bot', alwaysShow: true },
+    ];
+    const matchesText = (it: (typeof items)[number], t: string) => scoreOmniboxCandidate(t, it, 0, 0, true) !== null;
+
+    const allTags = buildPageSearchTagItems(items, parsePageSearchQuery('#', 1), { declared, matchesText });
+    const byTag = new Map(allTags.map((o) => [o.tagToken, o.badge]));
+    assert.equal(byTag.get('unread'), '2');
+    assert.equal(byTag.get('ui'), '2');
+    assert.equal(byTag.get('working'), '0', 'alwaysShow facet stays selectable at 0');
+    assert.equal(allTags[0]!.tagToken, 'unread');
+    assert.equal(allTags[0]!.preferPassive, false);
+
+    // Namespace match handles #waiting:@alice -> #waiting:agent:alice and #status: prefix.
+    const waitAt = buildPageSearchTagItems(items, parsePageSearchQuery('#waiting:@alice', 15), { declared, matchesText });
+    assert.deepEqual(waitAt.map((o) => o.tagToken), ['waiting:agent:alice']);
+    const statusTags = buildPageSearchTagItems(items, parsePageSearchQuery('#status:', 8), { declared, matchesText });
+    assert.deepEqual(statusTags.map((o) => o.tagToken), ['status:in_progress']);
+
+    // Stacking #unread narrows #ui count to 1 and omits already-committed #unread.
+    const stacked = buildPageSearchTagItems(items, parsePageSearchQuery('#unread #', 9), { declared, matchesText });
+    assert.equal(stacked.some((o) => o.tagToken === 'unread'), false);
+    assert.equal(stacked.find((o) => o.tagToken === 'ui')?.badge, '1');
+    assert.equal(stacked.some((o) => o.tagToken === 'bug'), false);
+
+    // Multi-token AND scoring: #unread #ui layout matches only m1.
+    const qAnd = parsePageSearchQuery('#unread #ui layout', 18);
+    assert.deepEqual(items.filter((it) => scorePageSearchCandidate(qAnd, it) !== null).map((it) => it.id), ['m1']);
+
+    // Plain `unread` surfaces #unread alongside literal m3 without hijacking initial selection.
+    const qPlain = parsePageSearchQuery('unread', 6);
+    const plainOpts = buildPageSearchTagItems(items, qPlain, { declared, matchesText });
+    assert.deepEqual(plainOpts.map((o) => [o.label, o.badge, o.preferPassive]), [['#unread', '2', true]]);
+    const ranked = [...plainOpts, ...items]
+      .map((it) => ({ item: it, res: scorePageSearchCandidate(qPlain, it) }))
+      .filter((x): x is { item: (typeof plainOpts)[number] | (typeof items)[number]; res: NonNullable<typeof x.res> } => x.res !== null)
+      .map((x) => ({ item: x.item, score: x.res.score, spans: x.res.spans }));
+    const grouped = groupAndCapOmniboxResults(ranked, { preserveOrder: true });
+    assert.deepEqual(grouped.map((r) => r.item.id), ['tag:unread', 'm3']);
+    assert.equal(pickInitialOmniboxIndex(grouped), 1, 'literal text match stays initially selected');
+    assert.equal(pickInitialOmniboxIndex(grouped.slice(0, 1)), 0, 'falls back to tag option when no literal hit');
+
+    // Inline splice avoids double spaces mid-query and works via resolveOmniboxInlineInsert only in search mode.
+    assert.deepEqual(spliceOmniboxInsert('#unr layout', 0, 4, '#unread', true), { next: '#unread layout', pos: 8 });
+    assert.deepEqual(spliceOmniboxInsert('#unread #u', 8, 10, '#ui', true), { next: '#unread #ui ', pos: 12 });
+    const m = { trigger: '?' as const, query: 'unread', start: 0, end: 6 };
+    assert.deepEqual(resolveOmniboxInlineInsert('unread', m, plainOpts[0]!, true), { next: '#unread ', pos: 8, trigger: '#' });
+    assert.equal(resolveOmniboxInlineInsert('unread', m, plainOpts[0]!, false), null);
+
+    // Whole-token Backspace back to # (search-only; dock/composer stays inert).
+    const bs = (s: string, c = s.length): string | null => {
+      const r = matchSearchTagBackspaceRange(s, c, c);
+      return r ? `${s.slice(0, r.start)}${s.slice(r.end)}` : null;
+    };
+    assert.equal(bs('#unread'), '#');
+    assert.equal(bs('#status:in_progress'), '#');
+    assert.equal(bs('#waiting:role:eng/reviewer'), '#');
+    assert.equal(bs('#waiting:@alice'), '#');
+    assert.equal(bs('#channel:imp::flywheel'), '#');
+    assert.equal(bs('#unread #ui'), '#unread #');
+    assert.equal(bs('#unread layout', 7), '# layout');
+    for (const no of ['', '#', '# ', '#unread ', '#unread\u00a0', '#status:', '##foo', 'foo#bar', '`#unread`', '`#unread', '@worker', '/help']) {
+      assert.equal(bs(no), null, `expected normal Backspace for ${JSON.stringify(no)}`);
+    }
+    assert.equal(bs('#unread', 4), null);
+    assert.equal(bs('#status:in_progress', 7), null);
+    assert.equal(bs('#waiting:@alice', 8), null);
+    assert.equal(matchSearchTagBackspaceRange('#unread', 2, 7), null);
+    assert.equal(matchTokenBackspaceRange('#unread', 7, 7, new Set(['?', '/', '@'] as const), false), null);
+
+    // CSS uses white-space: pre and tabular-nums on .imp-omnibox-cat.
+    const css = readFileSync(join(UI_DIR, 'components', 'omnibox.css'), 'utf8');
+    assert.match(css, /:scope\[mode='search'\]\s+\.imp-omnibox-input\s*\{[^}]*white-space:\s*pre;/);
+    assert.match(css, /\.imp-omnibox-cat\s*\{[^}]*font-variant-numeric:\s*tabular-nums/);
   });
 });

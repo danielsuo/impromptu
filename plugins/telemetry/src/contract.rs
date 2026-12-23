@@ -1,7 +1,10 @@
 //! Single typed `core::rpc` contract, config/event/payload structs, and collected
 //! [`MethodSpec`] catalog for `plugins/telemetry/` (honoring `verifiers/doctor.sh:1205`).
 
-use crate::usage_store::UsageRecord;
+use crate::events::{QuotaProfile, QuotaSnapshot, UsageEvent};
+use crate::rollups_store::{UsageRollup1dRecord, UsageRollup1hRecord, UsageRollup1mRecord};
+use crate::usage_cursors::UsageSourceCursor;
+use crate::usage_events_store::{QuotaProfileRecord, QuotaSnapshotRecord, UsageEventRecord};
 pub use impromptu_core::plugin::{
     CallbackDecl,
     CallbackDelivery,
@@ -24,7 +27,10 @@ pub use impromptu_core::plugin::{
     METHOD_TOOLS_LIST,
 };
 pub use impromptu_turn::plugin::{contract_method_spec, EventHandleResult};
-pub use impromptu_store::rpc::{METHOD_STORE_TABLE_GET, METHOD_STORE_TABLE_PUT};
+pub use impromptu_store::rpc::{
+    METHOD_STORE_TABLE_DELETE, METHOD_STORE_TABLE_GET, METHOD_STORE_TABLE_PUT,
+    METHOD_STORE_TABLE_QUERY,
+};
 pub use impromptu_core::rpc::{CancelParams, MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
 use impromptu_turn::JsonSchema;
 use impromptu_store::{ColType, StoreRecord};
@@ -39,6 +45,7 @@ pub const CONFIG_SECTION: &str = "telemetry";
 
 // ── Event, table & capability constants matching `plugin.toml` ──────────────────────────────────
 
+pub const EVENT_APP_START: &str = "app.start";
 pub const EVENT_APP_SHUTDOWN: &str = "app.shutdown";
 pub const EVENT_WILDCARD: &str = "*";
 pub const EVENT_IO_STDOUT: &str = "io.stdout";
@@ -52,13 +59,30 @@ pub const EVENT_MODEL_THOUGHT: &str = "model.thought";
 pub const EVENT_MODEL_CHUNK: &str = "model.chunk";
 
 pub const TABLE_MODELS: &str = "models";
-pub const TABLE_USAGE: &str = "usage";
+pub const TABLE_USAGE_EVENTS: &str = "usage_events";
+pub const TABLE_USAGE_ROLLUP_1M: &str = "usage_rollup_1m";
+pub const TABLE_USAGE_ROLLUP_1H: &str = "usage_rollup_1h";
+pub const TABLE_USAGE_ROLLUP_1D: &str = "usage_rollup_1d";
+pub const TABLE_QUOTA_PROFILES: &str = "quota_profiles";
+pub const TABLE_QUOTA_SNAPSHOTS: &str = "quota_snapshots";
+pub const TABLE_USAGE_SOURCE_CURSORS: &str = "usage_source_cursors";
+
+pub const METHOD_TELEMETRY_INGEST_USAGE: &str = "telemetry.ingest_usage";
+pub const METHOD_TELEMETRY_INGEST_QUOTA: &str = "telemetry.ingest_quota";
 
 pub const CONSUMED_EVENTS: &[&str] = &["app.*", "turn.*", "step.*", "tool.*", "model.*"];
 pub const EMITTED_EVENTS: &[&str] = &[EVENT_IO_STDOUT];
 pub const CALLBACK_EVENTS: &[&str] = &[EVENT_APP_SHUTDOWN, EVENT_WILDCARD];
 pub const READ_TABLES: &[&str] = &[TABLE_MODELS];
-pub const WRITE_TABLES: &[&str] = &[TABLE_USAGE];
+pub const WRITE_TABLES: &[&str] = &[
+    TABLE_USAGE_EVENTS,
+    TABLE_USAGE_ROLLUP_1M,
+    TABLE_USAGE_ROLLUP_1H,
+    TABLE_USAGE_ROLLUP_1D,
+    TABLE_QUOTA_PROFILES,
+    TABLE_QUOTA_SNAPSHOTS,
+    TABLE_USAGE_SOURCE_CURSORS,
+];
 pub const HOST_CAPABILITIES: &[&str] = &["events.blocking", "events.observe", "events.emit", "tables"];
 
 // ── Null-safe deserialization & validation helpers ──────────────────────────────────────────────
@@ -144,6 +168,40 @@ pub struct TelemetryJsonlEvent {
     pub trace_id: Option<String>,
 }
 
+/// Typed `telemetry.ingest_usage` request payload.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct IngestUsageParams {
+    pub events: Vec<UsageEvent>,
+}
+
+/// Typed `telemetry.ingest_usage` response payload.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct IngestUsageResult {
+    pub inserted: usize,
+    pub upgraded: usize,
+    pub deduped: usize,
+}
+
+/// Typed `telemetry.ingest_quota` request payload.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct IngestQuotaParams {
+    #[serde(default)]
+    pub profiles: Vec<QuotaProfile>,
+    #[serde(default)]
+    pub snapshots: Vec<QuotaSnapshot>,
+}
+
+/// Typed `telemetry.ingest_quota` response payload.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct IngestQuotaResult {
+    pub profiles_upserted: usize,
+    pub snapshots_upserted: usize,
+}
+
 // ── Manifest-synced callback & table declarations ───────────────────────────────────────────────
 
 /// Canonical callback declarations matching `plugins/telemetry/plugin.toml`.
@@ -167,9 +225,8 @@ pub fn declared_callbacks() -> Vec<CallbackDecl> {
     ]
 }
 
-/// Canonical `usage` table declaration derived from [`UsageRecord::SCHEMA`] matching `plugin.toml`.
-pub fn usage_table_decl() -> TableDecl {
-    let schema = UsageRecord::SCHEMA;
+fn table_decl_from_schema<T: StoreRecord>() -> TableDecl {
+    let schema = T::SCHEMA;
     TableDecl {
         name: schema.name.to_string(),
         primary_key: schema.primary_key.to_string(),
@@ -203,6 +260,19 @@ pub fn usage_table_decl() -> TableDecl {
     }
 }
 
+/// Canonical write-table declarations registered by `impromptu-telemetry` matching `plugin.toml`.
+pub fn declared_tables() -> Vec<TableDecl> {
+    vec![
+        table_decl_from_schema::<UsageEventRecord>(),
+        table_decl_from_schema::<UsageRollup1mRecord>(),
+        table_decl_from_schema::<UsageRollup1hRecord>(),
+        table_decl_from_schema::<UsageRollup1dRecord>(),
+        table_decl_from_schema::<QuotaProfileRecord>(),
+        table_decl_from_schema::<QuotaSnapshotRecord>(),
+        table_decl_from_schema::<UsageSourceCursor>(),
+    ]
+}
+
 // ── Collected `MethodSpec` Catalog ──────────────────────────────────────────────────────────────
 
 /// Complete plugin-side `core::rpc` surface served by [`crate::plugin_builder`].
@@ -218,13 +288,14 @@ pub fn telemetry_plugin_methods() -> Vec<MethodSpec> {
             .expect("core plugin contract missing METHOD_EVENT_HANDLE"),
         contract_method_spec(METHOD_EVENT_OBSERVE)
             .expect("core plugin contract missing METHOD_EVENT_OBSERVE"),
+        MethodSpec::rpc::<IngestUsageParams, IngestUsageResult>(METHOD_TELEMETRY_INGEST_USAGE),
+        MethodSpec::rpc::<IngestQuotaParams, IngestQuotaResult>(METHOD_TELEMETRY_INGEST_QUOTA),
         MethodSpec::rpc::<(), Vec<MethodSpec>>(RPC_METHODS_METHOD),
         MethodSpec::notify::<CancelParams>(RPC_CANCEL_METHOD),
     ]
 }
 
-/// Host-side `core::rpc` methods invoked by `telemetry` (`event/emit`, `store/table_get`,
-/// `store/table_put`).
+/// Host-side `core::rpc` methods invoked by `telemetry` (`event/emit`, `store/table_*`).
 pub fn telemetry_host_methods() -> Vec<MethodSpec> {
     let store_host = impromptu_store::rpc::store_host_methods();
     let find_store = |m: &str| {
@@ -238,7 +309,9 @@ pub fn telemetry_host_methods() -> Vec<MethodSpec> {
         contract_method_spec(METHOD_EVENT_EMIT)
             .expect("core plugin contract missing METHOD_EVENT_EMIT"),
         find_store(METHOD_STORE_TABLE_GET),
+        find_store(METHOD_STORE_TABLE_QUERY),
         find_store(METHOD_STORE_TABLE_PUT),
+        find_store(METHOD_STORE_TABLE_DELETE),
     ]
 }
 

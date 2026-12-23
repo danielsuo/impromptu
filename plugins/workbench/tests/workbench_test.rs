@@ -63,6 +63,9 @@ fn manifest_schema_and_default_config_match_1_to_1() {
     assert!(EMBEDDED_UI_ASSETS.iter().any(|(k, b)| *k == "ui/dist/index.js" && !b.is_empty()));
     assert!(EMBEDDED_UI_ASSETS
         .iter()
+        .any(|(k, b)| *k == "ui/dist/ios_shell_warm.js" && !b.is_empty()));
+    assert!(EMBEDDED_UI_ASSETS
+        .iter()
         .any(|(k, b)| *k == "ui/layouts/default.layout.json" && !b.is_empty()));
     assert_eq!(manifest.layouts.len(), 1, "expected exactly 1 file-backed [[layouts]] entry");
     assert!(matches!(&manifest.layouts[0], LayoutItem::Decl(decl) if decl.name == "default"));
@@ -82,7 +85,7 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
     assert_eq!(layout["id"], json!("default"));
     let doc = &layout["document"];
     assert_eq!(doc["id"], json!("workbench.default"));
-    for param in ["view", "thread", "tab", "window", "focus", "section", "status", "q", "modified"]
+    for param in ["view", "channel", "thread", "task", "tab", "window", "focus", "filter", "section", "status", "q", "modified"]
     {
         assert_eq!(doc["params"][param]["url"], json!(true), "missing url param {param}");
     }
@@ -107,7 +110,7 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
 
     let views = children[2]["children"].as_array().expect("views children");
     let view_ids: Vec<&str> = views.iter().filter_map(|v| v["id"].as_str()).collect();
-    assert_eq!(view_ids, vec!["chat", "quota", "agents", "settings"]);
+    assert_eq!(view_ids, vec!["chat", "tasks", "flywheel", "quota", "agents", "settings"]);
     let chat_panes = views[0]["children"].as_array().expect("chat split panes");
     assert_eq!(chat_panes.len(), 2);
     assert_eq!(chat_panes[0]["id"], json!("pane-feed"));
@@ -127,7 +130,7 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
     let layout_ids: Vec<&str> = ui_layouts.iter().filter_map(|l| l["id"].as_str()).collect();
     assert_eq!(
         layout_ids,
-        vec!["chat", "quota", "slots", "models", "guardrails", "agents", "settings"]
+        vec!["chat", "tasks", "flywheel", "quota", "slots", "models", "guardrails", "agents", "settings"]
     );
     let chrome = raw_toml["ui"]["chrome"].as_array().expect("ui.chrome entries");
     let ids: Vec<&str> = chrome.iter().filter_map(|c| c["id"].as_str()).collect();

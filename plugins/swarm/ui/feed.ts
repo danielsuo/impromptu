@@ -1,34 +1,42 @@
-// swarm.feed — Fenwick-virtualized single chronological Omni-Chat stream (0 channels) + swarm.omnibox.mentions (WORKBENCH.md §§2.3, 5.2-5.3).
+// swarm.feed — virtualized Omni-Chat stream + swarm.omnibox.mentions.
 
+import type { ImpClient } from '@imp/core/client.js';
 import { type CommandSpec, type JsonSchema, mintClientOpId } from '@imp/core/dispatch.js';
 import type { Capability } from '@imp/core/doors.js';
 import { attachDrivable } from '@imp/core/drivable.js';
-import { ensureFocusVisible } from '@imp/core/focus.js';
 import { computed, effect, signal } from '@imp/core/reactive.js';
 import type { NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext, WidgetFactory, WidgetManifest } from '@imp/core/widgets.js';
 import { type ImpAvatar, defineAvatar } from '@imp/components/avatar.js';
 import { type BadgeTone, type ImpBadge, defineBadge } from '@imp/components/badge.js';
 import { type ImpButton, defineButton } from '@imp/components/button.js';
-import { type ImpFeed, defineFeed } from '@imp/components/feed.js';
+import { FEED_UNREAD_START_KEY, type ImpFeed, defineFeed } from '@imp/components/feed.js';
 import type { FrameHostBridge } from '@imp/components/frame.js';
 import { defineIcon } from '@imp/components/icon.js';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox.js';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card.js';
 import { showToast } from '@imp/components/toast.js';
+import { createFeedFilterController, describeEmptyChatFilter, serializeChatFilter } from './agent_sync.js';
 import { type ChannelsApiClient, bindFeedChannels } from './channel_crud.js';
 import { MAIN_CHANNEL, bindFeedFilterEscape } from './channels.js';
+import { attachFeedChannelRead, canProbeReadHead, countFeedChannelMentions, countFeedChannelUnread, probeChannelReadHead, syncMarkReadControl } from './feed_read.js';
+import { canRecordOptimisticWake, filterLiveOptimisticWakes } from './outbox.js';
 import {
+  DEFAULT_HISTORY_PAGE_SIZE,
   type HistoryScope,
   type SwarmHistoryApiClient,
   createHistoryPager,
-  historyScopeKey,
   mergeHistoryEdges,
   mergeHistoryNodes,
   resolveHistoryHasMore,
   resolveHistoryStoreId,
   scopedHistory,
+  selectHistoryData,
+  createOfflineOlderNote,
+  loadOlderHistory,
+  scheduleHistoryBackfill,
   shouldAutoFetchHistory,
+  shouldAutoReadCachedHistory,
 } from './history.js';
 import {
   type AgentState,
@@ -37,15 +45,16 @@ import {
   type KnowledgeDoc,
   type MentionCandidate,
   SWARM_MENTIONS_PROVIDER_ID,
+  type StoreGraphProjection,
   type StreamRow,
   buildOmniRows,
-  filterOmniMessages,
   formatHumanPrincipal,
   normalizePrincipal,
   projectAgents,
   projectStoreGraph,
   rankMentionCandidates,
   resolveAuxRef,
+  resolveProfileRoute,
   resolveViewerHandle,
 } from './graph.js';
 import {
@@ -85,11 +94,13 @@ import {
 import {
   acquireActivityPreviewStore,
   applyRowActivityWhenConnected,
+  createLoadingPane,
   projectLiveActivity,
   recordLiveOptimisticSend,
   scheduleActivityExpiry,
   syncMountedFeedActivity,
 } from './activity_preview.js';
+import { bindFeedProvenance } from './provenance.js';
 import { createSwarmReactionsController } from './reactions.js';
 
 export const SWARM_FEED_KIND = 'swarm.feed' as const;
@@ -100,6 +111,7 @@ export const SWARM_FEED_PARAMS_SCHEMA: JsonSchema = Object.freeze({
   properties: Object.freeze({
     channel: Object.freeze({ type: 'string', maxLength: 64 }),
     q: Object.freeze({ type: 'string', maxLength: 512 }),
+    filter: Object.freeze({ type: 'string', maxLength: 64 }),
     thread: Object.freeze({ type: 'string', maxLength: 128 }),
     focus: Object.freeze({ type: 'string', maxLength: 128 }),
     view: Object.freeze({ type: 'string', maxLength: 32 }),
@@ -259,6 +271,7 @@ export function createSwarmMentionsProvider(state: AnyUiState, opts: SwarmMentio
 }
 
 export interface SwarmFeedMountOptions {
+  readonly client?: ImpClient;
   readonly frameBridge?: FrameHostBridge;
   readonly getEdges?: () => readonly import('@imp/core/state.js').EdgeRecord[];
   readonly onRestoreDraft?: RestoreDraftHandler;
@@ -288,23 +301,9 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     wrap.dataset['surface'] = SWARM_FEED_KIND;
     wrap.setAttribute('aria-label', 'Chat');
 
-    // In-flow strip for active filter/mark-read pills; hidden (0px) when idle.
     const feedBar = doc.createElement('div');
     feedBar.className = 'swarm-feed-bar';
     feedBar.hidden = true;
-
-    const pillBar = doc.createElement('div');
-    pillBar.className = 'swarm-feed-pills';
-    pillBar.hidden = true;
-
-    const filterPill = doc.createElement('imp-button') as ImpButton;
-    filterPill.className = 'swarm-filter-pill';
-    filterPill.variant = 'secondary';
-    filterPill.size = 'sm';
-    filterPill.dataset['action'] = 'clear-filter';
-    filterPill.hidden = true;
-    const filterLabel = Object.assign(doc.createElement('span'), { className: 'swarm-filter-pill-text' });
-    filterPill.append(makeIconEl(doc, 'filter'), filterLabel, makeIconEl(doc, 'x-circle'));
 
     const markReadBtn = doc.createElement('imp-button') as ImpButton;
     markReadBtn.className = 'swarm-mark-read-btn';
@@ -317,10 +316,6 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     markReadBtn.appendChild(makeIconEl(doc, 'check-circle'));
     const markReadTip = attachControlTooltip(doc, wrap, markReadBtn, 'Mark all as read');
 
-    pillBar.append(filterPill, markReadBtn);
-    feedBar.appendChild(pillBar);
-
-    // Honest empty/offline state card (hidden while initial snapshot hydrates).
     const stateCard = doc.createElement('imp-state-card') as ImpStateCard;
     stateCard.className = 'swarm-feed-state';
     stateCard.hidden = true;
@@ -337,12 +332,11 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     feed.pin = 'bottom';
     feed.itemKey = (row) => row.key;
 
-    wrap.append(feedBar, stateCard, feed);
+    const offlineOlderEl = createOfflineOlderNote(doc);
+    const loader = createLoadingPane(doc, 4, true);
+    wrap.append(feedBar, offlineOlderEl, loader.el, stateCard, feed);
     root.replaceChildren(wrap);
 
-    const lastReadPersisted = ctx.state.local<number>('persisted', 'swarm.feed.lastReadSeq', -1);
-    const entryWatermark = signal<number | null>(null);
-    let watermarkLocked = false;
     const expandedAudits = signal<ReadonlySet<string>>(new Set());
 
     const msgQuery = queryNodes(ctx.state, undefined, sig, ['message', 'post']);
@@ -364,10 +358,11 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     sig.addEventListener('abort', clearActivityTimer, { once: true });
     const taskQuery = queryNodes(ctx.state, undefined, sig, ['task']);
     let latestKnowledge: ReadonlyMap<string, KnowledgeDoc> = new Map();
-    let latestHeadSeq = 0;
+    let latestGraph: StoreGraphProjection | null = null;
+    let latestComplete = false;
+    let latestChannelMsgs: readonly GraphMessage[] = [];
     let latestMessagesById: ReadonlyMap<string, GraphMessage> = new Map();
     let lastFocusedParam = '';
-    let savedScrollBeforeThread: number | null = null;
 
     const handleFrameChord = ({ chord }: FrameChordDetail): void => {
       if (chord === 'Mod+Shift+p') {
@@ -378,29 +373,63 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         void ctx.dispatch('workbench.feedback.open');
       } else if (chord === 'Escape') {
         overlays.close();
+        if (prov.close()) return;
         const openTid = readRouteParam(paramsSig.peek(), bus.route.peek(), 'thread', '');
         if (openTid) void ctx.dispatch('swarm.thread.close');
       }
     };
 
+    const agentLinks = {
+      getProfileContext: () => ({ selfId: selfIdSig.peek(), messages: latestMessagesById.values(), actors: actorsQuery.peek().items }),
+      onOpenProfile: (raw: string, kind?: 'human' | 'agent' | 'system'): void => {
+        const r = resolveProfileRoute(raw, kind, selfIdSig.peek(), projection.peek().graph.messagesById.values(), actorsQuery.peek().items);
+        if (!r) return;
+        overlays.close();
+        prov.close();
+        feed.saveScroll();
+        bus.restoreFocusTo.value = null;
+        navigateSwarm(doc, bus, ctx, r);
+      },
+    };
+
+    const clientOpt = mountOpts.client ? { client: mountOpts.client } : {};
+    const getStoreId = (): string => resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.peek());
     const overlays = createAuxOverlayController(wrap, sig, {
       onFrameChord: handleFrameChord,
+      ...agentLinks,
       ...(mountOpts.frameBridge ? { frameBridge: mountOpts.frameBridge } : {}),
+      ...clientOpt,
+    });
+    const prov = bindFeedProvenance({
+      doc, host: wrap, feed, ctx, bus, getEdges: mountOpts.getEdges,
+      client: mountOpts.client,
+      getStoreId,
+      getThread: () => readRouteParam(paramsSig.peek(), bus.route.peek(), 'thread', '').trim(),
+      getSelf: () => selfIdSig.peek(),
+      getMsgs: () => latestMessagesById,
+      ...agentLinks,
+      beforeNav: () => { feed.saveScroll(); },
     });
 
-    const setFilter = (q: string): void => {
-      navigateSwarm(doc, bus, ctx, { view: 'chat', q });
-    };
+    const inChatSig = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'view', 'chat') === 'chat');
+    const activeThreadSig = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'thread', ''));
+    const fc = createFeedFilterController({
+      doc, wrap, bar: feedBar, ctx, bus, paramsSig, inChatSig, activeThreadSig, taskQuery,
+      getDerivedByThread: prov.byThread,
+      getWaitingByThread: prov.waitingByThread,
+      ...(mountOpts.getEdges ? { getEdges: mountOpts.getEdges } : {}),
+    });
+    feedBar.append(fc.box, markReadBtn);
+    const setFilter = (q: string): void => fc.setQuery(q, true);
 
     const openThread = (messageId: string, intent: 'reply' | 'inspect'): void => {
       const clean = messageId.trim();
       if (!clean) return;
       const rootId = latestMessagesById.get(clean)?.rootId || clean;
-      savedScrollBeforeThread = feed.scrollerElement?.scrollTop ?? null;
-      const keep = savedScrollBeforeThread;
+      const snap = feed.saveScroll();
       const restoreScroll = (): void => {
-        if (keep !== null && feed.scrollerElement && Math.abs(feed.scrollerElement.scrollTop - keep) > 1) {
-          feed.scrollerElement.scrollTop = keep;
+        if (snap && (feed.scrollerElement?.clientHeight ?? 0) > 0 && activeThreadSig.peek() === rootId) {
+          feed.restoreScroll(snap);
         }
       };
       bus.threadOpenIntent.value = intent;
@@ -430,7 +459,10 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     const hooks: MessageRenderHooks = {
       getKnowledge: () => latestKnowledge,
       getUnreadReplies: (mid) => threadUnread?.get(mid) ?? 0,
+      getUnreadMentions: (mid) => threadUnread?.getMentions(mid) ?? 0,
+      isUnreadMention: (mid) => readCtrl.isUnreadMention(mid),
       onOpenThread: (mid, intent) => openThread(mid, intent),
+      ...agentLinks,
       onFilter: (q) => setFilter(q),
       onToggleAudit: toggleAudit,
       onRetry: (m) => { if (m.clientOpId) void retrySwarmSend(ctx.state, bus, m.clientOpId, m); },
@@ -452,56 +484,53 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       onZoomImage: (att, el) => overlays.zoomImage(att, el),
       onFrameChord: handleFrameChord,
       ...(mountOpts.frameBridge ? { frameBridge: mountOpts.frameBridge } : {}),
+      ...clientOpt,
       signal: sig,
     };
 
     const history = createHistoryPager({
+      ...clientOpt,
       ...(mountOpts.historyApi ? { api: mountOpts.historyApi } : {}),
+      isOnline: () => (ctx.state.sync?.peek().phase ?? 'live') === 'live',
       getKnownNodes: () => msgQuery.peek().items,
       signal: sig,
     });
-    feed.onLoadOlder = async () => {
-      const qr = msgQuery.peek();
-      if (qr.hasMore && qr.nextCursor !== null && qr.loadMore) { await qr.loadMore(); return; }
-      await history.loadMore();
-    };
+    feed.onLoadOlder = () => fc.hasFilterSig.peek()
+      ? Promise.resolve()
+      : loadOlderHistory(msgQuery.peek(), history, ctx.state.sync?.peek().phase);
     feed.onRefresh = async () => {
       await ctx.dispatch('swarm.feed.refresh').catch(() => undefined);
     };
 
-    const setWm = (wm: number | null, p: number): void => {
-      watermarkLocked = true;
-      entryWatermark.value = wm;
-      try { lastReadPersisted.value = p; } catch { /* tainted */ }
-      bus.readOverride.value = wm;
+    let readActiveCh = (): string => '';
+    const feedUnread = (rootCount = readCtrl.unreadCount(), chId?: string): number =>
+      countFeedChannelUnread(rootCount, latestChannelMsgs, threadUnread?.counts.peek(), bus, chId);
+    const syncUnreadPill = (rootCount = readCtrl.unreadCount()): void => {
+      const chId = readActiveCh();
+      const u = feedUnread(rootCount, chId);
+      const m = u > 0 ? countFeedChannelMentions(readCtrl.unreadMentionCount(), latestChannelMsgs, threadUnread?.counts.peek(), bus, chId) : 0;
+      fc.setHasUnread(syncMarkReadControl(markReadBtn, markReadTip, u, m));
     };
 
-    const runMarkReadWithToast = (): { readonly lastReadSeq: number; readonly undo: () => void; readonly redo: () => void } => {
-      const prevPersisted = lastReadPersisted.peek();
-      const prevWatermark = entryWatermark.peek() ?? bus.readOverride.peek() ?? (prevPersisted >= 0 ? prevPersisted : null);
-      const nextSeq = Math.max(latestHeadSeq, prevPersisted, 0);
-      setWm(nextSeq, nextSeq);
-      const tr = threadUnread?.markAll();
-      const restore = (): void => { setWm(prevWatermark, prevPersisted); tr?.undo(); };
-      const reapply = (): void => { setWm(nextSeq, nextSeq); tr?.redo(); };
+    const runMarkReadWithToast = () => {
+      const r = readCtrl.markActiveRead();
       showToast({
         message: 'Marked as read',
         tone: 'neutral',
         durationMs: 5_000,
         undoLabel: 'Undo',
-        undo: restore,
+        undo: r.undo,
         document: doc,
       });
-      return { lastReadSeq: nextSeq, undo: restore, redo: reapply };
+      return r;
     };
 
-    filterPill.addEventListener('click', () => setFilter(''), { signal: sig });
-    clearFilterAction.addEventListener('click', () => setFilter(''), { signal: sig });
+    clearFilterAction.addEventListener('click', () => fc.clearAll(true), { signal: sig });
     markReadBtn.addEventListener('click', () => { void ctx.dispatch('swarm.feed.mark_read'); }, { signal: sig });
-    bindFeedFilterEscape(doc, filterPill, {
-      hasFilter: () => filterSig.peek().trim().length > 0,
+    bindFeedFilterEscape(doc, fc.box, {
+      hasFilter: () => fc.hasFilterSig.peek(),
       hasOpenThread: () => activeThreadSig.peek().trim().length > 0,
-      onClear: () => setFilter(''),
+      onClear: () => fc.clearAll(true),
       signal: sig,
     });
 
@@ -516,18 +545,20 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       state: ctx.state,
       getSelfId: () => selfIdSig.peek(),
       selfIdSignal: selfIdSig,
+      ...clientOpt,
       signal: sig,
     });
     feed.renderItem = (row, _idx, prev) => {
       const el = renderStreamRow(doc, row, hooks, { inThread: false, ...(prev ? { prev } : {}) });
       if (row.kind === 'message') {
-        applyRowActivityWhenConnected(el, row.message.id, () => latestActivityByThread, sig);
+        applyRowActivityWhenConnected(el, row.message.id, () => latestActivityByThread, sig, agentLinks);
+        prov.applyRow(el, row.message.id);
         if (el !== prev) {
           reactions.attachRow(el, {
             id: row.message.id,
             createdAt: row.message.createdAt,
             compact: Boolean(row.compact),
-            canReact: !row.message.pending && row.message.status !== 'failed',
+            canReact: row.message.status !== 'failed',
           });
         }
       }
@@ -537,16 +568,47 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       const r = paramsSig.value['lastReadSeq'];
       return typeof r === 'number' && Number.isFinite(r) ? r : null;
     });
-    const inChatSig = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'view', 'chat') === 'chat');
-    const filterSig = computed(() => (inChatSig.value ? readRouteParam(paramsSig.value, bus.route.value, 'q', '') : ''));
-    const activeThreadSig = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'thread', ''));
+    let bumpDrv = (): void => {};
+    const syncChannels = (): void => {
+      if (!latestGraph) return;
+      ch.syncUnread(latestGraph, latestComplete, readCtrl.seedWatermark(), selfIdSig.peek());
+      syncUnreadPill();
+    };
+    const readCtrl = attachFeedChannelRead({
+      doc, wrap, feed, ctx, bus,
+      startKey: FEED_UNREAD_START_KEY,
+      paramReadSig,
+      inChatSig,
+      onUnreadUi: syncUnreadPill,
+      onSyncChannels: syncChannels,
+      onBump: () => bumpDrv(),
+      probeReadHead: (channel, all, signal, onApplied) => {
+        if (!canProbeReadHead(msgQuery.peek(), ctx.state.sync?.peek().phase)) return;
+        return probeChannelReadHead({
+          bus, api: history.api, channel, signal, onApplied,
+          ...(all ? { targets: ch.visible.peek().map((c) => c.id) } : {}),
+          storeId: getStoreId(),
+          getStoreId: readCtrl.storeId,
+          refSeq: latestGraph?.headSeq ?? 0,
+        });
+      },
+    });
     const ch = bindFeedChannels({
-      doc, host: wrap, ctx, bus, paramsSig, inChatSig, activeThreadSig, taskQuery,
-      pinnedSig: feed.pinned,
-      getScroller: () => feed.scrollerElement,
+      doc, host: wrap, ctx, bus, paramsSig, inChatSig, activeThreadSig, taskQuery, filter: fc,
+      ...clientOpt,
       ...(mountOpts.channelsApi ? { api: mountOpts.channelsApi } : {}),
       ...(mountOpts.getStoreId ? { getStoreId: mountOpts.getStoreId } : {}),
+      getFeedUnread: (id) => (id === ch.active.peek() ? feedUnread() : 0),
+      onChannelMarkedRead: (id, all) => readCtrl.onChannelMarkedRead(id, all),
+      onChannelCreated: (channelId, rec) => {
+        if ((rec.message_count ?? 0) !== 0) return;
+        const sid = getStoreId();
+        const scope: HistoryScope = { kind: 'channel', channel: channelId, ...(sid ? { storeId: sid } : {}) };
+        history.seedEmpty(scope);
+        if (ch.active.peek() === channelId) history.setScope(scope);
+      },
     });
+    readActiveCh = () => ch.active.peek();
     const focusSig = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'focus', ''));
     const edgeFocusThreadSig = computed(() => (
       msgQuery.value.items.length > DIRECT_EDGE_SCAN_LIMIT ? activeThreadSig.value : ''
@@ -557,28 +619,26 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       return { kind: 'channel', channel: ch.active.value, ...(sid ? { storeId: sid } : {}) };
     });
     effect(() => { history.setScope(historyScopeSig.value); }, { signal: sig, owner: ctx.owner });
+    const historyDataSig = selectHistoryData(history.state, historyScopeSig);
 
-    // Reactive projection: Store message + paged history + knowledge nodes + typed edges + optimistic outbox -> Omni-Chat rows.
     const projection = computed(() => {
       const mq = msgQuery.value;
       const kq = knQuery.value;
-      const hs = scopedHistory(history.state.value, historyScopeSig.value);
+      const hd = historyDataSig.value;
       const selfId = selfIdSig.value;
       const edgeFocus = edgeFocusThreadSig.value;
-      const msgNodes = hs ? mergeHistoryNodes(hs.nodes, mq.items) : mq.items;
+      const msgNodes = mergeHistoryNodes(hd.nodes, mq.items);
       const mergedNodes: NodeRecord[] = kq.items.length === 0
         ? (msgNodes as NodeRecord[])
         : [...msgNodes, ...kq.items];
       const liveEdges = collectGraphEdges(ctx.state, mq.items, [], edgeFocus || undefined, mountOpts.getEdges);
-      const edges = hs ? mergeHistoryEdges(liveEdges, hs.edges) : liveEdges;
+      const edges = mergeHistoryEdges(liveEdges, hd.edges);
       const outbox = collectOutboxEntries(ctx.state, bus);
       return {
-        graph: projectStoreGraph(mergedNodes, edges, { outbox, selfId }),
+        graph: projectStoreGraph(mergedNodes, edges, { outbox, selfId, replySummaries: hd.replySummaries }),
         completeness: mq.completeness,
-        hasMore: resolveHistoryHasMore(hs, mq.hasMore, mq.nextCursor),
         queryHasMore: mq.hasMore,
         queryNextCursor: mq.nextCursor,
-        history: hs,
         selfId,
       };
     });
@@ -586,29 +646,17 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     const rowStabilizer = createStreamRowStabilizer();
 
     const rowsModel = computed(() => {
-      const { graph, completeness, hasMore, queryHasMore, queryNextCursor, history: hs, selfId } = projection.value;
-      const q = filterSig.value;
-
-      // Freeze unread watermark on initial entry so new incoming arrivals never erase the user's reading place.
-      const paramRead = paramReadSig.value;
-      const persisted = lastReadPersisted.value;
-      const override = bus.readOverride.value;
-      let wm = entryWatermark.value;
-      if (!watermarkLocked && graph.omniMessages.length > 0) {
-        const seed = override ?? paramRead ?? (persisted >= 0 ? persisted : null);
-        if (seed !== null) {
-          watermarkLocked = true;
-          wm = seed;
-        }
-      } else if (override !== null && override !== wm) {
-        wm = override;
-      }
-
+      const { graph, completeness, queryHasMore, queryNextCursor, selfId } = projection.value;
       const activeChannel = ch.active.value;
       const channelMessages = ch.filter(graph.omniMessages);
-      const filtered = filterOmniMessages(channelMessages, q, graph.repliesByRoot);
+      const wm = fc.needsUnreadSig.value ? readCtrl.fallbackReadSeq(activeChannel) : null;
+      const { q, shortcuts, hasFilter, filterKey, filtered } = fc.filterMessages({
+        messages: channelMessages, graph, wm, selfId, activeChannel,
+        ...(threadUnread ? { unreadReplies: threadUnread.counts } : {}),
+      });
+      const divCur = readCtrl.dividerFor(activeChannel, channelMessages, selfId);
       const rawBuilt = buildOmniRows(filtered, {
-        unreadWatermarkSeq: wm,
+        isUnread: !hasFilter && divCur ? (m) => readCtrl.isUnread(m, divCur, selfId) : null,
         selfId,
         expandedAuditKeys: expandedAudits.value,
       });
@@ -617,14 +665,13 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         : rawBuilt.rows;
       const built = stableRows === rawBuilt.rows ? rawBuilt : { ...rawBuilt, rows: stableRows };
       const anyStreaming = filtered.length > 0 && filtered[filtered.length - 1]!.status === 'streaming';
-      return { graph, completeness, hasMore, queryHasMore, queryNextCursor, history: hs, q, wm, activeChannel, channelMessages, filtered, built, anyStreaming };
+      return { graph, completeness, queryHasMore, queryNextCursor, selfId, q, shortcuts, hasFilter, filterKey, divCur, activeChannel, channelMessages, filtered, built, anyStreaming };
     });
 
     let lastRowsRef: readonly StreamRow[] | null = null;
-    let lastRenderedChannel: string = MAIN_CHANNEL;
-    let lastRenderedFilter = '';
+    let lastRenderedChannel = '';
+    let lastRenderedFilter = '\0';
     const isNewLocalSend = createLocalSendTracker(bus);
-    let lastUnreadKey: string | null | undefined;
 
     const drv = attachDrivable(wrap, {
       kind: SWARM_FEED_KIND,
@@ -637,11 +684,12 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           totalMessages: vm.channelMessages.length,
           visibleMessages: vm.filtered.length,
           mountedRows: feed.mountedCount,
-          unreadCount: vm.built.unreadCount,
-          unreadMentionCount: vm.built.unreadMentionCount,
+          unreadCount: readCtrl.unreadCount(),
+          unreadMentionCount: readCtrl.unreadMentionCount(),
           unseenBelow: feed.unreadCount.peek(),
           pinned: feed.pinned.peek(),
           filter: vm.q,
+          filterShortcuts: serializeChatFilter(vm.shortcuts),
           activeThread: activeThreadSig.peek(),
           activeChannel: vm.activeChannel,
           visibleChannels: visible.map((c) => c.id),
@@ -650,6 +698,8 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       },
     }, { signal: sig });
 
+    bumpDrv = () => drv.bumpEpoch();
+
     threadUnread = attachFeedThreadUnread({
       ctx,
       bus,
@@ -657,77 +707,83 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       projection,
       activeChannel: ch.active,
       registered: ch.registered,
-      getSeedWatermark: () => {
-        const p = lastReadPersisted.peek();
-        return bus.readOverride.peek() ?? paramReadSig.peek() ?? (p >= 0 ? p : null);
-      },
+      getSeedWatermark: () => readCtrl.seedWatermark(),
       now: nowFn,
       onChange: () => drv.bumpEpoch(),
     });
+    effect(() => {
+      void threadUnread?.counts.value;
+      if (latestGraph) syncUnreadPill();
+    }, { signal: sig, owner: ctx.owner });
 
+    prov.start(taskQuery, msgQuery, projection, historyDataSig, () => drv.bumpEpoch());
     ch.start((track) => (track ? projection.value.graph.messagesById : latestMessagesById));
+    fc.start(() => {
+      const vm = rowsModel.value;
+      return {
+        messages: vm.channelMessages, graph: vm.graph, wm: readCtrl.fallbackReadSeq(vm.activeChannel), selfId: vm.selfId,
+        activeChannel: vm.activeChannel,
+        ...(threadUnread ? { unreadReplies: threadUnread.counts } : {}),
+      };
+    });
 
     effect(() => {
       const vm = rowsModel.value;
       const focusId = focusSig.value;
       const syncPhase = ctx.state.sync?.value.phase ?? 'live';
       latestKnowledge = vm.graph.knowledgeById;
-      latestHeadSeq = vm.graph.headSeq;
+      latestGraph = vm.graph;
+      latestComplete = vm.completeness === 'complete';
+      latestChannelMsgs = vm.channelMessages;
       latestMessagesById = vm.graph.messagesById;
-      if (watermarkLocked && entryWatermark.peek() !== vm.wm) {
-        entryWatermark.value = vm.wm;
-      }
 
-      // In-flow filter & mark-read controls docked in feedBar (hidden when idle).
-      const hasFilter = vm.q.trim().length > 0;
-      const hasUnread = vm.built.unreadCount > 0;
-      filterPill.hidden = !hasFilter;
-      if (hasFilter && filterLabel.textContent !== vm.q) {
-        filterLabel.textContent = vm.q;
-        filterPill.title = vm.q;
-        filterPill.setAttribute('aria-label', `Clear filter ${vm.q}`);
-      }
-      markReadBtn.hidden = !hasUnread;
-      if (hasUnread) {
-        const lbl = `Mark ${vm.built.unreadCount} unread as read`;
-        markReadBtn.setAttribute('aria-label', lbl);
-        markReadTip.text = lbl;
-      }
-      pillBar.hidden = !hasFilter && !hasUnread;
-      feedBar.hidden = pillBar.hidden;
+      const hasFilter = vm.hasFilter;
 
-      // Keep already-rendered rows across transient incomplete sync/resync gaps.
       const total = vm.graph.omniMessages.length;
       const count = vm.built.rows.length;
+      const hs = scopedHistory(history.state.value, historyScopeSig.value);
       const isOffline = syncPhase === 'offline' || vm.completeness === 'stale-offline';
-      const wantBackfill = !hasFilter && vm.channelMessages.length === 0
-        && shouldAutoFetchHistory(vm.history, vm.queryHasMore, vm.queryNextCursor, vm.completeness === 'complete', isOffline);
-      if (wantBackfill) {
-        const wantKey = historyScopeKey(historyScopeSig.peek());
-        queueMicrotask(() => {
-          if (!sig.aborted && history.state.peek().scopeKey === wantKey) void history.loadMore().catch(() => undefined);
-        });
-      }
-      const pagingEmpty = !hasFilter && vm.channelMessages.length === 0 && (wantBackfill || Boolean(vm.history?.loading));
-      const isHydrating = (total === 0 && vm.completeness !== 'complete' && !isOffline) || pagingEmpty;
-      const retainRendered = isHydrating && !hasFilter && lastRenderedChannel === vm.activeChannel && lastRowsRef !== null && lastRowsRef.length > 0;
-      const isOfflineEmpty = total === 0 && isOffline;
+      const stalled = isOffline || syncPhase === 'error' || syncPhase === 'paused_auth';
+      const resolvingChannel = ch.resolving.value && !stalled;
+      const wantBackfill = !resolvingChannel && !hasFilter && vm.channelMessages.length < DEFAULT_HISTORY_PAGE_SIZE
+        && (shouldAutoFetchHistory(hs, vm.queryHasMore, vm.queryNextCursor, vm.completeness === 'complete', isOffline)
+          || shouldAutoReadCachedHistory(hs, isOffline, history.hasCache));
+      if (wantBackfill) scheduleHistoryBackfill(history, historyScopeSig.peek(), isOffline, sig);
+      const hasHist = Boolean(hs?.fetched || hs?.nodes.length);
+      const freshCh = lastRenderedChannel !== vm.activeChannel;
+      const pagingInit = !hasFilter && !stalled && ((!hasHist && freshCh) || vm.channelMessages.length === 0) && (wantBackfill || Boolean(hs?.loading));
+      const knownEmptyScope = Boolean(hs?.fetched && hs.hasMore === false && vm.channelMessages.length === 0);
+      const pendingQuery = !stalled && !knownEmptyScope && !hasHist && vm.completeness !== 'complete'
+        && (total === 0 || (!hasFilter && freshCh && vm.channelMessages.length < DEFAULT_HISTORY_PAGE_SIZE));
+      const isHydrating = resolvingChannel || pendingQuery || pagingInit;
+      const retainRendered = isHydrating && !resolvingChannel && !hasFilter && !freshCh && lastRowsRef !== null && lastRowsRef.length > 0;
+      const isOfflineEmpty = !isHydrating && !hasFilter && vm.channelMessages.length === 0 && !knownEmptyScope && isOffline;
       const isEmpty = !isHydrating && !isOfflineEmpty && count === 0;
-      feed.hasMore = !hasFilter && !isOfflineEmpty && !isEmpty && vm.hasMore;
+      const showLoader = isHydrating && !retainRendered;
+      const showFeed = !hasFilter && !showLoader && !isOfflineEmpty && !isEmpty;
+      const offOld = showFeed && isOffline && Boolean(hs?.offlineUncached);
+      offlineOlderEl.hidden = !offOld;
+      feed.hasMore = showFeed && !offOld && resolveHistoryHasMore(hs, vm.queryHasMore, vm.queryNextCursor);
 
       stateCard.hidden = !isOfflineEmpty && !isEmpty;
-      feed.hidden = (isHydrating && !retainRendered) || isOfflineEmpty || isEmpty;
+      feed.hidden = showLoader || isOfflineEmpty || isEmpty;
+      loader.sync(showLoader, feed);
 
-      if (isOfflineEmpty || isEmpty) {
-        lastRenderedChannel = vm.activeChannel;
-        lastRenderedFilter = vm.q;
+      if (isOfflineEmpty || isEmpty || (showLoader && freshCh)) {
+        if (!isHydrating) {
+          lastRenderedChannel = vm.activeChannel;
+          lastRenderedFilter = vm.filterKey;
+        }
         if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; }
-        if (lastUnreadKey !== null) { lastUnreadKey = null; feed.unreadAfterKey = null; }
+        readCtrl.clearDivider();
         rowStabilizer.reset();
       }
+      let streamChanged = false;
+      let followSend = false;
+      let focusKey: string | null = null;
       if (isOfflineEmpty) {
         stateCard.kind = 'offline';
-        stateCard.setAttribute('title', 'Offline');
+        stateCard.setAttribute('title', 'Channel not cached yet');
         stateCard.description = 'Messages you send queue locally and deliver in order on reconnect.';
         stateCard.icon = 'wifi-off';
         clearFilterAction.hidden = true;
@@ -735,7 +791,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         stateCard.kind = 'empty';
         if (hasFilter) {
           stateCard.setAttribute('title', 'No matching messages');
-          stateCard.description = `No messages matched "${vm.q}".`;
+          stateCard.description = describeEmptyChatFilter(vm.q, vm.shortcuts);
           stateCard.icon = 'search';
           clearFilterAction.hidden = false;
         } else if (vm.activeChannel !== MAIN_CHANNEL) {
@@ -750,44 +806,54 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           clearFilterAction.hidden = true;
         }
       } else if (!isHydrating) {
-        const streamChanged = lastRenderedChannel !== vm.activeChannel || lastRenderedFilter !== vm.q;
+        streamChanged = lastRenderedChannel !== vm.activeChannel || lastRenderedFilter !== vm.filterKey;
         lastRenderedChannel = vm.activeChannel;
-        lastRenderedFilter = vm.q;
+        lastRenderedFilter = vm.filterKey;
         feed.streaming = vm.anyStreaming;
-        if (lastUnreadKey !== vm.built.unreadAfterKey) {
-          lastUnreadKey = vm.built.unreadAfterKey;
-          feed.unreadAfterKey = vm.built.unreadAfterKey;
-        }
-        let followSend = false;
-        if (lastRowsRef !== vm.built.rows) {
-          followSend = isNewLocalSend(vm.built.rows);
-          lastRowsRef = vm.built.rows;
-          applyFeedItemsPreservingFocus(doc, feed, vm.built.rows);
-          if (latestActivityByThread.size > 0) {
-            syncMountedFeedActivity(feed, latestActivityByThread, latestActivityByThread);
-          }
-        }
+        if (lastRowsRef !== vm.built.rows) followSend = isNewLocalSend(vm.built.rows);
         if (focusId && focusId !== lastFocusedParam && vm.graph.messagesById.has(focusId)) {
           lastFocusedParam = focusId;
           const target = vm.graph.messagesById.get(focusId)!;
-          if (streamChanged) feed.jumpToLatest();
-          feed.scrollToItem(target.rootId ?? target.id, { align: 'center', focus: true });
-        } else {
-          if (streamChanged || followSend) feed.jumpToLatest();
-          if (!focusId) lastFocusedParam = '';
+          focusKey = target.rootId ?? target.id;
+        } else if (!focusId) {
+          lastFocusedParam = '';
         }
       }
-      ch.syncUnread(vm.graph, vm.completeness === 'complete', vm.wm, selfIdSig.peek(), feed.pinned.peek());
+      readCtrl.syncRender({
+        channel: vm.activeChannel,
+        channelMessages: vm.channelMessages,
+        rows: vm.built.rows,
+        messagesById: vm.graph.messagesById,
+        ...(vm.graph.replySummaries ? { replySummaries: vm.graph.replySummaries } : {}),
+        headSeq: vm.graph.headSeq,
+        complete: latestComplete,
+        selfId: vm.selfId,
+        hasFilter,
+        isHydrating,
+        isEmpty: isOfflineEmpty || isEmpty,
+        streamChanged,
+        followSend,
+        focusKey,
+        usedDivider: vm.divCur,
+        applyItems: () => {
+          if (lastRowsRef === vm.built.rows) return;
+          lastRowsRef = vm.built.rows;
+          applyFeedItemsPreservingFocus(doc, feed, vm.built.rows);
+          if (latestActivityByThread.size > 0) {
+            syncMountedFeedActivity(feed, latestActivityByThread, latestActivityByThread, agentLinks);
+          }
+          prov.resync();
+        },
+      });
+      syncChannels();
       drv.bumpEpoch();
     }, { signal: sig, owner: ctx.owner });
 
-    // Live pre-LLM per-thread agent activity: decoupled from `rowsModel` so wake/turn/heartbeat
-    // deltas mutate only `.swarm-entry-status` in place (zero row churn, zero DOM flicker).
     let taskQueryStarted = false;
     effect(() => {
       const actors = actorsQuery.value.items;
       const wakeNodes = wakesQuery.value.items;
-      const rawOptimistic = previewStore.optimisticWakes.value;
+      const rawOptimistic = filterLiveOptimisticWakes(ctx.state, previewStore.optimisticWakes.value);
       const tq = taskQuerySig.value;
       const extraTaskItems = tq ? tq.value.items : [];
       const tick = activityTick.value;
@@ -801,7 +867,8 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         if (latestActivityByThread.size > 0) {
           const prev = latestActivityByThread;
           latestActivityByThread = new Map();
-          if (syncMountedFeedActivity(feed, prev, latestActivityByThread)) drv.bumpEpoch();
+          fc.setActiveThreads(latestActivityByThread);
+          if (syncMountedFeedActivity(feed, prev, latestActivityByThread, agentLinks)) drv.bumpEpoch();
         }
         return;
       }
@@ -823,7 +890,8 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
 
       const prev = latestActivityByThread;
       latestActivityByThread = byThread;
-      if (syncMountedFeedActivity(feed, prev, byThread)) drv.bumpEpoch();
+      fc.setActiveThreads(byThread);
+      if (syncMountedFeedActivity(feed, prev, byThread, agentLinks)) drv.bumpEpoch();
 
       if (res.unresolvedRefs.length > 0 && !taskQueryStarted && !sig.aborted) {
         taskQueryStarted = true;
@@ -836,27 +904,21 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       });
     }, { signal: sig, owner: ctx.owner });
 
-    // Restore keyboard focus directly to the originating message when `swarm.thread` closes (`0px` scroll drift).
     effect(() => {
       const targetId = bus.restoreFocusTo.value;
       if (!targetId) return;
       bus.restoreFocusTo.value = null;
-      const scroller = feed.scrollerElement;
-      const preTop = savedScrollBeforeThread ?? scroller?.scrollTop ?? 0;
-      savedScrollBeforeThread = null;
-      const mountedArticle = feed.querySelector<HTMLElement>(`article.swarm-entry[data-message-id="${CSS.escape(targetId)}"]`);
-      const mountedWrap = mountedArticle?.closest<HTMLElement>('[data-feed-key]') ?? mountedArticle;
-      if (mountedWrap) {
+      queueMicrotask(() => {
+        const scroller = feed.scrollerElement;
+        if (sig.aborted || !scroller || scroller.clientHeight <= 0) return;
+        const mountedArticle = feed.querySelector<HTMLElement>(`article.swarm-entry[data-message-id="${CSS.escape(targetId)}"]`);
+        const mountedWrap = mountedArticle?.closest<HTMLElement>('[data-feed-key]') ?? mountedArticle;
+        if (!mountedWrap) return;
         if (mountedWrap.tabIndex < 0) mountedWrap.tabIndex = 0;
         mountedWrap.focus({ preventScroll: true });
-        ensureFocusVisible(mountedWrap);
-        if (scroller && Math.abs(scroller.scrollTop - preTop) > 1) scroller.scrollTop = preTop;
-      } else {
-        feed.scrollToItem(targetId, { align: 'nearest', focus: true });
-      }
+      });
     }, { signal: sig, owner: ctx.owner });
 
-    // Register typed doors commands on WidgetContext.
     const sendCmd: CommandSpec = {
       id: 'swarm.message.send',
       title: 'Send message',
@@ -880,7 +942,6 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         const replyTo = typeof args['replyTo'] === 'string' && args['replyTo'].trim() ? args['replyTo'].trim() : null;
         const createdAt = typeof args['createdAt'] === 'number' && Number.isFinite(args['createdAt']) ? args['createdAt'] : Date.now();
         const opId = typeof args['clientOpId'] === 'string' && args['clientOpId'].trim() ? args['clientOpId'].trim() : cmdCtx.clientOpId;
-        const preSendHeadSeq = latestHeadSeq;
         const author = formatHumanPrincipal(
           typeof args['author'] === 'string' ? args['author'] : undefined,
           selfIdSig.peek(),
@@ -889,6 +950,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           replyTo,
           typeof args['channel'] === 'string' ? args['channel'] : null,
         );
+        const preSendRoots = !replyTo && targetChannel === ch.active.peek() ? latestChannelMsgs : [];
         const clientOpId = opId?.trim() || mintClientOpId(createdAt);
         const msgId = typeof args['id'] === 'string' && args['id'].trim() ? args['id'].trim() : `msg-${clientOpId}`;
         const curMsgs = replyTo
@@ -896,7 +958,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           : latestMessagesById;
         const parent = replyTo ? curMsgs.get(replyTo) : undefined;
         recordLiveOptimisticSend(previewStore, {
-          isLive: (ctx.state.sync?.peek().phase ?? 'live') === 'live' && !author.startsWith('agent:'),
+          isLive: canRecordOptimisticWake(ctx.state, author, { clientOpId, replyTo, channel: targetChannel, attachments }),
           actors: actorsQuery.peek().items,
           messageId: msgId,
           text,
@@ -924,17 +986,15 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           previewStore.clearOptimisticSend(msgId);
           throw err;
         }
+        if (entry.status !== 'acked') previewStore.clearOptimisticSend(msgId);
         if (entry.status === 'failed' || entry.status === 'conflict') {
-          previewStore.clearOptimisticSend(msgId);
           const reason = entry.error?.message
             ?? entry.conflict?.reason
             ?? (entry.status === 'conflict' ? 'Message send conflicted' : 'Message send failed');
           throw new Error(reason);
         }
-        // Advance frozen unread watermark in `seq` space only (self rows are excluded from unread).
-        if (watermarkLocked && (entry.status === 'acked' || entry.status === 'queued' || entry.status === 'inflight')) {
-          const nextWm = Math.max(preSendHeadSeq, lastReadPersisted.peek());
-          if (nextWm >= 0) setWm(nextWm, nextWm);
+        if (!replyTo && (entry.status === 'acked' || entry.status === 'queued' || entry.status === 'inflight')) {
+          readCtrl.noteRootSend(targetChannel, preSendRoots, inChatSig.peek());
         }
         const isPending = entry.status === 'queued' || entry.status === 'inflight';
         const isUnknown = entry.status === 'unknown';
@@ -991,7 +1051,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     const markReadCmd: CommandSpec = {
       id: 'swarm.feed.mark_read',
       title: 'Mark chat as read',
-      description: 'Advances the Omni-Chat read watermark to the latest message with one-tap Undo.',
+      description: 'Marks all messages and threads in the active channel as read with one-tap Undo.',
       category: 'Chat',
       icon: 'check-circle',
       door: 'two-way',
@@ -1000,23 +1060,6 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       run: () => {
         const r = runMarkReadWithToast();
         return { value: { lastReadSeq: r.lastReadSeq }, undo: r.undo, redo: r.redo, undoToast: true };
-      },
-    };
-
-    const filterCmd: CommandSpec = {
-      id: 'swarm.feed.filter',
-      title: 'Find in chat',
-      description: 'Filters Omni-Chat by text, @agent, about:<node>, cites:<doc>, or tag.',
-      category: 'Chat',
-      icon: 'search',
-      door: 'two-way',
-      capabilities: ['ui.navigate'],
-      argsSchema: { type: 'object', additionalProperties: false, properties: { q: { type: 'string', maxLength: 512 } } },
-      run: (args) => {
-        const prev = readRouteParam(paramsSig.peek(), bus.route.peek(), 'q', '');
-        const next = typeof args['q'] === 'string' ? args['q'] : '';
-        setFilter(next);
-        return { value: { q: next }, undo: () => setFilter(prev), redo: () => setFilter(next) };
       },
     };
 
@@ -1078,7 +1121,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     bindSwarmResumeSync(doc, ctx, bus, bumpActivity, getView);
     const refreshCmd = createSwarmRefreshCommand(ctx, getView, bumpActivity);
 
-    for (const cmd of [sendCmd, retryCmd, markReadCmd, filterCmd, openThreadCmd, openAuxCmd, refreshCmd]) {
+    for (const cmd of [sendCmd, retryCmd, markReadCmd, fc.command, openThreadCmd, openAuxCmd, refreshCmd]) {
       ctx.registerCommand(cmd);
     }
   };

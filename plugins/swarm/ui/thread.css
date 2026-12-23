@@ -15,8 +15,6 @@
       min-block-size: 0;
       border-inline-start: var(--imp-border-width) solid var(--imp-border);
       background: var(--imp-surface-1);
-      color: var(--imp-fg);
-      font-family: var(--imp-font-sans);
     }
 
     :scope:dir(rtl) { --_x: calc(0px - var(--imp-space-2)); }
@@ -24,8 +22,8 @@
     :root:is([data-motion='reduce'], [data-motion='reduced']) :scope { animation: none; }
     @media (prefers-reduced-motion: reduce) { :root:not([data-motion='full']) :scope { animation: none; } }
 
-    :scope:not(imp-shell:has(> [data-slot='bottombar']:not([hidden])) *, imp-drawer *) {
-      padding-block-end: calc(var(--imp-inset-kb, 0px) + var(--imp-inset-bottom, 0px));
+    :scope:not(imp-shell *, imp-drawer *) {
+      padding-block-end: max(var(--imp-inset-kb, 0px), var(--imp-inset-bottom, 0px));
     }
 
     :scope[hidden],
@@ -33,8 +31,7 @@
       display: none;
     }
 
-    :scope[data-layout='drawer'],
-    :scope[data-layout='stack'] {
+    :scope:is([data-layout='drawer'], [data-layout='stack']) {
       inline-size: 100%;
       border-inline-start: 0;
       animation: none;
@@ -46,19 +43,16 @@
       align-items: center;
       gap: var(--imp-space-2);
       min-block-size: 2.25rem;
-      padding-block: var(--imp-space-1);
-      padding-inline: var(--imp-space-3);
+      padding: var(--imp-space-1) var(--imp-space-4);
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
     .swarm-thread-title {
-      margin: 0;
       flex: 1 1 auto;
       min-inline-size: 0;
       font-size: var(--imp-fs-sm);
       font-weight: var(--imp-fw-semibold);
       line-height: var(--imp-lh-heading);
-      color: var(--imp-fg);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -73,7 +67,7 @@
       white-space: nowrap;
     }
 
-    .swarm-thread-unread {
+    .swarm-thread-header > imp-badge {
       flex: 0 0 auto;
     }
 
@@ -89,8 +83,7 @@
       display: flex;
       align-items: center;
       gap: var(--imp-space-2);
-      padding-block: var(--imp-space-2);
-      padding-inline: var(--imp-space-4);
+      padding: var(--imp-space-2) var(--imp-space-4);
       font-size: var(--imp-fs-xs);
       font-weight: var(--imp-fw-medium);
       color: var(--imp-fg-muted);
@@ -105,9 +98,9 @@
       background: var(--imp-border-subtle);
     }
 
-    .swarm-thread-state {
+    :scope > imp-state-card {
       margin: auto;
-      padding-inline: var(--imp-space-4);
+      max-inline-size: calc(100% - var(--imp-space-8));
     }
   }
 
@@ -141,8 +134,7 @@
       display: none;
     }
 
-    :scope[data-layout='drawer'] .swarm-chat-thread-slot,
-    :scope[data-layout='stack'] .swarm-chat-thread-slot {
+    :scope:is([data-layout='drawer'], [data-layout='stack']) .swarm-chat-thread-slot {
       inline-size: 100%;
     }
   }

@@ -6,17 +6,18 @@
     }
 
     .imp-dialog-surface {
+      --_dlg-safe-b: var(--imp-inset-bottom);
       position: fixed;
       inset-inline: 0;
       inset-block-start: max(var(--_dlg-vv-top, 0px), var(--imp-inset-top));
-      inset-block-end: max(var(--_dlg-vv-bottom, var(--imp-inset-kb)), var(--imp-inset-bottom));
+      inset-block-end: max(var(--_dlg-vv-bottom, var(--imp-inset-kb)), var(--_dlg-safe-b));
       margin: auto;
       display: flex;
       flex-direction: column;
       gap: var(--imp-space-3);
       inline-size: min(30rem, calc(100vi - 2 * (var(--imp-space-4) + max(var(--imp-inset-left), var(--imp-inset-right)))));
-      max-block-size: calc(var(--_dlg-vv-h, calc(100vh - var(--imp-inset-kb))) - 2 * var(--imp-space-4) - max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) - max(0px, var(--imp-inset-bottom) - var(--_dlg-vv-bottom, var(--imp-inset-kb))));
-      max-block-size: calc(var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) - 2 * var(--imp-space-4) - max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) - max(0px, var(--imp-inset-bottom) - var(--_dlg-vv-bottom, var(--imp-inset-kb))));
+      max-block-size: calc(var(--_dlg-vv-h, calc(100vh - var(--imp-inset-kb))) - 2 * var(--imp-space-4) - max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) - max(0px, var(--_dlg-safe-b) - var(--_dlg-vv-bottom, var(--imp-inset-kb))));
+      max-block-size: calc(var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) - 2 * var(--imp-space-4) - max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) - max(0px, var(--_dlg-safe-b) - var(--_dlg-vv-bottom, var(--imp-inset-kb))));
       padding-block: var(--imp-space-5);
       padding-inline: var(--imp-space-5);
       background-color: var(--imp-surface-overlay);
@@ -33,6 +34,10 @@
       transition-property: opacity, transform;
       transition-duration: var(--imp-duration-spatial);
       transition-timing-function: var(--imp-ease-spring);
+    }
+
+    .imp-dialog-surface[data-kb-open] {
+      --_dlg-safe-b: 0px;
     }
 
     :scope[size='sm'] .imp-dialog-surface {
@@ -84,6 +89,7 @@
       align-items: flex-start;
       justify-content: space-between;
       gap: var(--imp-space-3);
+      min-block-size: var(--imp-control-sm);
     }
 
     .imp-dialog-title {
@@ -146,6 +152,13 @@
       display: none;
     }
 
+    :scope[loading] .imp-dialog-close:disabled {
+      cursor: progress;
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fade);
+      transition-delay: var(--imp-duration-fast);
+    }
+
     @media (hover: hover) and (pointer: fine) {
       .imp-dialog-close:hover {
         background-color: var(--imp-state-hover);
@@ -165,6 +178,10 @@
     }
 
     @media (any-pointer: coarse) {
+      .imp-dialog-chrome {
+        min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      }
+
       .imp-dialog-close {
         min-inline-size: var(--imp-touch-min);
         min-block-size: max(var(--imp-control-md), var(--imp-touch-min));

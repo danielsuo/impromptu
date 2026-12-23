@@ -8,7 +8,7 @@ export interface WireHello extends WireStoreMeta { readonly maxGap?: number; rea
 export interface WireResync { readonly storeId: string; readonly reason: ResyncReason; readonly storeUid?: string; readonly schemaVersion?: number; readonly headSeq?: number; readonly eventsFloorSeq?: number; readonly requestedSince?: number; readonly maxGap?: number; }
 export interface WireStoreEvent { readonly storeId: string; readonly seq: number; readonly kind: string; readonly actor: string; readonly target: string; readonly payload: unknown; readonly createdAt: number; readonly clientOpId?: string; }
 export type SseClientMsg =
-  | { readonly type: 'subscribe'; readonly tabId: string; readonly visible?: boolean; readonly cursors: readonly WireStoreCursor[] }
+  | { readonly type: 'init'; readonly baseUrl?: string; readonly instanceId?: string } | { readonly type: 'subscribe'; readonly tabId: string; readonly visible?: boolean; readonly cursors: readonly WireStoreCursor[] }
   | { readonly type: 'visibility'; readonly tabId: string; readonly visible: boolean }
   | { readonly type: 'unsubscribe'; readonly tabId: string; readonly storeIds?: readonly string[] }
   | { readonly type: 'pong' | 'close'; readonly tabId: string }
@@ -24,10 +24,8 @@ export type SseWorkerMsg =
 export interface MuxPort { onmessage: ((ev: MessageEvent) => void) | null; postMessage(msg: SseWorkerMsg): void; start?(): void; close?(): void; }
 export interface EventSourceLike { onopen: ((ev: Event) => void) | null; onerror: ((ev: Event) => void) | null; addEventListener(type: string, fn: (ev: MessageEvent) => void): void; close(): void; }
 export interface SseMuxHubOptions {
-  readonly eventsUrl?: string; readonly authProbeUrl?: string;
-  readonly createEventSource?: (url: string) => EventSourceLike; readonly probeAuth?: (url: string) => Promise<boolean>;
-  readonly silentWindowMs?: number; readonly baseDelayMs?: number; readonly maxDelayMs?: number;
-  readonly heartbeatMs?: number; readonly random?: () => number;
+  readonly baseUrl?: string; readonly eventsUrl?: string; readonly authProbeUrl?: string; readonly createEventSource?: (url: string, opts?: { readonly lastEventId?: string }) => EventSourceLike;
+  readonly probeAuth?: (url: string) => Promise<boolean>; readonly silentWindowMs?: number; readonly baseDelayMs?: number; readonly maxDelayMs?: number; readonly heartbeatMs?: number; readonly random?: () => number;
 }
 export interface SseMuxHub { readonly clientCount: number; readonly upstreamCount: number; attachPort(port: MuxPort): void; dispose(): void; }
 
@@ -39,13 +37,29 @@ const REASONS = new Set<string>(['gap_exceeded', 'cursor_ahead', 'store_changed'
   str = (v: unknown): string => isS(v) ? v : '',
   qv = (v: unknown): number => isQ(v) ? v : 0,
   cmpC = (a: WireStoreCursor, b: WireStoreCursor): number => a.storeId < b.storeId ? -1 : +(a.storeId > b.storeId),
+  okSid = (s: unknown): s is string => isS(s) && !!s && !/[,@\s]/.test(s),
   okTok = (s: unknown): s is string => isS(s) && !!s && !/[.,@\s]/.test(s),
+  normB = (b: string): string => { const t = b.trim().replace(/\/+$/, ''); return !t || /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : '/' + t.replace(/^\/+/, ''); },
   jparse = (raw: unknown): Record<string, unknown> | null => { try { const v: unknown = isS(raw) ? JSON.parse(raw) : null; return isO(v) ? v : null; } catch { return null; } },
   setIf = (o: Record<string, unknown>, k: string, v: unknown, ok: (x: unknown) => boolean = (x) => x !== undefined): void => { if (ok(v)) o[k] = v; };
 
 export const formatCursorVector = (cs: readonly WireStoreCursor[]): string =>
-  cs.filter((c) => okTok(c.storeId) && okTok(c.storeUid) && isQ(c.sinceSeq)).sort(cmpC)
+  cs.filter((c) => okSid(c.storeId) && okTok(c.storeUid) && isQ(c.sinceSeq)).sort(cmpC)
     .map((c) => `${c.storeId}.${c.storeUid}.${c.sinceSeq}${isQ(c.schemaVersion) ? `@${c.schemaVersion}` : ''}`).join(',');
+
+export function parseCursorVector(raw: string): WireStoreCursor[] {
+  const out: WireStoreCursor[] = [];
+  for (const e of raw.split(',').map((s) => s.trim()).filter(Boolean)) {
+    const d2 = e.lastIndexOf('.'), d1 = e.lastIndexOf('.', d2 - 1); if (d1 <= 0 || d2 <= d1 + 1) return [];
+    const sid = e.slice(0, d1), uid = e.slice(d1 + 1, d2), sp = e.slice(d2 + 1), at = sp.indexOf('@'), sr = at < 0 ? sp : sp.slice(0, at), vr = at < 0 ? '' : sp.slice(at + 1), sq = /^\d+$/.test(sr) ? +sr : -1, sv = at < 0 ? undefined : /^\d+$/.test(vr) ? +vr : -1;
+    if (!okSid(sid) || !okTok(uid) || !isQ(sq) || (sv !== undefined && !isQ(sv))) return [];
+    out.push({ storeId: sid, storeUid: uid, sinceSeq: sq, ...(sv !== undefined && { schemaVersion: sv }) });
+  }
+  return out;
+}
+export const parseLastEventId = (raw: string): { readonly sinceSeq?: number; readonly cursors: readonly WireStoreCursor[] } => {
+  const t = raw.trim(); return !t ? { cursors: [] } : t.includes('.') ? { cursors: parseCursorVector(t) } : /^\d+$/.test(t) && isQ(+t) ? { sinceSeq: +t, cursors: [] } : { cursors: [] };
+};
 
 export function buildEventsUrl(baseUrl: string, cs: readonly WireStoreCursor[]): string {
   const s = cs.filter((c) => c.storeId.trim()).sort(cmpC);
@@ -56,10 +70,10 @@ export function buildEventsUrl(baseUrl: string, cs: readonly WireStoreCursor[]):
   return `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}${p}`;
 }
 
-export async function probeAuthStatus(url: string, fx: typeof fetch | undefined = G.fetch, ms = 2500): Promise<boolean> {
+export async function probeAuthStatus(url: string, fx: typeof fetch | undefined = G.fetch, ms = 2500, credentials: RequestCredentials | null = 'same-origin'): Promise<boolean> {
   if (typeof fx !== 'function') return false;
   try {
-    const r = await fx(url, { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(ms) });
+    const r = await fx(url, { ...(credentials && { credentials }), cache: 'no-store', signal: AbortSignal.timeout(ms) });
     if (!r.ok) return r.status === 401 || r.status === 403;
     const d: unknown = await r.json().catch(() => null);
     return isO(d) && d.auth_required === true && d.authenticated === false;
@@ -70,7 +84,7 @@ interface Shared { storeId: string; storeUid: string | null; sinceSeq: number; s
 interface Slot { tabId: string; pinged: boolean; subs: Map<string, number>; unlock?: () => void; }
 
 export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
-  let evUrl = o.eventsUrl ?? '/api/events', authUrl = o.authProbeUrl ?? '/api/auth/status',
+  let b0 = normB(o.baseUrl ?? ''), evUrl = o.eventsUrl ?? `${b0}/api/events`, authUrl = o.authProbeUrl ?? `${b0}/api/auth/status`, inited = !!(o.baseUrl || o.eventsUrl || o.authProbeUrl),
     mkEs = o.createEventSource ?? ((u: string) => new EventSource(u, { withCredentials: true })),
     probe = o.probeAuth ?? ((u) => probeAuthStatus(u)), rand = o.random ?? Math.random,
     silMs = o.silentWindowMs ?? 2e3, baseMs = o.baseDelayMs ?? 250, maxMs = o.maxDelayMs ?? 15e3, hbMs = o.heartbeatMs ?? 1e4,
@@ -103,9 +117,15 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
       if (!force && es && esKey === key) return;
       if (rt) { clearTimeout(rt); rt = null; } shut(); esKey = key;
       let vals = [...shared.values()], mix = vals.some((c) => okTok(c.storeUid)) && vals.some((c) => !okTok(c.storeUid)),
-        src = es = mkEs(buildEventsUrl(evUrl, vals)),
+        lid = formatCursorVector(vals) || (vals.length === 1 && vals[0]!.sinceSeq > 0 ? `${vals[0]!.sinceSeq}` : ''),
+        src = es = mkEs(buildEventsUrl(evUrl, vals), lid ? { lastEventId: lid } : undefined),
         up = (): void => { if (es === src) { tries = 0; loud = false; if (st) { clearTimeout(st); st = null; } if (!live) { live = true; bstat('live'); } } },
-        on = (t: string, fn: (d: Record<string, unknown>) => void): void => src.addEventListener(t, (ev) => { let d = es === src ? jparse(ev.data) : null; if (d) fn(d); }),
+        on = (t: string, fn: (d: Record<string, unknown>, id: string) => void): void => src.addEventListener(t, (ev) => { let d = es === src ? jparse(ev.data) : null; if (d) fn(d, str(ev.lastEventId)); }),
+        applyId = (raw: string, skipSid?: string): void => {
+          if (!raw) return; let p = parseLastEventId(raw);
+          for (let c of p.cursors) { if (c.storeId === skipSid) continue; let x = shared.get(c.storeId); if (x && (!x.storeUid || x.storeUid === c.storeUid)) { x.storeUid ||= c.storeUid ?? null; if (x.schemaVersion === undefined && c.schemaVersion !== undefined) x.schemaVersion = c.schemaVersion; if (c.sinceSeq > x.sinceSeq) x.sinceSeq = c.sinceSeq; } }
+          if (!skipSid && p.sinceSeq !== undefined && shared.size === 1) { let x = shared.values().next().value!; if (p.sinceSeq > x.sinceSeq) x.sinceSeq = p.sinceSeq; }
+        },
         resync = (fb: ResyncReason) => (d: Record<string, unknown>): void => {
           let storeId = sidOf(d), reason = (isS(d.reason) && REASONS.has(d.reason) ? d.reason : fb) as ResyncReason,
             head = isQ(d.head_seq) ? d.head_seq : isQ(d.seq) ? d.seq : undefined,
@@ -143,16 +163,17 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
           for (let r of gaps) if (s.subs.has(r.storeId)) { s.subs.set(r.storeId, r.headSeq!); send(p, { type: 'resync', tabId: s.tabId, resync: r }); }
         }
       });
-      on('store_event', (d) => {
+      on('store_event', (d, id) => {
         if (!isQ(d.seq) || !isS(d.kind)) return;
         let storeId = sidOf(d), seq = d.seq, x = shared.get(storeId);
         if (x && seq > x.sinceSeq) { x.sinceSeq = seq; if (x.meta && seq > x.meta.headSeq) x.meta = { ...x.meta, headSeq: seq }; }
+        applyId(id);
         let e: Record<string, unknown> = { storeId, seq, kind: d.kind, actor: str(d.actor), target: str(d.target), payload: d.payload ?? null, createdAt: typeof d.created_at === 'number' ? d.created_at : 0 };
         setIf(e, 'clientOpId', str(d.client_op_id) || undefined);
         for (let [p, s] of [...ports]) { let c = s.subs.get(storeId); if (c !== undefined && seq > c) { s.subs.set(storeId, seq); send(p, { type: 'event', tabId: s.tabId, event: e as unknown as WireStoreEvent }); } }
       });
-      on('resync', resync('gap_exceeded'));
-      on('store_changed', resync('store_changed'));
+      on('resync', (d, id) => { resync('gap_exceeded')(d); applyId(id, sidOf(d)); });
+      on('store_changed', (d) => resync('store_changed')(d));
       on('frontend_reload', (d) => {
         let v = str(d.ui_version);
         if (v && v !== uiVer) { uiVer = v; for (let [p, s] of [...ports]) if (s.tabId) send(p, { type: 'ui_version', tabId: s.tabId, uiVersion: v }); }
@@ -189,7 +210,8 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
       port.onmessage = (ev) => {
         let m = ev.data; if (dead || !isO(m) || !isS(m.type)) return;
         slot.pinged = false; let tp = m.type;
-        if (tp === 'subscribe' && str(m.tabId) && isA(m.cursors)) {
+        if (tp === 'init') { if (!inited && !es && isS(m.baseUrl)) { let b = normB(m.baseUrl); evUrl = `${b}/api/events`; authUrl = `${b}/api/auth/status`; inited = true; } }
+        else if (tp === 'subscribe' && str(m.tabId) && isA(m.cursors)) {
           let first = !slot.tabId, add = false; slot.tabId = m.tabId as string;
           if (first && hbMs > 0) { let k = `${slot.tabId}:${++lkSeq}`; void G.navigator?.locks?.request(k, () => new Promise<void>((r) => { dead || !ports.has(port) ? r() : (slot.unlock = r, send(port, { type: 'locked', tabId: k })); })).catch(() => {}); }
           for (let raw of m.cursors) {

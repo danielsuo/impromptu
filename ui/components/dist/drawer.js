@@ -6,6 +6,7 @@ import { isElementInert, pushFocusScope } from '../core/focus.js';
 import { attachDrag, projectSnap, rubberBand } from '../core/gesture.js';
 import { isReducedMotion, presence, spring } from '../core/motion.js';
 import { attachPress } from '../core/press.js';
+import { attachKeyboardScrollAnchor, readVisualViewportInsets } from './scroll_helpers.js';
 let seq = 0;
 const [LOCK, ESEQ] = [Symbol.for('imp.overlay.scrollLock'), Symbol.for('imp.overlay.escSeq')];
 const setLock = (d, on) => {
@@ -51,6 +52,7 @@ export class ImpDrawer extends HTMLElement {
     _locked = false;
     _settled = true;
     _sync = false;
+    _restoreFocus = true;
     _sig = mkSig();
     get open() { return this.hasAttribute('open'); }
     set open(v) { this._setOpen(Boolean(v), 'programmatic', false); }
@@ -141,7 +143,12 @@ export class ImpDrawer extends HTMLElement {
         this._drv?.bumpEpoch();
     }
     show() { this._setOpen(true, 'programmatic', true); }
-    close(reason = 'programmatic', vel) { this._setOpen(false, reason, true, vel); }
+    close(reason = 'programmatic', vel, opts) {
+        if (!this.open)
+            return;
+        this._restoreFocus = opts?.restoreFocus ?? true;
+        this._setOpen(false, reason, true, vel);
+    }
     toggle() { if (this.open)
         this.close();
     else
@@ -255,6 +262,25 @@ export class ImpDrawer extends HTMLElement {
                 this.dispatchEvent(new CustomEvent('imp-close', { detail: { reason }, bubbles: true, composed: true }));
         }
     }
+    _syncVv() {
+        const doc = this.ownerDocument, win = this.isConnected ? doc.defaultView : null, st = this.style;
+        if (!win || this.pin === 'docked') {
+            for (const k of ['--_drw-vv-top', '--_drw-vv-bottom', '--_drw-vv-h'])
+                st.removeProperty(k);
+            this.removeAttribute('data-kb-open');
+            return;
+        }
+        const ins = readVisualViewportInsets(doc, win, st.getPropertyValue('--_drw-vv-h') !== '', this);
+        this.toggleAttribute('data-kb-open', ins.keyboardOpen);
+        if (ins.top > 0 || ins.bottom > 0) {
+            st.setProperty('--_drw-vv-top', `${ins.top}px`);
+            st.setProperty('--_drw-vv-bottom', `${ins.bottom}px`);
+            st.setProperty('--_drw-vv-h', `${ins.height}px`);
+        }
+        else
+            for (const k of ['--_drw-vv-top', '--_drw-vv-bottom', '--_drw-vv-h'])
+                st.removeProperty(k);
+    }
     _activate() {
         const [tok, wasOpen, mod] = [++this._epoch, Boolean(this._scopeAc), this.modal];
         this._scopeAc?.abort();
@@ -290,6 +316,13 @@ export class ImpDrawer extends HTMLElement {
         this.hidden = false;
         this.inert = false;
         this.style.pointerEvents = '';
+        this._syncVv();
+        const [win, upd] = [this.ownerDocument.defaultView, () => { if (this.open)
+                this._syncVv(); }];
+        win?.addEventListener('resize', upd, { passive: true, signal: sc.signal });
+        for (const ev of ['resize', 'scroll'])
+            win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: sc.signal });
+        attachKeyboardScrollAnchor(this, { signal: sc.signal });
         this._w = Math.max(180, this.offsetWidth || (this.size === 'sm' ? 256 : this.size === 'lg' ? 448 : 320));
         if (isReducedMotion(this) || this.pin === 'docked' || wasOpen) {
             this._sp?.set(0);
@@ -312,20 +345,25 @@ export class ImpDrawer extends HTMLElement {
         }
         else
             delete this.dataset['impEsc'];
+        this._restoreFocus = true;
+        const host = this;
         if (this.pin !== 'docked')
-            pushFocusScope(this, { layer: 'drawer', trap: mod, modal: mod, restoreFocus: true, ...(this.dismissible ? { onDismiss: () => this.close('escape') } : {}), signal: sc.signal });
+            pushFocusScope(this, { layer: 'drawer', trap: mod, modal: mod, initialFocus: () => this.querySelector('[autofocus], [data-initial-focus]'), get restoreFocus() { return host._restoreFocus; }, ...(this.dismissible ? { onDismiss: () => this.close('escape') } : {}), signal: sc.signal });
     }
     _deactivate(vel) {
         const tok = ++this._epoch;
         delete this.dataset['impEsc'];
-        this._scopeAc?.abort();
-        this._scopeAc = null;
-        if (this._scrim)
-            this._scrim.style.pointerEvents = 'none';
+        // Mark exiting & inert before aborting the focus scope so syncInert keeps this drawer inert
+        // while an outer modal (e.g. a dialog opened from inside the drawer) finishes closing.
         // Rely on `:scope[data-state='exiting']` + `presence()` for exiting pointer-events so
         // `presence()` never snapshots inline `pointer-events: none` and re-applies it on reopen.
         this.inert = true;
         this.dataset['state'] = 'exiting';
+        this._scopeAc?.abort();
+        this._scopeAc = null;
+        this._restoreFocus = true;
+        if (this._scrim)
+            this._scrim.style.pointerEvents = 'none';
         const done = () => {
             if (tok !== this._epoch || this.open)
                 return;
@@ -333,6 +371,9 @@ export class ImpDrawer extends HTMLElement {
             this._sig.set(false);
             this.hidden = true;
             this.dataset['state'] = 'closed';
+            for (const k of ['--_drw-vv-top', '--_drw-vv-bottom', '--_drw-vv-h'])
+                this.style.removeProperty(k);
+            this.removeAttribute('data-kb-open');
             this._scrim?.remove();
             if (this._locked) {
                 this._locked = false;

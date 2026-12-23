@@ -1,7 +1,7 @@
 // Phase 3 W-INT (task-6151) end-to-end live headless Chrome CDP integration suite.
 // Spawns a REAL standalone `imp ui` server (from an empty `/tmp` working directory with zero
 // source-tree fallbacks, plus a real SQLite `store.db`, sibling `telemetry.db`, and sparse
-// commented `config.toml`) and verifies ALL 7 `todo/WORKBENCH.md §6.2` oracles across `W2`
+// commented `config.toml`) and verifies ALL 7 `specs/workbench.md §6.2` oracles across `W2`
 // (`plugins/workbench`), `W3` (`plugins/models/ui`), and `W4` (`plugins/swarm/ui`) together:
 //   #1 Passive top-right (`models.quota_pill` order 10 left + 4-mood cat `swarm.agents_pet`
 //      order 20 right, icon-only, tooltips, `<imp-popover>`s, click -> Quota/Agents) + active
@@ -561,17 +561,19 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
   readonly widgetMsgId: string;
   readonly docId: string;
 }> {
-  // Touch `/api/models` and `/api/quota/history` once so the real Rust ORM schemas register
-  // `models` on `store.db` and `quota_buckets` + `quota_samples` + `usage` on sibling `telemetry.db`.
-  const mr = await fetch(`${baseUrl}/api/models`);
+  // Touch `/api/quota/summary`, `/api/models/catalog`, and `/api/usage/series` once so the real Rust ORM schemas register
+  // `models` on `store.db` and `quota_buckets` + `quota_samples` + `usage_events` + `usage_rollups_*` on sibling `telemetry.db`.
+  const mr = await fetch(`${baseUrl}/api/models/catalog`);
   assert.equal(mr.status, 200);
+  const qsr = await fetch(`${baseUrl}/api/quota/summary?window=24h`);
+  assert.equal(qsr.status, 200);
   const storesRes = (await (await fetch(`${baseUrl}/api/stores`)).json()) as {
     mounted_stores?: ReadonlyArray<{ store_id?: string; path?: string; name?: string }>;
   };
   const primaryStorePath = storesRes.mounted_stores?.[0]?.path ?? '';
   assert.ok(primaryStorePath.endsWith('store.db'), `expected primary store.db in ${JSON.stringify(storesRes)}`);
   const telemetryPath = primaryStorePath.replace(/store\.db$/, 'telemetry.db');
-  const qr = await fetch(`${baseUrl}/api/quota/history?window=24h`);
+  const qr = await fetch(`${baseUrl}/api/usage/series?window=24h`);
   assert.equal(qr.status, 200);
 
   const now = Date.now();
@@ -1164,7 +1166,7 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
     telDb.close();
   }
   // Invalidate observatory read cache after telemetry.db writes.
-  assert.equal((await fetch(`${baseUrl}/api/models?force=1`)).status, 200);
+  assert.equal((await fetch(`${baseUrl}/api/quota/summary?force=1`)).status, 200);
 
   return { now, rootThreadId, widgetMsgId, docId };
 }
@@ -1286,16 +1288,16 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.ok(afterPlain.delta <= 1, `stale /?layout=mvp must use replaceState (no extra history entry), delta=${afterPlain.delta}`);
 
       const histBeforeDeep = await evalJs<number>(cdp, `history.length`);
-      await navigateAndWaitReady(cdp, `${pureSrv.baseUrl}/?layout=mvp&view=quota&tab=guardrails&window=5m#sec`);
+      await navigateAndWaitReady(cdp, `${pureSrv.baseUrl}/?layout=mvp&view=quota&tab=guardrails&window=24h#sec`);
       await waitFor(cdp, `window.__impWorkbench?.params?.value?.tab === 'slots'`, 4_000, 'legacy tab=guardrails normalizes to tab=slots');
       const afterDeep = await evalJs<{ search: string; hash: string; delta: number; tab: string; window: string }>(
         cdp,
         `({ search: location.search, hash: location.hash, delta: history.length - ${histBeforeDeep}, tab: window.__impWorkbench?.params?.value?.tab || '', window: window.__impWorkbench?.params?.value?.window || '' })`,
       );
-      assert.equal(afterDeep.search, '?view=quota&tab=slots&window=5m', 'stale ?layout=mvp must strip and legacy tab=guardrails must normalize to slots while preserving window');
+      assert.equal(afterDeep.search, '?view=quota&tab=slots&window=24h', 'stale ?layout=mvp must strip and legacy tab=guardrails must normalize to slots while preserving window');
       assert.equal(afterDeep.hash, '#sec', 'stale ?layout=mvp strip must preserve URL hash');
       assert.equal(afterDeep.tab, 'slots');
-      assert.equal(afterDeep.window, '5m');
+      assert.equal(afterDeep.window, '24h');
       assert.ok(afterDeep.delta <= 1, `stale deep-link must use replaceState (no extra history entry), delta=${afterDeep.delta}`);
 
       // Following `/guardrails` in real Chrome redirects to `/?view=guardrails` and normalizes to Quota > Slots with zero `layout=mvp`.
@@ -1411,14 +1413,14 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
 
     assert.equal(chromeAudit.placeholderCount, 0, 'zero fallback placeholder cards when plugins are enabled');
     assert.equal(chromeAudit.topbarNavCount, 0, 'topbar must contain zero global nav buttons');
-    assert.ok(chromeAudit.quotaTop > 0 && chromeAudit.quotaTop < chromeAudit.petTop, `models.quota_pill (order 10, top=${chromeAudit.quotaTop}) must sit above swarm.agents_pet (order 20, top=${chromeAudit.petTop}) on desktop rail`);
+    assert.ok(chromeAudit.petTop > 0 && chromeAudit.petTop < chromeAudit.quotaTop, `swarm.agents_pet (order 40, top=${chromeAudit.petTop}) must sit above models.quota_pill (order 50, top=${chromeAudit.quotaTop}) on desktop rail`);
     assert.match(chromeAudit.quotaVisibleText, /^(—|\d+%)$/, 'models.quota_pill displays centered rounded threshold % or —');
     assert.equal(chromeAudit.petVisibleText, '', 'swarm.agents_pet must be strictly icon-only (0 visible label text)');
     assert.ok(chromeAudit.quotaAria.length > 0, 'models.quota_pill must expose accessible label');
     assert.ok(chromeAudit.petAria.length > 0, 'swarm.agents_pet must expose accessible label');
     assert.equal(chromeAudit.petHasSvg, true, 'swarm.agents_pet must render animated cat SVG');
     assert.equal(chromeAudit.petMood, 'attention', 'with 1 error agent + 2 working agents, cat mood must be attention');
-    assert.deepEqual(chromeAudit.bottomSlots, ['back', 'chat', 'models.quota_pill', 'swarm.agents_pet', 'settings'], 'exact 5 unified nav controls');
+    assert.deepEqual(chromeAudit.bottomSlots, ['back', 'chat', 'swarm.agents_pet', 'models.quota_pill', 'settings'], 'exact 5 unified nav controls');
     assert.equal(chromeAudit.backDisabledAtRoot, true, '← Back disabled at root');
     assert.ok(chromeAudit.backWidthAtRoot >= 28, 'disabled ← Back remains rendered in place (never removed)');
     assert.ok(chromeAudit.omniboxWidth >= 240, 'bottom-bar omnibox rendered cleanly');
@@ -2002,6 +2004,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     );
     await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="back"]').click()`);
     await waitFor(cdp, `window.__impWorkbench.params.peek().view === 'quota'`, 5_000, '← Back returns to Quota');
+    // Reset the persisted Agents cross-link filter so later shared-origin Oracles start unfiltered.
+    await evalJs(cdp, `window.__impWorkbench.state.local('persisted', 'workbench.view_filters.v1', null).value = null; true`);
 
     // 6c. Compact 1024x768 drawer thread (visible, non-inert, absolute overlay >= 300px) + mobile 390x844 thread push & left-edge swipe-back!
     await setViewport(cdp, 1024, 768, false);
@@ -4196,7 +4200,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(m.topbarNavCount, 0, `${label}: topbar must have 0 global nav buttons (found ${m.topbarNavCount})`);
       assert.deepEqual(
         m.btns.map((b) => b.id),
-        ['back', 'chat', 'models.quota_pill', 'swarm.agents_pet', 'settings'],
+        ['back', 'chat', 'swarm.agents_pet', 'models.quota_pill', 'settings'],
         `${label}: expected unified 5-item nav order`,
       );
 
@@ -4341,9 +4345,9 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           return { afterDown, afterEnd, afterUp, afterHome };
         })()`,
       );
-      assert.equal(roving.afterDown, 'models.quota_pill', 'vertical rail ArrowDown advances Chat -> Quota');
+      assert.equal(roving.afterDown, 'swarm.agents_pet', 'vertical rail ArrowDown advances Chat -> Agents');
       assert.equal(roving.afterEnd, 'settings', 'vertical rail End jumps to Settings');
-      assert.equal(roving.afterUp, 'swarm.agents_pet', 'vertical rail ArrowUp moves Settings -> Agents');
+      assert.equal(roving.afterUp, 'models.quota_pill', 'vertical rail ArrowUp moves Settings -> Quota');
       assert.equal(roving.afterHome, 'chat', 'vertical rail Home jumps to first enabled button (Chat at root)');
 
       // (d) Active state (`aria-current="page"`) & live 599 <-> 600px DOM identity + omnibox focus preservation.
@@ -5261,20 +5265,20 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           }
         }
 
-        // 3. SPA -> Chat (and thread pane): zero leaked actions or tabs.
+        // 3. SPA -> Chat: only Chat's top-right filter action, zero leaked Quota/Agents actions or tabs.
         await evalJs(cdp, `window.__impWorkbench.navigateView('chat')`);
-        await waitFor(cdp, `!document.querySelector('#pane-topbar [data-part="view-actions"]')`, 4_000, `${pfx} chat cleared view-actions`);
+        await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]'))`, 4_000, `${pfx} chat filter action ready`);
         const chatBar = await measureTopbar();
-        assert.deepEqual(chatBar.actionIds, [], `${pfx} chat: zero view-actions`);
+        assert.deepEqual(chatBar.actionIds, ['filter'], `${pfx} chat: only filter view-action`);
         assert.deepEqual(chatBar.tabIds, [], `${pfx} chat: zero view-tabs`);
         assertInlineGeo(chatBar, `${pfx} chat`, vp.mobile, true);
         assert.ok(Math.abs(chatBar.fbRect!.left - fbAnchorLeft) <= 0.5, `${pfx} chat: feedback button 0px shift`);
 
-        // 4. SPA -> Settings: View TOML inline, single [data-action="view-toml"] in DOM.
+        // 4. SPA -> Settings: Search + View TOML inline, single [data-action="view-toml"] in DOM.
         await evalJs(cdp, `window.__impWorkbench.navigateView('settings')`);
         await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="view-toml"]'))`, 6_000, `${pfx} settings topbar ready`);
         const gSettings = await measureTopbar();
-        assert.deepEqual(gSettings.actionIds, ['view-toml'], `${pfx} settings: view-toml action`);
+        assert.deepEqual(gSettings.actionIds, ['search', 'view-toml'], `${pfx} settings: search + view-toml actions`);
         assert.deepEqual(gSettings.tabIds, [], `${pfx} settings: zero view-tabs`);
         assertInlineGeo(gSettings, `${pfx} settings`, vp.mobile);
         assert.ok(Math.abs(gSettings.fbRect!.left - fbAnchorLeft) <= 0.5, `${pfx} settings: feedback button 0px shift`);
@@ -5308,47 +5312,44 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await evalJs(cdp, `document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]').click()`);
       await waitFor(
         cdp,
-        `!document.querySelector('.swarm-agents-tools')?.hidden && document.activeElement === document.querySelector('.swarm-agents-search')?.inputElement`,
+        `Boolean(document.querySelector('#imp-wb-page-search[open][mode="search"]')) && document.activeElement === document.querySelector('#imp-wb-page-search')?.inputElement`,
         4_000,
-        'agents filter toggle opens and focuses input',
+        'agents search icon opens and focuses page-scoped omnibox',
       );
       await evalJs(cdp, `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
       await waitFor(
         cdp,
-        `Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.activeElement === document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')`,
+        `!document.querySelector('#imp-wb-page-search') && document.activeElement === document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')`,
         4_000,
-        'Escape on empty filter collapses and restores focus to topbar toggle',
+        'Escape closes page-scoped omnibox and restores focus to topbar search icon',
       );
       await evalJs(cdp, `(() => { const b = document.querySelector('#pane-topbar [data-action="add-agent"]'); b.focus(); b.click(); })()`);
       await waitFor(cdp, `Boolean(document.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open)`, 4_000, 'topbar + opens Add agent dialog');
       await evalJs(cdp, `document.querySelector('imp-dialog[data-part="agent-form-dialog"]').close?.() ?? (document.querySelector('imp-dialog[data-part="agent-form-dialog"]').open = false)`);
       await waitFor(cdp, `!document.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open`, 4_000, 'Add agent dialog closed');
 
-      // Deep-linked ?status=attention surfaces in the search input and clears via Escape; terminal theme geometry + ?q= auto-expand + detail clear.
+      // Deep-linked ?status=attention keeps the docked filter box collapsed, lights the topbar indicator,
+      // and surfaces/clears via the canonical page-scoped omnibox (task-220).
       await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents&status=attention`);
       await waitFor(
         cdp,
-        `!document.querySelector('.swarm-agents-tools')?.hidden && document.querySelector('.swarm-agents-search')?.value === 'status:attention' && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`,
+        `Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.querySelector('.swarm-agents-search')?.value === 'status:attention' && document.querySelector('#pane-topbar [data-action="toggle-agent-filter"] [data-part="action-indicator"]')?.hidden === false && document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')?.getAttribute('aria-expanded') === 'false' && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`,
         6_000,
-        'deep-linked ?status=attention auto-expands and pre-fills search input without tabs',
+        'deep-linked ?status=attention keeps docked filter hidden and lights topbar indicator without tabs',
       );
-      await evalJs(cdp, `(() => {
-        const inp = document.querySelector('.swarm-agents-search').inputElement;
-        inp.focus();
-        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-      })()`);
+      await evalJs(cdp, `document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]').click()`);
       await waitFor(
         cdp,
-        `!location.search.includes('status=') && !location.search.includes('q=') && document.querySelector('.swarm-agents-search')?.value === '' && !document.querySelector('.swarm-agents-tools')?.hidden`,
+        `document.querySelector('#imp-wb-page-search[open][mode="search"] [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'status:attention' && Boolean(document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]'))`,
         4_000,
-        'first Escape clears pre-filled status:attention and removes ?status= from URL',
+        'page-scoped omnibox shows active status:attention query chip and Clear',
       );
-      await evalJs(cdp, `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+      await evalJs(cdp, `document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]').click()`);
       await waitFor(
         cdp,
-        `Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.activeElement === document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')`,
+        `!location.search.includes('status=') && !location.search.includes('q=') && document.querySelector('.swarm-agents-search')?.value === '' && !document.querySelector('#imp-wb-page-search') && Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.activeElement === document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')`,
         4_000,
-        'second Escape collapses cleared filter and restores focus to topbar search button',
+        'Clear removes status:attention, dismisses omnibox, keeps docked filter hidden, and restores focus',
       );
       for (const scheme of ['light', 'dark'] as const) {
         await evalJs(cdp, `document.documentElement.setAttribute('data-theme', 'terminal'); document.documentElement.setAttribute('data-scheme', '${scheme}');`);
@@ -5363,7 +5364,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await evalJs(cdp, `document.documentElement.removeAttribute('data-theme'); document.documentElement.removeAttribute('data-scheme');`);
       await setVp(443, 862, true);
       await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'agents', q: 'builder', replace: true })`);
-      await waitFor(cdp, `!document.querySelector('.swarm-agents-tools')?.hidden && !document.querySelector('.swarm-agents-pills')`, 4_000, 'non-empty ?q= auto-expands filter input without status pills');
+      await waitFor(cdp, `Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.querySelector('#pane-topbar [data-action="toggle-agent-filter"] [data-part="action-indicator"]')?.hidden === false && !document.querySelector('.swarm-agents-pills')`, 4_000, 'non-empty ?q= lights topbar indicator with docked filter hidden and no status pills');
       await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'agents', q: '', agent: 'builder', replace: true })`);
       await waitFor(cdp, `!document.querySelector('#pane-topbar [data-part="view-actions"]') && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`, 4_000, 'agent detail clears roster topbar actions and tabs');
 
@@ -5407,12 +5408,12 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         'closing View TOML restores focus to topbar trigger',
       );
 
-      // Chat thread pane at 390x844 has zero overflow/overlap and zero leaked actions (depth >= 2: Chat › [channel ›] Thread).
+      // Chat thread pane at 390x844 has zero overflow/overlap and exposes only thread search (depth >= 2: Chat › [channel ›] Thread).
       await setVp(390, 844, true);
       await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=chat&thread=${encodeURIComponent(seeded.rootThreadId)}`);
       await waitFor(cdp, `Number(document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth || 0) >= 2 && Boolean(document.querySelector('.swarm-thread[data-open="true"]'))`, 6_000, '390x844 chat thread ready');
       const gThread = await measureTopbar();
-      assert.deepEqual(gThread.actionIds, []);
+      assert.deepEqual(gThread.actionIds, ['search-thread']);
       assert.deepEqual(gThread.tabIds, []);
       assertInlineGeo(gThread, '390x844 chat-thread', true, true);
       await setVp(1440, 900, false);
@@ -5429,8 +5430,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     chrome.resetErrors();
     const slotSrv = await startImpUiServer(INITIAL_CONFIG_TOML, { includeTelemetryAlias: true });
     try {
-      assert.equal((await fetch(`${slotSrv.baseUrl}/api/models`)).status, 200);
-      assert.equal((await fetch(`${slotSrv.baseUrl}/api/quota/history?window=24h`)).status, 200);
+      assert.equal((await fetch(`${slotSrv.baseUrl}/api/quota/summary`)).status, 200);
+      assert.equal((await fetch(`${slotSrv.baseUrl}/api/usage/series?window=24h`)).status, 200);
       const now = Date.now();
       await commitOps(slotSrv.baseUrl, [
         {
@@ -5544,7 +5545,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         }
       };
       writeSlotBuckets(0.78, 192_000, now - 15_000);
-      assert.equal((await fetch(`${slotSrv.baseUrl}/api/models?force=1`)).status, 200);
+      assert.equal((await fetch(`${slotSrv.baseUrl}/api/quota/summary?force=1`)).status, 200);
 
       const applyTheme = async (scheme: 'light' | 'dark'): Promise<void> => {
         await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] });

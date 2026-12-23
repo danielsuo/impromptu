@@ -1,0 +1,11 @@
+# Optional advisory/triage targets for `imp inspect efficiency --ratchet verifiers/efficiency_ratchet.toml --check`.
+# Metrics are enforced monotonically when populated (`>= min_samples`).
+schema_version = 1
+
+[metrics]
+cache_hit_rate_pct = 85.0
+sub5m_cache_bust_rate_pct = 5.0
+non_productive_waste_pct = 20.0
+landing_time_p90_mins = 180.0
+rate_429_pct = 1.0
+retry_amplification = 1.15

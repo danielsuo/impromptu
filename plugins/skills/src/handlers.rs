@@ -532,7 +532,13 @@ impl Skills {
                 .filter(|s| s.frozen_enforce_allowed)
                 .map(|s| s.frozen_allowed_patterns.clone())
         };
-        let (hints, usage) = build_skill_hints(&matched, frozen_tools.as_deref());
+        let already_sent = if effective_bust_cache && rollback_err.is_none() {
+            None
+        } else {
+            existing_sync.as_ref().map(|s| &s.sent_turn_hints)
+        };
+        let (hints, usage, newly_sent_hints) =
+            build_skill_hints(&matched, frozen_tools.as_deref(), already_sent);
         st.turn_usage = usage;
         let mut out = build_state_sync(StateSyncInput {
             existing_sync,
@@ -540,6 +546,7 @@ impl Skills {
             full_catalog: &cat,
             active: &active_static,
             hints,
+            newly_sent_hints,
             lock_session: opts.lock_session,
             bust_cache: effective_bust_cache,
             rollback_error: rollback_err,
@@ -1161,6 +1168,11 @@ pub fn handle_compaction_done(app: &State, payload: &Value) -> Result<StatePatch
         .map_or_else(|| sync.last_good_catalog.clone(), |(cat, _, _)| cat);
 
     let mut patch = StatePatch::default();
+    let compaction_advanced = generation
+        .map_or(!sync.sent_turn_hints.is_empty(), |g| sync.last_compaction_generation != Some(g));
+    if compaction_advanced {
+        sync.sent_turn_hints.clear();
+    }
     match env.skills.resolve_pinned(
         env.cfg.as_deref(),
         env.role.as_deref(),
@@ -1168,8 +1180,10 @@ pub fn handle_compaction_done(app: &State, payload: &Value) -> Result<StatePatch
     )? {
         Some(fresh) => {
             if sync.frozen_pinned_digest == fresh.digest {
-                if generation.is_some() && sync.last_compaction_generation != generation {
-                    sync.last_compaction_generation = generation;
+                if compaction_advanced {
+                    if generation.is_some() {
+                        sync.last_compaction_generation = generation;
+                    }
                     let sv = serde_json::to_value(&sync)
                         .map_err(|e| format!("encode skills.sync: {e}"))?;
                     patch
@@ -1222,6 +1236,15 @@ pub fn handle_compaction_done(app: &State, payload: &Value) -> Result<StatePatch
                         .plugin_state_patch
                         .insert(SkillsState::KEY.into(), stv);
                 }
+            } else if compaction_advanced {
+                if generation.is_some() {
+                    sync.last_compaction_generation = generation;
+                }
+                let sv =
+                    serde_json::to_value(&sync).map_err(|e| format!("encode skills.sync: {e}"))?;
+                patch
+                    .plugin_state_patch
+                    .insert(SkillsSyncState::KEY.into(), sv);
             }
         }
     }

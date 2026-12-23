@@ -15,6 +15,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 pub const METHOD_TAPE_DIAGNOSE_FRICTION: &str = "tape/diagnose_friction";
+pub const METHOD_TAPE_DISTILL_DREAM: &str = "tape/distill_dream";
+pub const DEFAULT_DREAM_DISTILL_LIMIT: usize = 1000;
 pub const DEFAULT_FRICTION_EVENT_LIMIT: usize = 500;
 pub const MAX_FRICTION_EVENT_LIMIT: usize = 5000;
 pub const DEFAULT_MAX_SUGGESTIONS: usize = 5;
@@ -939,4 +941,198 @@ pub fn format_friction_report(report: &FrictionDiagnosisReport) -> String {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct DreamDistillInput {
+    pub store_path: Option<String>,
+    pub tape_path: Option<String>,
+    pub agent_id: Option<String>,
+    #[schemars(range(min = 0))]
+    pub after_seq: i64,
+    #[schemars(range(min = 0, max = 5000))]
+    pub limit: usize,
+    #[schemars(range(min = 0, max = 100))]
+    pub min_confidence: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct DistilledTapeObservation {
+    pub kind: String,
+    pub session_id: String,
+    pub fingerprint: String,
+    pub title: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applies_when: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub confidence: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct DreamDistillReport {
+    pub sessions_scanned: usize,
+    pub events_scanned: usize,
+    pub next_seq: i64,
+    pub observations: Vec<DistilledTapeObservation>,
+}
+
+fn signal_kind_slug(k: SignalKind) -> &'static str {
+    match k {
+        SignalKind::RepeatedUserCorrection => "user_correction",
+        SignalKind::ToolErrorLoop => "tool_error_loop",
+        SignalKind::RetryLoop => "retry_loop",
+        SignalKind::TurnPreemptionChurn => "preemption_churn",
+        SignalKind::ModelErrorBurst => "model_error_burst",
+        SignalKind::UnusedSkillDiscoveryGap => "unused_skill_gap",
+        SignalKind::HighLatencyStepChurn => "step_churn",
+    }
+}
+
+fn norm_fp_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+fn observations_from_diagnosis(
+    session_id: &str,
+    report: &FrictionDiagnosisReport,
+    min_confidence: u8,
+) -> Vec<DistilledTapeObservation> {
+    let mut out = Vec::new();
+    let sess = norm_fp_token(session_id);
+    if sess.is_empty() {
+        return out;
+    }
+    for sig in &report.signals {
+        if sig.confidence < min_confidence {
+            continue;
+        }
+        let slug = signal_kind_slug(sig.kind);
+        let target = sig
+            .tool_or_target
+            .as_deref()
+            .map(norm_fp_token)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "general".to_string());
+        let fp = format!("tape_{slug}_{target}");
+        let matching_suggestion = report
+            .suggestions
+            .iter()
+            .find(|sg| sg.signal_kinds.contains(&sig.kind));
+        let raw_title = matching_suggestion
+            .map(|sg| sg.title.as_str())
+            .unwrap_or(&sig.summary);
+        let title = clean_snippet(raw_title).unwrap_or_else(|| format!("Avoid {slug} on {target}"));
+        let raw_summary = matching_suggestion
+            .map(|sg| format!("{} — {}", sig.summary, sg.action_hint))
+            .unwrap_or_else(|| sig.summary.clone());
+        let summary = clean_snippet(&raw_summary).unwrap_or_else(|| title.clone());
+        let mut tags = vec!["tape-friction".to_string(), format!("signal:{slug}")];
+        if target != "general" {
+            tags.push(target.clone());
+        }
+        out.push(DistilledTapeObservation {
+            kind: "tape_friction".to_string(),
+            session_id: sess.clone(),
+            fingerprint: fp,
+            title,
+            summary,
+            applies_when: (target != "general").then_some(target),
+            tags,
+            confidence: sig.confidence,
+        });
+    }
+    out
+}
+
+/// Distills friction/learning observations from a standalone [`TapeLog`] for one session.
+pub fn distill_tape_log_observations(
+    tape: &TapeLog,
+    session_id: &str,
+    min_confidence: u8,
+) -> Result<Vec<DistilledTapeObservation>, String> {
+    let min_conf = if min_confidence == 0 { DEFAULT_MIN_CONFIDENCE } else { min_confidence.clamp(1, 100) };
+    let diag_in = FrictionDiagnosisInput {
+        agent_id: Some(session_id.to_string()),
+        min_confidence: min_conf,
+        ..Default::default()
+    };
+    let report = diagnose_events(&[], &[], Some(tape), &diag_in)?;
+    Ok(observations_from_diagnosis(session_id, &report, min_conf))
+}
+
+/// Incrementally scans `TraceDb` (`seq > after_seq`, bounded by `limit`) and/or a [`TapeLog`] to
+/// distill per-session `TapeFriction` observations plus an idempotent `next_seq` watermark.
+pub fn distill_dream_observations(
+    db: Option<&TraceDb>,
+    tape: Option<&TapeLog>,
+    input: &DreamDistillInput,
+) -> Result<DreamDistillReport, String> {
+    let limit = if input.limit == 0 {
+        DEFAULT_DREAM_DISTILL_LIMIT
+    } else {
+        input.limit.clamp(1, MAX_FRICTION_EVENT_LIMIT)
+    };
+    let min_conf = if input.min_confidence == 0 {
+        DEFAULT_MIN_CONFIDENCE
+    } else {
+        input.min_confidence.clamp(1, 100)
+    };
+    let agent_filter = input.agent_id.as_deref().and_then(non_empty);
+
+    let mut report = DreamDistillReport {
+        next_seq: input.after_seq.max(0),
+        ..Default::default()
+    };
+
+    if let Some(d) = db {
+        let entries = d.since_seq(input.after_seq.max(0), agent_filter, limit)?;
+        report.events_scanned = entries.len();
+        if let Some(max_seq) = entries.iter().map(|e| e.seq).max() {
+            report.next_seq = report.next_seq.max(max_seq);
+        }
+        let mut by_agent: BTreeMap<String, Vec<TraceEntry>> = BTreeMap::new();
+        for e in entries {
+            by_agent.entry(e.agent_id.clone()).or_default().push(e);
+        }
+        report.sessions_scanned = by_agent.len();
+        for (aid, agent_entries) in by_agent {
+            let skills = d.skill_usage_summary(Some(&aid), None, 100)?;
+            let diag_in = FrictionDiagnosisInput {
+                agent_id: Some(aid.clone()),
+                min_confidence: min_conf,
+                ..Default::default()
+            };
+            let diag = diagnose_events(&agent_entries, &skills, None, &diag_in)?;
+            report.observations.extend(observations_from_diagnosis(&aid, &diag, min_conf));
+        }
+    }
+
+    if let Some(t) = tape {
+        let sid = agent_filter
+            .or_else(|| t.header.session_id.as_deref().and_then(non_empty))
+            .unwrap_or("tape_session");
+        report.sessions_scanned = report.sessions_scanned.saturating_add(1);
+        report.observations.extend(distill_tape_log_observations(t, sid, min_conf)?);
+    }
+
+    Ok(report)
 }

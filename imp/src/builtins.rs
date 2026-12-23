@@ -1,4 +1,4 @@
-//! In-process registration of all 17 first-party OSS plugins over the `core::rpc` boundary.
+//! In-process registration of all 23 first-party OSS plugins over the `core::rpc` boundary.
 //!
 //! Each entry wraps the plugin's existing `serve_io` / `run_plugin_io` entrypoint over a
 //! `tokio::io::duplex` stream so `imp` (and downstream binaries built atop `impromptu`) host
@@ -7,6 +7,7 @@
 
 use impromptu_core::config::resolve_config_path;
 use impromptu_core::plugin::{register_builtin_plugins, BuiltinEntry, InprocLaunch};
+use impromptu_turn::ContextToolExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 
@@ -18,13 +19,15 @@ use impromptu_store::rpc_server as store_sqlite_rpc;
 #[cfg(split_store_sqlite)]
 use impromptu_store_sqlite::rpc_server as store_sqlite_rpc;
 
-/// Canonical names of all 20 first-party OSS plugins linked in-process into `impromptu`.
+/// Canonical names of all 23 first-party OSS plugins linked in-process into `impromptu`.
 pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
+    "codemode",
     "compaction",
     "cron",
     "feedback",
     "flywheel",
     "fs",
+    "github",
     "knowledge",
     "mcp",
     "models",
@@ -36,6 +39,7 @@ pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
     "store",
     "swarm",
     "tape",
+    "tasks",
     "telemetry",
     "turn",
     "workbench",
@@ -56,9 +60,18 @@ fn launch_cfg_path(launch: &InprocLaunch) -> Option<PathBuf> {
     launch.config_path().or_else(|| resolve_config_path(None))
 }
 
-/// Builds the [`BuiltinEntry`] list for all 17 first-party OSS plugins.
+/// Builds the [`BuiltinEntry`] list for all 23 first-party OSS plugins.
 pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
     vec![
+        BuiltinEntry::new(
+            "codemode",
+            "impromptu-codemode",
+            Some(include_str!("../../plugins/codemode/plugin.toml")),
+            |launch, r, w| async move {
+                let cfg = launch_cfg_path(&launch);
+                impromptu_codemode::run_stdio_plugin_with_io(cfg.as_deref(), r, w).await
+            },
+        ),
         BuiltinEntry::new(
             "compaction",
             "impromptu-compaction",
@@ -102,6 +115,14 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             |launch, r, w| async move {
                 let cfg = launch.config_path();
                 impromptu_fs::run_plugin_io_with_env(cfg.as_deref(), launch.spec.env, r, w).await
+            },
+        ),
+        BuiltinEntry::new(
+            "github",
+            "impromptu-github",
+            Some(include_str!("../../plugins/github/plugin.toml")),
+            |launch, r, w| async move {
+                impromptu_github::run_plugin_io_with_env(r, w, &launch.spec.env).await
             },
         ),
         BuiltinEntry::new(
@@ -204,6 +225,14 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             },
         ),
         BuiltinEntry::new(
+            "tasks",
+            "impromptu-tasks",
+            Some(include_str!("../../plugins/tasks/plugin.toml")),
+            |launch, r, w| async move {
+                impromptu_tasks::run_plugin_io_with_env(r, w, &launch.spec.env).await
+            },
+        ),
+        BuiltinEntry::new(
             "telemetry",
             "impromptu-telemetry",
             Some(include_str!("../../plugins/telemetry/plugin.toml")),
@@ -266,6 +295,8 @@ pub const fn oss_embedded_plugin_ui_assets() -> EmbeddedPluginUiAssetTable {
         (impromptu_workbench::PLUGIN_NAME, impromptu_workbench::EMBEDDED_UI_ASSETS),
         (impromptu_speech2text::PLUGIN_NAME, impromptu_speech2text::EMBEDDED_UI_ASSETS),
         (impromptu_models::PLUGIN_NAME, impromptu_models::embedded_ui_assets()),
+        (impromptu_flywheel::PLUGIN_NAME, impromptu_flywheel::embedded_ui_assets()),
+        (impromptu_tasks::PLUGIN_NAME, impromptu_tasks::embedded_ui_assets()),
         (impromptu_swarm::PLUGIN_NAME, impromptu_swarm::embedded_ui_assets()),
     ];
     ASSETS
@@ -283,7 +314,14 @@ pub fn oss_builtin_contract_methods() -> Vec<impromptu_core::rpc::MethodSpec> {
     out
 }
 
-/// Idempotently registers all 19 first-party OSS plugins in `impromptu_core`'s process-wide
+/// Mounts `impromptu_net`'s `emit_event` tool onto `ctx` using the `EmitRouter` extension.
+pub(crate) fn register_net_emit_tool(ctx: &mut impromptu_core::Context) {
+    if let Some(er) = ctx.extensions.get::<Arc<impromptu_core::emit::EmitRouter>>() {
+        ctx.tool(impromptu_net::emit_event_tool(&er));
+    }
+}
+
+/// Idempotently registers all 23 first-party OSS plugins in `impromptu_core`'s process-wide
 /// in-process built-in registry.
 pub fn register_oss_builtins() {
     static INIT: Once = Once::new();
@@ -302,7 +340,7 @@ pub fn register_self_store_daemon() {
 }
 
 /// Runs the embedded SQLite WAL + memory `core::rpc` store server over a Unix domain socket
-/// (`Some(sock)`) or stdio (`None`), with all 18 OSS built-in plugins (including store-scoped
+/// (`Some(sock)`) or stdio (`None`), with all 23 OSS built-in plugins (including store-scoped
 /// `rbac`, `swarm`, and `feedback`) registered in-process.
 pub async fn run_store_server(listen: Option<&Path>) -> Result<(), String> {
     register_oss_builtins();
@@ -327,4 +365,156 @@ pub async fn run_store_server(listen: Option<&Path>) -> Result<(), String> {
             .await
         }
     }
+}
+
+/// Forwards `imp flywheel <args...>` verbatim to `impromptu_flywheel`'s CLI (zero policy in `imp/`).
+pub async fn run_flywheel_cli(args: &[String], json_default: bool) -> Result<(), String> {
+    impromptu_flywheel::ui_fast::run_cli_from_args(args, json_default).await
+}
+
+pub const DEFAULT_EFFICIENCY_WINDOW_HOURS: u64 = impromptu_flywheel::DEFAULT_EFFICIENCY_WINDOW_HOURS;
+pub const DEFAULT_MIN_CALL_SAMPLES: usize = impromptu_flywheel::DEFAULT_MIN_CALL_SAMPLES;
+pub const DEFAULT_MIN_TASK_SAMPLES: usize = impromptu_flywheel::DEFAULT_MIN_TASK_SAMPLES;
+
+pub struct InspectEfficiencyArgs<'a> {
+    pub window_hours: u64,
+    pub min_samples: usize,
+    pub min_task_samples: usize,
+    pub now_ms: Option<i64>,
+    pub ratchet: Option<&'a std::path::Path>,
+    pub check: bool,
+    pub as_json: bool,
+    pub verbose: bool,
+}
+
+/// Evaluates `flywheel` runtime efficiency against `store` without exposing `impromptu_flywheel` outside `builtins.rs`.
+pub fn run_inspect_efficiency_report(
+    store: &impromptu_store::Store,
+    args: InspectEfficiencyArgs<'_>,
+) -> Result<(), String> {
+    let opts = impromptu_flywheel::EfficiencyAuditOptions {
+        window_hours: args.window_hours,
+        min_samples: args.min_samples,
+        min_task_samples: args.min_task_samples,
+        now_ms: args.now_ms,
+    };
+    let mut report = impromptu_flywheel::evaluate_runtime_efficiency(store, &opts)?;
+    let ratchet_failures = impromptu_flywheel::health::evaluate_ratchet_with_warn(
+        &mut report,
+        args.ratchet,
+        impromptu_flywheel::DEFAULT_HEALTH_RATCHET_WARN_PCT,
+    )?;
+
+    if args.as_json {
+        let rendered = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize efficiency HealthReport: {e}"))?;
+        println!("{rendered}");
+    } else {
+        print!("{}", impromptu_flywheel::render_efficiency_text(&report, args.verbose));
+    }
+
+    if args.check
+        && (report.status == impromptu_flywheel::HealthStatus::Fail || !ratchet_failures.is_empty())
+    {
+        let msg = if ratchet_failures.is_empty() {
+            "runtime efficiency check failed (status='fail')".to_string()
+        } else {
+            format!("runtime efficiency check failed: {}", ratchet_failures.join("; "))
+        };
+        return Err(msg);
+    }
+    Ok(())
+}
+
+/// Persists `AutoMode` judge token/latency usage into `telemetry.db` (`usage_events` table) and emits
+/// `"model.judge.completed"` into Store without exposing `impromptu_telemetry` outside `builtins.rs`.
+pub fn auto_mode_telemetry_sink(
+    store: Option<&impromptu_store::Store>,
+) -> Option<impromptu_services::policy::AutoModeTelemetryFn> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static JUDGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let st = store.cloned()?;
+    Some(Arc::new(move |ev: impromptu_services::policy::AutoModeTelemetryEvent| {
+        let st = st.clone();
+        Box::pin(async move {
+            let caller = impromptu_store::store_caller();
+            let model_id = ev.usage.model_id.trim();
+            let provider = ev.usage.provider.as_deref().unwrap_or("").trim();
+            let ts_ms = ev.ts_ms.max(0);
+            let seq = JUDGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tokens_in = u64::try_from(ev.usage.tokens_in).unwrap_or(0);
+            let tokens_cached = u64::try_from(ev.usage.tokens_cached).unwrap_or(0).min(tokens_in);
+            let tokens_cw = u64::try_from(ev.usage.tokens_cache_write).unwrap_or(0);
+            let tokens_out = u64::try_from(ev.usage.tokens_out).unwrap_or(0);
+            let tokens_thought = u64::try_from(ev.usage.tokens_thought).unwrap_or(0);
+            let cw_other = (tokens_cw > 0).then_some(tokens_cw);
+            let input_uncached = tokens_in.saturating_sub(tokens_cached).saturating_sub(tokens_cw);
+            let has_tokens =
+                tokens_in > 0 || tokens_cw > 0 || tokens_out > 0 || tokens_thought > 0;
+            let usage_ev = impromptu_telemetry::UsageEvent {
+                event_id: format!("auto_mode_judge:{}:{ts_ms}:{seq}", ev.principal),
+                dedup_key: None,
+                ts_ms,
+                provenance: impromptu_telemetry::ObservationProvenance {
+                    source_kind: impromptu_telemetry::SourceKind::LiveTurn,
+                    source_id: "auto_mode_judge".to_string(),
+                    precedence: impromptu_telemetry::SourceKind::LiveTurn.default_precedence(),
+                    agent_id: ev.principal.clone(),
+                    ..Default::default()
+                },
+                target: impromptu_telemetry::ModelTargetRef {
+                    provider: provider.to_string(),
+                    endpoint: "auto_mode.judge".to_string(),
+                    bucket_key: if provider.is_empty() {
+                        "auto_mode.judge".to_string()
+                    } else {
+                        provider.to_string()
+                    },
+                    model: model_id.to_string(),
+                    ..Default::default()
+                },
+                tokens: has_tokens.then_some(impromptu_telemetry::TokenUsage {
+                    input_uncached: Some(input_uncached),
+                    cache_read: Some(tokens_cached),
+                    cache_write_other: cw_other,
+                    output_visible: Some(tokens_out),
+                    output_thought: (tokens_thought > 0).then_some(tokens_thought),
+                    ..Default::default()
+                }),
+                cost: None,
+                outcome: impromptu_telemetry::CallOutcome {
+                    http_attempts: 1,
+                    completed_turns: u64::from(!ev.usage.is_429),
+                    errors_429: u64::from(ev.usage.is_429),
+                    errors_other: u64::from(ev.error.is_some() && !ev.usage.is_429),
+                    requests_429_tracked: 1,
+                    latency_ms: Some(ev.usage.latency_ms),
+                    http_status: ev.usage.http_status,
+                    ..Default::default()
+                },
+            };
+            let _ = impromptu_telemetry::ingest_usage(&st, &caller, &[usage_ev]);
+            let target = if model_id.is_empty() { ev.tool_name.as_str() } else { model_id };
+            let _ = st.emit_event(
+                &caller,
+                "model.judge.completed",
+                target,
+                serde_json::to_value(&ev).ok(),
+            );
+        })
+    }))
+}
+
+/// Registers builtin Store-domain typed node and edge schemas (including `plugins/tasks`'s
+/// `TasksSchemaProvider`) onto a hooked [`impromptu_store::Store`] (zero extra hooks).
+pub(crate) fn register_builtin_store_schemas(
+    store: &impromptu_store::Store,
+) -> Result<(), String> {
+    impromptu_tasks::register_tasks_schemas_on_store(store)
+}
+
+/// Installs builtin Store coordination plugins into `ctx` for `imp inspect graph` contract merging.
+pub(crate) fn install_builtin_store_contract_plugins(ctx: &mut impromptu_core::Context) {
+    let _ = ctx.install(&impromptu_tasks::TaskDag::default());
 }

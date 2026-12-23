@@ -3,7 +3,7 @@
 use impromptu_core::plugin::maybe_handle_build_info_flag;
 use impromptu_skills::plugin::run_stdio_plugin;
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     if maybe_handle_build_info_flag(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")) {
         return;

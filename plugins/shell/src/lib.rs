@@ -76,7 +76,7 @@ where
     impromptu_turn::plugin::run_bounded_blocking("safe-shell", permits, timeout, f).await
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Shell {
     pub root_dir: Option<PathBuf>,
     pub has_bg: Arc<AtomicBool>,
@@ -87,6 +87,22 @@ pub struct Shell {
     pub sandbox: SandboxConfig,
     pub shell_sandbox: Option<Arc<dyn ShellSandbox>>,
     pub backend: Option<Arc<dyn BashOperations>>,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Self {
+            root_dir: None,
+            has_bg: Arc::new(AtomicBool::new(false)),
+            env_passthrough: Vec::new(),
+            protected_pids: Vec::new(),
+            spill_dir: None,
+            workspace_jail: false,
+            sandbox: SandboxConfig::unconfined(),
+            shell_sandbox: None,
+            backend: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for Shell {
@@ -600,11 +616,17 @@ async fn run_wrapped(
         } => {
             let mut se = String::from_utf8_lossy(&stderr).into_owned();
             if !diags.is_empty() {
-                let prefix = diags
-                    .iter()
-                    .map(|d| format!("[sandbox] {d}\n"))
-                    .collect::<String>();
-                se = format!("{prefix}{se}");
+                let mut prefix = String::new();
+                for d in &diags {
+                    if d.starts_with(crate::sandbox::RING3B_NETNS_DIAG_PREFIX) {
+                        crate::sandbox::warn_ring3b_fallback_once(d);
+                    } else {
+                        prefix.push_str(&format!("[sandbox] {d}\n"));
+                    }
+                }
+                if !prefix.is_empty() {
+                    se = format!("{prefix}{se}");
+                }
             }
             Ok((code, String::from_utf8_lossy(&stdout).into_owned(), se))
         }
@@ -694,7 +716,7 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
     let sandbox = sandbox_hook
         .as_deref()
         .and_then(ShellSandbox::sandbox_config)
-        .unwrap_or_default();
+        .unwrap_or_else(SandboxConfig::unconfined);
     let requested_secs = a.timeout_seconds.unwrap_or_else(|| ctx_timeout(&inp));
     let secs = exec_cfg
         .max_timeout_secs

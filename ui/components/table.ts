@@ -3,7 +3,7 @@
 import type { CommandSpec, JsonSchema } from '../core/dispatch';
 import { type Capability, defaultUndoStack } from '../core/doors';
 import { type DrivableHandle, type JsonObject, type JsonValue, attachDrivable } from '../core/drivable';
-import { isEditableElement, registerEscapePreemptor } from '../core/focus';
+import { isEditableElement, isElementInert, registerEscapePreemptor } from '../core/focus';
 import { type FormatKind, MISSING_VALUE, copyText, formatNumber, formatValue } from '../core/format';
 import type { QueryCompleteness, QueryResult } from '../core/mount';
 import { attachPress } from '../core/press';
@@ -618,8 +618,8 @@ export class ImpTable<T = JsonObject> extends ElementBase {
     const input = Object.assign(el(this.ownerDocument, 'input', 'editor'), { type: 'text', value: prior == null ? '' : String(prior) });
     attr(input, 'aria-label', col.header);
     this._edit = { key, colId, input, ac }; this._syncPin();
-    registerEscapePreemptor(() => (this._edit ? (this._cancelEdit(true), true) : false), ac.signal);
-    input.addEventListener('blur', () => { if (this._edit?.input === input) this._cancelEdit(false); }, { signal: ac.signal });
+    registerEscapePreemptor(() => (this._edit && !isElementInert(this) ? (this._cancelEdit(true), true) : false), ac.signal);
+    input.addEventListener('blur', (e) => { if (isElementInert(this) || (e.relatedTarget instanceof Element && e.relatedTarget.closest('[data-imp-preserve-overlays]'))) return; if (this._edit?.input === input) this._cancelEdit(false); }, { signal: ac.signal });
     input.addEventListener('keydown', (e) => {
       if (e.isComposing || (e.key !== 'Escape' && e.key !== 'Enter')) return;
       e.preventDefault(); e.stopImmediatePropagation();

@@ -28,55 +28,10 @@
 
     :scope[busy] { cursor: progress; }
     :scope[disabled] { cursor: not-allowed; }
-  }
 
-  @scope (imp-form) {
-    select[data-imp-enum] {
-      box-sizing: border-box;
+    imp-select[data-imp-enum] {
       inline-size: 100%;
-      block-size: var(--imp-control-md);
-      padding-inline: var(--imp-space-3);
-      border-style: solid;
-      border-width: var(--imp-border-width);
-      border-color: var(--imp-border-strong);
-      border-radius: var(--imp-radius-md);
-      background-color: var(--imp-surface-2);
-      color: var(--imp-fg);
-      font-family: var(--imp-font-sans);
-      font-size: var(--imp-fs-base);
-      line-height: var(--imp-lh-control);
-      transition-property: opacity;
-      transition-duration: var(--imp-duration-fast);
-      transition-timing-function: var(--imp-ease-standard);
-    }
-
-    select[data-imp-enum]:focus-visible {
-      outline: 2px solid var(--imp-focus-ring);
-      outline-offset: 2px;
-      border-color: var(--imp-accent);
-    }
-
-    select[data-imp-enum][aria-invalid='true'] {
-      border-color: var(--imp-danger);
-    }
-
-    select[data-imp-enum]:disabled {
-      opacity: 0.46;
-      cursor: not-allowed;
-    }
-
-    @media (any-pointer: coarse) {
-      select[data-imp-enum] { min-block-size: var(--imp-touch-min); }
-    }
-
-    @media (forced-colors: active) {
-      select[data-imp-enum] {
-        background-color: Field;
-        color: FieldText;
-        border-color: ButtonBorder;
-      }
-      select[data-imp-enum]:focus-visible { outline: 2px solid Highlight !important; outline-offset: 2px; }
-      select[data-imp-enum]:disabled { opacity: 1; color: GrayText; border-color: GrayText; }
+      min-inline-size: var(--imp-space-0);
     }
   }
 }

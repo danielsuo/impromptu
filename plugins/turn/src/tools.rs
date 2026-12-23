@@ -88,6 +88,18 @@ pub trait ToolAuthorizer: Send + Sync {
         doors: &BTreeMap<String, DoorClass>,
     ) -> Option<Vec<String>>;
 
+    /// Returns the prefix-stable subset of authorized tools exposed directly in top-level model
+    /// `tool_specs` (defaults to [`ToolAuthorizer::filter_tool_names`]). Authorizers that defer
+    /// secondary tools behind lazy discovery keep them in `filter_tool_names` (so `codemode`
+    /// `tool_search` / `tool_execute` can discover and invoke them) while omitting them here.
+    fn filter_visible_tool_names(
+        &self,
+        state: &TurnState,
+        doors: &BTreeMap<String, DoorClass>,
+    ) -> Option<Vec<String>> {
+        self.filter_tool_names(state, doors)
+    }
+
     fn check_call<'a>(
         &'a self,
         state: &'a TurnState,
@@ -553,12 +565,30 @@ impl FuncToolExt for Func {
     }
 }
 
+/// Sorts and deduplicates `tool_specs` deterministically by tool name (`BTreeMap`) so serialized
+/// prompt tool declarations remain byte-identical across plugin discovery and registration orders.
+pub fn sort_tool_specs(specs: &mut Vec<Value>) {
+    let mut ordered: BTreeMap<String, Value> = BTreeMap::new();
+    let mut unnamed = Vec::new();
+    for spec in specs.drain(..) {
+        match spec["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => {
+                ordered.insert(name.to_string(), spec);
+            }
+            None => unnamed.push(spec),
+        }
+    }
+    specs.extend(ordered.into_values());
+    specs.extend(unnamed);
+}
+
 /// Tool registration, policy enforcement, and parallel checked execution.
 pub trait ContextToolExt {
     fn tool(&mut self, func: Func) -> &mut Self;
     fn tool_doors(&self) -> BTreeMap<String, DoorClass>;
     fn base_tool_specs(&self) -> Vec<Value>;
     fn authorized_tool_names(&self) -> Option<Vec<String>>;
+    fn visible_tool_names(&self) -> Option<Vec<String>>;
     fn apply_tool_policy_now(&mut self);
     fn take_nested_effects(&mut self) -> Option<Arc<NestedSideEffects>>;
     fn invoke_tools_checked<'a>(
@@ -592,6 +622,7 @@ impl ContextToolExt for Context {
                 .unwrap_or_default();
             st.tool_specs.retain(|v| v["name"].as_str() != Some(fname.as_str()));
             st.tool_specs.push(spec);
+            sort_tool_specs(&mut st.tool_specs);
             self.extensions.insert(st);
         }
         self.func(func)
@@ -606,7 +637,10 @@ impl ContextToolExt for Context {
     }
 
     fn base_tool_specs(&self) -> Vec<Value> {
-        self.funcs.iter().filter_map(|f| f.tool_schema().cloned()).collect()
+        let mut specs: Vec<Value> =
+            self.funcs.iter().filter_map(|f| f.tool_schema().cloned()).collect();
+        sort_tool_specs(&mut specs);
+        specs
     }
 
     fn authorized_tool_names(&self) -> Option<Vec<String>> {
@@ -639,8 +673,21 @@ impl ContextToolExt for Context {
         }
     }
 
+    fn visible_tool_names(&self) -> Option<Vec<String>> {
+        let doors = self.tool_doors();
+        let st = self.turn_state();
+        if let Some(auth) = self.extensions.get::<Arc<dyn ToolAuthorizer>>() {
+            auth.filter_visible_tool_names(&st, &doors)
+        } else {
+            self.authorized_tool_names()
+        }
+    }
+
     fn apply_tool_policy_now(&mut self) {
-        if let Some(allow) = self.authorized_tool_names() {
+        if self.turn_state().preserve_wire_tool_specs {
+            return;
+        }
+        if let Some(allow) = self.visible_tool_names() {
             self.update_turn_state(|st| {
                 st.apply_patch(StatePatch { allow_tools: Some(allow), ..Default::default() });
             });

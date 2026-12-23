@@ -2,6 +2,7 @@
 # Hermetic red-green regression tests for G1-OSS, G2-OSS, and G3 verifier gates
 # in verifiers/doctor.sh, verifiers/test.sh, and verifiers/pre_push_audit.sh.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -61,9 +62,51 @@ make_fixture() {
     "${dest}/plugins/flywheel/skills/flywheel/references" \
     "${dest}/ui/scripts" "${dest}/verifiers" "${dest}/.github/workflows"
 
-  for f in Cargo.toml LICENSE README.md TODO.md; do
+  for f in Cargo.toml LICENSE; do
     [[ -f "${ROOT}/${f}" ]] && cp -a "${ROOT}/${f}" "${dest}/"
   done
+  printf '# Impromptu Fixture\nSee `ARCHITECTURE.md` and `specs/README.md`.\n' > "${dest}/README.md"
+  cat > "${dest}/ARCHITECTURE.md" <<'EOF'
+# Architecture
+
+### Crate Inventory & Direct Workspace Dependencies
+
+-   `plugins/store/` (`impromptu_store`): Minimal fixture store crate.
+EOF
+  mkdir -p "${dest}/specs"
+  cat > "${dest}/specs/sample.md" <<'EOF'
+---
+title: Sample Spec
+status: draft
+summary: Minimal fixture specification.
+updated: 2026-12-22
+---
+
+# Sample Spec
+EOF
+  cat > "${dest}/specs/README.md" <<'EOF'
+# Specs
+
+## Index
+
+### `draft`
+
+| Spec | Summary | Updated |
+|---|---|---|
+| [`sample.md`](sample.md) | Minimal fixture specification. | 2026-12-22 |
+
+### `review`
+
+*None yet.*
+
+### `active`
+
+*None yet.*
+
+### `landed`
+
+*None yet.*
+EOF
   cp -a "${ROOT}/plugins/store/Cargo.toml" "${dest}/plugins/store/Cargo.toml"
   cp -a "${ROOT}/plugins/store/plugin.toml" "${dest}/plugins/store/plugin.toml"
   cp -a "${ROOT}/ui/theme/tokens.css" "${dest}/ui/theme/tokens.css"
@@ -71,13 +114,24 @@ make_fixture() {
     [[ -f "${ROOT}/ui/dist/${f}" ]] && cp -a "${ROOT}/ui/dist/${f}" "${dest}/ui/dist/${f}"
   done
   cp -a "${ROOT}/ui/tests/common.rs" "${ROOT}/ui/tests/impromptu_ui_common.rs" "${dest}/ui/tests/"
-  cp -a "${ROOT}/verifiers/README.md" "${ROOT}/verifiers/doctor.sh" \
+  cp -a "${ROOT}/verifiers/doctor.sh" \
     "${ROOT}/verifiers/_js_minify.py" \
+    "${ROOT}/verifiers/_path_guards.py" \
     "${ROOT}/verifiers/compile.sh" "${ROOT}/verifiers/test.sh" \
     "${ROOT}/verifiers/mutants.sh" "${ROOT}/verifiers/pre_push_audit.sh" "${dest}/verifiers/"
+  printf '# Verifiers Fixture\nRun `verifiers/doctor.sh`.\n' > "${dest}/verifiers/README.md"
   cp -a "${ROOT}/ui/scripts/build_frontend.sh" "${dest}/ui/scripts/"
   printf '# core\nSee plugins/README.md, imp/README.md, src/lib.rs\n' > "${dest}/core/README.md"
-  printf '# plugins\nplugins/store/ Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker Skills Console Telemetry Tracing Tape\n' > "${dest}/plugins/README.md"
+  cat > "${dest}/plugins/README.md" <<'EOF'
+# plugins
+
+Context Event Func Source emit Plugin core::child
+Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker Skills Console Telemetry Tracing Tape
+
+## 4. Current Plugin Catalog
+
+-   **`store`** (`plugins/store/`): Minimal fixture store crate.
+EOF
   printf '# store\n' > "${dest}/plugins/store/README.md"
   printf '# imp\ncore/README.md plugins/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n' > "${dest}/imp/README.md"
   printf '#[test] fn store_smoke() {}\n' > "${dest}/plugins/store/tests/s_test.rs"
@@ -126,22 +180,87 @@ assert_pass \
   "clean fixture passes verifiers/doctor.sh --strict" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
 
-# 2. G1-OSS: TODO.md internal-symbol leak & .github/workflows/release.yml local paths.
-cp "${FIX}/TODO.md" "${TMP_ROOT}/TODO.md.bak"
-printf '\n- Internal ref %s%s/foo\n' "goo" "gle3" >> "${FIX}/TODO.md"
+# 2. G1-OSS: specs/**/*.md internal-symbol leak, specs-index-sync, & .github/workflows/release.yml local paths.
+cp "${FIX}/specs/sample.md" "${TMP_ROOT}/sample.md.bak"
+cp "${FIX}/specs/README.md" "${TMP_ROOT}/specs_README.md.bak"
+printf '\n- Internal ref %s%s/foo\n' "goo" "gle3" >> "${FIX}/specs/sample.md"
 assert_fail_contains \
-  "G1-OSS doctor.sh catches internal-symbol leak in TODO.md" \
+  "G1-OSS doctor.sh catches internal-symbol leak in specs/sample.md" \
   "oss-leak-guard" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
-mv "${TMP_ROOT}/TODO.md.bak" "${FIX}/TODO.md"
+cp "${TMP_ROOT}/sample.md.bak" "${FIX}/specs/sample.md"
 
-mkdir -p "${FIX}/todo"
-printf '# Trust\n- Internal ref %s%s/foo\n' "goo" "gle3" > "${FIX}/todo/TRUST.md"
+mkdir -p "${FIX}/specs/adr"
+printf '# ADR 1\n- Internal ref %s%s/foo\n' "goo" "gle3" > "${FIX}/specs/adr/0001-trust.md"
 assert_fail_contains \
-  "G1-OSS doctor.sh catches internal-symbol leak in todo/TRUST.md" \
+  "G1-OSS doctor.sh catches internal-symbol leak in specs/adr/0001-trust.md" \
   "oss-leak-guard" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
-rm -rf "${FIX}/todo"
+printf '# ADR 1\nClean nested ADR does not require top-level index row.\n' > "${FIX}/specs/adr/0001-trust.md"
+assert_pass \
+  "specs-index-sync allows clean nested specs/adr/*.md without index row" \
+  "${DOCTOR_SH}" --root "${FIX}" --strict
+rm -rf "${FIX}/specs/adr"
+
+# 2b. specs-index-sync: frontmatter schema & 1:1 specs/README.md bijection.
+printf '# Missing Frontmatter\n' > "${FIX}/specs/sample.md"
+assert_fail_contains \
+  "specs-index-sync rejects missing YAML frontmatter" \
+  "specs-index-sync" \
+  "${DOCTOR_SH}" --root "${FIX}" --strict
+
+sed 's/^status: draft$/status: wip/' "${TMP_ROOT}/sample.md.bak" > "${FIX}/specs/sample.md"
+assert_fail_contains \
+  "specs-index-sync rejects invalid status" \
+  "invalid status" \
+  "${DOCTOR_SH}" --root "${FIX}" --strict
+
+sed 's/^updated: 2026-12-22$/updated: 2026-02-30/' "${TMP_ROOT}/sample.md.bak" > "${FIX}/specs/sample.md"
+assert_fail_contains \
+  "specs-index-sync rejects invalid calendar date" \
+  "invalid updated date" \
+  "${DOCTOR_SH}" --root "${FIX}" --strict
+
+sed 's/^status: draft$/status: active/' "${TMP_ROOT}/sample.md.bak" > "${FIX}/specs/sample.md"
+assert_fail_contains \
+  "specs-index-sync rejects section/status mismatch" \
+  "indexed under" \
+  "${DOCTOR_SH}" --root "${FIX}" --strict
+
+sed 's/^summary: .*/summary: Drifted summary./' "${TMP_ROOT}/sample.md.bak" > "${FIX}/specs/sample.md"
+assert_fail_contains \
+  "specs-index-sync rejects summary drift" \
+  "summary mismatch" \
+  "${DOCTOR_SH}" --root "${FIX}" --strict
+
+sed 's/^updated: 2026-12-22$/updated: 2026-12-21/' "${TMP_ROOT}/sample.md.bak" > "${FIX}/specs/sample.md"
+assert_fail_contains \
+  "specs-index-sync rejects updated date drift" \
+  "updated mismatch" \
+  "${DOCTOR_SH}" --root "${FIX}" --strict
+cp "${TMP_ROOT}/sample.md.bak" "${FIX}/specs/sample.md"
+
+cp "${TMP_ROOT}/sample.md.bak" "${FIX}/specs/unindexed.md"
+assert_fail_contains \
+  "specs-index-sync rejects unindexed specs/*.md" \
+  "missing from specs/README.md" \
+  "${DOCTOR_SH}" --root "${FIX}" --strict
+rm -f "${FIX}/specs/unindexed.md"
+
+printf '| [`ghost.md`](ghost.md) | Missing file. | 2026-12-22 |\n' >> "${FIX}/specs/README.md"
+assert_fail_contains \
+  "specs-index-sync rejects dangling specs/README.md row" \
+  "does not exist" \
+  "${DOCTOR_SH}" --root "${FIX}" --strict
+
+cp "${TMP_ROOT}/specs_README.md.bak" "${FIX}/specs/README.md"
+printf '| [`sample.md`](sample.md) | Minimal fixture specification. | 2026-12-22 |\n' >> "${FIX}/specs/README.md"
+assert_fail_contains \
+  "specs-index-sync rejects duplicate specs/README.md row" \
+  "duplicate index entry" \
+  "${DOCTOR_SH}" --root "${FIX}" --strict
+mv "${TMP_ROOT}/specs_README.md.bak" "${FIX}/specs/README.md"
+rm -f "${TMP_ROOT}/sample.md.bak"
 
 cp "${FIX}/.github/workflows/release.yml" "${TMP_ROOT}/release.yml.bak"
 python3 - "${FIX}/.github/workflows/release.yml" <<'PY'
@@ -171,21 +290,21 @@ assert_fail_contains \
 mv "${TMP_ROOT}/release.yml.bak" "${FIX}/.github/workflows/release.yml"
 
 # 3. G2-OSS: 0-byte docs, stray *.orig/*.rej, bare mkdtemp/tempdir, and post-run /tmp orphan check.
-mkdir -p "${FIX}/docs"
-: > "${FIX}/docs/empty_truncated.md"
+mkdir -p "${FIX}/specs/adr"
+: > "${FIX}/specs/adr/empty_truncated.md"
 assert_fail_contains \
   "G2-OSS doctor.sh catches 0-byte .md doc file" \
   "0-byte doc file" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
-rm -f "${FIX}/docs/empty_truncated.md"
+rm -f "${FIX}/specs/adr/empty_truncated.md"
 
 # Positive: 0-byte .gitkeep and __init__.py are allowed.
-: > "${FIX}/docs/.gitkeep"
-: > "${FIX}/docs/__init__.py"
+: > "${FIX}/specs/adr/.gitkeep"
+: > "${FIX}/specs/adr/__init__.py"
 assert_pass \
   "G2-OSS doctor.sh allows 0-byte .gitkeep and __init__.py" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
-rm -rf "${FIX}/docs"
+rm -rf "${FIX}/specs/adr"
 
 printf 'stray\n' > "${FIX}/core/src/lib.rs.orig"
 assert_fail_contains \
@@ -278,6 +397,121 @@ assert_fail_contains \
   "imp_leaked_orphan_999" \
   "${TEST_SH}" --check-tmp-orphans "${MOCK_SNAP}" "${MOCK_TMP}"
 rm -rf "${MOCK_TMP}/imp_leaked_orphan_999"
+
+# G2-OSS test.sh passes --features bin-assets for impromptu_ui / health_probes_test
+# (matches ui/Cargo.toml required-features = ["bin-assets"]) across Stage 2, --fast, and Tier 0.
+UI_FEAT_WS="${TMP_ROOT}/ui_feat_ws"
+UI_FEAT_BIN="${TMP_ROOT}/ui_feat_bin"
+UI_FEAT_LOG="${TMP_ROOT}/ui_feat_cargo.log"
+mkdir -p "${UI_FEAT_WS}/verifiers" "${UI_FEAT_WS}/ui/tests" "${UI_FEAT_WS}/ui/src" "${UI_FEAT_BIN}"
+cp -a "${ROOT}/Cargo.toml" "${UI_FEAT_WS}/Cargo.toml"
+cp -a "${ROOT}/ui/Cargo.toml" "${UI_FEAT_WS}/ui/Cargo.toml"
+cp -a "${ROOT}/verifiers/_cargo_env.sh" "${ROOT}/verifiers/test.sh" "${UI_FEAT_WS}/verifiers/"
+: > "${UI_FEAT_WS}/ui/tests/health_probes_test.rs"
+: > "${UI_FEAT_WS}/ui/src/lib.rs"
+cat > "${UI_FEAT_BIN}/node" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "${UI_FEAT_BIN}/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${UI_FEAT_LOG}"
+sub="${1:-}"
+shift || true
+if [[ "${sub}" == "metadata" ]]; then
+  printf '{"packages":[{"name":"impromptu_ui"}]}\n'
+  exit 0
+fi
+if [[ "${sub}" != "test" ]]; then
+  exit 0
+fi
+is_ui=0
+has_bin_assets=0
+has_health_probes=0
+prev=""
+for arg in "$@"; do
+  if [[ "${prev}" == "-p" && "${arg}" == "impromptu_ui" ]]; then
+    is_ui=1
+  elif [[ "${prev}" == "--features" && ",${arg}," == *",bin-assets,"* ]]; then
+    has_bin_assets=1
+  elif [[ "${arg}" == --features=* && ",${arg#--features=}," == *",bin-assets,"* ]]; then
+    has_bin_assets=1
+  elif [[ "${arg}" == "--all-features" ]]; then
+    has_bin_assets=1
+  elif [[ "${prev}" == "--test" && "${arg}" == "health_probes_test" ]]; then
+    has_health_probes=1
+  fi
+  prev="${arg}"
+done
+if [[ "${is_ui}" == "1" ]]; then
+  if [[ "${has_health_probes}" == "1" && "${has_bin_assets}" == "0" ]]; then
+    echo "error: target \`health_probes_test\` in package \`impromptu_ui\` requires the features: \`bin-assets\`" >&2
+    exit 101
+  fi
+  if [[ "${UI_FEAT_WAIT_FOR_HEALTH_PROBES:-0}" == "1" && "${has_health_probes}" == "0" ]]; then
+    exit 0
+  fi
+  if [[ "${has_bin_assets}" == "0" ]]; then
+    echo "error: expected --features bin-assets on impromptu_ui cargo test: $*" >&2
+    exit 102
+  fi
+  # Sentinel exit stops test.sh before its host-global /tmp orphan scan and CLI smoke.
+  exit 77
+fi
+exit 0
+EOF
+chmod +x "${UI_FEAT_BIN}/node" "${UI_FEAT_BIN}/cargo"
+
+run_ui_feat_probe() {
+  local wait_hp="$1"
+  shift
+  : > "${UI_FEAT_LOG}"
+  local rc=0
+  local out=""
+  out="$(
+    env -u IMP_REQUIRE_CDP -u IMP_CHANGED_FILES \
+      PATH="${UI_FEAT_BIN}:${PATH}" \
+      NODE_BIN="${UI_FEAT_BIN}/node" \
+      SWARM_TMP_ROOT="${TMP_ROOT}" \
+      UI_FEAT_LOG="${UI_FEAT_LOG}" \
+      UI_FEAT_WAIT_FOR_HEALTH_PROBES="${wait_hp}" \
+      "${UI_FEAT_WS}/verifiers/test.sh" "$@" 2>&1
+  )" || rc=$?
+  if [[ "${rc}" -ne 77 ]]; then
+    echo "rc=${rc}"
+    echo "${out}"
+    echo "cargo.log:"
+    cat "${UI_FEAT_LOG}"
+    return 1
+  fi
+  return 0
+}
+
+assert_pass "test.sh Stage 2 passes --features bin-assets for health_probes_test" \
+  run_ui_feat_probe 1 --changed-file README.md
+assert_pass "test.sh --fast workspace fallback passes --features bin-assets for health_probes_test" \
+  run_ui_feat_probe 1 --fast --changed-file Cargo.toml
+assert_pass "test.sh --fast workspace feature:* passes --features bin-assets for health_probes_test" \
+  run_ui_feat_probe 1 --fast --changed-file Cargo.toml --changed-file ui/src/lib.rs
+assert_pass "test.sh --fast affected ui crate (feature:*) passes --features bin-assets for health_probes_test" \
+  run_ui_feat_probe 1 --fast --changed-file ui/src/lib.rs
+assert_pass "test.sh --fast affected ui crate (UI_CLASS=none) passes --features bin-assets for health_probes_test" \
+  run_ui_feat_probe 1 --fast --changed-file ui
+assert_pass "test.sh Tier 0 --fast ui passes --features bin-assets" \
+  run_ui_feat_probe 1 --fast ui
+assert_pass "test.sh Tier 0 --fast impromptu_ui passes --features bin-assets" \
+  run_ui_feat_probe 1 --fast impromptu_ui
+assert_pass "test.sh Tier 0 ui/tests/health_probes_test.rs passes --features bin-assets" \
+  run_ui_feat_probe 1 ui/tests/health_probes_test.rs
+assert_pass "test.sh Tier 0 ui defaults to --features bin-assets" \
+  run_ui_feat_probe 0 ui
+assert_pass "test.sh Tier 0 impromptu_ui defaults to --features bin-assets" \
+  run_ui_feat_probe 0 impromptu_ui
+assert_fail_contains \
+  "test.sh Tier 0 respects explicit --no-default-features override (and probe catches missing bin-assets)" \
+  "requires the features: \`bin-assets\`" \
+  run_ui_feat_probe 1 ui/tests/health_probes_test.rs --no-default-features
 
 # 4. G3: .imp-* CSS/token class & state-variant coverage in ui/.
 cat > "${FIX}/ui/static/fake_g3_check.ts" <<'EOF'

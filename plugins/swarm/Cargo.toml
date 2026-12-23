@@ -9,7 +9,7 @@ autotests = false
 
 [features]
 default = []
-store = ["dep:impromptu_store", "dep:nix", "dep:pulldown-cmark", "dep:toml_edit"]
+store = ["dep:impromptu_knowledge", "dep:impromptu_store", "dep:nix", "dep:pulldown-cmark", "dep:toml_edit"]
 
 [[bin]]
 name = "impromptu-swarm"
@@ -40,6 +40,11 @@ path = "tests/goal_sync_test.rs"
 required-features = ["store"]
 
 [[test]]
+name = "goal_pm_test"
+path = "tests/goal_pm_test.rs"
+required-features = ["store"]
+
+[[test]]
 name = "wake_router_test"
 path = "tests/wake_router_test.rs"
 required-features = ["store"]
@@ -62,11 +67,6 @@ required-features = ["store"]
 [[test]]
 name = "lifecycle_test"
 path = "tests/lifecycle_test.rs"
-required-features = ["store"]
-
-[[test]]
-name = "node_watch_test"
-path = "tests/node_watch_test.rs"
 required-features = ["store"]
 
 [[test]]
@@ -95,8 +95,23 @@ path = "tests/role_fork_test.rs"
 required-features = ["store"]
 
 [[test]]
+name = "agent_types_test"
+path = "tests/agent_types_test.rs"
+required-features = ["store"]
+
+[[test]]
 name = "pause_checkpoint_test"
 path = "tests/pause_checkpoint_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "swarm_property_test"
+path = "tests/swarm_property_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "waiting_test"
+path = "tests/waiting_test.rs"
 required-features = ["store"]
 
 [dependencies]
@@ -104,6 +119,7 @@ impromptu_turn.workspace = true
 async-trait.workspace = true
 globset.workspace = true
 impromptu_core.workspace = true
+impromptu_knowledge = { workspace = true, optional = true }
 impromptu_store = { workspace = true, optional = true }
 nix = { workspace = true, optional = true }
 pulldown-cmark = { workspace = true, optional = true }
@@ -123,7 +139,10 @@ impromptu_shell.workspace = true
 impromptu_skills.workspace = true
 impromptu_store.workspace = true
 impromptu_tape.workspace = true
+impromptu_tasks.workspace = true
 impromptu_turn.workspace = true
 impromptu_workspace.workspace = true
+proptest = "1.11"
+stateright = "0.31"
 tempfile.workspace = true
 toml.workspace = true

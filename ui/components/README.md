@@ -59,6 +59,11 @@ Custom Elements reference.
 :                         :                     : `aria-describedby`, `aria-invalid`,   :
 :                         :                     : `44px` coarse touch min-height,       :
 :                         :                     : `16px` mobile font-size.              :
+| `<imp-filter-box>`,     | `filter_box.ts`     | Expandable `<imp-input type="search">`|
+: `defineFilterBox`       :                     : + optional toggleable `<imp-chip>`    :
+:                         :                     : shortcuts (`aria-pressed`), active    :
+:                         :                     : state, `preserveDom` chip sync, and   :
+:                         :                     : two-stage `Escape` (clear -> close).  :
 | `<imp-tabs>`,           | `tabs.ts`           | Roving `tabindex` (`0`/`-1`),         |
 : `createTabs`,           :                     : `role="tablist"` + `role="tab"` +     :
 : `createChip`            :                     : `aria-selected`,                      :
@@ -178,4 +183,4 @@ Custom Elements reference.
 2. **Dialogs, Popovers & Linear Motion (`<= 220ms`):** Use `ui/core/motion.ts` (`spring`, `presence`, `glide`, `animateScroll`, `isReducedMotion`) alongside `@starting-style` / popover origin positioning.
 3. **Reduced motion:** All WAAPI helpers (`isReducedMotion()`) and CSS transitions/animations collapse to instant under `@media (prefers-reduced-motion: reduce)` while preserving synchronous dismiss cleanup.
 4. **Build & Check:** Run `./ui/scripts/build_frontend.sh` after editing any `.ts`/`.css` file; `ui/src/asset_pack.rs` serves `ui/dist/asset_manifest.json` ESM modules under `/assets/<sha16>/ui/*`.
-5. **UI Skill Suite:** Layout plumbing, widget archetypes, and stateful interaction contracts live in `ui/skills/{create-layout,ui-widgets,ui-interactions,web-ui-design,ui-craft,ui-animations}/SKILL.md`.
+5. **UI Skill Suite:** Layout plumbing, widget archetypes, and stateful interaction contracts live in `ui/skills/{create-layout,ui-animations,ui-construct,ui-craft,ui-interactions,ui-widgets,web-ui-design}/SKILL.md`.

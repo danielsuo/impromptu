@@ -11,19 +11,16 @@ use crate::edges::{configure_swarm_store, with_swarm_watch_defaults, DEFAULT_STA
 use crate::process::{depth_from_env, opt_trimmed, parent_from_env};
 use crate::review_gate::DEFAULT_REVIEWER_ROLE_TAG;
 use crate::spawn::PROC_SCHEME;
-use crate::task_dag::NodeWatch;
 use crate::tools::register_swarm_domain_tools;
 use impromptu_core::{lock_or_recover, Context, Event, EventQueue, Func, Input, Output};
 use impromptu_core::config::{
     append_system_prompt,
     config_path,
-    match_role_entry,
     resolve_path,
-    try_load_config_section,
 };
 use impromptu_turn::ContextTurnExt;
 use impromptu_store::{
-    caller_for_store_ctx, ensure_store_daemon, epoch_now_ms, is_memory_target,
+    caller_for_store_ctx, ensure_store_daemon_for_target, epoch_now_ms, is_memory_target,
     is_remote_store_target, parse_store_override, parse_stores_value,
     resolve_shared_store_socket_path, store_tool_routed, watcher::STEER_EVENT_KIND, AttachedStore,
     Caller, EphemeralStore, EphemeralStoreDir, EphemeralStoreMode, RpcStoreOpener, Store,
@@ -130,12 +127,28 @@ pub const REPLY_BOUNDARY_PROMPT: &str =
 /// priority `0` so `app.shutdown` ordering against `imp.run.heartbeat_stop` stays unchanged).
 const AGENT_STORE_CURSOR_PRIORITY: i32 = -100;
 
+/// Maximum times a single uncommitted turn-triggering `StoreEvent` `seq` may be dispatched across
+/// hard crashes before `agent-store-cursor` denies and advances past it to prevent crash loops.
+/// Graceful shutdowns (`stopping` / `force_stop`) refund the in-flight attempt.
+pub const MAX_WAKE_CRASH_ATTEMPTS: u32 = 3;
+const MAX_TRACKED_WAKE_ATTEMPTS: usize = 64;
+const MAX_COMPLETED_DISPATCH_IDS: usize = 256;
+const WAKE_ATTEMPTS_STATE_KEY: &str = "wake-attempts";
+pub const EVENT_WAKE_RETRY_EXHAUSTED: &str = "wake.retry_exhausted";
+
 #[derive(Default)]
 struct DeferredCursorState {
     /// Emitted turn-triggering `StoreEvent` seqs not yet committed by a finished turn.
     unacked: BTreeSet<u64>,
     /// Subset of `unacked` dispatched into the currently active turn.
     delivered_in_turn: BTreeSet<u64>,
+    /// Durable `wake.deliver` seqs mirrored for direct `parent_sink` fork recovery/follow-up
+    /// pushes (`fork_dispatch_id -> seq`), held unacked until that pushed turn completes.
+    dispatch_seqs: BTreeMap<String, u64>,
+    /// `fork_dispatch_id`s delivered into the currently active turn.
+    delivered_dispatches: BTreeSet<String>,
+    /// Recently completed `fork_dispatch_id`s whose mirrored `StoreEvent` may arrive afterwards.
+    completed_dispatches: std::collections::VecDeque<String>,
     /// Highest `seq` passed to `cursor_advance` by `StoreWatcher`.
     staged_head: u64,
     /// Highest `seq` known to be persisted in `watcher_cursors`.
@@ -198,10 +211,13 @@ impl DeferredWatcherCursor {
         Ok(())
     }
 
-    fn mark_delivered(&self, seq: u64) {
+    fn mark_delivered(&self, seq: u64) -> bool {
         let mut st = lock_or_recover(&self.state);
         if st.unacked.contains(&seq) {
             st.delivered_in_turn.insert(seq);
+            true
+        } else {
+            false
         }
     }
 
@@ -209,8 +225,48 @@ impl DeferredWatcherCursor {
         lock_or_recover(&self.state).delivered_in_turn.iter().copied().max()
     }
 
-    fn discard_turn(&self) {
-        lock_or_recover(&self.state).delivered_in_turn.clear();
+    fn mark_dispatch_delivered(&self, dispatch_id: &str) {
+        let mut st = lock_or_recover(&self.state);
+        st.delivered_dispatches.insert(dispatch_id.to_string());
+        if let Some(&seq) = st.dispatch_seqs.get(dispatch_id) {
+            if st.unacked.contains(&seq) {
+                st.delivered_in_turn.insert(seq);
+            }
+        }
+    }
+
+    /// Binds a suppressed durable `wake.deliver` `seq` (mirrored for a direct `parent_sink` push)
+    /// to its `fork_dispatch_id` so the cursor stays behind `seq` until that pushed turn commits.
+    fn bind_pushed_dispatch(
+        &self,
+        store: &Store,
+        principal: &str,
+        dispatch_id: &str,
+        seq: u64,
+    ) -> Result<(), String> {
+        let already_done = {
+            let mut st = lock_or_recover(&self.state);
+            if st.completed_dispatches.iter().any(|d| d == dispatch_id) {
+                true
+            } else {
+                st.dispatch_seqs.insert(dispatch_id.to_string(), seq);
+                if st.delivered_dispatches.contains(dispatch_id) && st.unacked.contains(&seq) {
+                    st.delivered_in_turn.insert(seq);
+                }
+                false
+            }
+        };
+        if already_done {
+            self.ack_seq(store, principal, seq)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn discard_turn(&self) -> Vec<u64> {
+        let mut st = lock_or_recover(&self.state);
+        st.delivered_dispatches.clear();
+        std::mem::take(&mut st.delivered_in_turn).into_iter().collect()
     }
 
     /// Acknowledges a single `seq` intercepted outside the trunk's turn loop (e.g. routed to a
@@ -234,54 +290,193 @@ impl DeferredWatcherCursor {
         Ok(())
     }
 
-    fn commit_turn(&self, store: &Store, principal: &str) -> Result<(), String> {
-        let target = {
+    fn commit_turn(&self, store: &Store, principal: &str) -> Result<Vec<u64>, String> {
+        let (target, committed_seqs) = {
             let mut st = lock_or_recover(&self.state);
-            let delivered = std::mem::take(&mut st.delivered_in_turn);
-            for s in delivered {
+            let mut delivered = std::mem::take(&mut st.delivered_in_turn);
+            let dispatches = std::mem::take(&mut st.delivered_dispatches);
+            for id in dispatches {
+                if let Some(seq) = st.dispatch_seqs.remove(&id) {
+                    delivered.insert(seq);
+                }
+                st.completed_dispatches.push_back(id);
+                while st.completed_dispatches.len() > MAX_COMPLETED_DISPATCH_IDS {
+                    st.completed_dispatches.pop_front();
+                }
+            }
+            for &s in &delivered {
                 st.unacked.remove(&s);
+            }
+            {
+                let DeferredCursorState { dispatch_seqs, unacked, .. } = &mut *st;
+                dispatch_seqs.retain(|_, seq| unacked.contains(seq));
             }
             let safe = match st.unacked.first().copied() {
                 Some(oldest) => oldest.saturating_sub(1),
                 None => st.staged_head,
             };
-            (safe > st.committed).then_some(safe)
+            ((safe > st.committed).then_some(safe), delivered.into_iter().collect::<Vec<_>>())
         };
         if let Some(safe) = target {
             let persisted = self.persist_monotonic(store, principal, safe)?;
             self.observe_persisted(persisted);
         }
-        Ok(())
+        Ok(committed_seqs)
     }
+}
+
+fn wake_attempts_node_id(principal: &str) -> Option<(String, String)> {
+    let bare = strip_agent_prefix(principal).trim();
+    if bare.is_empty() {
+        return None;
+    }
+    let owner = crate::actors::canonical_actor_id(bare).ok()?;
+    if !owner.starts_with("agent:") {
+        return None;
+    }
+    let id = impromptu_store::format_state_node_id(&owner, WAKE_ATTEMPTS_STATE_KEY).ok()?;
+    Some((owner, id))
+}
+
+fn mutate_wake_attempts(
+    store: &Store,
+    principal: &str,
+    mut f: impl FnMut(&mut BTreeMap<u64, u32>) -> bool,
+) -> Option<BTreeMap<u64, u32>> {
+    let (owner, id) = wake_attempts_node_id(principal)?;
+    let existing = store.node_get(&id).ok().flatten().filter(|n| !n.deleted && n.owner == owner);
+    let mut map: BTreeMap<u64, u32> = existing
+        .as_ref()
+        .and_then(|n| n.body.get("attempts"))
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| Some((k.parse::<u64>().ok()?, v.as_u64()? as u32)))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !f(&mut map) {
+        return Some(map);
+    }
+    while map.len() > MAX_TRACKED_WAKE_ATTEMPTS {
+        if let Some(oldest) = map.keys().next().copied() {
+            map.remove(&oldest);
+        }
+    }
+    let caller = Caller::new(strip_agent_prefix(principal));
+    let op = if map.is_empty() {
+        if existing.is_none() {
+            return Some(map);
+        }
+        impromptu_store::CommitOp::DeleteNode { id, actor: owner }
+    } else {
+        let obj: serde_json::Map<String, Value> =
+            map.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        impromptu_store::CommitOp::PutNode {
+            id: Some(id),
+            tags: vec!["state".into()],
+            owner,
+            body: json!({ "attempts": obj }),
+        }
+    };
+    let _ = store.commit_as(&caller, &[], &[op]);
+    Some(map)
+}
+
+fn record_wake_attempt(store: &Store, principal: &str, seq: u64) -> u32 {
+    if seq == 0 {
+        return 1;
+    }
+    let mut next_val = 1u32;
+    let _ = mutate_wake_attempts(store, principal, |map| {
+        let entry = map.entry(seq).or_insert(0);
+        *entry = entry.saturating_add(1);
+        next_val = *entry;
+        true
+    });
+    next_val
+}
+
+fn clear_wake_attempts(store: &Store, principal: &str, seqs: &[u64]) {
+    if seqs.is_empty() {
+        return;
+    }
+    let _ = mutate_wake_attempts(store, principal, |map| {
+        let mut changed = false;
+        for s in seqs {
+            changed |= map.remove(s).is_some();
+        }
+        changed
+    });
+}
+
+fn refund_wake_attempts(store: &Store, principal: &str, seqs: &[u64]) {
+    if seqs.is_empty() {
+        return;
+    }
+    let _ = mutate_wake_attempts(store, principal, |map| {
+        let mut changed = false;
+        for s in seqs {
+            if let Some(cur) = map.get_mut(s) {
+                changed = true;
+                if *cur <= 1 {
+                    map.remove(s);
+                } else {
+                    *cur -= 1;
+                }
+            }
+        }
+        changed
+    });
 }
 
 type CursorMap = BTreeMap<String, Arc<DeferredWatcherCursor>>;
 
-fn record_delivered_store_event(cursors: &CursorMap, payload: &Value) {
+fn record_delivered_store_event(cursors: &CursorMap, payload: &Value) -> Option<(String, u64)> {
     if payload.get("turn").and_then(Value::as_bool) != Some(true) {
-        return;
+        return None;
+    }
+    if let Some(did) = payload
+        .get(crate::role_fork::PAYLOAD_FORK_DISPATCH_ID)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        if payload.get("source").and_then(Value::as_str).is_some_and(|s| {
+            s == crate::role_fork::FORK_RECOVERY_SOURCE
+                || s == crate::role_fork::FORK_FOLLOWUP_SOURCE
+        }) {
+            for cursor in cursors.values() {
+                cursor.mark_dispatch_delivered(did);
+            }
+            return None;
+        }
     }
     if !payload.get("source").and_then(Value::as_str).is_some_and(|s| s.starts_with("store:")) {
-        return;
+        return None;
     }
-    let Some(seq) = payload.get("seq").and_then(Value::as_u64) else {
-        return;
-    };
+    let seq = payload.get("seq").and_then(Value::as_u64)?;
     let alias = payload
         .get("store_alias")
         .and_then(Value::as_str)
         .and_then(|s| opt_trimmed(Some(s)))
         .unwrap_or_else(|| DEFAULT_STORE_ALIAS.to_string());
     if let Some(cursor) = cursors.get(&alias) {
-        cursor.mark_delivered(seq);
+        if cursor.mark_delivered(seq) {
+            return Some((alias, seq));
+        }
     }
+    None
 }
 
 fn is_reviewer_watcher(role: Option<&str>, watch_targets: &[String]) -> bool {
-    role.is_some_and(|r| r.trim().eq_ignore_ascii_case("reviewer"))
-        || watch_targets
-            .iter()
-            .any(|t| t.trim().eq_ignore_ascii_case(DEFAULT_REVIEWER_ROLE_TAG))
+    let default_reviewer_role =
+        DEFAULT_REVIEWER_ROLE_TAG.strip_prefix("role:").unwrap_or(DEFAULT_REVIEWER_ROLE_TAG);
+    role.is_some_and(|r| {
+        let t = r.trim();
+        t.strip_prefix("role:").unwrap_or(t).eq_ignore_ascii_case(default_reviewer_role)
+    }) || watch_targets
+        .iter()
+        .any(|t| t.trim().eq_ignore_ascii_case(DEFAULT_REVIEWER_ROLE_TAG))
 }
 
 struct AgentWatcherHooks {
@@ -362,14 +557,21 @@ pub fn register_agent_spec(
                 .get(crate::activity::META_CONSUMED_WAKE_SEQ)
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let cursor_seq =
-                crate::edges::watcher_cursor_get(store, principal).ok().flatten().unwrap_or(0);
-            let next_consumed =
-                prev_consumed.max(cursor_seq).max(if was_active { prev_active_seq } else { 0 });
+            let cursor_opt = crate::edges::watcher_cursor_get(store, principal).ok().flatten();
+            let cursor_seq = cursor_opt.unwrap_or(0);
+            // When a persisted watcher cursor sits behind the interrupted turn's wake `seq`,
+            // `StoreWatcher` will replay that uncommitted wake on boot — do not prematurely mark
+            // it consumed in `meta.consumed_wake_seq` / `meta.last_turn_done_ms`.
+            let will_replay_active = was_active
+                && prev_active_seq > 0
+                && cursor_opt.is_some_and(|c| c < prev_active_seq);
+            let next_consumed = prev_consumed
+                .max(cursor_seq)
+                .max(if was_active && !will_replay_active { prev_active_seq } else { 0 });
             if next_consumed > prev_consumed {
                 obj.insert(crate::activity::META_CONSUMED_WAKE_SEQ.into(), json!(next_consumed));
             }
-            if was_active {
+            if was_active && !will_replay_active {
                 let now_ms = store.now_ms();
                 let prev_done = obj
                     .get(crate::activity::META_LAST_TURN_DONE_MS)
@@ -583,12 +785,55 @@ struct AttachmentOpenCtx<'a> {
     res_m: &'a mut Option<String>,
 }
 
+fn is_scoped_pm_watcher_principal(
+    principal: Option<&str>,
+    role: Option<&str>,
+    existing: Option<&crate::actors::Actor>,
+) -> bool {
+    if existing.is_some_and(crate::goal_pm::is_scoped_pm_shepherd_actor) {
+        return true;
+    }
+    principal.is_some_and(crate::goal_pm::is_pm_instance_principal)
+        && role.is_some_and(|r| {
+            r.trim()
+                .trim_start_matches("role:")
+                .eq_ignore_ascii_case(crate::goal_pm::ROLE_PM)
+        })
+        && std::env::var_os("IMP_GOAL_ID").is_some()
+}
+
+/// Restricts a scoped `pm-<id>` shepherd's `StoreWatcher` targets to its own canonical principal
+/// (plus any explicit non-`pm` targets), removing broad `pm` / `role:pm` / `agent:pm` fan-out.
+pub(crate) fn scope_pm_watcher_targets(principal: &str, targets: &[String]) -> Vec<String> {
+    let bare = strip_agent_prefix(principal.trim());
+    let canon = impromptu_store::backend::canonical_caller_principal(principal)
+        .unwrap_or_else(|_| format!("agent:{bare}"));
+    let mut out = vec![canon.clone()];
+    for raw in targets {
+        let t = raw.trim();
+        if t.is_empty()
+            || t.eq_ignore_ascii_case(bare)
+            || t.eq_ignore_ascii_case(&canon)
+            || t.eq_ignore_ascii_case(crate::goal_pm::ROLE_PM)
+            || t.eq_ignore_ascii_case(crate::goal_pm::TAG_ROLE_PM)
+            || t.eq_ignore_ascii_case("agent:pm")
+        {
+            continue;
+        }
+        if !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
 struct OpenedAttachment {
     slot: StoreSlot,
     attached: AttachedStore,
     wired: WiredStore,
     cursor: Option<Arc<DeferredWatcherCursor>>,
     reconcile_in_review: bool,
+    scoped_pm: bool,
 }
 
 fn wire_single_attachment(
@@ -647,10 +892,15 @@ fn wire_single_attachment(
         (sp, st)
     };
     let mut is_fork_principal = crate::role_fork::is_fork_process_env();
+    let mut is_scoped_pm =
+        is_scoped_pm_watcher_principal(att_p.as_deref(), att_r.as_deref(), None);
     if let Some(p) = att_p.as_deref() {
         let ex = actor_get(&store, p)?;
         if ex.as_ref().is_some_and(crate::role_fork::is_fork_actor) {
             is_fork_principal = true;
+        }
+        if is_scoped_pm_watcher_principal(Some(p), att_r.as_deref(), ex.as_ref()) {
+            is_scoped_pm = true;
         }
         if att.primary || oc.res_m.is_none() {
             let ex_m = ex.as_ref().and_then(|a| {
@@ -699,7 +949,14 @@ fn wire_single_attachment(
         primary: att.primary,
         watcher_bg: wbg,
     };
-    Ok(OpenedAttachment { slot, attached, wired, cursor: deferred_cursor, reconcile_in_review })
+    Ok(OpenedAttachment {
+        slot,
+        attached,
+        wired,
+        cursor: deferred_cursor,
+        reconcile_in_review,
+        scoped_pm: is_scoped_pm,
+    })
 }
 
 fn resolve_socket_and_ephemeral(
@@ -811,6 +1068,7 @@ pub fn wire_store_agent_lifecycle(
     };
     let mut cursor_map = CursorMap::new();
     let mut reconcile_targets: Vec<(WiredStore, String)> = Vec::new();
+    let mut scoped_pm_flags = Vec::with_capacity(atts.len());
     for att in &mut atts {
         let opened = wire_single_attachment(att, &mut open_ctx)?;
         if let Some(c) = opened.cursor {
@@ -821,6 +1079,7 @@ pub fn wire_store_agent_lifecycle(
                 reconcile_targets.push((opened.wired.clone(), p));
             }
         }
+        scoped_pm_flags.push(opened.scoped_pm);
         slots.push(opened.slot);
         attached.push(opened.attached);
         wired.push(opened.wired);
@@ -843,8 +1102,6 @@ pub fn wire_store_agent_lifecycle(
         ctx.set_trusted("role", json!(r));
     }
     let watcher_bg = wired.iter().any(|w| w.watcher_bg);
-    let attach_nw =
-        resolve_node_watch_from_file(cfg_p.as_deref(), primary_role.as_deref(), watcher_bg)?;
     let role_fork_cfg = crate::role_fork::RoleForkConfig::from_config_path(cfg_p.as_deref())?;
     let mut fork_watchers: Vec<ForkAwareWatcherSpec> = Vec::new();
     if role_fork_cfg.is_enabled_for_role(primary_role.as_deref())
@@ -903,14 +1160,49 @@ pub fn wire_store_agent_lifecycle(
             });
         }
     }
-    StoreAdapter::from_attached(attached)?.register(ctx);
-    if attach_nw {
-        for ws in wired.iter().filter(|w| w.watcher_bg) {
-            NodeWatch::with_defaults(ws.store.clone())
-                .with_store_alias(ws.alias.clone())
-                .register(ctx)?;
+    // Scoped `pm-<id>` shepherds own a single task; detach their watcher before
+    // `StoreAdapter::register` appends `eff_role` (`role:pm`) so broad `role:pm` broadcasts never
+    // fan out across unrelated PM shepherds while `agent:pm-<id>` wakes and shutdowns still work.
+    let mut scoped_pm_watchers: Vec<ForkAwareWatcherSpec> = Vec::new();
+    for ((att_cfg, att_item), &is_scoped_pm) in
+        atts.iter().zip(attached.iter_mut()).zip(scoped_pm_flags.iter())
+    {
+        if !is_scoped_pm {
+            continue;
         }
+        let Some(ref p) = att_item.principal else {
+            continue;
+        };
+        let Some(mut wcfg) = att_item.watcher.take() else {
+            continue;
+        };
+        if (!wcfg.filter.targets.is_empty() && !wcfg.filter.targets.iter().any(|t| t == "*"))
+            || (wcfg.filter.targets.is_empty()
+                && wcfg.filter.kinds.is_empty()
+                && wcfg.filter.mentions.is_empty()
+                && wcfg.filter.tags.is_empty())
+        {
+            let mut combined = wcfg.filter.targets.clone();
+            combined.extend(att_cfg.watch_targets.iter().cloned());
+            wcfg.filter.targets = scope_pm_watcher_targets(p, &combined);
+        }
+        let mut shut = scope_pm_watcher_targets(p, &wcfg.filter.targets);
+        if !shut.iter().any(|x| x == p) {
+            shut.push(p.clone());
+        }
+        let control_kinds = wcfg.filter.control_kinds.clone().unwrap_or_default();
+        let cursor = cursor_map.get(&att_item.alias).cloned();
+        scoped_pm_watchers.push(ForkAwareWatcherSpec {
+            alias: att_item.alias.clone(),
+            store: att_item.store.clone(),
+            principal: p.clone(),
+            cfg: wcfg,
+            shutdown_targets: shut,
+            control_kinds,
+            cursor,
+        });
     }
+    StoreAdapter::from_attached(attached)?.register(ctx);
     let store_tools = StoreRouter::from_stores(slots)?;
     register_agent_tools(ctx, &store_tools);
     register_swarm_domain_tools(ctx, &store_tools);
@@ -933,6 +1225,13 @@ pub fn wire_store_agent_lifecycle(
             });
         }
     }
+    for spec in scoped_pm_watchers {
+        let slot_c = RoleForkWatcherSlot::default();
+        let ta = Arc::clone(&turn_active);
+        ctx.source(move |sink, stop| {
+            run_fork_aware_watcher(spec.clone(), slot_c.clone(), Arc::clone(&ta), sink, stop)
+        });
+    }
     for (ws, principal) in reconcile_targets {
         let ta = Arc::clone(&turn_active);
         let cs = Arc::clone(&cursors);
@@ -950,15 +1249,65 @@ pub fn wire_store_agent_lifecycle(
     }
     if !cursors.is_empty() {
         let cursor_track = Arc::clone(&cursors);
+        let cursor_stores = wired.clone();
         ctx.func(
             Func::on(
                 "agent-store-cursor",
-                [DEFAULT_STORE_EVENT_KIND, STEER_EVENT_KIND],
+                [DEFAULT_STORE_EVENT_KIND, STEER_EVENT_KIND, "external"],
                 move |inp, _| {
-                    if !inp.ctx.as_ref().is_some_and(|c| c.trusted().contains_key("spawn_id")) {
-                        record_delivered_store_event(&cursor_track, &inp.event.payload);
+                    let is_child =
+                        inp.ctx.as_ref().is_some_and(|c| c.trusted().contains_key("spawn_id"));
+                    let tracked = if is_child {
+                        None
+                    } else {
+                        record_delivered_store_event(&cursor_track, &inp.event.payload)
+                    };
+                    let has_text = inp
+                        .event
+                        .payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let stopping = inp.ctx().is_some_and(|c| {
+                        c.cancel.is_cancelled() || c.shutting_down || c.turn_state().shutting_down
+                    });
+                    let check_attempt =
+                        (inp.event.kind == DEFAULT_STORE_EVENT_KIND && has_text && !stopping)
+                        .then_some(tracked)
+                        .flatten()
+                        .and_then(|(alias, seq)| {
+                            let ws = cursor_stores.iter().find(|w| w.alias == alias)?;
+                            let p = ws.principal.clone()?;
+                            Some((ws.store.clone(), p, seq))
+                        });
+                    async move {
+                        if let Some((st, p, seq)) = check_attempt {
+                            let attempt = tokio::task::spawn_blocking(move || {
+                                let n = record_wake_attempt(&st, &p, seq);
+                                if n > MAX_WAKE_CRASH_ATTEMPTS {
+                                    let _ = st.emit_event(
+                                        &Caller::new(&p),
+                                        EVENT_WAKE_RETRY_EXHAUSTED,
+                                        &format!("agent:{}", strip_agent_prefix(&p)),
+                                        Some(json!({
+                                            "seq": seq,
+                                            "attempts": n,
+                                            "max_attempts": MAX_WAKE_CRASH_ATTEMPTS,
+                                        })),
+                                    );
+                                }
+                                n
+                            })
+                            .await
+                            .unwrap_or(1);
+                            if attempt > MAX_WAKE_CRASH_ATTEMPTS {
+                                return Err(format!(
+                                    "wake seq={seq} exceeded max crash-recovery attempts ({MAX_WAKE_CRASH_ATTEMPTS}); skipping to prevent crash loop"
+                                ));
+                            }
+                        }
+                        Ok(Output::default())
                     }
-                    async { Ok(Output::default()) }
                 },
             )
             .with_priority(AGENT_STORE_CURSOR_PRIORITY),
@@ -1060,10 +1409,14 @@ fn is_supervisor_actor_live(
     now_ms: i64,
     observed_pid: &Mutex<Option<(u32, u64, u64)>>,
 ) -> bool {
-    let (online, _stale, _age) = eval_actor_liveness(actor, DEFAULT_STALE_AFTER_SECS, now_ms);
-    if !online {
+    if crate::actors::is_retired_actor(actor)
+        || crate::actors::is_paged_out_actor(actor)
+        || actor.meta.get(crate::actors::META_MANUALLY_STOPPED).and_then(Value::as_bool)
+            == Some(true)
+    {
         return false;
     }
+    let (online, _stale, _age) = eval_actor_liveness(actor, DEFAULT_STALE_AFTER_SECS, now_ms);
     if let Some(pid) = actor
         .meta
         .get("pid")
@@ -1080,17 +1433,32 @@ fn is_supervisor_actor_live(
                 return false;
             };
             let mut guard = lock_or_recover(observed_pid);
-            if let Some((prev_pid, prev_start, prev_ver)) = *guard {
-                if prev_pid == pid && prev_ver == actor.version && prev_start != cur_start {
-                    return false;
+            match *guard {
+                Some((prev_pid, prev_start, prev_ver)) => {
+                    if (prev_pid == pid
+                        && prev_start != cur_start
+                        && (prev_ver == actor.version || !online))
+                        || (prev_pid != pid && !online)
+                    {
+                        return false;
+                    }
+                    *guard = Some((pid, cur_start, actor.version));
+                }
+                None => {
+                    if !online {
+                        return false;
+                    }
+                    *guard = Some((pid, cur_start, actor.version));
                 }
             }
-            *guard = Some((pid, cur_start, actor.version));
         }
         #[cfg(not(target_os = "linux"))]
         let _ = observed_pid;
+        // Live non-zombie supervisor PID (same starttime) survives transient heartbeat staleness
+        // or `TAG_OFFLINE` flapping under high worker load.
+        return true;
     }
-    true
+    online
 }
 
 /// Builds a single-in-flight supervisor/Store liveness probe for detached pool children.
@@ -1179,46 +1547,11 @@ fn ensure_local_store_daemon<'a>(
         return Ok(None);
     };
     let sock = resolve_shared_store_socket_path(&db_path);
-    match ensure_store_daemon(None, cfg_path, &sock) {
+    match ensure_store_daemon_for_target(None, cfg_path, &sock, Some(&db_path), &[]) {
         Ok(_) => Ok(Some(sock)),
         Err(e) if required => Err(e),
         Err(_) => Ok(None),
     }
-}
-
-fn resolve_node_watch_from_file(
-    cfg_path: Option<&Path>,
-    role: Option<&str>,
-    watcher_bg: bool,
-) -> Result<bool, String> {
-    if !watcher_bg {
-        return Ok(false);
-    }
-    let norm_role = opt_trimmed(role);
-    let default_on = norm_role.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("lead"));
-    let Some(p) = cfg_path.filter(|p| p.exists()) else {
-        return Ok(default_on);
-    };
-    let parse_bool = |v: Option<&Value>, label: &str| -> Result<Option<bool>, String> {
-        match v {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::Bool(b)) => Ok(Some(*b)),
-            Some(other) => Err(format!("invalid {label}: expected boolean, got {other}")),
-        }
-    };
-    if let Some(ref r) = norm_role {
-        let roles: BTreeMap<String, Value> = try_load_config_section(p, "roles")?;
-        if let Some(rc) = match_role_entry(&roles, Some(r)) {
-            if let Some(flag) = parse_bool(rc.get("node_watch"), &format!("[roles.{r}].node_watch"))? {
-                return Ok(flag);
-            }
-        }
-    }
-    let store_sec: Value = try_load_config_section(p, "store")?;
-    if let Some(flag) = parse_bool(store_sec.get("node_watch"), "[store].node_watch")? {
-        return Ok(flag);
-    }
-    Ok(default_on)
 }
 
 fn load_role_store_config(cfg_p: Option<&Path>, role: Option<&str>) -> Result<StoreConfig, String> {
@@ -1226,13 +1559,14 @@ fn load_role_store_config(cfg_p: Option<&Path>, role: Option<&str>) -> Result<St
     let (Some(p), Some(r)) = (cfg_p, opt_trimmed(role)) else {
         return Ok(cfg);
     };
-    let roles: BTreeMap<String, Value> = try_load_config_section(p, "roles")?;
-    let Some(rc) = match_role_entry(&roles, Some(&r)) else {
+    let root = impromptu_core::config::load_config_json(p)?;
+    let Some((label, rc)) = crate::agent_types::resolve_effective_agent_config(&root, p, &r)?
+    else {
         return Ok(cfg);
     };
     if let Some(rs) = rc.get("store").filter(|v| !v.is_null()) {
         let ov: StoreConfig = serde_json::from_value(rs.clone())
-            .map_err(|e| format!("invalid [roles.{r}.store]: {e}"))?;
+            .map_err(|e| format!("invalid [{label}.store]: {e}"))?;
         if ov.path.is_some() {
             cfg.path = ov.path;
         }
@@ -1275,7 +1609,7 @@ fn load_role_store_config(cfg_p: Option<&Path>, role: Option<&str>) -> Result<St
             let mut filtered = Vec::with_capacity(wanted.len());
             for alias in wanted {
                 let found = base.iter().find(|a| a.alias == alias).cloned().ok_or_else(|| {
-                    format!("unknown store alias '{alias}' in [roles.{r}].stores")
+                    format!("unknown store alias '{alias}' in [{label}].stores")
                 })?;
                 filtered.push(found);
             }
@@ -1452,6 +1786,15 @@ async fn handle_presence_lifecycle(
     let stopping = inp.ctx().is_some_and(|c| {
         c.cancel.is_cancelled() || c.shutting_down || c.turn_state().shutting_down
     });
+    let pausing = inp
+        .ctx()
+        .and_then(|c| c.extensions.get::<crate::checkpoint::PauseCheckpointHandle>())
+        .is_some_and(|h| h.is_pausing());
+    let parked_no_wake = kind == "turn.error"
+        && payload["error"]
+            .as_str()
+            .is_some_and(|s| s.trim_start().starts_with("[turn parked with no active wake source:"));
+    let interrupted_turn = !parked_no_wake && (stopping || pausing || force_stop);
     if kind == "turn.done" && payload["status"] == "denied" {
         if let Some(denied_pl) = payload.get("payload") {
             record_delivered_store_event(&cursors, denied_pl);
@@ -1472,16 +1815,27 @@ async fn handle_presence_lifecycle(
                 |t| caller_for_store_ctx(t, Some(&ws.alias), None, &def).principal,
             );
             let delivered_max = cursors.get(&ws.alias).and_then(|c| c.max_delivered_in_turn());
-            if kind == "turn.done" {
+            if kind == "turn.done" || (kind == "turn.error" && interrupted_turn) {
                 if let Some(cursor) = cursors.get(&ws.alias) {
-                    // Graceful mid-turn `shutdown` emits `turn.done` with `status = "completed"`
-                    // after setting `shutting_down = true`; keep its cursor uncommitted so the
-                    // interrupted event replays on restart.
-                    if stopping || force_stop {
-                        cursor.discard_turn();
-                    } else if let Err(err) = cursor.commit_turn(&ws.store, &p) {
-                        eprintln!("[store-wiring] cursor commit failed for {p}: {err}");
+                    // Graceful mid-turn `shutdown` or pause-checkpoint interrupt emits
+                    // `turn.done` / `turn.error` after setting `shutting_down` / `pausing`; keep
+                    // its cursor uncommitted so the interrupted event replays on restart.
+                    if interrupted_turn {
+                        let discarded = cursor.discard_turn();
+                        refund_wake_attempts(&ws.store, &p, &discarded);
+                    } else if kind == "turn.done" {
+                        match cursor.commit_turn(&ws.store, &p) {
+                            Ok(committed) => clear_wake_attempts(&ws.store, &p, &committed),
+                            Err(err) => {
+                                eprintln!("[store-wiring] cursor commit failed for {p}: {err}");
+                            }
+                        }
                     }
+                }
+            } else if kind == "app.shutdown" {
+                if let Some(cursor) = cursors.get(&ws.alias) {
+                    let discarded = cursor.discard_turn();
+                    refund_wake_attempts(&ws.store, &p, &discarded);
                 }
             }
             if clr {
@@ -1492,6 +1846,8 @@ async fn handle_presence_lifecycle(
                 let _ = crate::activity::promote_turn_thinking(&ws.store, &p);
             } else if kind == "tool.call" {
                 let _ = crate::activity::record_turn_tool_call(&ws.store, &p, tool_name.as_deref());
+            } else if (kind == "turn.done" || kind == "turn.error") && interrupted_turn {
+                let _ = crate::activity::clear_interrupted_turn(&ws.store, &p);
             } else if kind == "turn.done" || kind == "turn.error" {
                 let _ = crate::activity::record_turn_end(&ws.store, &p, delivered_max);
             } else {
@@ -1528,16 +1884,33 @@ async fn run_fork_aware_watcher(
             if stop.is_cancelled() {
                 break;
             }
-            if should_suppress_for_fork(&spec.store, &slot, &self_canon, &ev).await {
-                if let (Some(ref cursor), Some(seq)) =
-                    (&spec.cursor, ev.payload.get("seq").and_then(Value::as_u64))
-                {
-                    let c = Arc::clone(cursor);
-                    let st = spec.store.clone();
-                    let p = spec.principal.clone();
-                    let _ = tokio::task::spawn_blocking(move || c.ack_seq(&st, &p, seq)).await;
+            match should_suppress_for_fork(&spec.store, &slot, &self_canon, &ev).await {
+                ForkSuppress::Deliver => {}
+                ForkSuppress::AckNow => {
+                    if let (Some(ref cursor), Some(seq)) =
+                        (&spec.cursor, ev.payload.get("seq").and_then(Value::as_u64))
+                    {
+                        let c = Arc::clone(cursor);
+                        let st = spec.store.clone();
+                        let p = spec.principal.clone();
+                        let _ = tokio::task::spawn_blocking(move || c.ack_seq(&st, &p, seq)).await;
+                    }
+                    continue;
                 }
-                continue;
+                ForkSuppress::DeferUntilDispatch(dispatch_id) => {
+                    if let (Some(ref cursor), Some(seq)) =
+                        (&spec.cursor, ev.payload.get("seq").and_then(Value::as_u64))
+                    {
+                        let c = Arc::clone(cursor);
+                        let st = spec.store.clone();
+                        let p = spec.principal.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            c.bind_pushed_dispatch(&st, &p, &dispatch_id, seq)
+                        })
+                        .await;
+                    }
+                    continue;
+                }
             }
             let shutdown_ev = maybe_build_shutdown_event(
                 &ev,
@@ -1568,21 +1941,27 @@ async fn run_fork_aware_watcher(
     let _ = watcher_task.await;
 }
 
+enum ForkSuppress {
+    Deliver,
+    AckNow,
+    DeferUntilDispatch(String),
+}
+
 async fn should_suppress_for_fork(
     store: &Store,
     slot: &RoleForkWatcherSlot,
     self_canon: &str,
     ev: &Event,
-) -> bool {
+) -> ForkSuppress {
     if ev.kind != DEFAULT_STORE_EVENT_KIND && ev.kind != STEER_EVENT_KIND {
-        return false;
+        return ForkSuppress::Deliver;
     }
     let inner_kind = ev.payload.get("kind").and_then(Value::as_str).unwrap_or("");
     if inner_kind != crate::attention_cap::EVENT_WAKE_DELIVER {
-        return false;
+        return ForkSuppress::Deliver;
     }
     let Some(bridge) = slot.get() else {
-        return false;
+        return ForkSuppress::Deliver;
     };
     let seq = ev.payload.get("seq").and_then(Value::as_u64).unwrap_or(0);
     let store_ev: Option<StoreEvent> = if ev.kind == DEFAULT_STORE_EVENT_KIND {
@@ -1602,7 +1981,7 @@ async fn should_suppress_for_fork(
         None
     };
     let Some(sev) = store_ev else {
-        return false;
+        return ForkSuppress::Deliver;
     };
     let target = sev
         .payload
@@ -1612,21 +1991,22 @@ async fn should_suppress_for_fork(
         .unwrap_or(sev.target.as_str())
         .trim();
     if target != self_canon {
-        return false;
+        return ForkSuppress::Deliver;
     }
-    if sev
+    if let Some(id) = sev
         .payload
         .get(crate::role_fork::PAYLOAD_FORK_DISPATCH_ID)
         .and_then(Value::as_str)
-        .is_some_and(|id| bridge.role_fork().was_dispatch_pushed(id))
+        .filter(|id| bridge.role_fork().was_dispatch_pushed(id))
     {
-        return true;
+        return ForkSuppress::DeferUntilDispatch(id.to_string());
     }
     match bridge.decide_self_wake(&sev).await {
-        Ok(decision) => decision.suppresses_trunk_delivery(),
+        Ok(decision) if decision.suppresses_trunk_delivery() => ForkSuppress::AckNow,
+        Ok(_) => ForkSuppress::Deliver,
         Err(err) => {
             eprintln!("[role_fork] watcher wake routing failed for {self_canon}: {err}");
-            false
+            ForkSuppress::Deliver
         }
     }
 }
@@ -1668,4 +2048,361 @@ fn targets_principal_local(target: &str, principal: &str) -> bool {
         && (t == p
             || t.strip_prefix("agent:") == Some(p)
             || p.strip_prefix("agent:") == Some(t))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actors::{
+        mark_actor_offline, mark_actor_retired_as, META_MANUALLY_STOPPED, TAG_OFFLINE,
+    };
+    use impromptu_store::in_memory_store;
+    use std::sync::Mutex;
+
+    #[test]
+    fn is_supervisor_actor_live_survives_offline_tag_with_live_pid_and_respects_manual_stop() {
+        let store = in_memory_store();
+        let caller = Caller::new("lead");
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .expect("spawn live sleep process");
+        let my_pid = child.id();
+        let observed = Mutex::new(None);
+        let actor = actor_upsert_host_spawn(
+            &store,
+            &caller,
+            ActorUpsertReq {
+                id: Some("lead".into()),
+                tags: vec!["actor".into()],
+                meta: Some(json!({ "pid": my_pid })),
+                ..Default::default()
+            },
+            &["actor".into()],
+        )
+        .unwrap();
+        assert!(is_supervisor_actor_live(&actor, 1, &observed));
+
+        // Simulate transient offline/stale heartbeat while PID is still live.
+        mark_actor_offline(&store, "lead");
+        let offline_actor = actor_get(&store, "lead").unwrap().unwrap();
+        assert!(offline_actor.tags.iter().any(|t| t == TAG_OFFLINE));
+        assert!(
+            is_supervisor_actor_live(&offline_actor, 1, &observed),
+            "live supervisor PID must suppress false lease expiry on transient offline tag"
+        );
+
+        // Explicit manual stop must still report not live even with a live PID.
+        actor_upsert_host_spawn(
+            &store,
+            &caller,
+            ActorUpsertReq {
+                id: Some("lead".into()),
+                tags: vec!["actor".into(), TAG_OFFLINE.into()],
+                meta: Some(json!({ "pid": my_pid, META_MANUALLY_STOPPED: true })),
+                ..Default::default()
+            },
+            &["actor".into()],
+        )
+        .unwrap();
+        let stopped = actor_get(&store, "lead").unwrap().unwrap();
+        assert!(!is_supervisor_actor_live(&stopped, 1, &observed));
+
+        // Retired non-standing supervisor must also report not live.
+        let w_caller = Caller::new("worker-1");
+        actor_upsert_host_spawn(
+            &store,
+            &w_caller,
+            ActorUpsertReq {
+                id: Some("worker-1".into()),
+                tags: vec!["actor".into(), "ephemeral".into()],
+                meta: Some(json!({ "pid": my_pid, "ephemeral": true })),
+                ..Default::default()
+            },
+            &["actor".into()],
+        )
+        .unwrap();
+        assert!(mark_actor_retired_as(&store, Some(&w_caller), "worker-1", Some("done")).unwrap());
+        let retired = actor_get(&store, "worker-1").unwrap().unwrap();
+        assert!(!is_supervisor_actor_live(&retired, 1, &observed));
+
+        // Paged-out supervisor must also report not live even with a live PID.
+        let p_caller = Caller::new("lead-paged");
+        let paged = actor_upsert_host_spawn(
+            &store,
+            &p_caller,
+            ActorUpsertReq {
+                id: Some("lead-paged".into()),
+                tags: vec!["actor".into(), crate::actor_bridge::watchdog::TAG_PAGED_OUT.into()],
+                meta: Some(json!({ "pid": my_pid })),
+                ..Default::default()
+            },
+            &["actor".into()],
+        )
+        .unwrap();
+        assert!(!is_supervisor_actor_live(&paged, 1, &Mutex::new(None)));
+
+        // Unanchored offline actor (fresh observed=None + TAG_OFFLINE) must NOT adopt live PID.
+        let off_caller = Caller::new("lead-off");
+        actor_upsert_host_spawn(
+            &store,
+            &off_caller,
+            ActorUpsertReq {
+                id: Some("lead-off".into()),
+                tags: vec!["actor".into()],
+                meta: Some(json!({ "pid": my_pid })),
+                ..Default::default()
+            },
+            &["actor".into()],
+        )
+        .unwrap();
+        mark_actor_offline(&store, "lead-off");
+        let already_off = actor_get(&store, "lead-off").unwrap().unwrap();
+        assert!(already_off.offline);
+        let unanchored = Mutex::new(None);
+        assert!(
+            !is_supervisor_actor_live(&already_off, 1, &unanchored),
+            "offline actor without prior anchor must not adopt live PID"
+        );
+        assert!(lock_or_recover(&unanchored).is_none());
+
+        // Recycled PID after `mark_actor_offline` bumps `actor.version` (`prev_start != cur_start`)
+        // must report not live without re-anchoring `*observed`.
+        let r_caller = Caller::new("lead-recycled");
+        let r_actor = actor_upsert_host_spawn(
+            &store,
+            &r_caller,
+            ActorUpsertReq {
+                id: Some("lead-recycled".into()),
+                tags: vec!["actor".into()],
+                meta: Some(json!({ "pid": my_pid })),
+                ..Default::default()
+            },
+            &["actor".into()],
+        )
+        .unwrap();
+        let recycled_obs = Mutex::new(Some((my_pid, 1, r_actor.version)));
+        mark_actor_offline(&store, "lead-recycled");
+        let r_offline = actor_get(&store, "lead-recycled").unwrap().unwrap();
+        assert_ne!(r_offline.version, r_actor.version);
+        if cfg!(target_os = "linux") {
+            assert!(
+                !is_supervisor_actor_live(&r_offline, 1, &recycled_obs),
+                "PID reuse after mark_actor_offline must not adopt recycled PID"
+            );
+            assert_eq!(lock_or_recover(&recycled_obs).unwrap().1, 1);
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn store_wiring_and_escalation_keep_consumed_wake_seq_uncommitted_on_interrupted_turn() {
+        use crate::activity::{META_ACTIVE_TURN, META_CONSUMED_WAKE_SEQ, META_LAST_TURN_DONE_MS};
+        use crate::actor_bridge::escalation::attach_error_escalation;
+        use crate::checkpoint::{install_pause_checkpoint, PauseCheckpointConfig, ShutdownReason};
+        use impromptu_core::{CancellationToken, Event, EventQueue};
+
+        let store = in_memory_store();
+        let caller = Caller::new("worker-int");
+        actor_upsert_host_spawn(
+            &store,
+            &caller,
+            ActorUpsertReq {
+                id: Some("worker-int".into()),
+                tags: vec!["actor".into()],
+                ..Default::default()
+            },
+            &["actor".into()],
+        )
+        .unwrap();
+
+        let cursor = Arc::new(DeferredWatcherCursor::default());
+        cursor.advance(&store, "worker-int", 42, &[42]).unwrap();
+        cursor.mark_delivered(42);
+        let mut cursors = BTreeMap::new();
+        cursors.insert(DEFAULT_STORE_ALIAS.to_string(), Arc::clone(&cursor));
+        let life_cursors = Arc::new(cursors);
+        let life_turn_active = Arc::new(AtomicBool::new(false));
+        let life_progress = Arc::new(Mutex::new(PresenceTurnProgress::default()));
+        let life_stores = vec![WiredStore {
+            alias: DEFAULT_STORE_ALIAS.into(),
+            path: None,
+            primary: true,
+            store: store.clone(),
+            principal: Some("worker-int".into()),
+            role: Some("worker".into()),
+            watcher_bg: false,
+        }];
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut ctx = Context::new();
+        let pause = install_pause_checkpoint(
+            &mut ctx,
+            PauseCheckpointConfig {
+                principal: "worker-int".into(),
+                role: "worker".into(),
+                scope_kind: Some("task".into()),
+                scope_id: "t-1".into(),
+                trace_id: "tr-1".into(),
+                session_id: None,
+                workspace_id: None,
+                pending_cl: None,
+                checkpoint_path: tmp.path().join("pause_checkpoint.json"),
+                dirty_scan_timeout: std::time::Duration::from_millis(50),
+                write_checkpoint: false,
+                listen_signals: false,
+                supervisor_lease: None,
+                on_pause: None,
+            },
+        );
+        ctx.on(
+            "agent-store-lifecycle",
+            ["turn.start", "step.start", "tool.call", "turn.error", "turn.done", "app.shutdown"],
+            move |inp, _| {
+                Box::pin(handle_presence_lifecycle(
+                    life_stores.clone(),
+                    Arc::clone(&life_cursors),
+                    Arc::clone(&life_turn_active),
+                    Arc::clone(&life_progress),
+                    inp,
+                ))
+            },
+        );
+        let _relay = attach_error_escalation(
+            &mut ctx,
+            Some(&store),
+            Some("worker-int"),
+            Some("worker"),
+            Some("lead"),
+        );
+
+        let q = EventQueue::default();
+        let stop = CancellationToken::new();
+        ctx.dispatch_event(
+            Event::new(
+                "turn.start",
+                json!({ "turn": 1, "payload": { "node_id": "post-1", "store_seq": 42 } }),
+            ),
+            1,
+            &q,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let a_start = actor_get(&store, "worker-int").unwrap().unwrap();
+        assert_eq!(a_start.meta.get(META_ACTIVE_TURN).and_then(Value::as_bool), Some(true));
+
+        // Pause-interrupt `turn.done` (completed/preempted while pausing) must clear active_turn
+        // WITHOUT committing cursor or advancing `consumed_wake_seq` / `last_turn_done_ms`.
+        pause.request_pause(ShutdownReason::Sigterm);
+        ctx.dispatch_event(
+            Event::new("turn.done", json!({ "turn": 1, "status": "completed", "steps": 1 })),
+            2,
+            &q,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let a_done = actor_get(&store, "worker-int").unwrap().unwrap();
+        assert!(a_done.meta.get(META_ACTIVE_TURN).is_none(), "active_turn must clear: {:?}", a_done.meta);
+        assert!(
+            a_done.meta.get(META_CONSUMED_WAKE_SEQ).is_none(),
+            "interrupted turn.done must not advance consumed_wake_seq: {:?}",
+            a_done.meta
+        );
+        assert!(
+            a_done.meta.get(META_LAST_TURN_DONE_MS).is_none(),
+            "interrupted turn.done must not stamp last_turn_done_ms: {:?}",
+            a_done.meta
+        );
+        assert_eq!(cursor.max_delivered_in_turn(), None);
+        assert_eq!(crate::edges::watcher_cursor_get(&store, "worker-int").unwrap(), None);
+
+        // Shutdown-interrupt `turn.error` (`aborted`) must likewise keep `consumed_wake_seq` unset.
+        cursor.advance(&store, "worker-int", 43, &[43]).unwrap();
+        cursor.mark_delivered(43);
+        ctx.dispatch_event(
+            Event::new(
+                "turn.start",
+                json!({ "turn": 2, "payload": { "node_id": "post-2", "store_seq": 43 } }),
+            ),
+            3,
+            &q,
+            &stop,
+        )
+        .await
+        .unwrap();
+        ctx.shutting_down = true;
+        ctx.dispatch_event(
+            Event::new(
+                "turn.error",
+                json!({ "turn": 2, "status": "aborted", "error": "interrupted" }),
+            ),
+            4,
+            &q,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let a_err = actor_get(&store, "worker-int").unwrap().unwrap();
+        assert!(a_err.meta.get(META_ACTIVE_TURN).is_none());
+        assert!(
+            a_err.meta.get(META_CONSUMED_WAKE_SEQ).is_none(),
+            "interrupted turn.error must not advance consumed_wake_seq: {:?}",
+            a_err.meta
+        );
+        assert!(a_err.meta.get(META_LAST_TURN_DONE_MS).is_none());
+        assert_eq!(cursor.max_delivered_in_turn(), None);
+    }
+
+    #[test]
+    fn scope_pm_watcher_targets_strips_broad_pm_role_fan_out() {
+        let targets = vec![
+            "pm-task-7".to_string(),
+            "pm".to_string(),
+            "role:pm".to_string(),
+            "agent:pm".to_string(),
+            "agent:pm-task-7".to_string(),
+            "node:task-7".to_string(),
+        ];
+        assert_eq!(
+            scope_pm_watcher_targets("pm-task-7", &targets),
+            vec!["agent:pm-task-7".to_string(), "node:task-7".to_string()]
+        );
+
+        let store = in_memory_store();
+        configure_swarm_store(&store);
+        let scoped = actor_upsert_host_spawn(
+            &store,
+            &Caller::new("pm-task-7"),
+            ActorUpsertReq {
+                id: Some("pm-task-7".into()),
+                handles: vec!["agent:pm-task-7".into(), "role:pm".into()],
+                tags: vec!["ephemeral".into(), "ephemeral_for:task-7".into(), "role:pm".into()],
+                ..Default::default()
+            },
+            &["role:pm".into()],
+        )
+        .unwrap();
+        assert!(is_scoped_pm_watcher_principal(Some("pm-task-7"), Some("pm"), Some(&scoped)));
+
+        let standing = actor_upsert_host_spawn(
+            &store,
+            &Caller::new("pm-board"),
+            ActorUpsertReq {
+                id: Some("pm-board".into()),
+                handles: vec!["agent:pm-board".into(), "role:program_manager".into()],
+                ..Default::default()
+            },
+            &["role:program_manager".into()],
+        )
+        .unwrap();
+        assert!(!is_scoped_pm_watcher_principal(
+            Some("pm-board"),
+            Some("program_manager"),
+            Some(&standing),
+        ));
+    }
 }

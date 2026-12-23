@@ -1,6 +1,9 @@
 //! Loopback-first async HTTP + SSE server over [`impromptu_store::Store`] built on `axum`.
 
-use crate::auth::{auth_middleware, authority_host, csrf_origin_middleware};
+use crate::auth::{
+    auth_middleware, authority_host, cors_middleware, csrf_origin_middleware,
+    trusted_proxy_middleware,
+};
 use crate::hot_reload::{
     read_binary_stamp, spawn_ui_watcher, wait_for_binary_update, UiWatchScope,
 };
@@ -51,6 +54,9 @@ pub(crate) struct AppState {
     pub(crate) cfg: ServerConfig,
     pub(crate) frontend_gen: watch::Sender<u64>,
     pub(crate) boot_id: String,
+    pub(crate) instance_id: String,
+    pub(crate) auth_dir: Option<PathBuf>,
+    pub(crate) device_auth: Option<Arc<crate::device_auth::DeviceAuthStore>>,
     pub(crate) stop: CancellationToken,
     pub(crate) dev_rebuild: Arc<crate::upgrade::DevRebuildState>,
     pub(crate) update_status: watch::Sender<UpdateStatus>,
@@ -275,17 +281,101 @@ fn validate_bind_and_auth(cfg: &mut ServerConfig) -> Result<String, String> {
                 .into(),
         );
     }
-    if (cfg.allow_remote || non_loopback) && cfg.auth_token.is_none() && !cfg.allow_unauthenticated
+    if cfg.allow_unauthenticated && cfg.device_auth {
+        return Err(
+            "conflicting [ui].device_auth and --no-auth / [ui].allow_unauthenticated; disable device_auth or omit --no-auth"
+                .into(),
+        );
+    }
+    if (cfg.allow_remote || non_loopback)
+        && cfg.auth_token.is_none()
+        && !cfg.device_auth
+        && !cfg.allow_unauthenticated
     {
         return Err(format!(
-            "refusing to bind '{t}' with --allow-remote / non-loopback without an auth token; pass --auth-token <TOKEN>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token in config, or pass --no-auth / set [ui].allow_unauthenticated = true"
+            "refusing to bind '{t}' with --allow-remote / non-loopback without an auth token or device_auth; pass --auth-token <TOKEN>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token or [ui].device_auth = true in config, or pass --no-auth / set [ui].allow_unauthenticated = true"
         ));
     }
     if let Some(d) = cfg.frontend_dir.as_ref().filter(|d| !d.is_dir()) {
         return Err(format!("frontend directory not found: {}", d.display()));
     }
+    cfg.base_path = crate::settings::normalize_base_path(&cfg.base_path)?;
+    if let Some(ref raw_name) = cfg.instance_name {
+        cfg.instance_name = Some(crate::settings::validate_instance_name(raw_name)?);
+    }
+    if let Some(ref raw_url) = cfg.public_url {
+        cfg.public_url = Some(crate::settings::validate_public_url(raw_url)?);
+    }
+    cfg.cors_origins = crate::settings::normalize_cors_origins(&cfg.cors_origins)?;
+    if let Some(ref raw_auth_dir) = cfg.auth_dir {
+        let clean = crate::settings::validate_auth_dir_path(raw_auth_dir)?;
+        let store_paths = std::iter::once(cfg.store_path.as_path())
+            .chain(cfg.stores.iter().map(|(_, p)| p.as_path()));
+        crate::auth::validate_auth_dir_outside_stores(&clean, store_paths)?;
+        cfg.auth_dir = Some(clean);
+    } else if cfg.allow_remote
+        || non_loopback
+        || cfg.auth_token.is_some()
+        || cfg.device_auth
+        || !cfg.trusted_proxies.is_empty()
+    {
+        let default_dir = crate::settings::default_auth_dir();
+        let store_paths = std::iter::once(cfg.store_path.as_path())
+            .chain(cfg.stores.iter().map(|(_, p)| p.as_path()));
+        crate::auth::validate_auth_dir_outside_stores(&default_dir, store_paths)?;
+    }
     cfg.poll_ms = cfg.poll_ms.max(10);
     Ok(bind_addr)
+}
+
+/// Initializes the persistent `0700` `auth_dir` and `0600` `instance_id` outside every mounted
+/// store parent directory tree.
+///
+/// Explicit `[ui].auth_dir` values, as well as any remote, non-loopback, token-authenticated,
+/// device-auth-enabled, or trusted-proxy server, fail closed unconditionally on containment
+/// conflicts. Strictly for unauthenticated loopback servers where `[ui].auth_dir` is unset and the
+/// implicit XDG default happens to sit beneath a mounted `store.db`'s parent directory (e.g.
+/// single-tempdir scratch harnesses), this refuses to create or write inside the store tree
+/// (`auth_dir = None`) and mints an ephemeral in-memory `instance_id` with a warning.
+fn init_auth_dir_and_instance_id(
+    cfg: &ServerConfig,
+    bind_ip: IpAddr,
+    primary_path: &std::path::Path,
+    mounted: &[MountedStore],
+) -> Result<(Option<PathBuf>, String), String> {
+    let mut store_paths: Vec<&std::path::Path> = Vec::with_capacity(mounted.len() + 2);
+    store_paths.push(cfg.store_path.as_path());
+    store_paths.push(primary_path);
+    for m in mounted {
+        store_paths.push(m.store_path.as_path());
+    }
+    if let Some(ref explicit_dir) = cfg.auth_dir {
+        let (dir, id) = crate::auth::ensure_auth_dir_and_instance_id(explicit_dir, &store_paths)?;
+        return Ok((Some(dir), id));
+    }
+    let default_dir = crate::settings::default_auth_dir();
+    let require_persistent = cfg.allow_remote
+        || !bind_ip.is_loopback()
+        || cfg.auth_token.is_some()
+        || cfg.device_auth
+        || !cfg.trusted_proxies.is_empty();
+    match crate::auth::check_auth_dir_outside_stores(&default_dir, store_paths.iter().copied()) {
+        Ok(canon_dir) => {
+            let (dir, id) =
+                crate::auth::ensure_auth_dir_and_instance_id(&canon_dir, &store_paths)?;
+            Ok((Some(dir), id))
+        }
+        Err(crate::auth::AuthDirError::InsideStore(msg)) if !require_persistent => {
+            // Avoid panicking on EPIPE when a scratch harness closes the child's piped stderr.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "[ui] WARNING: {msg}; refusing to persist auth state inside store tree (using ephemeral in-memory instance_id; set [ui].auth_dir outside the store tree or move store.db into a subdirectory)"
+            );
+            Ok((None, crate::auth::mint_instance_id()?))
+        }
+        Err(err) => Err(err.into_message()),
+    }
 }
 
 fn build_update_checker(cfg: &ServerConfig) -> Option<Arc<dyn UpstreamUpdateChecker>> {
@@ -305,6 +395,7 @@ struct UpdatePollerCtx {
     allow_remote: bool,
     upgrade_allow_remote: bool,
     port: u16,
+    base_path: String,
     upd_tx: watch::Sender<UpdateStatus>,
     upgrade_logs: Arc<StdMutex<std::collections::VecDeque<String>>>,
     upgrade_events: broadcast::Sender<(String, serde_json::Value)>,
@@ -352,7 +443,8 @@ fn spawn_update_poller(ctx: UpdatePollerCtx) {
             }
             if ctx.auto_apply && next.available && next.can_apply {
                 if ctx.defer_when_busy {
-                    let state_url = format!("http://127.0.0.1:{}/api/state", ctx.port);
+                    let state_url =
+                        format!("http://127.0.0.1:{}{}/api/state", ctx.port, ctx.base_path);
                     if let Ok(busy) =
                         impromptu_services::auto_update::probe_busy_live_agents(&state_url, None)
                             .await
@@ -466,6 +558,7 @@ fn spawn_ui_plugin_host(
     }
     let host_cfg = impromptu_services::plugin_host::PluginHostConfig {
         agent_id: "ui-plugin-host".into(),
+        principal: Some(impromptu_store::human_caller().principal),
         cfg_path: cfg.config_path.clone(),
         user_cfg_path: user_overlay_path,
         lock_path: impromptu_services::plugin_bridge::plugin_host_lock_path(&act.store),
@@ -561,11 +654,6 @@ fn spawn_trace_and_usage_workers(
         Arc::clone(trace_wake),
         trace_ready.clone(),
         Duration::from_millis(poll_ms.clamp(20, 100)),
-        stop.clone(),
-    );
-    crate::usage_backfill::spawn_usage_backfill(
-        active.subscribe(),
-        Arc::clone(plugin_host),
         stop.clone(),
     );
     trace_ready
@@ -672,6 +760,20 @@ pub async fn start_server_with(
         eprintln!("warning: startup plugin channel sync skipped: {e}");
     }
     let (primary_id, mounted_vec) = mount_configured_stores(&cfg, &store, &store_opener)?;
+    let _ = impromptu_tasks::register_tasks_schemas_on_store(&store);
+    for m in &mounted_vec {
+        let _ = impromptu_tasks::register_tasks_schemas_on_store(&m.store);
+    }
+    let (auth_dir, instance_id) =
+        init_auth_dir_and_instance_id(&cfg, addr.ip(), &primary_path, &mounted_vec)?;
+    let device_auth = if cfg.device_auth {
+        let dir = auth_dir.as_deref().ok_or_else(|| {
+            "[ui].device_auth requires a persistent ui.auth_dir outside every mounted store.db parent directory".to_string()
+        })?;
+        Some(Arc::new(crate::device_auth::DeviceAuthStore::open(dir)?))
+    } else {
+        None
+    };
     let (mounted, _) = watch::channel(mounted_vec);
     let (active, _) = watch::channel(ActiveStore {
         store,
@@ -741,6 +843,7 @@ pub async fn start_server_with(
             allow_remote: cfg.allow_remote,
             upgrade_allow_remote: cfg.upgrade.allow_remote,
             port: addr.port(),
+            base_path: cfg.base_path.clone(),
             upd_tx: update_status.clone(),
             upgrade_logs: Arc::clone(&upgrade_logs),
             upgrade_events: upgrade_events.clone(),
@@ -769,6 +872,9 @@ pub async fn start_server_with(
         cfg,
         frontend_gen,
         boot_id,
+        instance_id,
+        auth_dir,
+        device_auth,
         stop: stop.clone(),
         dev_rebuild,
         update_status,
@@ -797,17 +903,75 @@ pub async fn start_server_with(
         mounted: state.mounted.subscribe(),
         read_cache: Arc::clone(&state.read_cache),
     };
+    crate::api_observatory_usage::spawn_rollup_backfill(
+        state.active.subscribe(),
+        state.cfg.clone(),
+        Arc::clone(&state.read_cache),
+        stop.clone(),
+    );
     let warm_state = state.clone();
     let warm_stop = stop.clone();
     tokio::spawn(async move {
         tokio::select! {
-            _ = warm_stop.cancelled() => {},
+            _ = warm_stop.cancelled() => return,
             _ = warm_read_caches(&warm_state) => {},
         }
+        // Proactively refresh the observatory snapshot off the request path shortly after
+        // `usage.synced` / `quota.updated` / `models.refresh` lands so `/api/state`, `/api/quota/summary`, and `/api/usage/series` keep
+        // serving pre-encoded warm bytes without sacrificing synchronous post-sync visibility.
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        let mut last_checked_stamp = None;
+        loop {
+            tokio::select! {
+                _ = warm_stop.cancelled() => break,
+                _ = tick.tick() => {
+                    let act = warm_state.active.borrow().clone();
+                    let cur_stamp = crate::services::db_file_stamp(&act.store_path);
+                    if cur_stamp.is_none() || cur_stamp == last_checked_stamp {
+                        continue;
+                    }
+                    if crate::flywheel_index::stamp_differs(&act.store_path, cur_stamp) {
+                        crate::flywheel_index::spawn_flywheel_bg_refresh(
+                            &warm_state.cfg,
+                            &act.store,
+                            &act.store_path,
+                        );
+                    }
+                    if !warm_state.read_cache.observatory_stamp_differs(&act.store_path, cur_stamp) {
+                        last_checked_stamp = cur_stamp;
+                        continue;
+                    }
+                    let cfg_c = warm_state.cfg.clone();
+                    let cache_c = Arc::clone(&warm_state.read_cache);
+                    let needed = tokio::task::spawn_blocking(move || {
+                        if cache_c.observatory_needs_proactive_refresh(&act.store, &act.store_path) {
+                            crate::api_observatory::spawn_observatory_bg_refresh(
+                                &cfg_c,
+                                &act.store,
+                                &act.store_path,
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .await
+                    .unwrap_or(true);
+                    if !needed {
+                        last_checked_stamp = cur_stamp;
+                    }
+                }
+            }
+        }
     });
-    let app = api::routes()
+    let base_path = state.cfg.base_path.clone();
+    let inner = api::routes()
         .route("/healthz", get(handle_healthz))
         .route("/readyz", get(handle_readyz))
+        .route("/.well-known/impromptu", get(handle_hello))
+        .route("/api/hello", get(handle_hello))
         .route("/api/events", get(handle_get_events))
         .route(
             "/api/dev/rebuild/status",
@@ -874,8 +1038,13 @@ pub async fn start_server_with(
                     impromptu_speech2text::MAX_AUDIO_BYTES + 1024,
                 )),
         )
+        .merge(crate::device_auth::routes(state.clone()))
         .merge(crate::api_ui_drive::routes(state.clone()))
         .merge(crate::frame::auth_routes(state.clone()))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            csrf_origin_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -894,16 +1063,35 @@ pub async fn start_server_with(
                         .options(crate::asset_pack::handle_immutable_ui_asset),
                 )
                 .with_state(state.clone()),
-        )
-        .layer(middleware::from_fn_with_state(
-            state,
-            csrf_origin_middleware,
-        ))
+        );
+    let mounted_app = if base_path.is_empty() {
+        inner
+    } else {
+        // Keep canonical RFC 8615 root discovery alongside `<base_path>/.well-known/impromptu` and
+        // `<base_path>/api/hello`. `nest_service` matches `<base_path>`, `<base_path>/`, and
+        // `<base_path>/{*rest}` while stripping the prefix from `req.uri()` (preserving
+        // `OriginalUri`).
+        axum::Router::new()
+            .route(
+                "/.well-known/impromptu",
+                get(handle_hello).with_state(state.clone()),
+            )
+            .nest_service(&base_path, inner)
+    };
+    let app = mounted_app
         .layer(middleware::from_fn(
             crate::asset_pack::gzip_response_middleware,
         ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            cors_middleware,
+        ))
         .layer(middleware::from_fn(
             crate::asset_pack::security_headers_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state,
+            trusted_proxy_middleware,
         ));
     let sc = stop.clone();
     let task_stores = stores.clone();
@@ -911,12 +1099,15 @@ pub async fn start_server_with(
         let _keep_upd_rx = update_status_rx;
         let shutdown_stores = task_stores.clone();
         drop(
-            axum::serve(ln, app)
-                .with_graceful_shutdown(async move {
-                    sc.cancelled().await;
-                    shutdown_stores.cancel_reconnects();
-                })
-                .await,
+            axum::serve(
+                ln,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                sc.cancelled().await;
+                shutdown_stores.cancel_reconnects();
+            })
+            .await,
         );
         task_stores.cancel_reconnects();
         let _ = host_loop_task.await;
@@ -938,6 +1129,7 @@ pub async fn serve_with_hot_reload(
 ) -> Result<(), String> {
     let reexec_args = cfg.reexec_args.clone();
     let store_path = cfg.store_path.clone();
+    let base_path = crate::settings::normalize_base_path(&cfg.base_path)?;
     let init = watch_bin.as_deref().and_then(read_binary_stamp);
     let handle = start_server(cfg).await?;
     let addr = handle.addr();
@@ -983,7 +1175,7 @@ pub async fn serve_with_hot_reload(
         let p = crate::resolve_ui_discovery_path(&store_path);
         let desc = crate::UiPeerDescriptor {
             pid: own_pid,
-            url: format!("http://{connect_addr}"),
+            url: format!("http://{connect_addr}{base_path}"),
             bind: addr.ip().to_string(),
             port: addr.port(),
             store_path: crate::canonical_store_path_str(&store_path),
@@ -1092,6 +1284,7 @@ async fn warm_read_caches(state: &AppState) {
     let obs_fut = blocking(move || {
         let now = now_epoch_ms();
         let bg_store = cache_obs.background_store(&cfg_obs, &act_obs.store, &act_obs.store_path);
+        crate::flywheel_index::warm_flywheel_index(&cfg_obs, &bg_store, &act_obs.store_path);
         if crate::api_observatory::get_or_refresh_observatory_snapshot(
             &cfg_obs,
             &bg_store,
@@ -1109,10 +1302,10 @@ async fn warm_read_caches(state: &AppState) {
             store_path: act_obs.store_path.clone(),
             is_primary: true,
         };
-        if crate::api_observatory::collect_quota_history_bytes_swr(
+        if crate::api_observatory::collect_usage_query_bytes_swr(
             &cfg_obs,
             &mounted,
-            &crate::api_observatory::OwnedQuotaHistoryParams::default_24h(),
+            &crate::api_observatory::OwnedUsageQueryParams::default_24h(),
             now,
         )
         .is_err()
@@ -1124,9 +1317,18 @@ async fn warm_read_caches(state: &AppState) {
 
     let cfg_cat = cfg;
     let act_cat = act.clone();
+    let cache_cat = Arc::clone(&cache);
     let cat_fut = blocking(move || {
         let _ =
             crate::services::get_or_refresh_catalog(&cfg_cat, &act_cat.store, &act_cat.store_path);
+        let _ = cache_cat.get_or_seed_plugin_registry(
+            &act_cat.store,
+            &act_cat.store_path,
+            cfg_cat.config_path.as_deref(),
+            &cfg_cat.plugin_roots,
+            &cfg_cat.builtin_plugin_roots,
+            &cfg_cat.embedded_plugin_assets,
+        );
         Ok(())
     });
 
@@ -1134,9 +1336,55 @@ async fn warm_read_caches(state: &AppState) {
     cache.mark_prewarmed(&act.store_path);
 }
 
-fn compute_bundle_etag(body: &[u8]) -> String {
+pub(crate) fn compute_bundle_etag(body: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("\"{}\"", hex::encode(&Sha256::digest(body)[..12]))
+}
+
+pub(crate) fn build_json_etag_response(
+    method: &axum::http::Method,
+    req_headers: &HeaderMap,
+    raw: axum::body::Bytes,
+    precomputed_gzip: Option<axum::body::Bytes>,
+) -> axum::response::Response {
+    let strong_etag = compute_bundle_etag(&raw);
+    let not_modified = if_none_match_hit(req_headers, &strong_etag);
+    let want_gzip = *method == axum::http::Method::GET && crate::asset_pack::accepts_gzip(req_headers);
+    let gz = if want_gzip && !not_modified && *method != axum::http::Method::HEAD {
+        precomputed_gzip.or_else(|| crate::asset_pack::gzip_bytes(&raw, flate2::Compression::fast()))
+    } else {
+        None
+    };
+    let use_gzip = want_gzip && gz.is_some();
+    let (wire_bytes, etag) = match gz {
+        Some(g) => (g, format!("W/{strong_etag}")),
+        None => (raw, if want_gzip && not_modified { format!("W/{strong_etag}") } else { strong_etag }),
+    };
+    let byte_len = wire_bytes.len();
+    let body = if not_modified || *method == axum::http::Method::HEAD {
+        axum::body::Body::empty()
+    } else {
+        axum::body::Body::from(wire_bytes)
+    };
+    let mut resp = axum::response::Response::new(body);
+    *resp.status_mut() = if not_modified { StatusCode::NOT_MODIFIED } else { StatusCode::OK };
+    let h = resp.headers_mut();
+    if !not_modified {
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(byte_len));
+        if use_gzip {
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+    }
+    h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, v);
+    }
+    resp
 }
 
 pub(crate) fn if_none_match_hit(headers: &HeaderMap, etag: &str) -> bool {
@@ -1269,6 +1517,8 @@ async fn handle_custom_elements_json(State(s): State<AppState>, headers: HeaderM
 }
 
 pub(crate) const SW_VERSION_PLACEHOLDER: &str = "__IMP_UI_VERSION__";
+pub(crate) const SW_INSTANCE_ID_PLACEHOLDER: &str = "__IMP_INSTANCE_ID__";
+pub(crate) const SW_BASE_PATH_PLACEHOLDER: &str = "__IMP_BASE_PATH__";
 const READYZ_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Returns the current `ui_version`. When `IMP_UI_ASSETS_ROOT` is configured, recomputes the
@@ -1380,6 +1630,129 @@ async fn handle_readyz(State(s): State<AppState>) -> Response {
     probe_json_response(status, ok, store_ok, &s.boot_id, &ui_version)
 }
 
+/// Current server/UI discovery protocol major version (`specs/mobile-native.md` §3.1).
+pub const DISCOVERY_PROTOCOL_VERSION: u32 = 1;
+/// Minimum compatible client discovery protocol major version (`specs/mobile-native.md` §3.1).
+pub const DISCOVERY_MIN_PROTOCOL_VERSION: u32 = 1;
+
+/// Capabilities implemented by this server build (intentionally static so unauthenticated
+/// discovery never leaks installed/enabled plugin inventory).
+const DISCOVERY_CAPABILITIES: &[&str] = &[
+    "ops.dedupe_v1",
+    "frame.cap_v1",
+    "blobs.v1",
+    "feedback.v1",
+];
+
+const DISCOVERY_CAPABILITIES_DEVICE_AUTH: &[&str] = &[
+    "ops.dedupe_v1",
+    "auth.device_tokens",
+    "auth.session_bridge",
+    "frame.cap_v1",
+    "blobs.v1",
+    "feedback.v1",
+];
+
+#[derive(serde::Serialize)]
+struct HelloLimits {
+    max_blob_bytes: usize,
+    sse_max_gap: u64,
+}
+
+#[derive(serde::Serialize)]
+struct HelloPush {
+    enabled: bool,
+    modes: &'static [&'static str],
+    webpush_vapid_pubkey: Option<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct HelloResponse {
+    service: &'static str,
+    instance_id: String,
+    display_name: Option<String>,
+    protocol_version: u32,
+    min_protocol_version: u32,
+    ui_version: String,
+    asset_manifest_hash: String,
+    schema_version: u64,
+    min_client_schema: u64,
+    base_path: String,
+    auth_modes: Vec<&'static str>,
+    capabilities: &'static [&'static str],
+    limits: HelloLimits,
+    push: HelloPush,
+    oidc: Option<serde_json::Value>,
+}
+
+/// Shared unauthenticated discovery & capability handshake handler (`GET /.well-known/impromptu`
+/// and `GET /api/hello`, `specs/mobile-native.md` §3.1). Emits `Cache-Control: no-store` and exposes zero
+/// secrets, filesystem paths, user handles, store UIDs/data, or plugin inventory.
+async fn handle_hello(State(s): State<AppState>) -> Response {
+    let store = s.active.borrow().store.clone();
+    let overlay = s.cfg.ui_asset_overlay();
+    let meta_res = tokio::time::timeout(
+        READYZ_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let schema_version = store.sync_meta().ok()?.schema_version;
+            let manifest = crate::asset_pack::load_asset_manifest_for_overlay(&overlay).ok()?;
+            Some((schema_version, manifest.asset_manifest_hash.clone()))
+        }),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten();
+    let Some((schema_version, asset_manifest_hash)) = meta_res else {
+        return json_ok(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "ok": false, "error": "discovery metadata unavailable" }),
+        );
+    };
+    let ui_version = refresh_ui_version(&s).await;
+    let has_device_auth = s.device_auth.is_some();
+    let mut auth_modes = Vec::with_capacity(3);
+    if has_device_auth {
+        auth_modes.push("device_pair");
+    }
+    if s.cfg.auth_token.is_some() || has_device_auth {
+        auth_modes.push("bearer_token");
+        auth_modes.push("cookie");
+    }
+    let capabilities = if has_device_auth {
+        DISCOVERY_CAPABILITIES_DEVICE_AUTH
+    } else {
+        DISCOVERY_CAPABILITIES
+    };
+    json_ok(
+        StatusCode::OK,
+        HelloResponse {
+            service: "impromptu",
+            instance_id: s.instance_id.clone(),
+            display_name: s.cfg.instance_name.clone(),
+            protocol_version: DISCOVERY_PROTOCOL_VERSION,
+            min_protocol_version: DISCOVERY_MIN_PROTOCOL_VERSION,
+            ui_version,
+            asset_manifest_hash,
+            schema_version,
+            min_client_schema: crate::asset_pack::MIN_CLIENT_SCHEMA_VERSION,
+            base_path: s.cfg.base_path.clone(),
+            auth_modes,
+            capabilities,
+            limits: HelloLimits {
+                max_blob_bytes: crate::api_blobs::MAX_BLOB_BYTES,
+                sse_max_gap: crate::sse::DEFAULT_SSE_RESYNC_MAX_GAP,
+            },
+            push: HelloPush {
+                enabled: false,
+                modes: &[],
+                webpush_vapid_pubkey: None,
+            },
+            oidc: None,
+        },
+    )
+}
+
 fn build_guardrails_redirect_location(query: Option<&str>) -> String {
     let mut loc = String::from("/?view=guardrails");
     let Some(q) = query else {
@@ -1425,8 +1798,14 @@ fn build_guardrails_redirect_location(query: Option<&str>) -> String {
 
 /// Canonical `GET | HEAD /guardrails` -> `303 See Other` `/?view=guardrails` (preserving extra
 /// non-`layout=mvp` deep-link parameters such as `window` and `focus`).
-async fn handle_guardrails_redirect(OriginalUri(uri): OriginalUri) -> Result<Response, ApiErr> {
-    let location = build_guardrails_redirect_location(uri.query());
+async fn handle_guardrails_redirect(
+    State(s): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+) -> Result<Response, ApiErr> {
+    let location = crate::settings::prefix_base_path(
+        &s.cfg.base_path,
+        &build_guardrails_redirect_location(uri.query()),
+    );
     let loc_hdr = HeaderValue::from_str(&location).map_err(|_| {
         ApiErr(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1652,6 +2031,7 @@ fn render_themed_manifest(
     logo: crate::logo::LogoColors,
     headers: Option<&HeaderMap>,
     query: Option<&str>,
+    base_path: &str,
 ) -> Vec<u8> {
     let resolved = resolve_server_ui_theme(cfg_path, headers, query);
     let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(raw) else {
@@ -1664,6 +2044,17 @@ fn render_themed_manifest(
             serde_json::Value::String(hex.into()),
         );
         obj.insert("theme_color".into(), serde_json::Value::String(hex.into()));
+        if !base_path.is_empty() {
+            for key in ["id", "start_url", "scope"] {
+                if let Some(v) = obj.get_mut(key) {
+                    if let Some(s) = v.as_str().filter(|s| s.starts_with('/')) {
+                        *v = serde_json::Value::String(crate::settings::prefix_base_path(
+                            base_path, s,
+                        ));
+                    }
+                }
+            }
+        }
         let logo_v = logo.cache_key();
         if let Some(icons) = obj.get_mut("icons").and_then(serde_json::Value::as_array_mut) {
             for icon in icons {
@@ -1671,7 +2062,13 @@ fn render_themed_manifest(
                     if let Some(src) = src_val.as_str() {
                         let base = src.split('?').next().unwrap_or(src);
                         if crate::logo::LogoAsset::from_path(base).is_some() {
-                            *src_val = serde_json::Value::String(format!("{base}?v={logo_v}"));
+                            *src_val = serde_json::Value::String(format!(
+                                "{base_path}{base}?v={logo_v}"
+                            ));
+                        } else if !base_path.is_empty() && src.starts_with('/') {
+                            *src_val = serde_json::Value::String(
+                                crate::settings::prefix_base_path(base_path, src),
+                            );
                         }
                     }
                 }
@@ -1690,10 +2087,15 @@ async fn handle_static_asset(
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, ApiErr> {
-    if matches!(uri.path(), "/" | "/index.html") {
+    let path = crate::settings::strip_base_path(uri.path(), &s.cfg.base_path)
+        .ok_or_else(|| ApiErr::not_found("not found"))?;
+    if matches!(path, "/" | "/index.html") {
         return crate::asset_pack::handle_shell(State(s), m, headers).await;
     }
-    let logo_asset = crate::logo::LogoAsset::from_path(uri.path());
+    if path == "/shell.html" {
+        return Box::pin(crate::asset_pack::handle_static_shell(State(s), m, headers)).await;
+    }
+    let logo_asset = crate::logo::LogoAsset::from_path(path);
     if logo_asset.is_some() && !matches!(m, Method::GET | Method::HEAD) {
         return Err(ApiErr(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -1708,10 +2110,16 @@ async fn handle_static_asset(
             "no-cache",
             std::borrow::Cow::Owned(rendered.to_vec()),
         )
-    } else if uri.path() == "/sw.js" {
+    } else if path == "/sw.js" {
         let overlay = crate::asset_pack::UiAssetOverlay::from_config(&s.cfg);
-        let sw = crate::asset_pack::read_service_worker(&overlay)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let ui_version = refresh_ui_version(&s).await;
+        let sw = crate::asset_pack::read_service_worker(
+            &overlay,
+            &ui_version,
+            &s.instance_id,
+            &s.cfg.base_path,
+        )
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         (
             sw.content_type,
             sw.cache_control,
@@ -1725,7 +2133,7 @@ async fn handle_static_asset(
             return Err(ApiErr::not_found("not found"));
         }
         let effective_ui = overlay.effective_ui_dir();
-        read_asset(effective_ui.as_deref(), uri.path())
+        read_asset(effective_ui.as_deref(), path)
             .ok_or_else(|| ApiErr::not_found("not found"))?
     };
     if !matches!(m, Method::GET | Method::HEAD) {
@@ -1734,7 +2142,7 @@ async fn handle_static_asset(
             "method not allowed".into(),
         ));
     }
-    let is_manifest = matches!(uri.path(), "/manifest.webmanifest" | "/manifest.json");
+    let is_manifest = matches!(path, "/manifest.webmanifest" | "/manifest.json");
     let payload = if is_manifest {
         let logo = crate::logo::resolve_server_logo_colors(&s.cfg);
         render_themed_manifest(
@@ -1743,10 +2151,14 @@ async fn handle_static_asset(
             logo,
             Some(&headers),
             uri.query(),
+            &s.cfg.base_path,
         )
     } else {
         body.into_owned()
     };
+    let sw_allowed = (path == "/sw.js")
+        .then(|| HeaderValue::from_str(&format!("{}/", s.cfg.base_path)).ok())
+        .flatten();
     let etag = (cc != "no-store").then(|| compute_bundle_etag(&payload));
     if let Some(ref tag) = etag {
         if if_none_match_hit(&headers, tag) {
@@ -1755,9 +2167,8 @@ async fn handle_static_asset(
             if let Ok(v) = HeaderValue::from_str(tag) {
                 resp.headers_mut().insert(header::ETAG, v);
             }
-            if uri.path() == "/sw.js" {
-                resp.headers_mut()
-                    .insert("service-worker-allowed", HeaderValue::from_static("/"));
+            if let Some(scope) = sw_allowed {
+                resp.headers_mut().insert("service-worker-allowed", scope);
             }
             return Ok(resp);
         }
@@ -1790,9 +2201,8 @@ async fn handle_static_asset(
             HeaderValue::from_static("Cookie, Sec-CH-Prefers-Color-Scheme"),
         );
     }
-    if uri.path() == "/sw.js" {
-        resp.headers_mut()
-            .insert("service-worker-allowed", HeaderValue::from_static("/"));
+    if let Some(scope) = sw_allowed {
+        resp.headers_mut().insert("service-worker-allowed", scope);
     }
     Ok(resp)
 }

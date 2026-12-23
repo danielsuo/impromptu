@@ -1,7 +1,6 @@
 //! Standalone non-native [`CompactionRuntime`] plugin supporting proactive (`step.start` /
 //! `step.done`) and reactive (`model.error` retry) 2-tier compaction over `core::rpc`.
 
-pub mod btw;
 pub mod commands;
 pub mod contract;
 pub mod rpc {
@@ -14,9 +13,6 @@ pub mod rpc {
 pub mod runtime;
 pub mod strategies;
 
-pub use btw::{
-    build_btw_model_request, parse_btw_command, run_btw, BtwPreparedRequest, BtwReply, BtwRequest,
-};
 pub use commands::{
     compact_with_focus, context_breakdown, ContextBreakdown, ContextParams, RoleContextStats,
 };
@@ -43,7 +39,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_COMPACT_TOKENS: usize = 256_000;
+pub const DEFAULT_COMPACT_TOKENS: usize = 512_000;
 pub const COMPACTION_STATE_KEY: &str = "compaction";
 pub const COMPACTION_CONFIG_KEY: &str = "compaction.config";
 pub const COMPACTION_LAST_KEY: &str = "compaction.last";
@@ -355,8 +351,11 @@ pub(crate) fn sys_text(sys_msgs: &[Message], fallback_sys: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+pub(crate) fn fixed_floor_bytes(sys: &str, tools: &[Value]) -> usize {
+    sys.len() + serde_json::to_string(tools).map_or(0, |s| s.len().saturating_sub(2))
+}
 pub(crate) fn fixed_floor_tokens(sys: &str, tools: &[Value]) -> u32 {
-    tok(sys.len() + serde_json::to_string(tools).map_or(0, |s| s.len().saturating_sub(2)))
+    tok(fixed_floor_bytes(sys, tools))
 }
 pub(crate) fn threshold_for(cfg: &CompactionConfig, sys: &str, tools: &[Value]) -> u32 {
     let fl = fixed_floor_tokens(sys, tools);
@@ -379,17 +378,66 @@ pub(crate) fn resolve_model_key(
         .or_else(|| opt_trimmed(hook.last_model.as_deref()))
         .unwrap_or_else(|| DEFAULT_MODEL_KEY.to_string())
 }
-pub(crate) fn clamp_threshold_for_model(
+
+/// Scales a model's `context_window` (`0.55 × window`) into a safe proactive compaction ceiling so
+/// smaller-context models never exceed their context window on the `512_000` default threshold.
+pub(crate) fn context_window_cap_tokens(window: u64) -> Option<u32> {
+    if window == 0 {
+        return None;
+    }
+    Some(((u128::from(window) * 11) / 20).clamp(1, u128::from(u32::MAX)) as u32)
+}
+
+pub(crate) fn resolve_model_context_window(
+    st: &State,
+    payload: &Value,
+    model_key: &str,
+) -> Option<u64> {
+    if let Some(w) = payload
+        .get("context_window")
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0)
+    {
+        return Some(w);
+    }
+    if let Some(w) = st
+        .plugin_state
+        .get("model_hint")
+        .and_then(|h| h.get("context_window"))
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0)
+    {
+        return Some(w);
+    }
+    st.plugin_state.get("models.active").and_then(|active| {
+        let active_model = opt_trimmed(active.get("model").and_then(Value::as_str));
+        let matches = model_key == DEFAULT_MODEL_KEY
+            || active_model.as_deref() == Some(model_key)
+            || active_model.is_none();
+        if !matches {
+            return None;
+        }
+        active.get("context_tokens").and_then(Value::as_u64).filter(|&w| w > 0)
+    })
+}
+
+pub(crate) fn clamp_threshold_for_model_and_window(
     base_t: u32,
     floor_tok: u32,
     hook: &HookState,
     model_key: &str,
+    context_window: Option<u64>,
 ) -> u32 {
     if base_t == 0 {
         return 0;
     }
-    let Some(&cap) = hook.learned_model_caps.get(model_key).filter(|&&c| c > 0) else {
-        return base_t;
+    let learned_cap = hook.learned_model_caps.get(model_key).copied().filter(|&c| c > 0);
+    let window_cap = context_window.and_then(context_window_cap_tokens);
+    let cap = match (learned_cap, window_cap) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return base_t,
     };
     let effective_cap = if floor_tok > 0 && cap <= floor_tok {
         floor_tok.saturating_add(32)
@@ -397,6 +445,23 @@ pub(crate) fn clamp_threshold_for_model(
         cap
     };
     base_t.min(effective_cap)
+}
+
+fn resolve_pinned_prefix(hook: &HookState, sys: &str, ns: &[Message], base_t: u32) -> usize {
+    if hook.compaction_count == 0 {
+        return 0;
+    }
+    let Some((l, h)) = hook.prefix_anchor else {
+        return 0;
+    };
+    if l <= 1 || l > ns.len() || msgs_hash(sys, &ns[..l]) != h {
+        return 0;
+    }
+    let prefix_tok = tok(sys.len() + msgs_bytes(&ns[..l]));
+    if base_t > 0 && prefix_tok < (base_t / 5).max(1) {
+        return 0;
+    }
+    l
 }
 
 fn parse_leading_u32(s: &str) -> Option<u32> {
@@ -756,12 +821,15 @@ pub(crate) fn handle_step_start_with_meta_anchor(
     if model_key != DEFAULT_MODEL_KEY {
         hook.last_model = Some(model_key.clone());
     }
-    let floor_tok = fixed_floor_tokens(&sys, &st.tool_specs);
-    let base_t = clamp_threshold_for_model(
+    let floor_bytes = fixed_floor_bytes(&sys, &st.tool_specs);
+    let floor_tok = tok(floor_bytes);
+    let context_window = resolve_model_context_window(st, payload, &model_key);
+    let base_t = clamp_threshold_for_model_and_window(
         threshold_for(&cfg, &sys, &st.tool_specs),
         floor_tok,
         &hook,
         &model_key,
+        context_window,
     );
     hook.last_thresh = base_t;
     if ns.is_empty() {
@@ -784,25 +852,20 @@ pub(crate) fn handle_step_start_with_meta_anchor(
             .saturating_add(tok(msgs_bytes(&st.messages[ma.message_count..])))
     } else {
         hook.anchor = None;
-        let b = sys.len() + msgs_bytes(ns);
+        let b = floor_bytes + msgs_bytes(ns);
         tok(b).max(u32::from(b > 0))
     };
+    let ceiling_t = strategies::proactive_ceiling_tokens(base_t);
     if base_t == 0 || eff_tok <= base_t.max(hook.cooldown) {
-        if base_t == 0 || eff_tok <= base_t {
+        if base_t == 0 || eff_tok <= ceiling_t {
             hook.cooldown = 0;
         }
         return Ok(state_patch_out(st, &prev, &hook, None, None, None));
     }
     hook.cooldown = 0;
-    let pinned_prefix = if hook.compaction_count > 0 {
-        hook.prefix_anchor
-            .filter(|&(l, h)| l <= ns.len() && msgs_hash(&sys, &ns[..l]) == h)
-            .map_or(0, |(l, _)| l)
-    } else {
-        0
-    };
+    let pinned_prefix = resolve_pinned_prefix(&hook, &sys, ns, base_t);
     let (after, freed, new_est, used_pinned) = compact_slice_with_strategy_and_pinned(
-        sys.len(),
+        floor_bytes,
         ns,
         eff_tok,
         base_t,
@@ -815,12 +878,15 @@ pub(crate) fn handle_step_start_with_meta_anchor(
         return Ok(state_patch_out(st, &prev, &hook, None, None, None));
     }
     let (rep_freed, pre_len) = (eff_tok.saturating_sub(new_est).max(freed), ns.len());
+    let low_headroom = new_est > ceiling_t;
     let nibble = after.len() >= pre_len && rep_freed < eff_tok / 20 && new_est > base_t;
     (hook.anchor, hook.awaiting_reply) = (None, true);
     hook.prefix_anchor = (used_pinned > 0 && used_pinned <= after.len())
         .then(|| (used_pinned, msgs_hash(&sys, &after[..used_pinned])));
     if new_est > base_t || nibble {
         bump(&mut hook.cooldown, eff_tok.max(new_est), base_t);
+    } else if low_headroom {
+        bump(&mut hook.cooldown, base_t.max(new_est), base_t);
     }
     eprintln!(
         "[compact] freed ~{rep_freed} tokens (proactive: {pre_len} -> {} msgs, est ~{new_est} tokens, strategy={})",
@@ -873,8 +939,11 @@ pub fn handle_step_done(payload: &Value, st: &State) -> Option<StatePatch> {
         .unwrap_or(0);
     let ti = tokens_in.min(u32::MAX as u64) as u32;
     let t = hook.last_thresh;
-    if std::mem::take(&mut hook.awaiting_reply) && t > 0 && ti > t {
-        bump(&mut hook.cooldown, ti, t);
+    if std::mem::take(&mut hook.awaiting_reply)
+        && t > 0
+        && ti > strategies::proactive_ceiling_tokens(t)
+    {
+        bump(&mut hook.cooldown, ti.max(t), t);
     }
     if tokens_in > 0 && out_len > 0 {
         hook.anchor = Some((tokens_in, out_len, msgs_hash(&sys, &ns[..out_len])));
@@ -882,10 +951,12 @@ pub fn handle_step_done(payload: &Value, st: &State) -> Option<StatePatch> {
     let prefix_valid = hook
         .prefix_anchor
         .is_some_and(|(l, h)| l <= ns.len() && msgs_hash(&sys, &ns[..l]) == h);
-    if !prefix_valid && out_len >= 2 {
-        let plen = align_cut_backward(ns, out_len.min(4));
-        if plen > 0 {
-            hook.prefix_anchor = Some((plen, msgs_hash(&sys, &ns[..plen])));
+    if !prefix_valid {
+        // After the first compaction, only compaction itself should establish a pinned prefix;
+        // re-locking a 4-msg prefix here would pin a tiny slice (often including a marker at 0).
+        if hook.compaction_count == 0 && out_len >= 2 {
+            let plen = align_cut_backward(ns, out_len.min(4));
+            hook.prefix_anchor = (plen > 0).then(|| (plen, msgs_hash(&sys, &ns[..plen])));
         } else {
             hook.prefix_anchor = None;
         }
@@ -920,7 +991,9 @@ pub fn handle_model_error_for_role(
     if ns.is_empty() {
         return Ok((None, false));
     }
-    let b = sys.len() + msgs_bytes(ns);
+    let floor_bytes = fixed_floor_bytes(&sys, &st.tool_specs);
+    let floor_tok = tok(floor_bytes);
+    let b = floor_bytes + msgs_bytes(ns);
     let byte_tok = tok(b).max(u32::from(b > 0));
     let eff_tok = hook
         .anchor
@@ -930,31 +1003,26 @@ pub fn handle_model_error_for_role(
                 .saturating_add(tok(msgs_bytes(&ns[l..])))
                 .max(byte_tok)
         });
-    let floor_tok = fixed_floor_tokens(&sys, &st.tool_specs);
     let model_key = resolve_model_key(&cfg, payload, None, &hook);
     if model_key != DEFAULT_MODEL_KEY {
         hook.last_model = Some(model_key.clone());
     }
     let learned_cap = compute_learned_model_cap(err, eff_tok, floor_tok);
     record_learned_model_cap(&mut hook, &model_key, learned_cap);
-    let clamped_t = clamp_threshold_for_model(
+    let context_window = resolve_model_context_window(st, payload, &model_key);
+    let clamped_t = clamp_threshold_for_model_and_window(
         threshold_for(&cfg, &sys, &st.tool_specs),
         floor_tok,
         &hook,
         &model_key,
+        context_window,
     );
     hook.last_thresh = clamped_t;
     let active_cap = hook.learned_model_caps.get(&model_key).copied().unwrap_or(learned_cap);
     let thresh = (eff_tok / 2).min(active_cap).max(1);
-    let pinned_prefix = if hook.compaction_count > 0 {
-        hook.prefix_anchor
-            .filter(|&(l, h)| l <= ns.len() && msgs_hash(&sys, &ns[..l]) == h)
-            .map_or(0, |(l, _)| l)
-    } else {
-        0
-    };
+    let pinned_prefix = resolve_pinned_prefix(&hook, &sys, ns, thresh);
     let (after, freed, new_est, used_pinned) = compact_slice_with_strategy_and_pinned(
-        sys.len(),
+        floor_bytes,
         ns,
         eff_tok,
         thresh,

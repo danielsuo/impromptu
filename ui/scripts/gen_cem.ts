@@ -1859,8 +1859,8 @@ function renderLlmsTxt(
       ...mod.exports.filter((e) => !/^[A-Z0-9_]+$/.test(e)),
       ...mod.exports.filter((e) => /^[A-Z0-9_]+$/.test(e)),
     ];
-    const shown = ordered.slice(0, 4).join(', ');
-    const more = ordered.length > 4 ? ` (+${ordered.length - 4})` : '';
+    const shown = ordered.slice(0, 2).join(', ');
+    const more = ordered.length > 2 ? ` (+${ordered.length - 2})` : '';
     lines.push(`- \`${mod.path}\`: ${shown}${more}`);
   }
   lines.push(
@@ -1876,15 +1876,15 @@ function renderLlmsTxt(
     const jsOnlyProps = c.fields
       .map((f) => f.name)
       .filter((n) => !linkedProps.has(n));
-    if (attrNames.length > 0) segs.push(`attrs: ${attrNames.join(',')}`);
-    if (jsOnlyProps.length > 0) segs.push(`props: ${jsOnlyProps.join(',')}`);
+    if (attrNames.length > 0) segs.push(`attrs:${attrNames.join(',')}`);
+    if (jsOnlyProps.length > 0) segs.push(`props:${jsOnlyProps.join(',')}`);
     if (c.events.length > 0)
-      segs.push(`events: ${c.events.map((e) => e.name).join(',')}`);
+      segs.push(`events:${c.events.map((e) => e.name).join(',')}`);
     if (c.slots.length > 0)
-      segs.push(`slots: ${c.slots.map((s) => s.name || 'default').join(',')}`);
+      segs.push(`slots:${c.slots.map((s) => s.name || 'default').join(',')}`);
     const cmds = c.drivable.commands.map((cmd) => cmd.id);
-    if (cmds.length > 0) segs.push(`cmds: ${cmds.join(',')}`);
-    lines.push(segs.join(' | '));
+    if (cmds.length > 0) segs.push(`cmds:${cmds.join(',')}`);
+    lines.push(segs.join('|'));
   }
   lines.push('');
   return lines.join('\n');

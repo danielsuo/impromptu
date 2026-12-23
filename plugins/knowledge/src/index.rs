@@ -1,6 +1,7 @@
 //! Pure hybrid fuzzy search index hydrated from [`impromptu_store::Store`] and
 //! incrementally synchronized via [`Store::events_since`].
 
+use crate::memory::{effective_expires_at_ms, is_expired_at, StoredExpiry};
 use impromptu_turn::JsonSchema;
 use impromptu_store::{Node, NodeQuery, Store, StoreEventKind};
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,7 @@ pub struct SearchFilter {
     pub scope: Option<String>,
     pub author: Option<String>,
     pub since_ms: Option<i64>,
+    pub now_ms: Option<i64>,
     pub include_owner_only: bool,
     pub limit: usize,
     pub offset: usize,
@@ -76,6 +78,10 @@ pub struct KnowledgeSearchHit {
     pub user_facing: bool,
     pub created_ms: i64,
     pub updated_ms: i64,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub expired: bool,
     pub score: f64,
     pub snippet: String,
 }
@@ -131,6 +137,7 @@ pub struct IndexedKnowledge {
     pub user_facing: bool,
     pub created_ms: i64,
     pub updated_ms: i64,
+    pub stored_expiry: StoredExpiry,
     f_title: FieldText,
     f_tags: FieldText,
     f_summary: FieldText,
@@ -204,6 +211,7 @@ impl IndexedKnowledge {
             .get("updated_ms")
             .and_then(Value::as_i64)
             .unwrap_or(node.updated_at);
+        let stored_expiry = StoredExpiry::from_body(b);
 
         let mut tag_text = tags.join(" ");
         if !kind.is_empty() {
@@ -247,6 +255,7 @@ impl IndexedKnowledge {
             user_facing,
             created_ms,
             updated_ms,
+            stored_expiry,
             f_title,
             f_tags,
             f_summary,
@@ -479,6 +488,8 @@ impl KnowledgeIndex {
                 user_facing: doc.user_facing,
                 created_ms: doc.created_ms,
                 updated_ms: doc.updated_ms,
+                expires_at_ms: effective_expires_at_ms(doc),
+                expired: filter.now_ms.is_some_and(|now| is_expired_at(doc, now)),
                 score,
                 snippet,
             })

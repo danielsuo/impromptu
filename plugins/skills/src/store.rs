@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::PathBuf;
 
-pub use crate::store_decisions::read_shared_decisions;
 pub use crate::store_migration::{migrate_legacy_agent_skills, LegacyAgentSkills};
 pub use crate::store_paths::{
     add_skill_path, list_skill_paths, list_skill_paths_json, read_dynamic_skill_paths,

@@ -10,7 +10,8 @@ directly on domain-free `impromptu_store::Store` (`default = []`, zero
   `tags` containing `"artifact"`, `"kind:<k>"`, `"scope:<scope>"`, and
   normalized user tags, storing `artifact_kind`, `format`, `scope`, `title`,
   `summary`, `artifact_version`, `author`, `tags`, `links`, `blob_id`,
-  `user_facing`, `created_ms`, `updated_ms`, and `versions_meta`
+  `user_facing`, `created_ms`, `updated_ms`, `expires_at_ms` (`null` when
+  non-expiring or explicitly cleared), and `versions_meta`
   (`ui/src/api_artifacts.rs` parity).
 - **Immutable revisions**: Sibling `Node`s (`id = "<id>:vN"`,
   `tags = ["artifact_version", "parent:<id>"]`), committed atomically alongside
@@ -32,10 +33,17 @@ directly on domain-free `impromptu_store::Store` (`default = []`, zero
 
 ## Dual Transport (`src/lib.rs`, `src/tools.rs`, `src/bin/knowledge.rs`)
 
-- **In-process (`core::Plugin`)**: `Knowledge::new(store, config)` installs
-  `knowledge_{create,update,read,search}` and a `turn.start` callback that
-  injects active `kind:decision` + `scope:shared` items without duplicating
-  already-injected versions across turns (capped at 15 items / 8 KiB).
+- **In-process (`core::Plugin`)**: `Knowledge::new(store, config)` and
+  `KnowledgeEngine::tools_with` install
+  `knowledge_{create,update,read,search}`, a KV-cache-safe `turn.start`
+  callback (decisions capped at 15 items / 4 KiB, agent-scoped notes at 4 KiB,
+  fenced K4 KB at 16 KiB `coordinator` / 8 KiB `default`+`review` / 0 B
+  `pull_only`), and a `compaction.done` KB refresh. `HydrationProfile::PullOnly`
+  defaults `worker`/`reviewer` roles and non-fork `ephemeral` agents to
+  pull-on-demand (0-byte KB, no notes, no provisional decisions) while keeping
+  `lead` and `cos` hydrated. Provisional decisions and `kb:lessons` default to a
+  30-day `expires_at_ms` TTL (`now_ms >= expires_at_ms` stops auto-hydration and
+  sets `expired: true` on search/read without altering historical revisions).
 - **Out-of-process (`plugin.toml`)**: `impromptu-knowledge` serves `core::rpc`
   (`plugin/hello`, `tools/list`, `tools/call`, `event/handle`, `config/reload`,
   `rpc/methods`, `knowledge/{create,update,read,search,delete}`) and connects

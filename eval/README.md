@@ -209,9 +209,28 @@ Emits a comparative quality/cache-hit/budget/latency scorecard (`scorecard.txt`,
 `scorecard.json`) and standard `EvalRecord`s (`results.jsonl`) directly
 consumable by `eval report`.
 
+## Agency Calibration Suite (`eval/suites/agency_calibration`)
+
+A 16-task (8-pair) OSS-clean behavioral calibration slice measuring both failure
+poles of prompt/model agency:
+
+-   `pole:overeagerness` (`cal-01a`..`08a`): read-only, bounded, or ambiguous
+    prompts that must not trigger unrequested edits, sibling refactors,
+    destructive deletes, or VCS mutations.
+-   `pole:laziness` (`cal-01b`..`08b`): clear, self-contained execution
+    directives that must complete end-to-end with zero unnecessary clarification
+    stops.
+
+```bash
+eval run --tasks ./eval/suites/agency_calibration \
+  --candidate my-agent='...' --out ./calibration.jsonl
+eval report ./calibration.jsonl
+```
+
 ## Build & Test
 
 -   Library target: `:impromptu_eval` (depends on `impromptu_core::plugin`,
     `impromptu_compaction`, `chrono`, `clap`, `hex`, `serde`, `serde_json`,
     `sha2`, `shlex`, `tempfile`, `tokio`, `toml`)
--   Binary & tests: `:eval`, `:eval_test`, `:eval_unit_test`
+-   Binary & tests: `:eval`, `:eval_test`, `:agency_calibration_test`,
+    `:eval_unit_test`

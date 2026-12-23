@@ -48,9 +48,9 @@
     }
 
     :scope[data-variant='pill'] > [role='tablist'] {
-      border: 0;
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
       border-radius: var(--imp-radius-md);
-      background-color: var(--imp-surface-2);
+      background-color: var(--imp-surface-1);
     }
 
     [data-part='tab-slot'] {
@@ -171,9 +171,9 @@
 
     :scope[data-variant='pill'] [data-part='indicator'] {
       border-radius: var(--imp-radius-sm);
-      background-color: var(--imp-surface-1);
-      border: var(--imp-border-width) solid var(--imp-border-subtle);
-      box-shadow: var(--imp-shadow-1);
+      background-color: var(--imp-state-selected);
+      border: var(--imp-border-width) solid color-mix(in oklab, var(--imp-accent) 42%, var(--imp-border-subtle));
+      box-shadow: none;
     }
 
     [data-part='indicator'][hidden],

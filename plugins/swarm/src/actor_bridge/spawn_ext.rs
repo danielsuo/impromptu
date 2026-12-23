@@ -4,9 +4,9 @@ use super::store_wiring::register_agent_tools;
 use super::{ActorBridge, TAG_STATUS_STARTING};
 use crate::actors::{
     actor_active_node_ids, actor_delete, actor_get, actor_patch_meta, actor_upsert_host_spawn,
-    agent_list, canonical_actor_id, is_ephemeral_actor, mark_actor_offline, mark_actor_retired_as,
-    next_worker_principal, strip_agent_prefix, ActorUpsertReq, META_MANUALLY_STOPPED, TAG_ACTOR,
-    TAG_AGENT, TAG_OFFLINE,
+    agent_list, canonical_actor_id, is_ephemeral_actor, is_standing_lifecycle_tag,
+    mark_actor_offline, mark_actor_retired_as, next_agent_principal, strip_agent_prefix,
+    ActorUpsertReq, AgentTypeId, META_MANUALLY_STOPPED, TAG_ACTOR, TAG_AGENT, TAG_OFFLINE,
 };
 use crate::process::{opt_trimmed, validate_child_id};
 use crate::spawn::{
@@ -16,12 +16,11 @@ use crate::spawn::{
 use crate::tools::register_swarm_domain_tools;
 use async_trait::async_trait;
 use impromptu_core::{Context, Event, Func, StateFn};
-use impromptu_core::config::{match_role_entry, try_load_config_section};
-use impromptu_turn::ContextTurnExt;
 use impromptu_store::{
     AttachedStore, Caller, OpenedStore, Store, StoreOpenParams, StoreRouter, StoreServerOpener,
     StoreSlot, DEFAULT_STORE_ALIAS, STORE_AUTH_TOKEN_ENV, STORE_SOCKET_ENV,
 };
+use impromptu_turn::ContextTurnExt;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -31,16 +30,20 @@ use tokio_util::sync::CancellationToken;
 #[async_trait]
 impl SpawnExtension for ActorBridge {
     fn next_principal(&self, role: &str) -> Result<Option<String>, String> {
-        if role.eq_ignore_ascii_case("worker") {
+        let self_p = self.cfg.spawn.config().self_principal;
+        if let Ok(agent_type) = AgentTypeId::parse(role) {
             let live = self.cfg.spawn.list(None, false);
-            let extra: Vec<&str> = live.iter().map(|s| s.principal.as_str()).collect();
-            return next_worker_principal(&self.cfg.store, extra).map(Some);
+            let mut extra: Vec<&str> = live.iter().map(|s| s.principal.as_str()).collect();
+            extra.push(self_p.as_str());
+            return next_agent_principal(&self.cfg.store, &agent_type, extra)
+                .map(|id| Some(strip_agent_prefix(&id).to_string()));
         }
         let existing = agent_list(&self.cfg.store, None, None)?;
-        let taken: HashSet<String> = existing.into_iter().map(|a| a.short_id().to_string()).collect();
-        let self_p = self.cfg.spawn.config().self_principal;
+        let taken: HashSet<String> =
+            existing.into_iter().map(|a| a.short_id().to_string()).collect();
+        let prefix = role.replace('/', "-");
         for i in 1..10_000u32 {
-            let cand = format!("{role}{i}");
+            let cand = format!("{prefix}{i}");
             if cand != self_p && !taken.contains(&cand) && !self.cfg.spawn.is_running(&cand) {
                 return Ok(Some(cand));
             }
@@ -99,12 +102,30 @@ impl SpawnExtension for ActorBridge {
             .spec
             .get("inproc")
             .and_then(|v| serde_json::from_value::<InprocOptions>(v.clone()).ok());
+        let effort = actor.spec.get("effort").and_then(|v| {
+            serde_json::from_value::<impromptu_turn::ReasoningEffort>(v.clone()).ok()
+        });
+        let token_job = actor
+            .spec
+            .get("token_job")
+            .and_then(|v| serde_json::from_value::<impromptu_turn::TokenJob>(v.clone()).ok());
+        let allowed_peers = actor
+            .spec
+            .get("allowed_peers")
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .and_then(|l| {
+                crate::spawn::normalize_opt_allowed_peers(Some(l), "actor.spec.allowed_peers").ok()
+            })
+            .flatten();
         Ok(Some(ChildSpec {
             target: saved_target,
             principal: validate_child_id(actor.short_id())?,
             inproc: saved_inproc,
             role,
             model,
+            effort,
+            token_job,
+            allowed_peers,
             system_prompt,
             skills,
             tools,
@@ -118,22 +139,47 @@ impl SpawnExtension for ActorBridge {
     }
 
     fn validate_role(&self, role: &str) -> Result<(), String> {
-        let r = role.trim();
-        if r.is_empty() {
-            return Err("role must not be empty".into());
-        }
+        self.resolve_role_in_scope(None, role).map(|_| ())
+    }
+
+    fn resolve_role_in_scope(
+        &self,
+        caller_role: Option<&str>,
+        role: &str,
+    ) -> Result<String, String> {
+        let agent_type = AgentTypeId::parse(role)?;
+        let r = agent_type.as_str();
         if let Some(cp) = self.cfg.config_path.as_ref().filter(|p| p.exists()) {
-            let roles: BTreeMap<String, Value> = try_load_config_section(cp, "roles")?;
-            if !roles.is_empty()
-                && match_role_entry(&roles, Some(r)).is_none()
-                && !matches!(r, "worker" | "lead" | "reviewer")
-                && !crate::role_fork::config_declares_pool_role(cp, r)?
-                && self.role_fork.config().policy_for_role(Some(r)).is_none()
-            {
-                return Err(format!("unknown role '{r}' (not defined in [roles])"));
+            let catalog = crate::agent_types::AgentCatalog::from_config_path(cp)?;
+            if !catalog.agents.is_empty() {
+                match catalog.resolve_id_in_scope(caller_role, r) {
+                    Ok(resolved) => return Ok(resolved.as_str().to_string()),
+                    Err(crate::agent_types::ScopeResolveError::NotFound(msg)) => {
+                        let caller_id = caller_role
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|cr| AgentTypeId::parse(&cr.to_ascii_lowercase()))
+                            .transpose()?;
+                        let allowed_enclosing =
+                            catalog.caller_allows_enclosing_type(caller_id.as_ref(), &agent_type);
+                        if !allowed_enclosing {
+                            let cid = caller_id.as_ref().map(AgentTypeId::as_str).unwrap_or("");
+                            return Err(format!(
+                                "agent type '{cid}' is not permitted to resolve enclosing-scope type '{r}' (set allow_parent_types to opt in)"
+                            ));
+                        }
+                        if !agent_type.is_builtin()
+                            && !crate::role_fork::config_declares_pool_role(cp, r)?
+                            && self.role_fork.config().policy_for_role(Some(r)).is_none()
+                        {
+                            return Err(msg);
+                        }
+                    }
+                    Err(e) => return Err(e.into_message()),
+                }
             }
         }
-        Ok(())
+        Ok(r.to_string())
     }
 
     async fn before_spawn(
@@ -229,6 +275,9 @@ impl SpawnExtension for ActorBridge {
                 }
             }
             extra_args = pending.extra_args;
+            if pending.detach_on_shutdown {
+                resolved.detach_on_shutdown = true;
+            }
         }
         if let Some(ref sock) = self.cfg.store_socket {
             env.insert(STORE_SOCKET_ENV.into(), sock.to_string_lossy().into_owned());
@@ -237,11 +286,7 @@ impl SpawnExtension for ActorBridge {
             env.insert(STORE_AUTH_TOKEN_ENV.into(), tok);
         }
 
-        Ok(BeforeSpawnPatch {
-            env,
-            extra_args,
-            resolved_spec: Some(resolved),
-        })
+        Ok(BeforeSpawnPatch { env, extra_args, resolved_spec: Some(resolved) })
     }
 
     async fn attach_inproc_child(
@@ -271,12 +316,41 @@ impl SpawnExtension for ActorBridge {
         // child writes go strictly to `agent:<child>` and never mutate parent state.
         let mut warm_state_seed: HashMap<String, Value> = HashMap::new();
         if options.fork_mode == crate::spawn::InprocForkMode::Warm {
+            let parent_turn_state = child_ctx.turn_state();
             if let Some(parent_state) = child_ctx.state_fn() {
-                for key in ["fs.read_set", "skills.loaded"] {
-                    if let Ok(Some(val)) = parent_state(key.to_string()).await {
-                        if !val.is_null() {
-                            warm_state_seed.insert(key.to_string(), val);
-                        }
+                for key in [
+                    "fs.read_set",
+                    "skills",
+                    "skills.sync",
+                    "skills.loaded",
+                    "skills.guard",
+                    "skills.bundled",
+                    "skills.paths",
+                    "skills.role_bindings",
+                    "skills.channel_prompts",
+                    "skills.selection",
+                    "skills.decisions",
+                ] {
+                    let val = match parent_state(key.to_string()).await {
+                        Ok(Some(v)) if !v.is_null() => Some(v),
+                        _ => parent_turn_state
+                            .plugin_state
+                            .get(key)
+                            .filter(|v| !v.is_null())
+                            .cloned(),
+                    };
+                    if let Some(v) = val {
+                        warm_state_seed.insert(key.to_string(), v);
+                    }
+                }
+            } else {
+                for (key, val) in &parent_turn_state.plugin_state {
+                    if !val.is_null()
+                        && (key == "fs.read_set"
+                            || key == "skills"
+                            || (key.starts_with("skills.") && key != "skills.config"))
+                    {
+                        warm_state_seed.insert(key.clone(), val.clone());
                     }
                 }
             }
@@ -413,8 +487,9 @@ impl SpawnExtension for ActorBridge {
         .await;
     }
 
-    async fn after_exit(&self, _parent: &str, info: &ChildExitInfo) -> AfterExitReport {
+    async fn after_exit(&self, parent: &str, info: &ChildExitInfo) -> AfterExitReport {
         let this = self.clone();
+        let parent_owned = parent.to_string();
         let principal = info.principal.clone();
         let delete = info.delete_actor;
         let is_page_out = !delete
@@ -494,13 +569,15 @@ impl SpawnExtension for ActorBridge {
                         );
                     }
                 } else {
+                    let is_resumable_stop = !delete
+                        && info_c.stopped_by_parent
+                        && stop_reason.as_deref()
+                            == Some(crate::spawn::STOP_REASON_SUPERVISOR_CONTROL);
                     let retire_ephemeral = !is_page_out
-                        && actor_get(&this.cfg.store, bare)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|a| {
-                                is_ephemeral_actor(&a) && !super::watchdog::is_paged_out_actor(&a)
-                            });
+                        && !is_resumable_stop
+                        && actor_get(&this.cfg.store, bare).ok().flatten().is_some_and(|a| {
+                            is_ephemeral_actor(&a) && !super::watchdog::is_paged_out_actor(&a)
+                        });
                     if retire_ephemeral {
                         let retire_caller = Caller::new(bare);
                         let reason = stop_reason.as_deref().or(Some("exited"));
@@ -530,7 +607,23 @@ impl SpawnExtension for ActorBridge {
             } else {
                 None
             };
-            let suppress_wake = plan.is_some();
+            // Keep `lead`'s direct `parent_sink` quiet when a pool child (worker/reviewer) bound
+            // to an active `pm-<id>`-shepherded task exits; `TaskDispatcher` and `worker.error`
+            // route any failures/handoffs directly to `agent:pm-<id>`. Never suppresses exits of
+            // the `pm-<id>` shepherd itself.
+            let suppress_for_pm = !is_fork
+                && existing_actor
+                    .as_ref()
+                    .is_some_and(|a| a.meta.get("pool_role").and_then(Value::as_str).is_some())
+                && crate::goal_pm::is_lead_target_sync(&this.cfg.store, &parent_owned)
+                && crate::goal_pm::resolve_active_pm_for_actor_sync(
+                    &this.cfg.store,
+                    bare,
+                    existing_actor.as_ref(),
+                    active_work.first().map(String::as_str),
+                )
+                .is_some();
+            let suppress_wake = plan.is_some() || suppress_for_pm;
             (AfterExitReport { active_work, suppress_wake }, plan)
         })
         .await
@@ -572,6 +665,59 @@ impl SpawnExtension for ActorBridge {
                 Some(json!({ "reason": "agent_reload", "detail": r, "by": par })),
             )?;
             Ok(true)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    async fn terminate_detached_child(
+        &self,
+        parent: &str,
+        principal: &str,
+        grace: std::time::Duration,
+    ) -> Result<Option<u32>, String> {
+        let st = self.cfg.store.clone();
+        let par_bare = strip_agent_prefix(parent).to_string();
+        let bare = strip_agent_prefix(principal).to_string();
+        if bare.is_empty() || bare == par_bare {
+            return Ok(None);
+        }
+        tokio::task::spawn_blocking(move || {
+            let Some(actor) = actor_get(&st, &bare)? else {
+                return Ok(None);
+            };
+            let owned = actor
+                .parent_actor_id()
+                .as_deref()
+                .map(strip_agent_prefix)
+                .is_some_and(|p| p == par_bare);
+            if !owned {
+                return Ok(None);
+            }
+            let Some(pid) =
+                actor.meta.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok())
+            else {
+                return Ok(None);
+            };
+            if let Some(trunk) = crate::role_fork::fork_parent_of_actor(&actor) {
+                if crate::role_fork::terminate_detached_fork_pid(pid, &bare, Some(&trunk), grace) {
+                    return Ok(Some(pid));
+                }
+                return Ok(None);
+            }
+            let trace_id = actor
+                .meta
+                .get("pool_trace_id")
+                .or_else(|| actor.meta.get("trace_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(tid) = trace_id {
+                if crate::role_pool::terminate_pool_child_pid(pid, tid, grace) {
+                    return Ok(Some(pid));
+                }
+            }
+            Ok(None)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -632,11 +778,55 @@ impl SpawnExtension for ActorBridge {
     ) -> Result<bool, String> {
         let bare = strip_agent_prefix(target_principal);
         let canonical = canonical_actor_id(bare)?;
+        let ctx_peers = match caller_ctx {
+            Some(c) => crate::spawn::read_trusted_allowed_peers(&c.trusted())?,
+            None => None,
+        };
+        let (st, caller) = self.resolve_sender_store_and_caller(caller_ctx, sender);
+        let sender_bare = strip_agent_prefix(sender).to_string();
+        let tgt = bare.to_string();
+        let (target_roles, external_ok) = {
+            let st_check = st.clone();
+            let tgt_check = tgt.clone();
+            let sender_check = sender_bare.clone();
+            tokio::task::spawn_blocking(
+                move || -> Result<(Vec<String>, Option<Vec<String>>), String> {
+                    let sender_spec_peers = actor_get(&st_check, &sender_check)?
+                        .and_then(|a| a.spec.get("allowed_peers").cloned())
+                        .map(|v| {
+                            serde_json::from_value::<Vec<String>>(v).map_err(|e| e.to_string())
+                        })
+                        .transpose()?
+                        .map(|l| {
+                            crate::spawn::normalize_allowed_peers_list(
+                                &l,
+                                "actor.spec.allowed_peers",
+                            )
+                        })
+                        .transpose()?;
+                    let eff_peers = crate::spawn::intersect_opt_peers(
+                        sender_spec_peers.as_deref(),
+                        ctx_peers.as_deref(),
+                    );
+                    let target_roles = actor_get(&st_check, &tgt_check)?
+                        .map(|a| a.roles_list())
+                        .unwrap_or_default();
+                    Ok((target_roles, eff_peers))
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())??
+        };
+        if let Some(ref peers) = external_ok {
+            if !crate::spawn::is_peer_allowed_roles(peers, bare, &target_roles) {
+                return Err(format!(
+                    "peer ACL denied: '{sender_bare}' is not allowed to message '{canonical}' (allowed_peers={peers:?})"
+                ));
+            }
+        }
         if self.relay_to_external_endpoints(&canonical, event.clone()).await? {
             return Ok(true);
         }
-        let (st, caller) = self.resolve_sender_store_and_caller(caller_ctx, sender);
-        let tgt = bare.to_string();
         tokio::task::spawn_blocking(move || {
             let Some(actor) = actor_get(&st, &tgt)? else {
                 return Ok(false);
@@ -644,19 +834,26 @@ impl SpawnExtension for ActorBridge {
             if actor.offline {
                 return Ok(false);
             }
-            st.emit_event(
-                &caller,
-                &event.kind,
-                &canonical,
-                Some(event.payload),
-            )?;
+            st.emit_event(&caller, &event.kind, &canonical, Some(event.payload))?;
             Ok(true)
         })
         .await
         .map_err(|e| e.to_string())?
     }
 
-    fn reload_candidates(&self, parent: &str) -> Result<Vec<(String, Option<String>, bool)>, String> {
+    fn lookup_actor_role(&self, principal: &str) -> Option<String> {
+        self.lookup_actor_roles(principal).into_iter().next()
+    }
+
+    fn lookup_actor_roles(&self, principal: &str) -> Vec<String> {
+        let bare = strip_agent_prefix(principal);
+        actor_get(&self.cfg.store, bare).ok().flatten().map(|a| a.roles_list()).unwrap_or_default()
+    }
+
+    fn reload_candidates(
+        &self,
+        parent: &str,
+    ) -> Result<Vec<(String, Option<String>, bool)>, String> {
         let rows = agent_list(&self.cfg.store, None, None)?;
         Ok(rows
             .into_iter()
@@ -750,12 +947,8 @@ fn rebind_inproc_child_store(
     child_tools.clone().register(&mut fresh_ctx);
     register_agent_tools(&mut fresh_ctx, &child_tools);
     register_swarm_domain_tools(&mut fresh_ctx, &child_tools);
-    let fresh_map: HashMap<String, Func> = fresh_ctx
-        .funcs
-        .into_iter()
-        .filter(Func::is_tool)
-        .map(|f| (f.name.clone(), f))
-        .collect();
+    let fresh_map: HashMap<String, Func> =
+        fresh_ctx.funcs.into_iter().filter(Func::is_tool).map(|f| (f.name.clone(), f)).collect();
     for func in &mut child_ctx.funcs {
         if func.is_tool() {
             if let Some(replacement) = fresh_map.get(&func.name) {
@@ -767,12 +960,7 @@ fn rebind_inproc_child_store(
 }
 
 fn is_ephemeral_spec(spec: &ChildSpec) -> bool {
-    let is_protected = spec.tags.iter().any(|t| {
-        matches!(
-            t.trim().to_ascii_lowercase().as_str(),
-            "standing" | "service" | "role:standing" | "role:service"
-        )
-    });
+    let is_protected = spec.tags.iter().any(|t| is_standing_lifecycle_tag(t));
     if is_protected {
         return false;
     }

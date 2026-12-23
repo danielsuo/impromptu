@@ -1,0 +1,1554 @@
+#!/usr/bin/env python3
+"""Idempotent, zero-dependency scaffolder for Impromptu plugins.
+
+Generates `asset`, `oop` (POSIX shell or Rust `core::rpc` v1), and `inproc`
+(Rust `core::Plugin` crate) plugin directories from `../templates/*.tmpl`,
+validates the rendered manifest and wiring offline, and runs `imp plugin check`
+against a staged copy before writing to the target directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping, Sequence
+import dataclasses
+import importlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+tomllib: Any = (
+    importlib.import_module("tomllib") if sys.version_info >= (3, 11) else None
+)
+
+Path = pathlib.Path
+PurePosixPath = pathlib.PurePosixPath
+dataclass = dataclasses.dataclass
+
+SCRIPT_DIR = Path(os.path.abspath(__file__)).parent
+TEMPLATES_DIR = SCRIPT_DIR.parent / "templates"
+
+CORE_PLUGIN_RPC_VERSION = 1
+MAX_DESCRIPTION_CHARS = 240
+SKILL_MAX_LINES = 250
+SKILL_MAX_BYTES = 16 * 1024
+SKILL_DESC_MAX_BYTES = 512
+
+NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,62}")
+# Matches `core::plugin::is_valid_plugin_ident` (core/src/plugin/validate.rs).
+PLUGIN_IDENT_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
+PLAIN_JS_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".jsx"})
+COMPILED_WIDGET_EXT_TO_SRC = {".js": ".ts", ".mjs": ".mts"}
+HEX_COLOR_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+ANY_ESCAPE_RE = re.compile(r":\s*any\b|\bas\s+any\b")
+LEGACY_WINDOW_RE = re.compile(r"window\.(?:__IMP_|IMP_|TMUX_)")
+TABLIST_RE = re.compile(r"""role\s*[:=]\s*['"]tablist['"]""")
+
+RESERVED_NAMES = frozenset({
+    # Kernel, workspace, and manifest-reserved identifiers.
+    "core",
+    "imp",
+    "ui",
+    "ui_assets",
+    "local",
+    "impromptu",
+    "host",
+    "eval",
+    "agent",
+    "config",
+    "plugin",
+    "plugins",
+    "src",
+    "tests",
+    "verifiers",
+    "target",
+    # Rust strict and reserved keywords (prevents invalid module/type names).
+    "as",
+    "async",
+    "await",
+    "break",
+    "const",
+    "continue",
+    "crate",
+    "dyn",
+    "else",
+    "enum",
+    "extern",
+    "false",
+    "fn",
+    "for",
+    "if",
+    "impl",
+    "in",
+    "let",
+    "loop",
+    "match",
+    "mod",
+    "move",
+    "mut",
+    "pub",
+    "ref",
+    "return",
+    "self",
+    "static",
+    "struct",
+    "super",
+    "trait",
+    "true",
+    "type",
+    "unsafe",
+    "use",
+    "where",
+    "while",
+    "abstract",
+    "become",
+    "box",
+    "do",
+    "final",
+    "gen",
+    "macro",
+    "override",
+    "priv",
+    "try",
+    "typeof",
+    "unsized",
+    "virtual",
+    "yield",
+})
+
+# Mirrors core/src/plugin/protocol.rs::Capability.
+VALID_CAPABILITIES = frozenset({
+    "tools",
+    "events.blocking",
+    "events.async",
+    "events.observe",
+    "events.emit",
+    "skills",
+    "widgets",
+    "layouts",
+    "themes",
+    "tables",
+    "models",
+    "tools.invoke",
+})
+
+# Mirrors core/src/plugin/manifest.rs::ManifestCapabilities.
+VALID_CAPABILITY_KEYS = frozenset({
+    "allow",
+    "emit_allow",
+    "tables_allow",
+    "read_tables",
+    "write_tables",
+    "allow_in_subagent",
+})
+
+# Mirrors core/src/plugin/manifest.rs::PluginGroupDecl.
+VALID_GROUP_KEYS = frozenset({
+    "name",
+    "description",
+    "scope",
+    "kind",
+    "default_enabled",
+    "pinned",
+    "requires",
+    "emit_schemes",
+    "callbacks",
+    "on",
+    "emits",
+    "lifecycle_emits",
+    "event_schemas",
+    "state_reads",
+    "state_writes",
+    "tools",
+    "config_schema",
+})
+
+VALID_GROUP_SCOPES = frozenset({"agent", "store"})
+VALID_GROUP_KINDS = frozenset({"capability", "policy", "adapter", "observer"})
+VALID_DOORS = frozenset({"read", "two_way", "one_way"})
+VALID_CALLBACK_MODES = frozenset({"blocking", "async", "observe"})
+
+# Mirrors core/src/plugin/validate.rs::is_reserved_core_table.
+RESERVED_CORE_TABLES = frozenset({
+    "nodes",
+    "node_tags",
+    "node_tag_index",
+    "store_meta",
+    "op_dedupe",
+    "_orm_tables",
+    "edges",
+    "events",
+    "skills",
+    "role_skills",
+    "agent_skills",
+    "windows",
+    "panes",
+    "models",
+    "quota_buckets",
+    "quota_samples",
+    "blobs",
+    "oop_widgets",
+    "oop_layouts",
+    "plugins",
+    "skill_paths",
+})
+
+FLAVORS = ("asset", "oop", "inproc")
+OOP_LANGS = ("sh", "rust")
+
+
+class ValidationError(ValueError):
+  """Raised on invalid input, validation failure, or unsafe target state."""
+
+
+@dataclass(frozen=True)
+class PluginNames:
+  """Canonical identifiers derived from a validated plugin name."""
+
+  name: str
+  snake: str
+  kebab: str
+  pascal: str
+  title: str
+  crate_name: str
+  bin_name: str
+  tool_name: str
+
+
+@dataclass(frozen=True)
+class RenderedFile:
+  """Single in-memory scaffold file prior to staging and atomic install."""
+
+  rel_path: str
+  content: bytes
+  executable: bool = False
+
+
+@dataclass(frozen=True)
+class ScaffoldOptions:
+  """Validated CLI configuration for a single scaffold invocation."""
+
+  names: PluginNames
+  flavor: str
+  lang: str | None
+  out_dir: Path
+  description: str
+  with_ui: bool
+  with_skill: bool
+  dry_run: bool
+  force: bool
+  imp_bin: str | None
+  no_imp_check: bool
+  json_out: bool
+
+
+def validate_name(raw: str) -> PluginNames:
+  """Validates a canonical plugin ID and derives Rust/manifest identifiers."""
+  if not raw:
+    raise ValidationError("plugin name must not be empty")
+  if "\x00" in raw or "/" in raw or "\\" in raw or ".." in raw:
+    raise ValidationError(
+        f"invalid plugin name {raw!r}: path separators and '..' are forbidden"
+    )
+  if any(ch.isspace() for ch in raw):
+    raise ValidationError(
+        f"invalid plugin name {raw!r}: whitespace is forbidden"
+    )
+  if raw.lower().endswith("plugin") and raw.lower() != "plugin":
+    raise ValidationError(
+        f"invalid plugin name {raw!r}: use a bare domain noun without a "
+        "'*Plugin' / 'plugin' suffix (e.g. 'my-notes' -> `pub struct MyNotes`)"
+    )
+  if not NAME_RE.fullmatch(raw):
+    raise ValidationError(
+        f"invalid plugin name {raw!r}: must match ^[a-z][a-z0-9_-]{{0,62}}$"
+    )
+  if raw[-1] in ("-", "_") or re.search(r"[-_]{2,}", raw):
+    raise ValidationError(
+        f"invalid plugin name {raw!r}: must not end with or repeat '-' or '_'"
+    )
+
+  parts = re.split(r"[-_]", raw)
+  snake = "_".join(parts)
+  kebab = "-".join(parts)
+  pascal = "".join(part[0].upper() + part[1:] for part in parts)
+  title = " ".join(part[0].upper() + part[1:] for part in parts)
+
+  if raw in RESERVED_NAMES or snake in RESERVED_NAMES:
+    raise ValidationError(f"invalid plugin name {raw!r}: reserved identifier")
+  if pascal.endswith("Plugin"):
+    raise ValidationError(
+        f"invalid plugin name {raw!r}: derived struct {pascal!r} must not end "
+        "with 'Plugin'"
+    )
+
+  return PluginNames(
+      name=raw,
+      snake=snake,
+      kebab=kebab,
+      pascal=pascal,
+      title=title,
+      crate_name=f"impromptu_{snake}",
+      bin_name=f"impromptu-{kebab}",
+      tool_name=f"{snake}_ping",
+  )
+
+
+def validate_description(raw: str) -> str:
+  """Validates a single-line plugin description safe for TOML/YAML/Markdown."""
+  desc = raw.strip()
+  if not desc:
+    raise ValidationError("description must not be empty")
+  if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in desc):
+    raise ValidationError(
+        "description must be a single line without control characters"
+    )
+  if len(desc) > MAX_DESCRIPTION_CHARS:
+    raise ValidationError(
+        f"description exceeds {MAX_DESCRIPTION_CHARS} characters ({len(desc)})"
+    )
+  return desc
+
+
+def _escape_basic_string(value: str) -> str:
+  """Escapes a single-line string body for TOML and Rust double quotes."""
+  return json.dumps(value, ensure_ascii=False)[1:-1]
+
+
+def _is_confined_rel(rel: str) -> bool:
+  if not rel or "\x00" in rel or "\\" in rel:
+    return False
+  p = PurePosixPath(rel)
+  return not p.is_absolute() and ".." not in p.parts and rel != "."
+
+
+def _check_not_protected_root(out_dir: Path) -> None:
+  """Refuses to write inside protected `core/` or `imp/` roots of a repo."""
+  resolved = out_dir.resolve(strict=False)
+  for ancestor in (resolved, *resolved.parents):
+    if (ancestor / "core" / "src" / "lib.rs").is_file() and (
+        ancestor / "imp" / "src" / "bin" / "imp.rs"
+    ).is_file():
+      for protected in ("core", "imp"):
+        proot = (ancestor / protected).resolve(strict=False)
+        if resolved == proot or proot in resolved.parents:
+          raise ValidationError(
+              f"refusing to write inside protected root '{protected}/': "
+              f"{out_dir}"
+          )
+
+
+def _is_true(value: Any) -> bool:
+  return isinstance(value, bool) and value
+
+
+def _render_template(rel_template: str, values: Mapping[str, str]) -> str:
+  """Loads a `.tmpl` file and substitutes all `{{KEY}}` placeholders."""
+  path = TEMPLATES_DIR / rel_template
+  if not path.is_file():
+    raise ValidationError(f"missing template file: {path}")
+  raw = path.read_text(encoding="utf-8")
+
+  def replace(match: re.Match[str]) -> str:
+    key = match.group(1)
+    if key not in values:
+      raise ValidationError(
+          f"template {rel_template} references unknown placeholder "
+          f"{{{{{key}}}}}"
+      )
+    return values[key]
+
+  rendered = PLACEHOLDER_RE.sub(replace, raw)
+  return rendered.rstrip("\n") + "\n"
+
+
+def _tool_schema(names: PluginNames, tool_desc: str) -> list[dict[str, Any]]:
+  return [{
+      "name": names.tool_name,
+      "description": tool_desc,
+      "door": "read",
+      "parameters": {
+          "type": "object",
+          "additionalProperties": False,
+          "properties": {
+              "name": {
+                  "type": "string",
+                  "description": "Name to greet.",
+              }
+          },
+      },
+  }]
+
+
+def _event_schema() -> list[dict[str, str]]:
+  return [{"pattern": "app.start", "mode": "observe", "state": "none"}]
+
+
+def render_scaffold(opts: ScaffoldOptions) -> list[RenderedFile]:
+  """Renders all files for the requested plugin flavor in memory."""
+  n = opts.names
+  caps: list[str] = []
+  if opts.flavor == "oop":
+    caps.extend(["tools", "events.observe"])
+  elif opts.flavor == "inproc":
+    caps.append("events.observe")
+  if opts.with_skill:
+    caps.append("skills")
+  if opts.with_ui:
+    caps.append("widgets")
+
+  tool_desc = f"Return a greeting from the {n.name} plugin."
+  tools_json = json.dumps(
+      _tool_schema(n, tool_desc), separators=(",", ":"), ensure_ascii=True
+  )
+  events_json = json.dumps(
+      _event_schema(), separators=(",", ":"), ensure_ascii=True
+  )
+  if "'" in tools_json or "'" in events_json:
+    raise ValidationError("internal error: unexpected single quote in RPC JSON")
+
+  optional_bullets: list[str] = []
+  if opts.with_skill:
+    optional_bullets.append(
+        f"-   `skills/{n.name}/SKILL.md` — bundled skill loaded with the"
+        " plugin.\n"
+    )
+  if opts.with_ui:
+    optional_bullets.append(
+        "-   `ui/widget.ts` & `ui/tsconfig.json` — strict TypeScript module"
+        " widget stub styled with `--imp-*` tokens (compiles to"
+        " `ui/dist/widget.js`).\n"
+    )
+
+  skills_line = (
+      f'skills = ["skills/{n.name}/SKILL.md"]\n' if opts.with_skill else ""
+  )
+  skill_desc = f"Use the {n.name} plugin: {opts.description}"
+  if (
+      len(json.dumps(skill_desc, ensure_ascii=False).encode("utf-8"))
+      > SKILL_DESC_MAX_BYTES
+  ):
+    skill_desc = f"Guidance for working with the {n.name} plugin."
+
+  if opts.flavor == "oop":
+    skill_usage = (
+        f"Call `{n.tool_name}` (read-only) to verify the plugin responds "
+        "before adding domain-specific tools."
+    )
+  elif opts.flavor == "inproc":
+    skill_usage = (
+        f"Configure `{n.pascal}` under `[plugins.{n.name}]` and keep its "
+        "events and config schema aligned with `plugin.toml`."
+    )
+  else:
+    skill_usage = (
+        "Add domain procedures and references here; keep this file concise "
+        "and free of secrets or machine-specific paths."
+    )
+
+  cmd_toml = ""
+  oop_bullets = ""
+  if opts.flavor == "oop":
+    if opts.lang == "sh":
+      cmd_toml = '["sh", "run.sh"]'
+      oop_bullets = (
+          "-   `run.sh` — executable POSIX shell `core::rpc` v1 stdio server.\n"
+          f"-   `tests/{n.snake}_test.sh` — live stdio handshake, tool-call,"
+          " and error-contract tests.\n"
+      )
+    elif opts.lang == "rust":
+      cmd_toml = f'["./target/debug/{n.bin_name}"]'
+      oop_bullets = (
+          f"-   `Cargo.toml` & `src/main.rs` — standalone Rust `{n.bin_name}`"
+          " `core::rpc` v1 stdio server (switch `cmd` to"
+          f" `./target/release/{n.bin_name}` or a `PATH` binary for release"
+          " builds).\n"
+          f"-   `tests/{n.snake}_test.rs` — integration tests exercising the"
+          " compiled binary over `core::rpc` v1 stdio.\n"
+      )
+    else:
+      raise ValidationError(f"unsupported OOP language: {opts.lang!r}")
+
+  base_values = {
+      "NAME": n.name,
+      "SNAKE": n.snake,
+      "KEBAB": n.kebab,
+      "PASCAL": n.pascal,
+      "TITLE": n.title,
+      "CRATE_NAME": n.crate_name,
+      "BIN_NAME": n.bin_name,
+      "TOOL_NAME": n.tool_name,
+      "DESCRIPTION": opts.description,
+      "DESCRIPTION_TOML": _escape_basic_string(opts.description),
+      "TOOL_DESCRIPTION_TOML": _escape_basic_string(tool_desc),
+      "CAPABILITIES_TOML": json.dumps(caps),
+      "SKILLS_LINE": skills_line,
+      "CMD_TOML": cmd_toml,
+      "TOOLS_JSON": tools_json,
+      "EVENTS_JSON": events_json,
+      "OOP_LAYOUT_BULLETS": oop_bullets,
+      "OPTIONAL_LAYOUT_BULLETS": "".join(optional_bullets),
+      "SKILL_DESCRIPTION_YAML": json.dumps(skill_desc, ensure_ascii=False),
+      "SKILL_USAGE_NOTE": skill_usage,
+      "WIDGET_BLOCK": "",
+  }
+  if opts.with_ui:
+    base_values["WIDGET_BLOCK"] = _render_template(
+        "shared/widget.toml.tmpl", base_values
+    ).rstrip("\n")
+
+  specs: list[tuple[str, str, bool]] = []
+  if opts.flavor == "asset":
+    specs.extend([
+        ("plugin.toml", "asset/plugin.toml.tmpl", False),
+        (f"tests/{n.snake}_test.sh", "asset/test.sh.tmpl", True),
+        ("verifiers/verify.sh", "asset/verify.sh.tmpl", True),
+        ("README.md", "asset/README.md.tmpl", False),
+    ])
+  elif opts.flavor == "oop":
+    specs.extend([
+        ("plugin.toml", "oop/plugin.toml.tmpl", False),
+        ("README.md", "oop/README.md.tmpl", False),
+    ])
+    if opts.lang == "sh":
+      specs.extend([
+          ("run.sh", "oop/run.sh.tmpl", True),
+          (f"tests/{n.snake}_test.sh", "oop/test.sh.tmpl", True),
+          ("verifiers/verify.sh", "oop/verify_sh.sh.tmpl", True),
+      ])
+    else:
+      specs.extend([
+          ("Cargo.toml", "oop/Cargo.toml.tmpl", False),
+          ("src/main.rs", "oop/main.rs.tmpl", False),
+          (
+              f"tests/{n.snake}_test.rs",
+              "oop/integration_test.rs.tmpl",
+              False,
+          ),
+          ("verifiers/verify.sh", "oop/verify_rust.sh.tmpl", True),
+      ])
+  elif opts.flavor == "inproc":
+    specs.extend([
+        ("plugin.toml", "inproc/plugin.toml.tmpl", False),
+        ("Cargo.toml", "inproc/Cargo.toml.tmpl", False),
+        ("src/lib.rs", "inproc/lib.rs.tmpl", False),
+        (
+            f"tests/{n.snake}_test.rs",
+            "inproc/integration_test.rs.tmpl",
+            False,
+        ),
+        ("verifiers/verify.sh", "inproc/verify.sh.tmpl", True),
+        ("README.md", "inproc/README.md.tmpl", False),
+    ])
+  else:
+    raise ValidationError(f"unsupported flavor: {opts.flavor!r}")
+
+  if opts.with_skill:
+    specs.append((f"skills/{n.name}/SKILL.md", "shared/SKILL.md.tmpl", False))
+  if opts.with_ui:
+    specs.extend([
+        ("ui/widget.ts", "shared/widget.ts.tmpl", False),
+        ("ui/tsconfig.json", "shared/tsconfig.json.tmpl", False),
+    ])
+
+  rendered: list[RenderedFile] = []
+  for rel_path, tmpl, executable in sorted(specs, key=lambda item: item[0]):
+    text = _render_template(tmpl, base_values)
+    # Reject accidental leftover template tokens outside user description text.
+    scrubbed = text.replace(base_values["DESCRIPTION_TOML"], "").replace(
+        opts.description, ""
+    )
+    if PLACEHOLDER_RE.search(scrubbed):
+      raise ValidationError(f"unreplaced placeholder in rendered {rel_path}")
+    rendered.append(
+        RenderedFile(
+            rel_path=rel_path,
+            content=text.encode("utf-8"),
+            executable=executable,
+        )
+    )
+  return rendered
+
+
+def _parse_toml_key(raw: str) -> str:
+  raw = raw.strip()
+  if raw.startswith('"') and raw.endswith('"'):
+    return str(json.loads(raw))
+  if not re.fullmatch(r"[A-Za-z0-9_-]+", raw):
+    raise ValidationError(f"invalid TOML key: {raw!r}")
+  return raw
+
+
+def _split_toml_path(header: str) -> list[str]:
+  """Splits a dotted TOML key or table header while respecting quotes."""
+  parts: list[str] = []
+  buf: list[str] = []
+  in_quote = False
+  escaped = False
+  for ch in header:
+    if escaped:
+      buf.append(ch)
+      escaped = False
+    elif ch == "\\" and in_quote:
+      buf.append(ch)
+      escaped = True
+    elif ch == '"':
+      buf.append(ch)
+      in_quote = not in_quote
+    elif ch == "." and not in_quote:
+      parts.append(_parse_toml_key("".join(buf)))
+      buf.clear()
+    else:
+      buf.append(ch)
+  if in_quote:
+    raise ValidationError(f"unterminated quote in TOML header: {header!r}")
+  parts.append(_parse_toml_key("".join(buf)))
+  return parts
+
+
+def _parse_toml_subset(text: str) -> dict[str, Any]:
+  """Minimal TOML parser for Python < 3.11 covering scaffolded manifests."""
+  root: dict[str, Any] = {}
+  cur: dict[str, Any] = root
+  for lineno, raw_line in enumerate(text.splitlines(), 1):
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+      continue
+    if line.startswith("[[") and line.endswith("]]"):
+      keys = _split_toml_path(line[2:-2])
+      node = root
+      for key in keys[:-1]:
+        nxt = node.setdefault(key, {})
+        node = nxt[-1] if isinstance(nxt, list) else nxt
+      arr = node.setdefault(keys[-1], [])
+      if not isinstance(arr, list):
+        raise ValidationError(f"line {lineno}: expected array of tables")
+      cur = {}
+      arr.append(cur)
+      continue
+    if line.startswith("[") and line.endswith("]"):
+      keys = _split_toml_path(line[1:-1])
+      node = root
+      for key in keys:
+        nxt = node.setdefault(key, {})
+        node = nxt[-1] if isinstance(nxt, list) else nxt
+        if not isinstance(node, dict):
+          raise ValidationError(f"line {lineno}: expected table at {key!r}")
+      cur = node
+      continue
+    if "=" not in line:
+      raise ValidationError(f"line {lineno}: expected key = value")
+    lhs, rhs = line.split("=", 1)
+    keys = _split_toml_path(lhs)
+    node = cur
+    for key in keys[:-1]:
+      node = node.setdefault(key, {})
+    try:
+      node[keys[-1]] = json.loads(rhs.strip())
+    except json.JSONDecodeError as exc:
+      raise ValidationError(
+          f"line {lineno}: invalid TOML value: {exc}"
+      ) from exc
+  return root
+
+
+def parse_toml(text: str, label: str) -> dict[str, Any]:
+  """Parses TOML using stdlib `tomllib` (3.11+) or the subset fallback."""
+  if tomllib is not None:
+    try:
+      data = tomllib.loads(text)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      raise ValidationError(f"invalid TOML in {label}: {exc}") from exc
+  else:
+    data = _parse_toml_subset(text)
+  if not isinstance(data, dict):
+    raise ValidationError(f"{label} must parse to a TOML table")
+  return data
+
+
+def _validate_skill_doc(rel_path: str, raw: bytes) -> None:
+  """Checks bundled `SKILL.md` YAML frontmatter and line/byte budgets."""
+  if len(raw) > SKILL_MAX_BYTES:
+    raise ValidationError(
+        f"{rel_path}: exceeds {SKILL_MAX_BYTES} bytes ({len(raw)})"
+    )
+  text = raw.decode("utf-8")
+  lines = text.splitlines()
+  if len(lines) > SKILL_MAX_LINES:
+    raise ValidationError(
+        f"{rel_path}: exceeds {SKILL_MAX_LINES} lines ({len(lines)})"
+    )
+  if not lines or lines[0] != "---":
+    raise ValidationError(f"{rel_path}: missing opening '---' YAML frontmatter")
+  try:
+    end = lines.index("---", 1)
+  except ValueError as exc:
+    raise ValidationError(
+        f"{rel_path}: missing closing '---' YAML frontmatter"
+    ) from exc
+  fm = lines[1:end]
+  has_name = any(re.match(r"^name:\s*\S+", line) for line in fm)
+  desc_line = next(
+      (line for line in fm if line.startswith("description:")), None
+  )
+  if not has_name or desc_line is None:
+    raise ValidationError(
+        f"{rel_path}: frontmatter must define 'name' and 'description'"
+    )
+  desc_val = desc_line.split(":", 1)[1].strip()
+  if not desc_val:
+    raise ValidationError(f"{rel_path}: frontmatter description is empty")
+  if len(desc_val.encode("utf-8")) > SKILL_DESC_MAX_BYTES:
+    raise ValidationError(
+        f"{rel_path}: frontmatter description exceeds "
+        f"{SKILL_DESC_MAX_BYTES} bytes"
+    )
+
+
+def _widget_ts_source_for_entry(entry: str) -> str | None:
+  """Maps a compiled `<dir>/dist/<name>.{js,mjs}` entry to its TS source."""
+  if not _is_confined_rel(entry):
+    return None
+  entry_path = PurePosixPath(entry)
+  src_ext = COMPILED_WIDGET_EXT_TO_SRC.get(entry_path.suffix)
+  if src_ext is None or entry_path.parent.name != "dist" or not entry_path.stem:
+    return None
+  return (entry_path.parent.parent / f"{entry_path.stem}{src_ext}").as_posix()
+
+
+def _validate_widget_ts(rel_path: str, text: str) -> None:
+  """Checks strict TypeScript widget stub token, lifecycle, and hygiene."""
+  if "--imp-" not in text:
+    raise ValidationError(
+        f"{rel_path}: widget must use `--imp-*` design tokens"
+    )
+  if "export function mount" not in text:
+    raise ValidationError(f"{rel_path}: widget must export `mount(root, env)`")
+  if not re.search(r"\bdestroy\s*\(", text):
+    raise ValidationError(
+        f"{rel_path}: widget handle must define `destroy()` (WidgetMountHandle)"
+    )
+  for lineno, line in enumerate(text.splitlines(), 1):
+    code = line.split("//", 1)[0]
+    if ANY_ESCAPE_RE.search(code):
+      raise ValidationError(f"{rel_path}:{lineno}: forbidden `any` escape")
+    if LEGACY_WINDOW_RE.search(code):
+      raise ValidationError(
+          f"{rel_path}:{lineno}: forbidden legacy window global"
+      )
+    if TABLIST_RE.search(code):
+      raise ValidationError(f'{rel_path}:{lineno}: forbidden role="tablist"')
+    if "!important" in code:
+      raise ValidationError(f"{rel_path}:{lineno}: forbidden `!important`")
+    if HEX_COLOR_RE.search(code):
+      raise ValidationError(f"{rel_path}:{lineno}: forbidden raw `#hex` color")
+
+
+def validate_offline(
+    opts: ScaffoldOptions, files: Sequence[RenderedFile]
+) -> None:
+  """Validates rendered `plugin.toml` schema, wiring, and hygiene offline."""
+  by_path = {f.rel_path: f for f in files}
+  for rel in by_path:
+    if not _is_confined_rel(rel):
+      raise ValidationError(f"unsafe rendered relative path: {rel!r}")
+    if PurePosixPath(rel).suffix.lower() in PLAIN_JS_SUFFIXES:
+      raise ValidationError(f"plain JavaScript source forbidden: {rel}")
+
+  manifest_file = by_path.get("plugin.toml")
+  if manifest_file is None:
+    raise ValidationError("missing rendered plugin.toml")
+  data = parse_toml(manifest_file.content.decode("utf-8"), "plugin.toml")
+
+  if data.get("name") != opts.names.name:
+    raise ValidationError(
+        f"plugin.toml name mismatch: {data.get('name')!r} != "
+        f"{opts.names.name!r}"
+    )
+  if not isinstance(data.get("version"), str) or not data["version"].strip():
+    raise ValidationError(
+        "plugin.toml must declare a non-empty string `version`"
+    )
+  rpc_ver = data.get("rpc_version")
+  if isinstance(rpc_ver, bool) or rpc_ver != CORE_PLUGIN_RPC_VERSION:
+    raise ValidationError(
+        f"plugin.toml must declare `rpc_version = {CORE_PLUGIN_RPC_VERSION}`"
+    )
+  if (
+      not isinstance(data.get("description"), str)
+      or not data["description"].strip()
+  ):
+    raise ValidationError("plugin.toml must declare a non-empty `description`")
+
+  caps = data.get("capabilities")
+  if not isinstance(caps, dict):
+    raise ValidationError("plugin.toml must declare `[capabilities]`")
+  unknown_cap_keys = set(caps) - VALID_CAPABILITY_KEYS
+  if unknown_cap_keys:
+    raise ValidationError(
+        f"unknown [capabilities] keys: {sorted(unknown_cap_keys)}"
+    )
+  allow = caps.get("allow", [])
+  if not isinstance(allow, list) or not all(
+      isinstance(item, str) and item in VALID_CAPABILITIES for item in allow
+  ):
+    raise ValidationError(f"invalid [capabilities].allow: {allow!r}")
+  emit_allow = caps.get("emit_allow", [])
+  if not isinstance(emit_allow, list) or any(
+      str(item).strip() == "*" for item in emit_allow
+  ):
+    raise ValidationError('wildcard `emit_allow = ["*"]` is forbidden')
+
+  for tbl in data.get("tables", []):
+    if not isinstance(tbl, dict):
+      raise ValidationError("each [[tables]] entry must be a table")
+    raw_tname = tbl.get("name")
+    if not isinstance(raw_tname, str) or not PLUGIN_IDENT_RE.fullmatch(
+        raw_tname
+    ):
+      raise ValidationError(
+          f"invalid [[tables]].name {raw_tname!r}: must match "
+          "^[A-Za-z0-9_-]{1,128}$"
+      )
+    tname = raw_tname.lower()
+    if tname in RESERVED_CORE_TABLES or tname.startswith("sqlite_"):
+      raise ValidationError(f"reserved core Store table forbidden: {tname!r}")
+
+  cmd = data.get("cmd")
+  if opts.flavor == "oop":
+    if (
+        not isinstance(cmd, list)
+        or not cmd
+        or not all(isinstance(part, str) and part.strip() for part in cmd)
+    ):
+      raise ValidationError("oop plugin.toml must declare non-empty `cmd` list")
+    if not _is_true(data.get("handshake")):
+      raise ValidationError(
+          "runnable plugin.toml must declare `handshake = true`"
+      )
+    timeout = data.get("handshake_timeout_ms")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int)
+        or timeout <= 0
+    ):
+      raise ValidationError(
+          "runnable plugin.toml must declare positive `handshake_timeout_ms`"
+      )
+    if opts.lang == "sh":
+      if (
+          len(cmd) < 2
+          or cmd[1] not in by_path
+          or not by_path[cmd[1]].executable
+      ):
+        raise ValidationError(
+            f"oop shell entrypoint missing or not executable: {cmd!r}"
+        )
+    elif opts.lang == "rust":
+      if "Cargo.toml" not in by_path or "src/main.rs" not in by_path:
+        raise ValidationError(
+            "oop rust scaffold missing Cargo.toml or src/main.rs"
+        )
+      if not _is_confined_rel(cmd[0]):
+        raise ValidationError(f"oop rust cmd escapes plugin root: {cmd[0]!r}")
+  elif cmd is not None:
+    raise ValidationError(f"{opts.flavor} plugin.toml must not declare `cmd`")
+
+  for tool in data.get("tools", []):
+    if not isinstance(tool, dict):
+      raise ValidationError("each [[tools]] entry must be a table")
+    if "tools" not in allow:
+      raise ValidationError(
+          "[[tools]] requires 'tools' in [capabilities].allow"
+      )
+    if not tool.get("name") or not tool.get("description"):
+      raise ValidationError("[[tools]] entry requires name and description")
+    if tool.get("door") not in VALID_DOORS:
+      raise ValidationError(
+          f"tool {tool.get('name')!r} must declare explicit door in "
+          f"{sorted(VALID_DOORS)}"
+      )
+    params = tool.get("parameters")
+    if not isinstance(params, dict) or params.get("type") != "object":
+      raise ValidationError(
+          f"tool {tool.get('name')!r} parameters must be a JSON Schema object"
+      )
+
+  for cb in data.get("callbacks", []):
+    if not isinstance(cb, dict) or not str(cb.get("pattern", "")).strip():
+      raise ValidationError("[[callbacks]] entry requires non-empty pattern")
+    mode = cb.get("mode")
+    if mode not in VALID_CALLBACK_MODES:
+      raise ValidationError(f"invalid callback mode: {mode!r}")
+    if f"events.{mode}" not in allow:
+      raise ValidationError(
+          f"callback mode {mode!r} requires 'events.{mode}' in "
+          "[capabilities].allow"
+      )
+    if cb.get("state") == "full" or _is_true(cb.get("include_state")):
+      raise ValidationError("callback must not request full state")
+    if _is_true(cb.get("non_lossy")):
+      raise ValidationError("deprecated `non_lossy = true`; use delivery")
+
+  for grp in data.get("groups", []):
+    if not isinstance(grp, dict):
+      raise ValidationError("each [[groups]] entry must be a table")
+    unknown_grp = set(grp) - VALID_GROUP_KEYS
+    if unknown_grp:
+      raise ValidationError(f"unknown [[groups]] keys: {sorted(unknown_grp)}")
+    if not isinstance(grp.get("name"), str) or not grp["name"].strip():
+      raise ValidationError("[[groups]] entry requires non-empty name")
+    if grp.get("scope") not in VALID_GROUP_SCOPES:
+      raise ValidationError(f"invalid [[groups]].scope: {grp.get('scope')!r}")
+    if grp.get("kind") not in VALID_GROUP_KINDS:
+      raise ValidationError(f"invalid [[groups]].kind: {grp.get('kind')!r}")
+
+  for skill_rel in data.get("skills", []):
+    if "skills" not in allow:
+      raise ValidationError("skills requires 'skills' in [capabilities].allow")
+    if (
+        not isinstance(skill_rel, str)
+        or not _is_confined_rel(skill_rel)
+        or skill_rel not in by_path
+    ):
+      raise ValidationError(f"missing or unconfined skill path: {skill_rel!r}")
+    _validate_skill_doc(skill_rel, by_path[skill_rel].content)
+
+  for widget in data.get("widgets", []):
+    if not isinstance(widget, dict):
+      raise ValidationError("each [[widgets]] entry must be a table")
+    if "widgets" not in allow:
+      raise ValidationError(
+          "[[widgets]] requires 'widgets' in [capabilities].allow"
+      )
+    kind = widget.get("kind")
+    if not isinstance(kind, str) or not PLUGIN_IDENT_RE.fullmatch(kind):
+      raise ValidationError(
+          f"invalid [[widgets]].kind {kind!r}: must match "
+          "^[A-Za-z0-9_-]{1,128}$"
+      )
+    title = widget.get("title")
+    if not isinstance(title, str) or not title.strip():
+      raise ValidationError("[[widgets]] entry requires non-empty title")
+    wtables = widget.get("tables", [])
+    if not isinstance(wtables, list) or not all(
+        isinstance(t, str) and PLUGIN_IDENT_RE.fullmatch(t) for t in wtables
+    ):
+      raise ValidationError(
+          f"invalid [[widgets]].tables {wtables!r}: each entry must match "
+          "^[A-Za-z0-9_-]{1,128}$"
+      )
+    if widget.get("mode") != "module":
+      raise ValidationError('scaffolded [[widgets]] must set mode = "module"')
+    entry = widget.get("entry")
+    ts_src = (
+        _widget_ts_source_for_entry(entry) if isinstance(entry, str) else None
+    )
+    if ts_src is None or ts_src not in by_path:
+      raise ValidationError(
+          f"invalid widget entry {entry!r}: expected compiled "
+          "`<dir>/dist/<name>.js` (or `.mjs`) with matching `.ts`/`.mts` source"
+      )
+    _validate_widget_ts(ts_src, by_path[ts_src].content.decode("utf-8"))
+
+  if "ui/tsconfig.json" in by_path:
+    try:
+      tscfg = json.loads(by_path["ui/tsconfig.json"].content.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+      raise ValidationError(f"invalid ui/tsconfig.json: {exc}") from exc
+    if not _is_true(tscfg.get("compilerOptions", {}).get("strict")):
+      raise ValidationError("ui/tsconfig.json must enable strict: true")
+
+  if "Cargo.toml" in by_path:
+    cargo = parse_toml(
+        by_path["Cargo.toml"].content.decode("utf-8"), "Cargo.toml"
+    )
+    if cargo.get("package", {}).get("name") != opts.names.crate_name:
+      raise ValidationError("Cargo.toml package.name mismatch")
+    default_features = cargo.get("features", {}).get("default")
+    if not isinstance(default_features, list) or default_features:
+      raise ValidationError("Cargo.toml must declare `[features] default = []`")
+
+  # Every plugin must ship `tests/` and an executable `verifiers/verify.sh`.
+  verify_file = by_path.get("verifiers/verify.sh")
+  if verify_file is None or not verify_file.executable:
+    raise ValidationError(
+        "plugin scaffold must include executable `verifiers/verify.sh`"
+    )
+  verify_txt = verify_file.content.decode("utf-8")
+  if not verify_txt.startswith("#!/usr/bin/env bash\n"):
+    raise ValidationError(
+        "verifiers/verify.sh must start with `#!/usr/bin/env bash`"
+    )
+  if not re.search(r"(?m)^set -euo pipefail$", verify_txt):
+    raise ValidationError("verifiers/verify.sh must set `set -euo pipefail`")
+
+  is_rust = opts.flavor == "inproc" or (
+      opts.flavor == "oop" and opts.lang == "rust"
+  )
+  expected_test = (
+      f"tests/{opts.names.snake}_test.rs"
+      if is_rust
+      else f"tests/{opts.names.snake}_test.sh"
+  )
+  test_file = by_path.get(expected_test)
+  if test_file is None or not test_file.content.strip():
+    raise ValidationError(
+        f"plugin scaffold must include non-empty `{expected_test}`"
+    )
+  test_txt = test_file.content.decode("utf-8")
+  if is_rust:
+    if not re.search(r"#\[(?:[\w:]+::)?test\b", test_txt):
+      raise ValidationError(
+          f"{expected_test} must define at least one `#[test]` function"
+      )
+  else:
+    if not test_file.executable or not test_txt.startswith("#!/bin/sh\n"):
+      raise ValidationError(
+          f"{expected_test} must be executable with `#!/bin/sh` shebang"
+      )
+    if not re.search(r"(?m)^set -eu$", test_txt):
+      raise ValidationError(f"{expected_test} must set `set -eu`")
+
+  if opts.flavor == "inproc":
+    required = (
+        "Cargo.toml",
+        "README.md",
+        "plugin.toml",
+        "src/lib.rs",
+        f"tests/{opts.names.snake}_test.rs",
+        "verifiers/verify.sh",
+    )
+    for req in required:
+      if req not in by_path:
+        raise ValidationError(f"inproc scaffold missing required file: {req}")
+    if "src/rpc.rs" in by_path:
+      raise ValidationError(
+          "inproc scaffold must not emit boilerplate src/rpc.rs"
+      )
+    lib_src = by_path["src/lib.rs"].content.decode("utf-8")
+    if f"pub struct {opts.names.pascal} " not in lib_src:
+      raise ValidationError(
+          f"src/lib.rs missing `pub struct {opts.names.pascal}`"
+      )
+    if f"impl Plugin for {opts.names.pascal} " not in lib_src:
+      raise ValidationError(
+          f"src/lib.rs missing `impl Plugin for {opts.names.pascal}`"
+      )
+
+
+def _write_tree(root: Path, files: Sequence[RenderedFile]) -> None:
+  for item in files:
+    dest = root / item.rel_path
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(item.content)
+    mode = 0o755 if item.executable else 0o644
+    os.chmod(dest, mode)
+
+
+def _resolve_imp_bin(opts: ScaffoldOptions) -> tuple[str | None, str]:
+  """Resolves the `imp` binary from `--imp`, `IMP_BIN`, or `PATH`."""
+  if opts.no_imp_check:
+    return None, "skipped (--no-imp-check)"
+  explicit = opts.imp_bin or os.environ.get("IMP_BIN", "").strip()
+  if explicit:
+    cand = Path(explicit)
+    if cand.is_file() and os.access(cand, os.X_OK):
+      return os.path.abspath(cand), "explicit"
+    found = shutil.which(explicit)
+    if found:
+      return found, "explicit"
+    raise ValidationError(
+        f"imp binary not found or not executable: {explicit!r}"
+    )
+  found = shutil.which("imp")
+  if found:
+    return found, "path"
+  return None, "skipped (imp not found on PATH)"
+
+
+def _validate_staged(opts: ScaffoldOptions, staged_dir: Path) -> dict[str, Any]:
+  """Runs shell syntax checks and `imp plugin check` on the staged tree."""
+  bash_bin = shutil.which("bash")
+  if bash_bin:
+    verify_sh = staged_dir / "verifiers" / "verify.sh"
+    res = subprocess.run(
+        [bash_bin, "-n", str(verify_sh)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+      raise ValidationError(
+          f"bash -n failed on verifiers/verify.sh: {res.stderr.strip()}"
+      )
+
+  sh_bin = shutil.which("sh")
+  if sh_bin:
+    sh_targets: list[str] = []
+    if opts.flavor == "oop" and opts.lang == "sh":
+      sh_targets.append("run.sh")
+    test_sh = f"tests/{opts.names.snake}_test.sh"
+    if (staged_dir / test_sh).is_file():
+      sh_targets.append(test_sh)
+    for rel in sh_targets:
+      res = subprocess.run(
+          [sh_bin, "-n", str(staged_dir / rel)],
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      if res.returncode != 0:
+        raise ValidationError(f"sh -n failed on {rel}: {res.stderr.strip()}")
+
+  imp_path, source = _resolve_imp_bin(opts)
+  if imp_path is None:
+    return {"status": "skipped", "reason": source, "live": False}
+
+  live = opts.flavor == "oop" and opts.lang == "sh"
+  cmd = [imp_path, "plugin", "check", str(staged_dir), "--strict"]
+  if live:
+    cmd.append("--live")
+  res = subprocess.run(
+      cmd,
+      cwd=str(staged_dir),
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+  if res.returncode != 0:
+    detail = (res.stderr or res.stdout).strip()
+    raise ValidationError(
+        f"`imp plugin check` failed (exit {res.returncode}):\n{detail}"
+    )
+  return {
+      "status": "passed",
+      "binary": imp_path,
+      "source": source,
+      "live": live,
+  }
+
+
+def _missing_parent_dirs(out_dir: Path) -> list[Path]:
+  """Returns missing ancestors of `out_dir`, rejecting non-directory parents."""
+  missing: list[Path] = []
+  cur = out_dir.parent
+  while True:
+    if cur.exists():
+      if not cur.is_dir():
+        raise ValidationError(
+            f"target ancestor exists and is not a directory: {cur}"
+        )
+      return missing
+    if cur.is_symlink():
+      raise ValidationError(f"target ancestor is a broken symlink: {cur}")
+    if cur.parent == cur:
+      raise ValidationError(f"target ancestor does not exist: {cur}")
+    missing.append(cur)
+    cur = cur.parent
+
+
+def _classify_target(
+    out_dir: Path, files: Sequence[RenderedFile]
+) -> tuple[str, list[str]]:
+  """Returns ('missing'|'empty'|'identical'|'conflict', conflict_reasons)."""
+  _missing_parent_dirs(out_dir)
+  if out_dir.is_symlink():
+    raise ValidationError(
+        f"refusing to write through symlink target: {out_dir}"
+    )
+  if out_dir.exists() and not out_dir.is_dir():
+    raise ValidationError(
+        f"target path exists and is not a directory: {out_dir}"
+    )
+  if not out_dir.exists():
+    return "missing", []
+
+  entries = list(out_dir.iterdir())
+  if not entries:
+    return "empty", []
+
+  expected = {f.rel_path: f for f in files}
+  expected_dirs: set[str] = set()
+  for rel in expected:
+    parent = PurePosixPath(rel).parent
+    while str(parent) != ".":
+      expected_dirs.add(parent.as_posix())
+      parent = parent.parent
+
+  actual_files: set[str] = set()
+  reasons: list[str] = []
+  for dirpath, dirnames, filenames in os.walk(out_dir, followlinks=False):
+    dp = Path(dirpath)
+    for dname in sorted(dirnames):
+      full = dp / dname
+      rel = full.relative_to(out_dir).as_posix()
+      if full.is_symlink():
+        reasons.append(f"symlink: {rel}")
+      elif rel not in expected_dirs:
+        reasons.append(f"extra directory: {rel}")
+    for fname in sorted(filenames):
+      full = dp / fname
+      rel = full.relative_to(out_dir).as_posix()
+      if full.is_symlink() or not full.is_file():
+        reasons.append(f"non-regular file: {rel}")
+        continue
+      actual_files.add(rel)
+      if rel not in expected:
+        reasons.append(f"extra file: {rel}")
+        continue
+      want = expected[rel]
+      is_exec = bool(full.stat().st_mode & stat.S_IXUSR)
+      if full.read_bytes() != want.content or is_exec != want.executable:
+        reasons.append(f"differs: {rel}")
+
+  for rel in sorted(set(expected) - actual_files):
+    reasons.append(f"missing: {rel}")
+
+  if not reasons:
+    return "identical", []
+  return "conflict", reasons
+
+
+def _preflight_force_collisions(
+    out_dir: Path, files: Sequence[RenderedFile]
+) -> None:
+  """Ensures `--force` will not collide a file with a directory or symlink."""
+  for item in files:
+    dest = out_dir / item.rel_path
+    if dest.exists() and dest.is_dir() and not dest.is_symlink():
+      raise ValidationError(
+          f"cannot overwrite directory with file even with --force: {dest}"
+      )
+    parent = dest.parent
+    while parent != out_dir:
+      if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+        raise ValidationError(
+            f"cannot create directory through non-directory path: {parent}"
+        )
+      parent = parent.parent
+
+
+def _install_from_stage(
+    out_dir: Path,
+    state: str,
+    files: Sequence[RenderedFile],
+) -> None:
+  """Installs validated files atomically without leaving partial writes."""
+  created_parents = _missing_parent_dirs(out_dir)
+  for parent in reversed(created_parents):
+    parent.mkdir(exist_ok=True)
+
+  try:
+    is_cwd = (
+        state == "empty"
+        and out_dir.resolve(strict=False) == Path.cwd().resolve()
+    )
+    if state in ("missing", "empty") and not is_cwd:
+      sibling = Path(
+          tempfile.mkdtemp(
+              prefix=f".{out_dir.name or 'plugin'}.tmp-", dir=out_dir.parent
+          )
+      )
+      try:
+        _write_tree(sibling, files)
+        os.chmod(sibling, 0o755)
+        os.replace(sibling, out_dir)
+      except BaseException:
+        shutil.rmtree(sibling, ignore_errors=True)
+        raise
+      return
+
+    # `--force` (or empty current working directory): preflight already passed.
+    for item in files:
+      dest = out_dir / item.rel_path
+      dest.parent.mkdir(parents=True, exist_ok=True)
+      fd, tmp_name = tempfile.mkstemp(
+          prefix=f".{dest.name}.tmp-", dir=dest.parent
+      )
+      try:
+        with os.fdopen(fd, "wb") as fh:
+          fh.write(item.content)
+        os.chmod(tmp_name, 0o755 if item.executable else 0o644)
+        os.replace(tmp_name, dest)
+      except BaseException:
+        if os.path.exists(tmp_name):
+          os.unlink(tmp_name)
+        raise
+  except BaseException:
+    for parent in created_parents:
+      try:
+        parent.rmdir()
+      except OSError:
+        break
+    raise
+
+
+def _next_steps(opts: ScaffoldOptions) -> list[str]:
+  """Builds flavor-specific validation, test, and registration commands."""
+  d = str(opts.out_dir)
+  n = opts.names
+  verify_cmd = (
+      f"{d}/verifiers/verify.sh"
+      if d.startswith(("/", "./", "../"))
+      else f"./{d}/verifiers/verify.sh"
+  )
+  steps: list[str] = []
+  ui_build_steps = [
+      f"tsc -p {d}/ui/tsconfig.json --noEmit false --outDir {d}/ui/dist",
+      f"imp ui check {d} --strict",
+  ]
+  if opts.flavor == "asset":
+    steps.append(verify_cmd)
+    if opts.with_ui:
+      steps.extend(ui_build_steps)
+    steps.append(f"imp plugin add {d}")
+  elif opts.flavor == "oop":
+    steps.extend([
+        verify_cmd,
+        f'imp plugin test {d} {n.tool_name} \'{{"name":"world"}}\'',
+    ])
+    if opts.with_ui:
+      steps.extend(ui_build_steps)
+    steps.append(f"imp plugin add {d}")
+  else:
+    steps.extend([
+        (
+            f"Add a `plugins/{n.name}` entry to plugins/README.md (do not edit"
+            " protected core/ or imp/ without owner approval)."
+        ),
+        verify_cmd,
+    ])
+    if opts.with_ui:
+      steps.extend([
+          (
+              f"Register `plugins/{n.name}/ui` in"
+              " plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+              " and run ./ui/scripts/build_frontend.sh."
+          ),
+          f"imp ui check {d} --strict",
+      ])
+  return steps
+
+
+def build_parser() -> argparse.ArgumentParser:
+  """Constructs the CLI argument parser."""
+  parser = argparse.ArgumentParser(
+      prog="scaffold.py",
+      description=(
+          "Scaffold and validate an Impromptu plugin (asset, oop, or inproc)."
+      ),
+  )
+  parser.add_argument(
+      "name",
+      help=(
+          "Canonical plugin ID matching ^[a-z][a-z0-9_-]{0,62}$ (bare domain"
+          " noun, no '*Plugin' suffix)."
+      ),
+  )
+  parser.add_argument(
+      "--flavor",
+      choices=FLAVORS,
+      default="oop",
+      help="Plugin flavor to scaffold (default: oop).",
+  )
+  parser.add_argument(
+      "--lang",
+      choices=OOP_LANGS,
+      default=None,
+      help="Runtime language for --flavor oop (default: sh).",
+  )
+  parser.add_argument(
+      "--out",
+      default=None,
+      help=(
+          "Target directory (default: plugins/<name> for inproc, ./<name> for"
+          " asset and oop)."
+      ),
+  )
+  parser.add_argument(
+      "--description",
+      default=None,
+      help="Single-line plugin description (<= 240 chars).",
+  )
+  parser.add_argument(
+      "--with-ui",
+      action="store_true",
+      help="Include a strict TypeScript widget stub and manifest [[widgets]].",
+  )
+  parser.add_argument(
+      "--with-skill",
+      action="store_true",
+      help="Include a bundled skills/<name>/SKILL.md and manifest entry.",
+  )
+  parser.add_argument(
+      "--dry-run",
+      action="store_true",
+      help="Render and validate in a temp dir without writing to --out.",
+  )
+  parser.add_argument(
+      "--force",
+      action="store_true",
+      help="Overwrite scaffolded files in an existing non-empty target dir.",
+  )
+  parser.add_argument(
+      "--imp",
+      default=None,
+      help="Path to `imp` binary for `imp plugin check` (overrides IMP_BIN).",
+  )
+  parser.add_argument(
+      "--no-imp-check",
+      action="store_true",
+      help="Run offline validation only (skip `imp plugin check`).",
+  )
+  parser.add_argument(
+      "--json",
+      action="store_true",
+      help="Emit a machine-readable JSON summary.",
+  )
+  return parser
+
+
+def parse_options(argv: Sequence[str] | None = None) -> ScaffoldOptions:
+  """Parses and validates CLI arguments into `ScaffoldOptions`."""
+  args = build_parser().parse_args(argv)
+  names = validate_name(args.name)
+  if args.flavor == "oop":
+    lang: str | None = args.lang or "sh"
+  else:
+    if args.lang is not None:
+      raise ValidationError(
+          f"--lang is only valid with --flavor oop (got --flavor {args.flavor})"
+      )
+    lang = None
+
+  if args.out is not None:
+    if not args.out.strip() or "\x00" in args.out:
+      raise ValidationError("--out must be a non-empty path without NUL bytes")
+    out_dir = Path(args.out)
+  elif args.flavor == "inproc":
+    out_dir = Path("plugins") / names.name
+  else:
+    out_dir = Path(names.name)
+
+  _check_not_protected_root(out_dir)
+
+  default_desc = f"{names.title} plugin for Impromptu."
+  description = validate_description(
+      args.description if args.description is not None else default_desc
+  )
+  return ScaffoldOptions(
+      names=names,
+      flavor=args.flavor,
+      lang=lang,
+      out_dir=out_dir,
+      description=description,
+      with_ui=bool(args.with_ui),
+      with_skill=bool(args.with_skill),
+      dry_run=bool(args.dry_run),
+      force=bool(args.force),
+      imp_bin=args.imp,
+      no_imp_check=bool(args.no_imp_check),
+      json_out=bool(args.json),
+  )
+
+
+def run(opts: ScaffoldOptions) -> dict[str, Any]:
+  """Executes render, target preflight, staged validation, and install."""
+  files = render_scaffold(opts)
+  validate_offline(opts, files)
+
+  state, conflicts = _classify_target(opts.out_dir, files)
+  if state == "conflict" and not opts.force and not opts.dry_run:
+    preview = ", ".join(conflicts[:5])
+    more = f" (+{len(conflicts) - 5} more)" if len(conflicts) > 5 else ""
+    raise ValidationError(
+        f"refusing to overwrite non-empty target '{opts.out_dir}' "
+        f"({preview}{more}); pass --force to overwrite or --dry-run to preview"
+    )
+  if state == "conflict" and opts.force and not opts.dry_run:
+    _preflight_force_collisions(opts.out_dir, files)
+
+  with tempfile.TemporaryDirectory(prefix="imp-create-plugin-") as tmp:
+    staged = Path(tmp) / opts.names.name
+    staged.mkdir()
+    _write_tree(staged, files)
+    imp_check = _validate_staged(opts, staged)
+
+  if opts.dry_run:
+    status = "dry_run"
+  elif state == "identical":
+    status = "unchanged"
+  else:
+    _install_from_stage(opts.out_dir, state, files)
+    status = "overwritten" if state == "conflict" else "created"
+
+  return {
+      "status": status,
+      "name": opts.names.name,
+      "snake": opts.names.snake,
+      "pascal": opts.names.pascal,
+      "crate_name": opts.names.crate_name,
+      "bin_name": opts.names.bin_name,
+      "flavor": opts.flavor,
+      "lang": opts.lang,
+      "out_dir": str(opts.out_dir),
+      "target_state": state,
+      "conflicts": conflicts,
+      "files": [f.rel_path for f in files],
+      "offline_check": "passed",
+      "imp_check": imp_check,
+      "next_steps": _next_steps(opts),
+  }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+  try:
+    opts = parse_options(argv)
+    result = run(opts)
+  except ValidationError as exc:
+    print(f"error: {exc}", file=sys.stderr)
+    return 1
+
+  if opts.json_out:
+    print(json.dumps(result, indent=2))
+    return 0
+
+  flavor_label = (
+      f"{result['flavor']} ({result['lang']})"
+      if result["lang"]
+      else result["flavor"]
+  )
+  print(
+      f"[{result['status']}] {result['name']} ({flavor_label}) -> "
+      f"{result['out_dir']}"
+  )
+  for rel in result["files"]:
+    print(f"  - {rel}")
+  imp_info = result["imp_check"]
+  if imp_info["status"] == "passed":
+    live_tag = " --live" if imp_info["live"] else ""
+    print(
+        f"Validation: offline passed; imp plugin check --strict{live_tag}"
+        " passed"
+    )
+  else:
+    print(f"Validation: offline passed; imp plugin check {imp_info['reason']}")
+  if result["status"] == "dry_run" and result["conflicts"]:
+    print(f"Conflicts (untouched): {', '.join(result['conflicts'][:5])}")
+  print("Next steps:")
+  for step in result["next_steps"]:
+    print(f"  {step}")
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())

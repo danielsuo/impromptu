@@ -10,877 +10,464 @@
 export const OS_EDGE_GUARD_PX = 16;
 /** App `edge-back` activation band (`16..32px` from inline-start edge). */
 export const APP_EDGE_BACK_MAX_PX = 32;
-const FINE_SLOP_PX = 4;
-const TOUCH_SLOP_PX = 10;
-const SWIPE_RATIO = 1.5;
-const VELOCITY_TAU_MS = 80;
-const STALE_VELOCITY_MS = 80;
-const INERTIA_GAP_MS = 140;
-const DEFAULT_PTR_THRESHOLD_PX = 64;
-const DEFAULT_LONG_PRESS_MS = 500;
-const DECEL_RATE_PER_MS = 0.998;
-const OVERLAY_PTR_BLOCK_SELECTOR = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-overlay]';
-const pinchPreemptListeners = new WeakMap();
-function capturePointer(el, id) {
-    try {
-        el.setPointerCapture?.(id);
-    }
-    catch { /* synthetic id */ }
+const F = Number.isFinite, abs = Math.abs, mx = Math.max, mn = Math.min, hy = Math.hypot, ex = Math.exp, nz = (v) => v === 0 ? 0 : v, OVL = 'dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-overlay]', pp = new WeakMap(), on = (t, e, f, o) => { t?.addEventListener(e, f, o); }, po = (signal) => ({ passive: !0, signal }), once = (s, f) => on(s, 'abort', f, { once: !0 }), cap = (el, id) => { try {
+    el.setPointerCapture?.(id);
 }
-function dropCapture(el, id) {
-    try {
-        if (el.hasPointerCapture?.(id))
-            el.releasePointerCapture(id);
-    }
-    catch { /* synthetic id */ }
+catch { } }, uncap = (el, id) => { try {
+    if (el.hasPointerCapture?.(id))
+        el.releasePointerCapture(id);
 }
-function bindWindowCancel(win, doc, signal, onCancel) {
-    const opts = { passive: true, signal };
-    win?.addEventListener('blur', onCancel, opts);
-    doc.addEventListener('visibilitychange', () => { if (doc.hidden)
-        onCancel(); }, opts);
-}
-function bindPointerCancel(globalTarget, el, win, doc, signal, matchId, onCancel) {
-    const opts = { passive: true, signal };
-    globalTarget.addEventListener('pointercancel', (e) => {
-        if (matchId(e.pointerId))
-            onCancel();
-    }, opts);
-    el.addEventListener('lostpointercapture', (e) => {
-        if (matchId(e.pointerId))
-            onCancel();
-    }, opts);
-    bindWindowCancel(win, doc, signal, onCancel);
-}
-function normalizePointer(pointerType) {
-    if (pointerType === 'touch' || pointerType === 'pen')
-        return pointerType;
-    return 'mouse';
-}
-function isRtlElement(el) {
-    const win = el.ownerDocument.defaultView;
-    if (win && typeof win.getComputedStyle === 'function') {
-        const dir = win.getComputedStyle(el).direction;
-        if (dir === 'rtl')
-            return true;
-        if (dir === 'ltr')
-            return false;
-    }
-    return el.closest('[dir]')?.getAttribute('dir') === 'rtl';
-}
-function viewportWidthOf(el) {
-    const win = el.ownerDocument.defaultView;
-    if (!win)
-        return 0;
-    return win.visualViewport?.width ?? win.innerWidth;
-}
-function prefersReduced(el) {
-    const { documentElement: r, defaultView: w } = el.ownerDocument;
-    const dm = (el.closest?.('[data-motion]') ?? r)?.getAttribute('data-motion');
+catch { } }, nPt = (t) => t === 'touch' || t === 'pen' ? t : 'mouse', badBtn = (e) => e.pointerType === 'mouse' ? e.button !== 0 : e.button > 0, isRtl = (el) => {
+    let d = el.ownerDocument.defaultView?.getComputedStyle?.(el).direction;
+    return d === 'rtl' ? !0 : d === 'ltr' ? !1 : el.closest('[dir]')?.getAttribute('dir') === 'rtl';
+}, vwOf = (el) => { let w = el.ownerDocument.defaultView; return w ? w.visualViewport?.width ?? w.innerWidth : 0; }, red = (el) => {
+    let { documentElement: r, defaultView: w } = el.ownerDocument, dm = (el.closest?.('[data-motion]') ?? r)?.getAttribute('data-motion');
     if (dm === 'reduce' || dm === 'reduced')
-        return true;
+        return !0;
     if (!w)
-        return false;
+        return !1;
     if (dm !== 'full' && w.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
-        return true;
-    for (const s of [el.style, w.getComputedStyle(el), r.style, w.getComputedStyle(r)]) {
-        const v = s.getPropertyValue('--imp-motion-scale').trim();
+        return !0;
+    for (let s of [el.style, w.getComputedStyle(el), r.style, w.getComputedStyle(r)]) {
+        let v = s.getPropertyValue('--imp-motion-scale').trim();
         if (v)
             return Number(v) <= 0;
     }
-    return false;
-}
-function applyStaticStyle(el, prop, value, signal) {
-    if (el.style[prop] !== '')
-        return;
-    el.style[prop] = value;
-    signal.addEventListener('abort', () => {
-        if (el.style[prop] === value) {
-            el.style[prop] = '';
-        }
-    }, { once: true });
-}
-function notifyPinchPreempt(el) {
-    const subs = pinchPreemptListeners.get(el);
-    if (!subs)
-        return;
-    for (const fn of subs)
-        fn();
-}
-/** Returns `true` when `clientX` falls inside the `0..16px` OS edge-back pass-through zone. */
-export function isInOsEdgeGuard(clientX, viewportWidth) {
-    if (!Number.isFinite(clientX) || !Number.isFinite(viewportWidth) || viewportWidth <= OS_EDGE_GUARD_PX * 2) {
-        return false;
+    return !1;
+}, sty = (el, p, v, s) => {
+    if (el.style[p] === '') {
+        el.style[p] = v;
+        once(s, () => { if (el.style[p] === v)
+            el.style[p] = ''; });
     }
-    return clientX < OS_EDGE_GUARD_PX || clientX > viewportWidth - OS_EDGE_GUARD_PX;
+}, bWin = (w, d, s, f) => {
+    let o = po(s);
+    on(w, 'blur', f, o);
+    on(d, 'visibilitychange', () => { if (d.hidden)
+        f(); }, o);
+}, bPtr = (g, el, w, d, s, m, f) => {
+    let o = po(s), h = (e) => { if (m(e.pointerId))
+        f(); };
+    on(g, 'pointercancel', h, o);
+    on(el, 'lostpointercapture', h, o);
+    bWin(w, d, s, f);
+}, endC = (c) => { c?.abort(); };
+/** Returns `true` when `clientX` falls inside the `0..16px` OS edge-back pass-through zone. */
+export function isInOsEdgeGuard(x, vw) {
+    return F(x) && F(vw) && vw > 32 && (x < 16 || x > vw - 16);
 }
 /** Static CSS `touch-action` policy for a gesture role and axis (`ui/SPEC.md` §3.1.1). */
-export function touchActionForRole(role, axis = 'both') {
-    switch (role) {
-        case 'splitter':
-        case 'pan-zoom':
-        case 'sortable':
-            return 'none';
-        case 'swipe-row':
-        case 'edge-back':
-            return 'pan-y';
-        case 'ptr':
-        case 'sheet':
-            return axis === 'x' ? 'pan-x' : 'pan-y';
-    }
+export function touchActionForRole(r, a = 'both') {
+    return r === 'splitter' || r === 'pan-zoom' || r === 'sortable' ? 'none' : (r === 'ptr' || r === 'sheet') && a === 'x' ? 'pan-x' : 'pan-y';
 }
 /** Rubber-band damping (Apple UIScrollView asymptotic curve, `c = 0.55`): strictly bounded by `dimension`. */
-export function rubberBand(offset, dimension, c = 0.55) {
-    if (!Number.isFinite(offset) || !Number.isFinite(dimension) || !Number.isFinite(c))
+export function rubberBand(o, d, c = 0.55) {
+    if (!F(o) || !F(d) || !F(c) || !o || d <= 0 || c <= 0)
         return 0;
-    if (offset === 0 || dimension <= 0 || c <= 0)
-        return 0;
-    const sign = offset < 0 ? -1 : 1;
-    const abs = Math.abs(offset);
-    const damped = (abs * dimension * c) / (dimension + c * abs);
-    return sign * Math.min(damped, dimension);
+    let a = abs(o);
+    return (o < 0 ? -1 : 1) * mn((a * d * c) / (d + c * a), d);
 }
 /** Deceleration projection (`d = 0.998/ms`) selecting the nearest detent/snap point. */
-export function projectSnap(pos, velocityPxPerMs, detents) {
-    if (detents.length === 0)
-        return pos;
-    const v = Number.isFinite(velocityPxPerMs) ? velocityPxPerMs : 0;
-    const projected = pos + (v * DECEL_RATE_PER_MS) / (1 - DECEL_RATE_PER_MS);
-    let best = detents[0];
-    let bestDist = Math.abs(best - projected);
-    for (let i = 1; i < detents.length; i++) {
-        const candidate = detents[i];
-        const dist = Math.abs(candidate - projected);
-        if (dist < bestDist) {
-            best = candidate;
-            bestDist = dist;
+export function projectSnap(p, vel, ds) {
+    if (!ds.length)
+        return p;
+    let pr = p + ((F(vel) ? vel : 0) * 0.998) / (1 - 0.998), b = ds[0], bd = abs(b - pr);
+    for (let i = 1; i < ds.length; i++) {
+        let c = ds[i], d = abs(c - pr);
+        if (d < bd) {
+            b = c;
+            bd = d;
         }
     }
-    return best;
+    return b;
 }
 /** Stateful trackpad/wheel momentum tail classifier (`140ms` inter-event decay window). */
 export function createWheelInertiaFilter() {
-    let lastTime = -Infinity;
-    let lastDelta = 0;
-    let peakAbs = 0;
-    let decaySteps = 0;
-    let inTail = false;
-    const reset = () => {
-        lastTime = -Infinity;
-        lastDelta = 0;
-        peakAbs = 0;
-        decaySteps = 0;
-        inTail = false;
-    };
+    let lt = -Infinity, ld = 0, pk = 0, st = 0, tl = !1;
     return {
-        reset,
-        isInertia(delta, timestampMs) {
-            if (!Number.isFinite(delta) || !Number.isFinite(timestampMs) || delta === 0) {
-                return inTail;
+        reset() { lt = -Infinity; ld = pk = st = 0; tl = !1; },
+        isInertia(d, t) {
+            if (!F(d) || !F(t) || !d)
+                return tl;
+            let g = t - lt, a = abs(d), pa = abs(ld), brk = g > 140 || g < 0 || (ld !== 0 && d * ld < 0) || a > pa * 1.15 + 0.5;
+            lt = t;
+            ld = d;
+            if (brk) {
+                pk = a;
+                st = 0;
+                return tl = !1;
             }
-            const gap = timestampMs - lastTime;
-            const abs = Math.abs(delta);
-            const prevAbs = Math.abs(lastDelta);
-            if (gap > INERTIA_GAP_MS || gap < 0 || (lastDelta !== 0 && delta * lastDelta < 0)) {
-                lastTime = timestampMs;
-                lastDelta = delta;
-                peakAbs = abs;
-                decaySteps = 0;
-                inTail = false;
-                return false;
-            }
-            lastTime = timestampMs;
-            lastDelta = delta;
-            // Active re-acceleration breaks out of a decaying momentum tail immediately.
-            if (abs > prevAbs * 1.15 + 0.5) {
-                peakAbs = abs;
-                decaySteps = 0;
-                inTail = false;
-                return false;
-            }
-            if (abs > peakAbs) {
-                peakAbs = abs;
-            }
-            if (inTail) {
-                return true;
-            }
-            if (abs < prevAbs) {
-                decaySteps += 1;
-            }
-            else if (abs > prevAbs * 1.02) {
-                decaySteps = 0;
-            }
-            if (decaySteps >= 2 && abs <= peakAbs * 0.92) {
-                inTail = true;
-                return true;
-            }
-            return false;
+            if (a > pk)
+                pk = a;
+            if (tl)
+                return !0;
+            if (a < pa)
+                st++;
+            else if (a > pa * 1.02)
+                st = 0;
+            return st >= 2 && a <= pk * 0.92 ? (tl = !0) : !1;
         },
     };
 }
-export function attachDrag(el, opts) {
-    const { signal, role, axis } = opts;
-    if (signal.aborted)
+export function attachDrag(el, o) {
+    let { signal: sig, role, axis } = o;
+    if (sig.aborted)
         return;
-    const doc = el.ownerDocument;
-    const win = doc.defaultView;
-    const globalTarget = win ?? doc;
-    // Apply compositor-first static touch-action and scroll containment defaults if unset.
-    applyStaticStyle(el, 'touchAction', touchActionForRole(role, axis), signal);
-    if (role === 'sheet' || role === 'ptr') {
-        applyStaticStyle(el, 'overscrollBehavior', 'contain', signal);
-    }
-    let sessionCtrl = null;
-    let activeId = -1;
-    let locked = false;
-    let pType = 'mouse';
-    let rtl = false;
-    let startX = 0;
-    let startY = 0;
-    let lockX = 0;
-    let lockY = 0;
-    let lastX = 0;
-    let lastY = 0;
-    let lastTime = 0;
-    let vx = 0;
-    let vy = 0;
-    let hasVelocitySample = false;
-    let sheetCanScroll = false;
-    let sheetStartedAtTop = false;
-    let armedTouchCtrl = null;
-    const disarmTouchMove = () => {
-        if (armedTouchCtrl !== null) {
-            const c = armedTouchCtrl;
-            armedTouchCtrl = null;
-            c.abort();
-        }
-    };
-    const emit = (phase, curX, curY, curVx, curVy) => {
-        const rawDx = axis === 'y' ? 0 : curX - lockX;
-        const rawDy = axis === 'x' ? 0 : curY - lockY;
-        const dx = rawDx === 0 ? 0 : rawDx;
-        const dy = rawDy === 0 ? 0 : rawDy;
-        const inlineRaw = rtl ? -dx : dx;
-        opts.onFrame({
-            phase,
-            dx,
-            dy,
-            inlineDx: inlineRaw === 0 ? 0 : inlineRaw,
-            vx: axis === 'y' || curVx === 0 ? 0 : curVx,
-            vy: axis === 'x' || curVy === 0 ? 0 : curVy,
-            pointerType: pType,
-        });
-    };
-    const teardownSession = (release) => {
-        disarmTouchMove();
-        const id = activeId;
-        activeId = -1;
-        if (release && id !== -1 && locked)
-            dropCapture(el, id);
-        locked = false;
-        if (sessionCtrl !== null) {
-            const c = sessionCtrl;
-            sessionCtrl = null;
-            c.abort();
-        }
-    };
-    const cancelSession = () => {
-        if (activeId === -1)
-            return;
-        const wasLocked = locked;
-        const cx = lastX;
-        const cy = lastY;
-        teardownSession(true);
-        if (wasLocked) {
-            emit('cancel', cx, cy, 0, 0);
-        }
-    };
-    let preemptSet = pinchPreemptListeners.get(el);
-    if (!preemptSet) {
-        preemptSet = new Set();
-        pinchPreemptListeners.set(el, preemptSet);
-    }
-    const onPinchPreempt = () => {
-        if (activeId !== -1 && !locked) {
-            teardownSession(false);
-        }
-    };
-    preemptSet.add(onPinchPreempt);
-    // Boundary-armed non-passive touchmove ONLY when sheet/ptr starts at scrollTop <= 0 or horizontal swipe locks.
-    const armBoundaryTouchMove = (shouldPrevent) => {
-        disarmTouchMove();
-        const ctrl = new AbortController();
-        armedTouchCtrl = ctrl;
-        el.addEventListener('touchmove', (tev) => {
-            if (tev.touches.length !== 1) {
-                disarmTouchMove();
-                return;
-            }
-            const touch = tev.touches[0];
-            const decision = shouldPrevent(touch.clientX, touch.clientY);
-            if (decision === 'disarm') {
-                disarmTouchMove();
-            }
-            else if (decision && tev.cancelable) {
-                tev.preventDefault();
-            }
-        }, { passive: false, signal: ctrl.signal });
-        const stop = () => disarmTouchMove();
-        el.addEventListener('touchend', stop, { passive: true, signal: ctrl.signal });
-        el.addEventListener('touchcancel', stop, { passive: true, signal: ctrl.signal });
-    };
-    el.addEventListener('pointerdown', (ev) => {
-        // Second touch finger immediately preempts an uncommitted single-finger drag.
-        if (activeId !== -1) {
-            if (!locked && ev.pointerType === 'touch' && ev.pointerId !== activeId) {
-                teardownSession(false);
-            }
+    let d = el.ownerDocument, w = d.defaultView, g = w ?? d, isSP = role === 'sheet' || role === 'ptr';
+    sty(el, 'touchAction', touchActionForRole(role, axis), sig);
+    if (isSP)
+        sty(el, 'overscrollBehavior', 'contain', sig);
+    let sc = null, tc = null, id = -1, lk = !1, pt = 'mouse', rtl = !1, sx = 0, sy = 0, lx = 0, ly = 0, px = 0, py = 0, lt = 0, vx = 0, vy = 0, hv = !1, cs = !1, at0 = !1, dis = () => { let c = tc; tc = null; endC(c); }, emit = (phase, x, y, u, v) => {
+        let dx = nz(axis === 'y' ? 0 : x - lx), dy = nz(axis === 'x' ? 0 : y - ly);
+        o.onFrame({ phase, dx, dy, inlineDx: nz(rtl ? -dx : dx), vx: nz(axis === 'y' ? 0 : u), vy: nz(axis === 'x' ? 0 : v), pointerType: pt });
+    }, td = (rel) => { dis(); let i = id, c = sc; id = -1; if (rel && i !== -1 && lk)
+        uncap(el, i); lk = !1; sc = null; endC(c); }, cxl = () => { if (id === -1)
+        return; let wl = lk, x = px, y = py; td(!0); if (wl)
+        emit('cancel', x, y, 0, 0); }, ps = pp.get(el) ?? (pp.set(el, new Set()), pp.get(el)), onP = () => { if (id !== -1 && !lk)
+        td(!1); };
+    ps.add(onP);
+    on(el, 'pointerdown', (r) => {
+        let e = r;
+        if (id !== -1) {
+            if (!lk && e.pointerType === 'touch' && e.pointerId !== id)
+                td(!1);
             return;
         }
-        if (!ev.isPrimary)
+        if (!e.isPrimary || badBtn(e))
             return;
-        if (ev.pointerType === 'mouse' ? ev.button !== 0 : ev.button > 0)
-            return;
-        const pt = normalizePointer(ev.pointerType);
-        const vw = viewportWidthOf(el);
-        const isRtl = isRtlElement(el);
-        // Conflict matrix: 0..16px passes straight through to OS edge-back; edge-back owns 16..32px inline-start.
+        let t = nPt(e.pointerType), vw = vwOf(el), rt = isRtl(el);
         if (role === 'edge-back') {
-            const inlineStartDist = isRtl && vw > 0 ? vw - ev.clientX : ev.clientX;
-            if (inlineStartDist < OS_EDGE_GUARD_PX || inlineStartDist > APP_EDGE_BACK_MAX_PX) {
+            let sd = rt && vw > 0 ? vw - e.clientX : e.clientX;
+            if (sd < 16 || sd > 32)
                 return;
-            }
         }
-        else if (pt === 'touch' && role !== 'splitter' && isInOsEdgeGuard(ev.clientX, vw)) {
+        else if (t === 'touch' && role !== 'splitter' && isInOsEdgeGuard(e.clientX, vw))
             return;
+        if (role === 'ptr' && el.closest(OVL))
+            return;
+        let can = role === 'sheet' && el.scrollHeight > el.clientHeight + 1, top = el.scrollTop <= 0;
+        if (((can || role === 'ptr') && !top) || (o.canStart && !o.canStart(e)))
+            return;
+        id = e.pointerId;
+        lk = hv = !1;
+        pt = t;
+        rtl = rt;
+        sx = lx = px = e.clientX;
+        sy = ly = py = e.clientY;
+        lt = e.timeStamp;
+        vx = vy = 0;
+        cs = can;
+        at0 = top;
+        let sl = t === 'touch' ? 10 : 4;
+        if (t === 'touch' && isSP && top) {
+            dis();
+            let ac = tc = new AbortController(), tp = po(ac.signal);
+            on(el, 'touchmove', (tv) => {
+                let q = tv;
+                if (q.touches.length !== 1)
+                    return dis();
+                let h = q.touches[0], dx = h.clientX - sx, dy = h.clientY - sy;
+                if (!lk) {
+                    if (hy(dx, dy) < sl)
+                        return;
+                    if (!(dy > 0 && abs(dy) > abs(dx)))
+                        return dis();
+                }
+                if (q.cancelable)
+                    q.preventDefault();
+            }, { passive: false, signal: ac.signal });
+            on(el, 'touchend', dis, tp);
+            on(el, 'touchcancel', dis, tp);
         }
-        // Root PTR disabled inside modal sheets, dialogs, and drawers.
-        if (role === 'ptr' && el.closest(OVERLAY_PTR_BLOCK_SELECTOR))
-            return;
-        // No mid-gesture scroll -> sheet handoff: scrollable sheet content only arms at scrollTop <= 0.
-        const canScroll = role === 'sheet' && el.scrollHeight > el.clientHeight + 1;
-        const atTop = el.scrollTop <= 0;
-        if (role === 'sheet' && canScroll && !atTop)
-            return;
-        if (role === 'ptr' && !atTop)
-            return;
-        if (opts.canStart && !opts.canStart(ev))
-            return;
-        activeId = ev.pointerId;
-        locked = false;
-        pType = pt;
-        rtl = isRtl;
-        startX = ev.clientX;
-        startY = ev.clientY;
-        lockX = ev.clientX;
-        lockY = ev.clientY;
-        lastX = ev.clientX;
-        lastY = ev.clientY;
-        lastTime = ev.timeStamp;
-        vx = 0;
-        vy = 0;
-        hasVelocitySample = false;
-        sheetCanScroll = canScroll;
-        sheetStartedAtTop = atTop;
-        const slop = pt === 'touch' ? TOUCH_SLOP_PX : FINE_SLOP_PX;
-        // Non-passive touchmove arms strictly at overscroll/PTR/sheet scrollTop <= 0 boundaries (ui/SPEC.md §3.1).
-        if (pt === 'touch' && (role === 'sheet' || role === 'ptr') && atTop) {
-            armBoundaryTouchMove((tx, ty) => {
-                if (locked)
-                    return true;
-                const dx = tx - startX;
-                const dy = ty - startY;
-                if (Math.hypot(dx, dy) < slop)
-                    return false;
-                return dy > 0 && Math.abs(dy) > Math.abs(dx) ? true : 'disarm';
-            });
-        }
-        const ctrl = new AbortController();
-        sessionCtrl = ctrl;
-        const trackOpts = { passive: true, signal: ctrl.signal };
-        globalTarget.addEventListener('pointermove', (raw) => {
-            const move = raw;
-            if (move.pointerId !== activeId)
+        let c = sc = new AbortController(), to = po(c.signal);
+        on(g, 'pointermove', (mv) => {
+            let m = mv;
+            if (m.pointerId !== id)
                 return;
-            if (!locked) {
-                const rawDx = move.clientX - startX;
-                const rawDy = move.clientY - startY;
-                const dist = Math.hypot(rawDx, rawDy);
-                if (dist < slop)
+            let x = m.clientX, y = m.clientY, dt = m.timeStamp - lt;
+            if (!lk) {
+                let dx = x - sx, dy = y - sy, ax = abs(dx), ay = abs(dy);
+                if (hy(dx, dy) < sl)
                     return;
                 if (role === 'swipe-row' || role === 'edge-back') {
-                    const inlineDelta = rtl ? -rawDx : rawDx;
-                    if (Math.abs(rawDx) <= SWIPE_RATIO * Math.abs(rawDy) || (role === 'edge-back' && inlineDelta <= 0)) {
-                        teardownSession(false);
-                        return;
-                    }
+                    if (ax <= 1.5 * ay || (role === 'edge-back' && (rtl ? -dx : dx) <= 0))
+                        return td(!1);
                 }
-                else if ((role === 'sheet' && sheetCanScroll) || role === 'ptr') {
-                    // Pulling upward scrolls content natively; never hands back mid-gesture.
-                    if (!sheetStartedAtTop || rawDy <= 0 || Math.abs(rawDy) <= Math.abs(rawDx)) {
-                        teardownSession(false);
-                        return;
-                    }
+                else if (cs || role === 'ptr') {
+                    if (!at0 || dy <= 0 || ay <= ax)
+                        return td(!1);
                 }
-                else if (axis === 'x' && Math.abs(rawDx) < Math.abs(rawDy) && role !== 'splitter') {
-                    teardownSession(false);
-                    return;
+                else if (role !== 'splitter' && ((axis === 'x' && ax < ay) || (axis === 'y' && ay < ax)))
+                    return td(!1);
+                lk = !0;
+                lx = px = x;
+                ly = py = y;
+                if (dt > 0 && dt <= 160) {
+                    vx = dx / dt;
+                    vy = dy / dt;
+                    hv = !0;
                 }
-                else if (axis === 'y' && Math.abs(rawDy) < Math.abs(rawDx) && role !== 'splitter') {
-                    teardownSession(false);
-                    return;
-                }
-                locked = true;
-                lockX = move.clientX;
-                lockY = move.clientY;
-                const dt0 = move.timeStamp - lastTime;
-                if (dt0 > 0 && dt0 <= VELOCITY_TAU_MS * 2) {
-                    vx = rawDx / dt0;
-                    vy = rawDy / dt0;
-                    hasVelocitySample = true;
-                }
-                lastX = move.clientX;
-                lastY = move.clientY;
-                lastTime = move.timeStamp;
-                capturePointer(el, activeId);
-                emit('start', move.clientX, move.clientY, vx, vy);
-                return;
+                lt = m.timeStamp;
+                cap(el, id);
+                return emit('start', x, y, vx, vy);
             }
-            const dt = move.timeStamp - lastTime;
             if (dt > 0) {
-                const instVx = (move.clientX - lastX) / dt;
-                const instVy = (move.clientY - lastY) / dt;
-                if (!hasVelocitySample) {
-                    vx = instVx;
-                    vy = instVy;
-                    hasVelocitySample = true;
+                let ix = (x - px) / dt, iy = (y - py) / dt;
+                if (!hv) {
+                    vx = ix;
+                    vy = iy;
+                    hv = !0;
                 }
                 else {
-                    const alpha = 1 - Math.exp(-dt / VELOCITY_TAU_MS);
-                    vx += alpha * (instVx - vx);
-                    vy += alpha * (instVy - vy);
+                    let a = 1 - ex(-dt / 80);
+                    vx += a * (ix - vx);
+                    vy += a * (iy - vy);
                 }
-                lastTime = move.timeStamp;
+                lt = m.timeStamp;
             }
-            lastX = move.clientX;
-            lastY = move.clientY;
-            emit('move', move.clientX, move.clientY, vx, vy);
-        }, trackOpts);
-        globalTarget.addEventListener('pointerup', (raw) => {
-            const up = raw;
-            if (up.pointerId !== activeId)
+            px = x;
+            py = y;
+            emit('move', x, y, vx, vy);
+        }, to);
+        on(g, 'pointerup', (uv) => {
+            let u = uv;
+            if (u.pointerId !== id)
                 return;
-            if (!locked) {
-                teardownSession(false);
-                return;
+            if (!lk)
+                return td(!1);
+            let dt = u.timeStamp - lt, evx = vx, evy = vy, x = u.clientX, y = u.clientY;
+            if (dt > 80) {
+                let k = ex(-(dt - 80) / 40);
+                evx *= k;
+                evy *= k;
+                if (abs(evx) < 0.01)
+                    evx = 0;
+                if (abs(evy) < 0.01)
+                    evy = 0;
             }
-            const dt = up.timeStamp - lastTime;
-            let endVx = vx;
-            let endVy = vy;
-            if (dt > STALE_VELOCITY_MS) {
-                const decay = Math.exp(-(dt - STALE_VELOCITY_MS) / (VELOCITY_TAU_MS * 0.5));
-                endVx *= decay;
-                endVy *= decay;
-                if (Math.abs(endVx) < 0.01)
-                    endVx = 0;
-                if (Math.abs(endVy) < 0.01)
-                    endVy = 0;
+            else if (dt > 0 && (x !== px || y !== py)) {
+                let a = 1 - ex(-dt / 80);
+                evx += a * ((x - px) / dt - evx);
+                evy += a * ((y - py) / dt - evy);
             }
-            else if (dt > 0 && (up.clientX !== lastX || up.clientY !== lastY)) {
-                const alpha = 1 - Math.exp(-dt / VELOCITY_TAU_MS);
-                endVx += alpha * ((up.clientX - lastX) / dt - endVx);
-                endVy += alpha * ((up.clientY - lastY) / dt - endVy);
-            }
-            teardownSession(true);
-            emit('end', up.clientX, up.clientY, endVx, endVy);
-        }, trackOpts);
-        bindPointerCancel(globalTarget, el, win, doc, ctrl.signal, (id) => id === activeId, cancelSession);
-    }, { passive: true, signal });
-    signal.addEventListener('abort', () => {
-        preemptSet.delete(onPinchPreempt);
-        cancelSession();
-    }, { once: true });
+            td(!0);
+            emit('end', x, y, evx, evy);
+        }, to);
+        bPtr(g, el, w, d, c.signal, (i) => i === id, cxl);
+    }, po(sig));
+    once(sig, () => { ps.delete(onP); cxl(); });
 }
-export function attachPinchPan(el, opts) {
-    const { signal } = opts;
-    if (signal.aborted)
+export function attachPinchPan(el, o) {
+    let sig = o.signal;
+    if (sig.aborted)
         return;
-    const minScale = opts.minScale ?? 0.25;
-    const maxScale = Math.max(minScale, opts.maxScale ?? 8);
-    applyStaticStyle(el, 'touchAction', 'none', signal);
-    const doc = el.ownerDocument;
-    const win = doc.defaultView;
-    const globalTarget = win ?? doc;
-    const pointers = new Map();
-    let sessionCtrl = null;
-    let tx = 0;
-    let ty = 0;
-    let scale = 1;
-    let anchorMidX = 0;
-    let anchorMidY = 0;
-    let anchorDist = 0;
-    let anchorTx = 0;
-    let anchorTy = 0;
-    let anchorScale = 1;
-    const emitTransform = (active) => {
-        opts.onTransform({
-            x: tx === 0 ? 0 : tx,
-            y: ty === 0 ? 0 : ty,
-            scale,
-            active,
-        });
-    };
-    const reanchor = () => {
-        const [a, b] = pointers.values();
-        if (a && !b) {
-            anchorMidX = a.x;
-            anchorMidY = a.y;
-            anchorDist = 0;
-            anchorTx = tx;
-            anchorTy = ty;
-            anchorScale = scale;
-        }
-        else if (a && b) {
-            anchorMidX = (a.x + b.x) * 0.5;
-            anchorMidY = (a.y + b.y) * 0.5;
-            anchorDist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
-            anchorTx = tx;
-            anchorTy = ty;
-            anchorScale = scale;
-        }
-    };
-    const stopAll = (emitEnd) => {
-        const wasActive = pointers.size > 0;
-        for (const id of pointers.keys())
-            dropCapture(el, id);
-        pointers.clear();
-        if (sessionCtrl !== null) {
-            const c = sessionCtrl;
-            sessionCtrl = null;
-            c.abort();
-        }
-        if (emitEnd && wasActive)
-            emitTransform(false);
-    };
-    const ensureSessionListeners = () => {
-        if (sessionCtrl !== null)
+    let lo = o.minScale ?? 0.25, hi = mx(lo, o.maxScale ?? 8), d = el.ownerDocument, w = d.defaultView, g = w ?? d, pts = new Map(), sc = null, tx = 0, ty = 0, s = 1, amx = 0, amy = 0, ad = 0, atx = 0, aty = 0, as = 1, emit = (active) => o.onTransform({ x: nz(tx), y: nz(ty), scale: s, active }), anc = () => {
+        let [a, b] = pts.values();
+        if (!a)
             return;
-        const ctrl = new AbortController();
-        sessionCtrl = ctrl;
-        const trackOpts = { passive: true, signal: ctrl.signal };
-        globalTarget.addEventListener('pointermove', (raw) => {
-            const move = raw;
-            const pt = pointers.get(move.pointerId);
-            if (!pt)
-                return;
-            pt.x = move.clientX;
-            pt.y = move.clientY;
-            const [a, b] = pointers.values();
-            if (a && !b) {
-                tx = anchorTx + (a.x - anchorMidX);
-                ty = anchorTy + (a.y - anchorMidY);
-            }
-            else if (a && b) {
-                const midX = (a.x + b.x) * 0.5;
-                const midY = (a.y + b.y) * 0.5;
-                const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
-                const nextScale = Math.min(maxScale, Math.max(minScale, anchorScale * (dist / anchorDist)));
-                const ratio = nextScale / anchorScale;
-                const rect = el.getBoundingClientRect();
-                scale = nextScale;
-                tx = midX - rect.left - (anchorMidX - rect.left - anchorTx) * ratio;
-                ty = midY - rect.top - (anchorMidY - rect.top - anchorTy) * ratio;
-            }
-            emitTransform(true);
-        }, trackOpts);
-        globalTarget.addEventListener('pointerup', (raw) => {
-            const id = raw.pointerId;
-            if (!pointers.delete(id))
-                return;
-            dropCapture(el, id);
-            if (pointers.size === 0) {
-                if (sessionCtrl !== null) {
-                    const c = sessionCtrl;
-                    sessionCtrl = null;
-                    c.abort();
+        amx = b ? (a.x + b.x) * 0.5 : a.x;
+        amy = b ? (a.y + b.y) * 0.5 : a.y;
+        ad = b ? mx(1, hy(b.x - a.x, b.y - a.y)) : 0;
+        atx = tx;
+        aty = ty;
+        as = s;
+    }, stop = (end) => {
+        let wa = pts.size > 0, c = sc;
+        for (let i of pts.keys())
+            uncap(el, i);
+        pts.clear();
+        sc = null;
+        endC(c);
+        if (end && wa)
+            emit(!1);
+    };
+    sty(el, 'touchAction', 'none', sig);
+    on(el, 'pointerdown', (r) => {
+        let e = r;
+        if ((e.pointerType === 'mouse' && e.button !== 0) || (e.pointerType === 'touch' && !pts.size && isInOsEdgeGuard(e.clientX, vwOf(el))) || pts.size >= 2)
+            return;
+        pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        cap(el, e.pointerId);
+        if (pts.size === 2)
+            pp.get(el)?.forEach((f) => f());
+        anc();
+        if (!sc) {
+            let c = sc = new AbortController(), to = po(c.signal);
+            on(g, 'pointermove', (mv) => {
+                let m = mv, p = pts.get(m.pointerId);
+                if (!p)
+                    return;
+                p.x = m.clientX;
+                p.y = m.clientY;
+                let [a, b] = pts.values();
+                if (a && !b) {
+                    tx = atx + (a.x - amx);
+                    ty = aty + (a.y - amy);
                 }
-                emitTransform(false);
-            }
-            else {
-                reanchor();
-            }
-        }, trackOpts);
-        bindPointerCancel(globalTarget, el, win, doc, ctrl.signal, (id) => pointers.has(id), () => stopAll(true));
-    };
-    el.addEventListener('pointerdown', (ev) => {
-        if (ev.pointerType === 'mouse' && ev.button !== 0)
-            return;
-        if (ev.pointerType === 'touch' && pointers.size === 0 && isInOsEdgeGuard(ev.clientX, viewportWidthOf(el))) {
-            return;
+                else if (a && b) {
+                    let cx = (a.x + b.x) * 0.5, cy = (a.y + b.y) * 0.5, ns = mn(hi, mx(lo, as * (mx(1, hy(b.x - a.x, b.y - a.y)) / ad))), rt = ns / as, rc = el.getBoundingClientRect();
+                    s = ns;
+                    tx = cx - rc.left - (amx - rc.left - atx) * rt;
+                    ty = cy - rc.top - (amy - rc.top - aty) * rt;
+                }
+                emit(!0);
+            }, to);
+            on(g, 'pointerup', (uv) => {
+                let i = uv.pointerId;
+                if (!pts.delete(i))
+                    return;
+                uncap(el, i);
+                if (!pts.size) {
+                    let k = sc;
+                    sc = null;
+                    endC(k);
+                    emit(!1);
+                }
+                else
+                    anc();
+            }, to);
+            bPtr(g, el, w, d, c.signal, (i) => pts.has(i), () => stop(!0));
         }
-        if (pointers.size >= 2)
-            return;
-        pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-        capturePointer(el, ev.pointerId);
-        if (pointers.size === 2)
-            notifyPinchPreempt(el);
-        reanchor();
-        ensureSessionListeners();
-        emitTransform(true);
-    }, { passive: true, signal });
-    signal.addEventListener('abort', () => stopAll(false), { once: true });
+        emit(!0);
+    }, po(sig));
+    once(sig, () => stop(!1));
 }
-export function attachOverscroll(scroller, opts) {
-    const { signal } = opts;
-    if (signal.aborted)
+export function attachOverscroll(el, o) {
+    let sig = o.signal;
+    if (sig.aborted)
         return;
-    const axis = opts.axis ?? 'y';
-    const ptr = opts.pullToRefresh;
-    const threshold = ptr?.threshold ?? DEFAULT_PTR_THRESHOLD_PX;
-    const doc = scroller.ownerDocument;
-    const win = doc.defaultView;
-    applyStaticStyle(scroller, 'touchAction', axis === 'x' ? 'pan-x' : 'pan-y', signal);
-    applyStaticStyle(scroller, 'overscrollBehavior', 'contain', signal);
-    const inertia = createWheelInertiaFilter();
-    let touchCtrl = null;
-    let wheelResetTimer = null;
-    let wheelPull = 0;
-    let wheelPullSteps = 0;
-    let activeOffset = 0;
-    let savedTransform = null;
-    let savedWillChange = null;
-    let refreshing = false;
-    const isInlineRtl = () => axis === 'x' && isRtlElement(scroller);
-    const scrollPos = () => (axis === 'x' ? Math.abs(scroller.scrollLeft) : scroller.scrollTop);
-    const maxScroll = () => axis === 'x'
-        ? Math.max(0, scroller.scrollWidth - scroller.clientWidth)
-        : Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    const dimension = () => Math.max(1, axis === 'x' ? scroller.clientWidth || 320 : scroller.clientHeight || 320);
-    const isPtrAllowed = () => Boolean(ptr) && !scroller.closest(OVERLAY_PTR_BLOCK_SELECTOR);
-    const setVisualOffset = (px) => {
-        const effective = prefersReduced(scroller) ? 0 : px;
-        if (effective === activeOffset)
+    let isX = o.axis === 'x', ptr = o.pullToRefresh, thr = ptr?.threshold ?? 64, d = el.ownerDocument, w = d.defaultView, inf = createWheelInertiaFilter(), tc = null, wt = null, wp = 0, ws = 0, ao = 0, stf = null, swc = null, ref = !1, rtl = () => isX && isRtl(el), pos = () => isX ? abs(el.scrollLeft) : el.scrollTop, dim = () => mx(1, (isX ? el.clientWidth : el.clientHeight) || 320), okP = () => !!ptr && !el.closest(OVL), vis = (px) => {
+        let v = red(el) ? 0 : px, st = el.style;
+        if (v === ao)
             return;
-        activeOffset = effective;
-        if (effective === 0) {
-            scroller.style.transform = savedTransform ?? '';
-            scroller.style.willChange = savedWillChange ?? '';
-            savedTransform = null;
-            savedWillChange = null;
-            scroller.removeAttribute('data-overscroll');
+        if (!(ao = v)) {
+            st.transform = stf ?? '';
+            st.willChange = swc ?? '';
+            stf = swc = null;
+            el.removeAttribute('data-overscroll');
         }
         else {
-            if (savedTransform === null) {
-                savedTransform = scroller.style.transform;
-                savedWillChange = scroller.style.willChange;
+            if (stf === null) {
+                stf = st.transform;
+                swc = st.willChange;
             }
-            scroller.style.willChange = 'transform';
-            const physX = isInlineRtl() ? -effective : effective;
-            scroller.style.transform =
-                axis === 'x' ? `translate3d(${physX}px, 0, 0)` : `translate3d(0, ${effective}px, 0)`;
-            scroller.setAttribute('data-overscroll', effective > 0 ? 'start' : 'end');
+            st.willChange = 'transform';
+            st.transform = isX ? `translate3d(${rtl() ? -v : v}px, 0, 0)` : `translate3d(0, ${v}px, 0)`;
+            el.setAttribute('data-overscroll', v > 0 ? 'start' : 'end');
         }
-    };
-    const triggerRefresh = () => {
-        if (!ptr || refreshing || !isPtrAllowed())
+    }, run = () => {
+        if (!ptr || ref || !okP())
             return;
-        refreshing = true;
-        scroller.setAttribute('data-refreshing', '');
-        void Promise.resolve()
-            .then(() => ptr.onRefresh())
-            .finally(() => {
-            refreshing = false;
-            if (!signal.aborted) {
-                scroller.removeAttribute('data-refreshing');
-            }
-        });
-    };
-    const disarmTouch = () => {
-        if (touchCtrl !== null) {
-            const c = touchCtrl;
-            touchCtrl = null;
-            c.abort();
-        }
-        setVisualOffset(0);
-    };
-    // Resting touchstart is passive; non-passive touchmove attaches ONLY while boundary-armed.
-    scroller.addEventListener('touchstart', (ev) => {
-        disarmTouch();
-        if (ev.touches.length !== 1)
+        ref = !0;
+        el.setAttribute('data-refreshing', '');
+        void Promise.resolve().then(() => ptr.onRefresh()).finally(() => { ref = !1; if (!sig.aborted)
+            el.removeAttribute('data-refreshing'); });
+    }, dis = () => { let c = tc; tc = null; endC(c); vis(0); }, rstW = () => { wp = ws = 0; vis(0); };
+    sty(el, 'touchAction', isX ? 'pan-x' : 'pan-y', sig);
+    sty(el, 'overscrollBehavior', 'contain', sig);
+    on(el, 'touchstart', (r) => {
+        let e = r;
+        dis();
+        if (e.touches.length !== 1)
             return;
-        const t0 = ev.touches[0];
-        if (isInOsEdgeGuard(t0.clientX, viewportWidthOf(scroller)))
+        let t0 = e.touches[0];
+        if (isInOsEdgeGuard(t0.clientX, vwOf(el)))
             return;
-        const pos = scrollPos();
-        const max = maxScroll();
-        const atStart = pos <= 0;
-        const atEnd = pos >= max;
-        if (!atStart && !atEnd)
+        let p = pos(), aS = p <= 0, aE = p >= mx(0, isX ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight);
+        if (!aS && !aE)
             return;
-        const startX = t0.clientX;
-        const startY = t0.clientY;
-        const rtlSign = isInlineRtl() ? -1 : 1;
-        let pulling = false;
-        let rawPull = 0;
-        const ctrl = new AbortController();
-        touchCtrl = ctrl;
-        scroller.addEventListener('touchmove', (move) => {
-            if (move.touches.length !== 1) {
-                disarmTouch();
-                return;
-            }
-            const t = move.touches[0];
-            const dx = t.clientX - startX;
-            const dy = t.clientY - startY;
-            const primary = axis === 'x' ? dx * rtlSign : dy;
-            const cross = axis === 'x' ? dy : dx;
-            if (!pulling) {
-                if (Math.hypot(primary, cross) < TOUCH_SLOP_PX)
+        let sx = t0.clientX, sy = t0.clientY, sgn = rtl() ? -1 : 1, pull = !1, rp = 0, c = tc = new AbortController(), tp = po(c.signal);
+        on(el, 'touchmove', (mv) => {
+            let m = mv;
+            if (m.touches.length !== 1)
+                return dis();
+            let t = m.touches[0], dx = t.clientX - sx, dy = t.clientY - sy, pr = isX ? dx * sgn : dy, cr = isX ? dy : dx, past = (aS && pr > 0) || (aE && pr < 0);
+            if (!pull) {
+                if (hy(pr, cr) < 10)
                     return;
-                const pastStart = atStart && primary > 0;
-                const pastEnd = atEnd && primary < 0;
-                if (Math.abs(primary) <= Math.abs(cross) || (!pastStart && !pastEnd)) {
-                    // Moving into normal scroll content or cross-axis: detach non-passive handler immediately.
-                    disarmTouch();
-                    return;
-                }
-                pulling = true;
+                if (abs(pr) <= abs(cr) || !past)
+                    return dis();
+                pull = !0;
             }
-            if ((atStart && primary > 0) || (atEnd && primary < 0)) {
-                if (move.cancelable)
-                    move.preventDefault();
-                rawPull = primary > 0 ? Math.max(0, primary - TOUCH_SLOP_PX) : Math.min(0, primary + TOUCH_SLOP_PX);
-                setVisualOffset(rubberBand(rawPull, dimension()));
+            if (past) {
+                if (m.cancelable)
+                    m.preventDefault();
+                rp = pr > 0 ? mx(0, pr - 10) : mn(0, pr + 10);
+                vis(rubberBand(rp, dim()));
             }
             else {
-                rawPull = 0;
-                setVisualOffset(0);
+                rp = 0;
+                vis(0);
             }
-        }, { passive: false, signal: ctrl.signal });
-        scroller.addEventListener('touchend', () => {
-            const finalPull = rawPull;
-            disarmTouch();
-            if (finalPull >= threshold && isPtrAllowed()) {
-                triggerRefresh();
-            }
-        }, { passive: true, signal: ctrl.signal });
-        scroller.addEventListener('touchcancel', disarmTouch, { passive: true, signal: ctrl.signal });
-        bindWindowCancel(win, doc, ctrl.signal, disarmTouch);
-    }, { passive: true, signal });
-    // Passive wheel observer ignores OS momentum tails and single discrete mouse-wheel notches.
-    scroller.addEventListener('wheel', (ev) => {
-        const raw = axis === 'x' ? (isInlineRtl() ? -ev.deltaX : ev.deltaX) : ev.deltaY;
-        if (raw === 0)
+        }, { passive: false, signal: c.signal });
+        on(el, 'touchend', () => { let fp = rp; dis(); if (fp >= thr && okP())
+            run(); }, tp);
+        on(el, 'touchcancel', dis, tp);
+        bWin(w, d, c.signal, dis);
+    }, po(sig));
+    on(el, 'wheel', (r) => {
+        let e = r, raw = isX ? (rtl() ? -e.deltaX : e.deltaX) : e.deltaY;
+        if (!raw)
             return;
-        const scale = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? dimension() : 1;
-        const delta = raw * scale;
-        if (inertia.isInertia(delta, ev.timeStamp))
+        let dl = raw * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? dim() : 1);
+        if (inf.isInertia(dl, e.timeStamp))
             return;
-        if (ev.deltaMode === 0 && scrollPos() <= 0 && delta < 0) {
-            wheelPull += -delta;
-            wheelPullSteps += 1;
-            setVisualOffset(rubberBand(wheelPull, dimension()));
-            if (wheelPullSteps >= 2 && wheelPull >= threshold && isPtrAllowed()) {
-                wheelPull = 0;
-                wheelPullSteps = 0;
-                triggerRefresh();
+        if (!e.deltaMode && pos() <= 0 && dl < 0) {
+            wp -= dl;
+            ws++;
+            vis(rubberBand(wp, dim()));
+            if (ws >= 2 && wp >= thr && okP()) {
+                wp = ws = 0;
+                run();
             }
-            if (wheelResetTimer !== null)
-                clearTimeout(wheelResetTimer);
-            wheelResetTimer = setTimeout(() => {
-                wheelResetTimer = null;
-                wheelPull = 0;
-                wheelPullSteps = 0;
-                setVisualOffset(0);
-            }, INERTIA_GAP_MS);
+            if (wt !== null)
+                clearTimeout(wt);
+            wt = setTimeout(() => { wt = null; rstW(); }, 140);
         }
-        else if (wheelPull > 0) {
-            wheelPull = 0;
-            wheelPullSteps = 0;
-            setVisualOffset(0);
-        }
-    }, { passive: true, signal });
-    signal.addEventListener('abort', () => {
-        if (wheelResetTimer !== null) {
-            clearTimeout(wheelResetTimer);
-            wheelResetTimer = null;
-        }
-        wheelPull = 0;
-        inertia.reset();
-        disarmTouch();
-        scroller.removeAttribute('data-refreshing');
-    }, { once: true });
+        else if (wp > 0)
+            rstW();
+    }, po(sig));
+    once(sig, () => { if (wt !== null) {
+        clearTimeout(wt);
+        wt = null;
+    } wp = 0; inf.reset(); dis(); el.removeAttribute('data-refreshing'); });
 }
 /** Long-press recognizer with pointer-type move-slop cancel and zero non-passive touch listeners. */
-export function attachLongPress(el, opts) {
-    const { signal } = opts;
-    if (signal.aborted)
+export function attachLongPress(el, o) {
+    let sig = o.signal;
+    if (sig.aborted)
         return;
-    const delayMs = Math.max(0, opts.delayMs ?? DEFAULT_LONG_PRESS_MS);
-    const doc = el.ownerDocument;
-    const win = doc.defaultView;
-    const globalTarget = win ?? doc;
-    let timer = null;
-    let trackCtrl = null;
-    let activeId = -1;
-    let fired = false;
-    const clear = (notifyCancel) => {
-        const wasPending = timer !== null && !fired;
-        if (timer !== null) {
-            clearTimeout(timer);
-            timer = null;
+    let ms = mx(0, o.delayMs ?? 500), d = el.ownerDocument, w = d.defaultView, g = w ?? d, tm = null, tc = null, id = -1, fd = !1, clr = (n) => {
+        let wp = tm !== null && !fd, c = tc;
+        if (tm !== null) {
+            clearTimeout(tm);
+            tm = null;
         }
-        activeId = -1;
-        fired = false;
-        if (trackCtrl !== null) {
-            const c = trackCtrl;
-            trackCtrl = null;
-            c.abort();
-        }
-        if (notifyCancel && wasPending) {
-            opts.onCancel?.();
-        }
+        id = -1;
+        fd = !1;
+        tc = null;
+        endC(c);
+        if (n && wp)
+            o.onCancel?.();
     };
-    el.addEventListener('pointerdown', (ev) => {
-        if (activeId !== -1 || !ev.isPrimary)
+    on(el, 'pointerdown', (r) => {
+        let e = r;
+        if (id !== -1 || !e.isPrimary || badBtn(e))
             return;
-        if (ev.pointerType === 'mouse' ? ev.button !== 0 : ev.button > 0)
+        let pt = nPt(e.pointerType);
+        if (pt === 'touch' && isInOsEdgeGuard(e.clientX, vwOf(el)))
             return;
-        const pt = normalizePointer(ev.pointerType);
-        if (pt === 'touch' && isInOsEdgeGuard(ev.clientX, viewportWidthOf(el)))
-            return;
-        const startX = ev.clientX;
-        const startY = ev.clientY;
-        const slop = pt === 'touch' ? TOUCH_SLOP_PX : FINE_SLOP_PX;
-        activeId = ev.pointerId;
-        fired = false;
-        const ctrl = new AbortController();
-        trackCtrl = ctrl;
-        const trackOpts = { passive: true, signal: ctrl.signal };
-        timer = setTimeout(() => {
-            timer = null;
-            fired = true;
-            opts.onLongPress({ target: el, clientX: startX, clientY: startY, pointerType: pt });
-            clear(false);
-        }, delayMs);
-        globalTarget.addEventListener('pointermove', (raw) => {
-            const move = raw;
-            if (move.pointerId !== activeId)
-                return;
-            if (Math.hypot(move.clientX - startX, move.clientY - startY) > slop) {
-                clear(true);
-            }
-        }, trackOpts);
-        globalTarget.addEventListener('pointerup', (raw) => {
-            if (raw.pointerId === activeId)
-                clear(true);
-        }, trackOpts);
-        globalTarget.addEventListener('scroll', (sev) => {
-            const t = sev.target;
-            if (t === doc || t === win || (t instanceof Node && t.contains(el)))
-                clear(true);
-        }, { capture: true, passive: true, signal: ctrl.signal });
-        bindPointerCancel(globalTarget, el, win, doc, ctrl.signal, (id) => id === activeId, () => clear(true));
-    }, { passive: true, signal });
-    signal.addEventListener('abort', () => clear(false), { once: true });
+        let sx = e.clientX, sy = e.clientY, sl = pt === 'touch' ? 10 : 4, c = tc = new AbortController(), to = po(c.signal);
+        id = e.pointerId;
+        fd = !1;
+        tm = setTimeout(() => { tm = null; fd = !0; o.onLongPress({ target: el, clientX: sx, clientY: sy, pointerType: pt }); clr(!1); }, ms);
+        on(g, 'pointermove', (mv) => { let m = mv; if (m.pointerId === id && hy(m.clientX - sx, m.clientY - sy) > sl)
+            clr(!0); }, to);
+        on(g, 'pointerup', (uv) => { if (uv.pointerId === id)
+            clr(!0); }, to);
+        on(g, 'scroll', (sv) => { let t = sv.target; if (t === d || t === w || (t instanceof Node && t.contains(el)))
+            clr(!0); }, { capture: !0, ...to });
+        bPtr(g, el, w, d, c.signal, (i) => i === id, () => clr(!0));
+    }, po(sig));
+    once(sig, () => clr(!1));
 }

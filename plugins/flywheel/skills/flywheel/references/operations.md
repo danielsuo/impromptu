@@ -1,0 +1,121 @@
+# Flywheel Runbooks, Primitives & Coupling Matrix
+
+On-demand operational detail for [`../SKILL.md`](../SKILL.md).
+
+## 1. `MergeTrain`, `PromoteTrain`, `LandingGate` & Eval Harvest
+
+`plugins/flywheel` exclusively owns post-approval landing and feedback-to-task
+intake (no fixed-cadence batching; `plugins/feedback` only persists/lists
+`feedback` nodes):
+
+1.  **Submit & verify (`MergeTrain`)**: Fold non-blocking review notes (re-check
+    if bytes changed), submit via `[flywheel.landing].submit_cmd`, and verify
+    the landed revision out-of-band via `verify_submitted_cmd` (passing task and
+    revision IDs via env vars, never shell interpolation).
+2.  **Promote (`PromoteTrain`)**: When `[flywheel.promotion].dev_url` is set,
+    complete §4.2 and record `dev_verified` before `status:done`.
+3.  **Fail-closed `LandingGate` (`store.commit.before`)**: Pure in-Store `O(1)`
+    gate (Axiom 2) blocking `status:done` on failing cached health/landing state
+    — unresolved pending change (unless `hold_pending` or resolution in
+    `already_shipped | no_code | duplicate | wontfix`) or active
+    `require_dev_gate` lacking `dev_verified`.
+4.  **Eval harvest**: On `status:done` with a landed revision after `>= 1`
+    reviewer `changes` round, user correction, or non-trivial debugging loop,
+    invoke `[flywheel.landing].eval_extract_cmd` when configured.
+
+## 2. Automatic & On-Demand Self-Cleanup (`Cleanup` / `flywheel_cleanup`)
+
+Runs on `store.commit.after` at `status:done` and via `flywheel_cleanup`
+(`dry_run: true`):
+
+-   **Scoped workers & state dirs**: Retires finished scoped workers on terminal
+    tasks and deletes `<agent_state_root>/<worker_id>/` (canonicalized inside
+    `[flywheel.cleanup].agent_state_root`, zero symlink escapes), preserving
+    standing agents, active task owners, and directories with live holder PIDs.
+-   **Verified-clean workspaces**: Deletes isolated workspaces (and cold build
+    dirs) only when canonicalized inside `[flywheel.workspace].root` (never repo
+    root or `$HOME`) and verified clean (`status_cmd` or
+    `git status --porcelain` exits `0` with empty stdout); dirty trees stay in
+    `preserved_dirty`.
+-   **Scratch dirs**: Prunes `[flywheel.cleanup].tmp_prefixes` dirs older than
+    `tmp_grace_secs` with no live holder PIDs.
+
+## 3. Kernel Primitives, Protected Roots & Naming Limits
+
+Primitive (`core/`)       | Contract                                                                                                                            | Pairing
+------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | -------
+`Context` + `Extensions`  | `funcs`, `sources`, CoW `Extensions`, `StateFn`/`StatePutFn`, `RunDriver`, `ForkHook`, `fork()`, transactional `install()`, `run()` | `plugins/turn/` (`Turn`, `Model`), `core/src/watch.rs` (`ConfigWatch<T>`)
+`Event` + `EventQueue`    | `{ kind, payload, priority, meta }`, priority-then-FIFO, single-event write-before-emit dispatch                                    | `ui/src/sse.rs`, `ui/core/motion.ts`
+`Func` (`on` + `StateFn`) | `(Input, Option<StateFn>) -> BoxFut<Result<Output, String>>`, `OR` dispatch, `state_patch`                                          | `DoorClass` (`plugins/turn/`), `ui/core/doors.ts`
+`Source`                  | Async producer pushing `Event`s until `CancellationToken`                                                                           | `plugins/store/src/watcher.rs`, `plugins/cron/`, `ui/core/transports/store.ts`
+`emit` (`EmitRouter`)     | Depth-bounded (`16`) local + `<scheme>://` routing via `Func` handlers                                                              | Cross-actor wakes & UI/net delivery
+`Plugin` (`core::Plugin`) | Atomic install/toggle group bridged to `plugin.toml` `[[groups]]` (`rpc_version = 1`, `config/reload`)                              | `plugins/services/src/plugin_host/`, `ui/components/`, `ui/src/plugin_graph.rs`
+
+-   **Protected roots** (`IMPROMPTU_OWNER_APPROVED_CORE=1`):
+    `core/src/ <= 16,000` LOC (`<= 32` files, `core/src/lib.rs <= 650`, 0
+    workspace/LLM/Door/store/UI deps); `imp/src/bin/imp.rs <= 30` LOC,
+    `imp/src/lib.rs <= 465` LOC, zero `impl Model | Plugin | Func | Source` or
+    inline hooks/supervisor/`nix`/ `rusqlite` in
+    `imp/src/{lib,wiring,bin/imp}.rs` (1P plugins link via `imp/src/builtins.rs`
+    over `core::rpc`).
+-   **Bare-noun `core::Plugin` examples**: `Fs`, `SafeFs`, `Shell`, `SafeShell`,
+    `LoopBreaker`, `Net`, `SafeNet`, `Turn`, `Gemini`, `Models`, `QuotaGuard`,
+    `Skills`, `Tape`, `Lightbulb`, `ToolPolicy`, `Rbac`, `Store`,
+    `ProtectedWrites`, `TaskDag`, `Spawn`, `SpawnLimits`, `ActorBridge`,
+    `ActorLiveness`, `ReviewGate`, `WakeRouter`, `AttentionCap`, `Swarm`,
+    `Feedback`, `Flywheel`, `LandingGate`, `Workspace`.
+
+## 4. Verification Ladder, `dev -> main` Runbook & Semantic Audit
+
+-   **Ladder** (risk-scaled; stop on `exit != 0`): Stage 0
+    `./verifiers/doctor.sh --strict`; Stage 1 `./verifiers/compile.sh`
+    (`cargo clippy --workspace --all-targets -- -D warnings` +
+    `./ui/scripts/build_frontend.sh --check`); Stage 2
+    `./verifiers/test.sh [--fast] [TARGET|--ui|--full-ui]` (`IMP_REQUIRE_CDP=1`
+    on UI) + `./verifiers/pre_push_audit.sh` (`--fast` inner loop;
+    `--skip-tests` pre-push); Stage 3 `./verifiers/mutants.sh`.
+-   **§5a Pre-Submit Clean-Up & Modularity**: Before review and after rebase,
+    audit against `skills/references/principles/`,
+    [`../../../../../specs/code-style.md`](../../../../../specs/code-style.md),
+    [`../../../../../specs/visual-style.md`](../../../../../specs/visual-style.md),
+    `../SKILL.md` §§2–3, and [`kernel.md`](kernel.md) §6; confirm
+    `[plugins.<name_or_group>].enabled = false` and `[ui].enabled = false`
+    preserve capabilities with zero dead controls/`404`/`500`; attach one
+    post-final-edit verbatim `exit 0` receipt per required stage.
+-   **§5b `dev -> main` Promotion (Self-Hosted Only)**: Skip on unrelated repos
+    and doc/test/offline-CLI diffs; never touch live `main` directly.
+    1.  *Stage `dev`*: Run `stage_dev_cmd` under
+        `<dev_install_dir>/.dev_deploy.lock` gated on `/readyz` (auto-rollback
+        on fail; ephemeral `--bind 127.0.0.1 --port 0` on exit `75`; abandoned
+        stages reset via `stage_cleanup_cmd`).
+    2.  *Parallel draft + tests + capture*: Upload draft while running
+        `pre_push_audit.sh --fast`, diff-matched tests (all `ui/**` /
+        `plugins/*/ui/**` diffs run `ui/tests/invariants.test.ts`,
+        `verifiers/doctor.sh --ui-only --skip-build-fe --strict`, and triggered
+        `ui/tests/invariants_cdp.test.ts`), and prebuilt `dev` screenshot
+        capture (target route/viewport + 1 desktop viewport on layout edits;
+        motion video only for animation/gesture/streaming; 0
+        console/HTTP/overflow errors). Confirm stage digest stability and
+        inspect captures once.
+    3.  *Digest-matched promote (`PromoteTrain`)*: After approval + verified
+        submit, `promote_main_cmd` fast-forwards `dev -> main` with zero rebuild
+        or re-test when digests match (else re-stages and verifies the submitted
+        rev on `dev`), preserving `.prev` (`rollback_cmd`) and checking
+        `/readyz`.
+-   **§5c Semantic Architecture Rubric**: On crate-dep, `plugin.toml`, Store,
+    `core/`, `imp/`, `ui/src/`, or stack diffs (with
+    `imp inspect arch --check`), verify tier placement, single owner + Axioms
+    1–5, net subtraction (`<= 2,500` LOC/file), monotonic `arch_ratchet.toml` +
+    synced docs, and rollback-safe schemas.
+
+## 5. "Touch X -> Update Y" Coupling Matrix
+
+Touch **X**                                                                                  | Update / Verify **Y**                                                                                                            | Gate
+-------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ----
+`core/`, `imp/`, `plugins/{turn,services,store,tasks,swarm,tape,flywheel}/`, `ui/` contracts | Sync `references/{kernel,store,swarm,ui}.md` status tags                                                                         | Review + `doctor.sh` `#11h`
+`.ts` / `.tsx` (`ui/`, `plugins/*/ui/`)                                                      | `./ui/scripts/build_frontend.sh`, sync `references/ui-feature-map.md`, `test.sh --ui` (`--full-ui` for shared core)              | `doctor.sh` `#10f/#10h/#11i`
+`plugins/*/plugin.toml`, `[[groups]]`, `Func.meta`, node/edge/event kinds                    | Single owner + registered typed kind, `annotate_contract`, enabled + disabled tests                                              | `doctor.sh`, contracts
+Crate deps/files (`core/`, `imp/`, `ui/`, `eval/`, `verifiers/`, `plugins/*`)                | Sync owning `Cargo.toml` (+ co-located build file) and `README.md` (`plugins/README.md` for `plugins/*`)                         | `doctor.sh`, `compile.sh`
+`core/` or `imp/`                                                                            | Abstraction Integrity Gate + `IMPROMPTU_OWNER_APPROVED_CORE=1` + `imp/tests/architecture_test.rs`                                | `doctor.sh`
+`ui/skills/*`                                                                                | Sync `ui/src/api_skills.rs` and `skills/README.md`                                                                               | `doctor.sh` `#11i`
+`SKILL.md` / `AGENT.md`                                                                      | Valid frontmatter, `eval check-skill-budgets` (`agents/{lead,worker,reviewer,pm}` `<= 40`L / `<= 550` tok), OSS-pure, live paths | `doctor.sh` `#11h/#11j-2`

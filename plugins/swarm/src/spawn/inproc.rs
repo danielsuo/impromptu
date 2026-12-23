@@ -10,13 +10,13 @@ use super::{
 use crate::process::{
     ENV_PARENT_AGENT_ID, ENV_SPAWN_DEPTH, ENV_STORE_ADMIN_TOKEN, ENV_STORE_AUTH_TOKEN,
 };
+use impromptu_core::child::is_sensitive_env_var;
+use impromptu_core::config::{append_system_prompt, resolve_path};
+use impromptu_core::plugin::{InstalledPluginSpecs, PluginReloadHandle};
 use impromptu_core::{
     lock_or_recover, matches_event, Context, Event, EventQueue, Func, Input, Output,
 };
-use impromptu_core::config::{append_system_prompt, resolve_path};
-use impromptu_core::plugin::{InstalledPluginSpecs, PluginReloadHandle};
 use impromptu_turn::plugin::ExecPlugins;
-use impromptu_core::child::is_sensitive_env_var;
 use impromptu_turn::{ContextTurnExt, FuncToolExt};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -257,12 +257,33 @@ async fn configure_inproc_child_context(
         queue,
         cancel,
     } = a;
-    let parent_is_lead = cfg.is_lead
-        || base
-            .trusted()
-            .get("role")
-            .and_then(Value::as_str)
-            .is_some_and(|r| r.eq_ignore_ascii_case("lead"));
+    let parent_role = base
+        .trusted()
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let parent_cfg_path =
+        cfg.config_path.clone().or_else(|| impromptu_core::config::config_path(&base.trusted()));
+    let parent_can_spawn = cfg.can_spawn()
+        || (cfg.supervisor.is_none()
+            && super::types::SupervisorConfig::resolve_for_role(
+                parent_cfg_path.as_deref(),
+                parent_role.as_deref(),
+            )?
+            .can_spawn);
+    let parent_wire_tool_specs: Vec<Value> =
+        if options.fork_mode == InprocForkMode::Warm && spec.tools.is_none() {
+            let ts = base.turn_state();
+            if !ts.tool_specs.is_empty() {
+                ts.tool_specs
+            } else {
+                base.funcs.iter().filter_map(|f| f.tool_schema().cloned()).collect()
+            }
+        } else {
+            Vec::new()
+        };
     let mut child_ctx = base.fork();
     child_ctx.extensions.insert(ForkedInproc);
     child_ctx.funcs.retain(|f| !PARENT_ONLY_INPROC_FUNCS.contains(&f.name.as_str()));
@@ -279,6 +300,11 @@ async fn configure_inproc_child_context(
     child_ctx.set_trusted("spawn_depth", json!(child_depth));
     child_ctx.set_trusted("spawn_env", json!(spawn_env));
     child_ctx.set_trusted("inproc_options", json!(options));
+    if let Some(tid) =
+        spec.meta.get("trace_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    {
+        child_ctx.set_trusted(impromptu_core::config::TRUSTED_TRACE_ID, json!(tid));
+    }
     match spec.role.as_deref() {
         Some(r) => child_ctx.set_trusted("role", json!(r)),
         None => child_ctx.set_trusted("role", Value::Null),
@@ -316,6 +342,30 @@ async fn configure_inproc_child_context(
     if let Some(ref m) = spec.model {
         child_ctx.set_trusted("model", json!(m));
     }
+    let eff_effort = super::types::clamp_opt_effort(
+        spec.effort,
+        super::types::read_trusted_effort(&base.trusted())?,
+    );
+    if let Some(ef) = eff_effort {
+        child_ctx.set_trusted("effort", json!(ef.as_str()));
+    }
+    let eff_token_job = spec.token_job.or_else(|| {
+        let inferred = impromptu_turn::TokenJob::infer_from_role_or_agent(
+            spec.role.as_deref(),
+            Some(&spec.principal),
+        );
+        (inferred != impromptu_turn::TokenJob::Other).then_some(inferred)
+    });
+    if let Some(tj) = eff_token_job {
+        child_ctx.set_trusted("token_job", json!(tj.as_str()));
+    }
+    let eff_peers = super::types::intersect_opt_peers(
+        super::types::read_trusted_allowed_peers(&base.trusted())?.as_deref(),
+        spec.allowed_peers.as_deref(),
+    );
+    if let Some(ref ap) = eff_peers {
+        child_ctx.set_trusted("allowed_peers", json!(ap));
+    }
     if let Some(ref sys) = spec.system_prompt {
         apply_inproc_system_prompt(&mut child_ctx, sys.clone());
     } else if let Some(role_sys) =
@@ -332,7 +382,7 @@ async fn configure_inproc_child_context(
         apply_inproc_child_model(&mut child_ctx, target_model, queue, cancel).await?;
     }
     if options.strip_role_tools {
-        apply_inproc_role_tool_stripping(cfg, spec, parent_is_lead, &mut child_ctx)?;
+        apply_inproc_role_tool_stripping(cfg, spec, parent_can_spawn, &mut child_ctx)?;
     }
     if let Some(ref allow) = spec.tools {
         let allow_set: BTreeSet<&str> = allow.iter().map(String::as_str).collect();
@@ -340,6 +390,10 @@ async fn configure_inproc_child_context(
     }
     if let Some(ref auth) = cfg.inproc_child_authorizer {
         auth(&mut child_ctx, spec)?;
+    }
+    if options.fork_mode == InprocForkMode::Warm && spec.tools.is_none() {
+        install_warm_inproc_tool_guard(&mut child_ctx, spec, &parent_wire_tool_specs);
+        child_ctx.pin_wire_tool_specs(parent_wire_tool_specs);
     }
     // Rebind `oop.tape` last so earlier validation errors cannot leak a per-child plugin handle.
     let effective_cwd = provisioned_workspace.map(|ws| ws.path.as_path()).or(explicit_cwd);
@@ -374,6 +428,15 @@ fn build_inproc_spawn_env(
     });
     env.insert("IMP_PRINCIPAL".into(), spec.principal.clone());
     env.insert("IMP_AGENT_ID".into(), spec.principal.clone());
+    if !spec.principal.trim().is_empty() {
+        let session_affinity = env
+            .get("IMP_SESSION_ID")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| spec.principal.clone());
+        env.entry("IMP_SESSION_ID".into()).or_insert_with(|| session_affinity.clone());
+        env.entry(crate::process::ENV_SWARM_AGENT.into()).or_insert(session_affinity);
+    }
     env.insert(ENV_PARENT_AGENT_ID.into(), cfg.self_principal.clone());
     env.insert(ENV_SPAWN_DEPTH.into(), child_depth.to_string());
     env
@@ -429,6 +492,27 @@ fn load_root_and_role_prompts(
 ) -> Result<(Option<String>, Option<String>), String> {
     let root = impromptu_core::config::load_config_json(cp)?;
     let root_prompt = read_prompt_fields(&root, "config")?;
+    if root.get("agents").is_some_and(|v| !v.is_null()) {
+        let catalog = crate::agent_types::AgentCatalog::from_config_root(&root, cp)?;
+        if let Some(entry) = catalog.lookup_role(Some(role)) {
+            if entry.origin == crate::agent_types::AgentEntryOrigin::LegacyRole {
+                let rp = match catalog.legacy_role_raw(Some(role)) {
+                    Some(raw) => read_prompt_fields(raw, &format!("[roles.{role}]"))?,
+                    None => None,
+                };
+                return Ok((root_prompt, rp));
+            }
+            if entry.origin == crate::agent_types::AgentEntryOrigin::LegacyPool
+                || entry.config.runtime.as_imp().is_none()
+            {
+                return Ok((root_prompt, None));
+            }
+            let resolved = catalog
+                .resolve_agent(&entry.id, &crate::agent_bundle::BundleResolveOptions::default())?;
+            return Ok((root_prompt, resolved.system_prompt));
+        }
+        return Ok((root_prompt, None));
+    }
     let Some(raw_roles) = root.get("roles") else {
         return Ok((root_prompt, None));
     };
@@ -459,7 +543,7 @@ fn resolve_inproc_role_system_prompt(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| cfg.is_lead.then(|| "lead".to_string()));
+        .or_else(|| (cfg.supervisor.is_none() && cfg.is_lead).then(|| "lead".to_string()));
     if parent_role.as_deref().is_some_and(|pr| pr.eq_ignore_ascii_case(role)) {
         return Ok(None);
     }
@@ -508,10 +592,8 @@ async fn rebind_inproc_child_tape(
     if !child_ctx.funcs.iter().any(|f| f.name == TAPE_FUNC) {
         return Ok(None);
     }
-    let Some(mut tape_spec) = base
-        .extensions
-        .get::<InstalledPluginSpecs>()
-        .and_then(|s| s.spec_snapshot(TAPE_PLUGIN))
+    let Some(mut tape_spec) =
+        base.extensions.get::<InstalledPluginSpecs>().and_then(|s| s.spec_snapshot(TAPE_PLUGIN))
     else {
         return Ok(None);
     };
@@ -555,9 +637,8 @@ async fn rebind_inproc_child_tape(
             obj.insert("restore_on_turn_start".into(), json!(false));
         }
     }
-    let mut exec = ExecPlugins::from_specs(vec![tape_spec])
-        .with_agent_id(&spec.principal)
-        .with_subagent(true);
+    let mut exec =
+        ExecPlugins::from_specs(vec![tape_spec]).with_agent_id(&spec.principal).with_subagent(true);
     exec.prepare().await?;
     let reload = exec.reload_handle();
     child_ctx.funcs.retain(|f| f.name != TAPE_FUNC);
@@ -581,6 +662,59 @@ fn extract_extra_arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str
     found
 }
 
+fn install_warm_inproc_tool_guard(
+    child_ctx: &mut Context,
+    spec: &ChildSpec,
+    parent_wire_tool_specs: &[Value],
+) {
+    let kept_tools: BTreeSet<String> = child_ctx
+        .funcs
+        .iter()
+        .filter(|f| f.is_tool() && !f.name.is_empty())
+        .map(|f| f.name.clone())
+        .collect();
+    let restricted: BTreeSet<String> = parent_wire_tool_specs
+        .iter()
+        .filter_map(|v| v.get("name").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !kept_tools.contains(*n))
+        .map(str::to_string)
+        .collect();
+    child_ctx.funcs.retain(|f| f.name != "inproc.warm_tool_guard");
+    if restricted.is_empty() {
+        return;
+    }
+    let principal = spec.principal.clone();
+    let role_desc = spec
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("child")
+        .to_string();
+    let restricted = Arc::new(restricted);
+    child_ctx.func(
+        impromptu_core::Func::on("inproc.warm_tool_guard", ["tool.call"], move |inp, _| {
+            let restricted = Arc::clone(&restricted);
+            let principal = principal.clone();
+            let role_desc = role_desc.clone();
+            async move {
+                if let Some(name) =
+                    inp.event.payload.get("name").and_then(Value::as_str).map(str::trim)
+                {
+                    if restricted.contains(name) {
+                        return Err(format!(
+                            "tool '{name}' is restricted for role '{role_desc}' in warm inproc fork '{principal}'"
+                        ));
+                    }
+                }
+                Ok(impromptu_core::Output::default())
+            }
+        })
+        .with_priority(i32::MIN),
+    );
+}
+
 /// Resets an `inproc://` child `Context` for `InprocForkMode::Cold`: clears inherited conversation
 /// messages, prompt-cache continuity key, and per-turn counters while keeping warm provider/model
 /// connections, system prompt, tools, and registered plugins.
@@ -589,9 +723,11 @@ fn reset_child_context_cold(child_ctx: &mut Context) {
     child_ctx.update_turn_state(|st| {
         st.turns = 0;
         st.shutting_down = false;
+        st.preserve_wire_tool_specs = false;
         st.messages = Arc::default();
         st.plugin_state.clear();
     });
+    let _ = child_ctx.extensions.remove::<impromptu_turn::PinnedWireToolSpecs>();
     let mut clean_kv = BTreeMap::new();
     if let Some(sys) = child_ctx.memory_kv().get("turn.system_prompt").cloned() {
         clean_kv.insert("turn.system_prompt".into(), sys);
@@ -608,7 +744,7 @@ fn reset_child_context_cold(child_ctx: &mut Context) {
 fn apply_inproc_role_tool_stripping(
     cfg: &SpawnConfig,
     spec: &ChildSpec,
-    parent_is_lead: bool,
+    parent_can_spawn: bool,
     child_ctx: &mut Context,
 ) -> Result<(), String> {
     use impromptu_turn::allows_tool_patterns as matches_pat;
@@ -640,39 +776,44 @@ fn apply_inproc_role_tool_stripping(
         }
     }
 
-    if let Some(cp) = cfg_file {
-        let hook = child_ctx.extensions.get::<Arc<dyn RolePolicyHook>>();
-        let role_filter = if let Some(hook) = hook {
-            hook.load_and_install_role_policy(child_ctx, Some(cp), role)?
+    let hook = child_ctx.extensions.get::<Arc<dyn RolePolicyHook>>();
+    let role_filter = if let Some(hook) = hook {
+        if cfg_file.is_some() || role.is_some() {
+            hook.load_and_install_role_policy(child_ctx, cfg_file, role)?
         } else {
-            load_role_allow_deny_from_config(cp, role)?
-        };
-        if let Some(rp) = role_filter {
-            if !rp.allow.is_empty() {
-                let non_wild: Vec<String> =
-                    rp.allow.iter().filter(|p| p.trim() != "*").cloned().collect();
-                if !non_wild.is_empty() {
-                    for st in SUPERVISOR_TOOL_NAMES {
-                        if matches_pat(&non_wild, st) {
-                            explicit_sup_allow.insert(st);
-                        }
-                    }
-                }
-                child_ctx.funcs.retain(|f| !f.is_tool() || matches_pat(&rp.allow, &f.name));
-            }
-            if !rp.deny.is_empty() {
+            None
+        }
+    } else if let Some(cp) = cfg_file {
+        load_role_allow_deny_from_config(cp, role)?
+    } else {
+        None
+    };
+    if let Some(rp) = role_filter {
+        if !rp.allow.is_empty() {
+            let non_wild: Vec<String> =
+                rp.allow.iter().filter(|p| p.trim() != "*").cloned().collect();
+            if !non_wild.is_empty() {
                 for st in SUPERVISOR_TOOL_NAMES {
-                    if matches_pat(&rp.deny, st) {
-                        sup_deny.insert(st);
+                    if matches_pat(&non_wild, st) {
+                        explicit_sup_allow.insert(st);
                     }
                 }
-                child_ctx.funcs.retain(|f| !f.is_tool() || !matches_pat(&rp.deny, &f.name));
             }
+            child_ctx.funcs.retain(|f| !f.is_tool() || matches_pat(&rp.allow, &f.name));
+        }
+        if !rp.deny.is_empty() {
+            for st in SUPERVISOR_TOOL_NAMES {
+                if matches_pat(&rp.deny, st) {
+                    sup_deny.insert(st);
+                }
+            }
+            child_ctx.funcs.retain(|f| !f.is_tool() || !matches_pat(&rp.deny, &f.name));
         }
     }
 
-    let child_is_lead = role.is_some_and(|r| r.eq_ignore_ascii_case("lead"));
-    if !child_is_lead && (parent_is_lead || role.is_some()) {
+    let child_can_spawn =
+        super::types::SupervisorConfig::resolve_for_child_role(cfg_file, role)?.can_spawn;
+    if !child_can_spawn && (parent_can_spawn || role.is_some()) {
         child_ctx.funcs.retain(|f| {
             if !f.is_tool() || !SUPERVISOR_TOOL_NAMES.contains(&f.name.as_str()) {
                 return true;
@@ -688,23 +829,37 @@ fn load_role_allow_deny_from_config(
     role: Option<&str>,
 ) -> Result<Option<impromptu_turn::RoleToolFilter>, String> {
     let root = impromptu_core::config::load_config_json(cp)?;
-    let Some(raw_roles) = root.get("roles") else {
-        return Ok(None);
+    let owned_tp: Option<Value> = if root.get("agents").is_some_and(|v| !v.is_null()) {
+        let catalog = crate::agent_types::AgentCatalog::from_config_root(&root, cp)?;
+        let Some(entry) = catalog.lookup_role(role) else {
+            return Ok(None);
+        };
+        if entry.origin == crate::agent_types::AgentEntryOrigin::LegacyRole {
+            catalog.legacy_role_raw(role).and_then(|e| e.get("tool_policy")).cloned()
+        } else if entry.config.runtime.as_imp().is_some() {
+            catalog
+                .resolve_agent(&entry.id, &crate::agent_bundle::BundleResolveOptions::default())?
+                .tool_policy
+        } else {
+            None
+        }
+    } else {
+        let Some(raw_roles) = root.get("roles") else {
+            return Ok(None);
+        };
+        let Some(roles) = raw_roles.as_object() else {
+            return Err("invalid config.toml 'roles': expected table".into());
+        };
+        let Some(entry) = impromptu_core::config::match_role_iter(roles.iter(), role) else {
+            return Ok(None);
+        };
+        entry.get("tool_policy").cloned()
     };
-    let Some(roles) = raw_roles.as_object() else {
-        return Err("invalid config.toml 'roles': expected table".into());
-    };
-    let Some(entry) = impromptu_core::config::match_role_iter(roles.iter(), role) else {
-        return Ok(None);
-    };
-    let Some(raw_tp) = entry.get("tool_policy") else {
+    let Some(raw_tp) = owned_tp.as_ref() else {
         return Ok(None);
     };
     let Some(tp) = raw_tp.as_object() else {
-        return Err(format!(
-            "invalid role '{}' tool_policy: expected table",
-            role.unwrap_or("")
-        ));
+        return Err(format!("invalid role '{}' tool_policy: expected table", role.unwrap_or("")));
     };
     for key in tp.keys() {
         if !matches!(key.as_str(), "allow" | "deny") {

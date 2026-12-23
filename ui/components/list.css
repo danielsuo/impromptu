@@ -11,11 +11,9 @@
       min-block-size: var(--imp-control-md);
       padding-block: var(--imp-space-1);
       padding-inline: var(--imp-space-1);
-      border-style: solid;
-      border-width: var(--imp-border-width);
-      border-color: var(--imp-border);
-      border-radius: var(--imp-radius-md);
-      background-color: var(--imp-surface-1);
+      border: 0;
+      border-radius: 0;
+      background-color: transparent;
       color: var(--imp-fg);
       font-family: var(--imp-font-sans);
       overflow-x: hidden;
@@ -23,6 +21,8 @@
       overscroll-behavior: contain;
       -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
+      scrollbar-gutter: stable;
+      scroll-padding-block-end: var(--imp-reserve-bottom, 0px);
     }
 
     :scope[hidden] {
@@ -73,7 +73,7 @@
 
     :scope:focus-visible {
       outline: 2px solid var(--imp-focus-ring);
-      outline-offset: 2px;
+      outline-offset: -2px;
     }
 
     :scope > :where([data-slot='empty'], [slot='empty']) {

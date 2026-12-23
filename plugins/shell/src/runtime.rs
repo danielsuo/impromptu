@@ -220,7 +220,7 @@ fn build_shell_tools(
     // Apply `ShellSandbox` (`wrap_command_in_sandbox`) iff `safe_shell` is enabled.
     let active_sandbox: SandboxConfig = safe_shell
         .map(|s| s.sandbox.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(SandboxConfig::unconfined);
     let mut tools = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for f in

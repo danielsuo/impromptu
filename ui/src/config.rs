@@ -8,7 +8,9 @@ use crate::settings::{
 };
 use crate::ServerConfig;
 use impromptu_store::validate_identifier;
+use impromptu_swarm::AgentCatalog;
 use serde_json::{json, Map, Value};
+use std::path::Path;
 
 pub use crate::settings::{resolve_ui_auth_token, ui_config_hot_reload};
 pub use crate::shortcuts::{load_ui_shortcuts, validate_shortcuts, ShortcutsConfig};
@@ -145,6 +147,8 @@ pub(crate) fn merge_runtime_defaults(
     let swarm_obj = ensure_obj(&mut disk, "swarm");
     set_if_missing(swarm_obj, "count", json!(3));
 
+    ensure_obj(&mut disk, "agents");
+    ensure_obj(&mut disk, "deploy");
     ensure_obj(&mut disk, "roles");
 
     disk
@@ -298,6 +302,16 @@ fn build_config_schema_core() -> Vec<Value> {
             ],
         }),
         json!({
+            "section": "agents",
+            "title": "[agents]",
+            "fields": [],
+        }),
+        json!({
+            "section": "deploy",
+            "title": "[deploy]",
+            "fields": [],
+        }),
+        json!({
             "section": "roles",
             "title": "[roles]",
             "fields": [],
@@ -342,7 +356,21 @@ fn validate_store_entries(arr: &[Value], label: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn validate_combined_config(val: &Value) -> Result<(), String> {
+fn resolve_store_candidate(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if impromptu_store::is_remote_store_target(trimmed)
+        || impromptu_store::is_memory_target(trimmed)
+    {
+        return std::path::PathBuf::from(trimmed);
+    }
+    impromptu_core::config::resolve_path(trimmed)
+        .unwrap_or_else(|| std::path::PathBuf::from(trimmed))
+}
+
+pub(crate) fn validate_combined_config_at(
+    val: &Value,
+    config_path: Option<&Path>,
+) -> Result<(), String> {
     let obj = val
         .as_object()
         .ok_or_else(|| "config root must be a table/object".to_string())?;
@@ -382,6 +410,41 @@ pub(crate) fn validate_combined_config(val: &Value) -> Result<(), String> {
                 return Err("[[stores]] must be an array of tables or object map".into());
             }
         }
+    }
+    if let Some(raw_auth_dir) = crate::settings::effective_config_auth_dir(obj.get("ui"), None) {
+        let mut store_paths = Vec::new();
+        if let Some(st_obj) = obj.get("store").and_then(Value::as_object) {
+            if let Some(p) = st_obj.get("path").and_then(Value::as_str) {
+                store_paths.push(resolve_store_candidate(p));
+            }
+            if let Some(arr) = st_obj.get("attachments").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(p) = item.get("path").and_then(Value::as_str) {
+                        store_paths.push(resolve_store_candidate(p));
+                    }
+                }
+            }
+        }
+        if let Some(arr) = obj.get("stores").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(p) = item.get("path").and_then(Value::as_str) {
+                    store_paths.push(resolve_store_candidate(p));
+                }
+            }
+        } else if let Some(map) = obj.get("stores").and_then(Value::as_object) {
+            for item in map.values() {
+                if let Some(p) = item
+                    .as_str()
+                    .or_else(|| item.get("path").and_then(Value::as_str))
+                {
+                    store_paths.push(resolve_store_candidate(p));
+                }
+            }
+        }
+        crate::auth::validate_auth_dir_outside_stores(
+            &raw_auth_dir,
+            store_paths.iter().map(std::path::PathBuf::as_path),
+        )?;
     }
     if let Some(upg) = obj.get("upgrade") {
         let upg_obj = upg
@@ -459,11 +522,36 @@ pub(crate) fn validate_combined_config(val: &Value) -> Result<(), String> {
                 return Err("swarm.count must be >= 1".into());
             }
         }
-    }
-    if let Some(roles) = obj.get("roles") {
-        if !roles.is_null() && !roles.is_object() {
-            return Err("[roles] must be a table/object".into());
+        if let Some(pools) = sw_obj.get("pools") {
+            if !pools.is_null() && !pools.is_object() {
+                return Err("[swarm.pools] must be a table/object".into());
+            }
         }
+    }
+    for sec in ["agents", "deploy", "roles"] {
+        if let Some(v) = obj.get(sec) {
+            if !v.is_null() && !v.is_object() {
+                return Err(format!("[{sec}] must be a table/object"));
+            }
+        }
+    }
+    let mut cat_root = Map::new();
+    for sec in ["agents", "deploy", "roles"] {
+        if let Some(m) = obj.get(sec).and_then(Value::as_object).filter(|m| !m.is_empty()) {
+            cat_root.insert(sec.to_string(), Value::Object(m.clone()));
+        }
+    }
+    if let Some(pools) = obj
+        .get("swarm")
+        .and_then(|s| s.get("pools"))
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        cat_root.insert("swarm".to_string(), json!({ "pools": pools }));
+    }
+    if !cat_root.is_empty() {
+        let path = config_path.unwrap_or_else(|| Path::new("config.toml"));
+        AgentCatalog::from_config_root(&Value::Object(cat_root), path)?;
     }
     Ok(())
 }
@@ -501,6 +589,62 @@ mod tests {
         let upg_fields = upg_sec["fields"].as_array().unwrap();
         assert_eq!(upg_fields.iter().find(|f| f["key"] == "enabled").unwrap()["default"], json!(true));
         assert_eq!(upg_fields.iter().find(|f| f["key"] == "allow_remote").unwrap()["default"], json!(false));
+        assert!(merged.iter().any(|v| v["section"] == "agents"), "agents section present");
+        assert!(merged.iter().any(|v| v["section"] == "deploy"), "deploy section present");
+        assert!(merged.iter().any(|v| v["section"] == "roles"), "legacy roles section retained");
+    }
+
+    #[test]
+    fn validate_combined_config_accepts_agents_deploy_and_legacy_roles_and_rejects_conflicts() {
+        let valid = json!({
+            "agents": {
+                "cos": {
+                    "trust_domain": "personal",
+                    "config": { "model": "cos-model" }
+                },
+                "cos/workflow-auditor": {
+                    "config": { "model": "auditor-model" }
+                }
+            },
+            "deploy": {
+                "cos": {
+                    "type": "cos",
+                    "lifecycle": "standing",
+                    "max_concurrent": 1
+                }
+            },
+            "roles": {
+                "reviewer": { "model": "legacy-reviewer" }
+            }
+        });
+        validate_combined_config_at(&valid, None).expect("valid canonical + disjoint legacy config");
+
+        for (bad, needle) in [
+            (json!({ "agents": "nope" }), "[agents] must be a table/object"),
+            (json!({ "deploy": [] }), "[deploy] must be a table/object"),
+            (json!({ "roles": 42 }), "[roles] must be a table/object"),
+            (json!({ "swarm": { "pools": "bad" } }), "[swarm.pools] must be a table/object"),
+            (
+                json!({ "agents": { "cos": {} }, "roles": { "Cos": {} } }),
+                "conflicting agent definition",
+            ),
+            (
+                json!({
+                    "agents": { "worker": {} },
+                    "deploy": { "worker": { "type": "worker" } },
+                    "swarm": { "pools": { "worker": { "lifecycle": "scoped" } } }
+                }),
+                "conflicting deployment definition",
+            ),
+            (
+                json!({ "deploy": { "ghost": { "type": "missing-agent" } } }),
+                "unknown agent type",
+            ),
+        ] {
+            let err = validate_combined_config_at(&bad, None)
+                .expect_err(&format!("expected error for {bad}"));
+            assert!(err.contains(needle), "expected '{needle}' in '{err}'");
+        }
     }
 }
 

@@ -22,8 +22,10 @@ Use this skill when a user (from chat, CLI, or Command Palette `Cmd+Shift+P` /
 —adding tools, skills, automated workflows, OOP plugins, Store views, or custom
 UI panes/windows.
 
-For full external host boundary specs, read `docs/APP_HOST_CONTRACT.md`. For
-crate DAG rules and protected-path locks, read `ARCHITECTURE.md` and
+For full external host boundary specs, read `specs/app-host-contract.md`. Once
+you pick a plugin seam and want to scaffold a new `asset`, `oop`, or `inproc`
+plugin, hand off to `skills/create-plugin/SKILL.md`. For crate DAG rules and
+protected-path locks, read `ARCHITECTURE.md` and
 `plugins/flywheel/skills/flywheel/SKILL.md`.
 
 --------------------------------------------------------------------------------
@@ -73,11 +75,11 @@ declarative zero-Rust extensions before adding Rust crates:
 | Reusable prompt checklist / procedure | `SKILL.md` | `[skills].paths` or `skills/` inside a plugin (`plugins/skills/`) |
 | Scriptable CLI / HTTP tool | `ToolConfig` TOML (`[[tools]]`) | `[tools].paths` or `[[tools]]` in `plugin.toml` |
 | Scheduled background trigger | `[[cron]]` | `config.toml` (`plugins/cron/`) |
-| Multi-step gated workflow / DAG | External script calling `imp spawn` / `impromptu::spawn` | Outside `impromptu/` wrapped in a thin `SKILL.md` (`docs/WORKFLOWS.md`) |
+| Multi-step gated workflow / DAG | External script calling `imp spawn` / `impromptu::spawn` | Outside `impromptu/` wrapped in a thin `SKILL.md` (`specs/workflows.md`) |
 | Live Store dashboard / feed / board | `ui_construct` + Tier-2 declarative `ViewSpec` | `POST /api/ui/construct` + `~/.config/impromptu/ui/widgets/` (`ui/skills/ui-construct/SKILL.md`) |
 | Custom window / split layout | `.layout.json` / `.json` layout or `ui_construct` | `[windows].paths` or `~/.config/impromptu/ui/layouts/` (`ui/skills/create-layout/SKILL.md`) |
 | Custom interactive pane (zero UI rebuild) | Tier-3 `[[widgets]]` (`mode = "iframe"` `/widget_frame` or `mode = "module"`) | `[panes].paths`, `~/.config/impromptu/ui/{widgets,components}/`, or `plugin.toml` (`window.IMP_WIDGET` / `@imp/*`) |
-| Stateful daemon / custom model / custom Store table | OOP `plugin.toml` (`cmd` + `core::rpc` v1) | `[[stack]]` layer `plugins/<name>/` (`base` -> `user`; `plugins/README.md`) |
+| Stateful daemon / custom model / custom Store table | OOP `plugin.toml` (`cmd` + `core::rpc` v1) | `[[stack]]` layer `plugins/<name>/` (`base` -> `user`; `skills/create-plugin/SKILL.md`, `plugins/README.md`) |
 
 <!-- mdformat on -->
 
@@ -108,8 +110,11 @@ declarative zero-Rust extensions before adding Rust crates:
 
 ### B. Add a Custom Pane or OOP Plugin Widget (`plugin.toml` + `/widget_frame`)
 
-1.  Scaffold a standalone plugin directory with `imp plugin init <name>` (or
-    declare `[[widgets]]` inside an existing `plugin.toml`).
+1.  Scaffold a new plugin directory with
+    `skills/create-plugin/scripts/scaffold.py` (see
+    `skills/create-plugin/SKILL.md` for `asset`, `oop`, `inproc`, `--with-ui`,
+    `--with-skill`, and the mandatory `tests/` + `<dir>/verifiers/verify.sh`
+    layout), or declare `[[widgets]]` inside an existing `plugin.toml`.
 2.  For `mode = "iframe"` (`/widget_frame`), build static HTML/TS assets using
     `tokens.css` variables (no fixed hex colors) and `window.IMP_WIDGET`:
     -   Subscribe to live allowlisted table snapshots via `onUpdate(fn)` and
@@ -128,13 +133,17 @@ declarative zero-Rust extensions before adding Rust crates:
 ### C. Register, Validate & Share an External Plugin
 
 ```bash
-# Point config.toml [plugins].paths (or [plugins].roots) at your plugin, or run:
+# Run the plugin's standalone verifier first, then register & smoke-test:
+./path/to/my-plugin/verifiers/verify.sh
 imp plugin add ./path/to/my-plugin
 imp plugin test my-plugin
-imp plugin check ./path/to/my-plugin --live
+imp plugin check ./path/to/my-plugin --strict --live
 imp plugin compat ./path/to/my-plugin --live
 ```
 
+-   Every plugin must ship behavioral `tests/` and an executable
+    `<dir>/verifiers/verify.sh` (canonical contract and templates in
+    `skills/create-plugin/SKILL.md`).
 -   Never modify `core/` or `imp/` unless you have explicit owner
     approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`); prefer external `plugin.toml`
     or `plugins/<name>/` modules (`ARCHITECTURE.md`).
@@ -158,7 +167,8 @@ Scale checks to what you touched (see `skills/verify/SKILL.md` and
 ./ui/scripts/build_frontend.sh
 ./verifiers/test.sh --ui
 
-# After Rust or plugin code changes:
+# After Rust or plugin code changes (run the plugin verifier when editing a plugin):
+./plugins/<name>/verifiers/verify.sh
 ./verifiers/compile.sh
 ./verifiers/test.sh <target>
 ```

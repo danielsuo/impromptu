@@ -1,6 +1,6 @@
 //! Viewer presence registry (`POST /api/presence`, `GET /api/presence`),
 //! `plugins/cron` presence signal forwarding (`cron.signal`), SSE connection
-//! counter, and Store-scoped `send_dedupe` idempotency for `POST /api/reply`.
+//! counter, and in-process `client_op_id` serialization locks + reply hashing.
 
 use crate::server::{parse_req_json, ApiErr, AppState};
 use axum::body::Bytes;
@@ -8,11 +8,10 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use impromptu_turn::plugin::rpc::{EventParams, METHOD_EVENT_OBSERVE};
-use impromptu_store::{epoch_now_ms, human_caller, store_table, Node, Store, StoreEvent};
-use impromptu_swarm::{ConversationMessage, ReplyReq};
+use impromptu_store::{epoch_now_ms, sha256_hex_json};
+use impromptu_swarm::ReplyReq;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -284,127 +283,30 @@ pub(crate) async fn handle_get_presence(State(s): State<AppState>) -> Result<Res
 }
 
 // ---------------------------------------------------------------------------
-// Store-scoped `send_dedupe` idempotency for `POST /api/reply`
+// Store-scoped lock key & canonical payload hash for `POST /api/reply`
 // ---------------------------------------------------------------------------
 
-store_table! {
-    pub(crate) struct SendDedupeRecord {
-        table: "ui_send_dedupe",
-        pk: key,
-        versioned: false,
-        columns: {
-            key: Text,
-            store_id: Text,
-            payload_hash: Text,
-            message_id: Text,
-            event_seq: Int,
-            created_ms: Int,
-        },
-    }
+fn scoped_dedupe_pk(store_id: &str, key: &str) -> String {
+    format!("{}:{store_id}:{key}", store_id.len())
 }
 
-pub(crate) fn validate_dedupe_key(raw: &str) -> Result<String, ApiErr> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 128
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
-    {
-        return Err(ApiErr::bad("invalid send_dedupe key"));
-    }
-    Ok(trimmed.to_string())
-}
-
-pub(crate) fn scoped_dedupe_pk(store_id: &str, key: &str) -> String {
-    format!("{store_id}:{key}")
-}
-
-/// Computes a deterministic SHA-256 fingerprint over `(store_id, thread_id, node_id, to, body)`
-/// so reusing the same `send_dedupe` key for a different target/body returns `409 Conflict`.
+/// Computes a deterministic canonical SHA-256 fingerprint over a `POST /api/reply` request so
+/// reusing a `client_op_id` for a different target/channel/body returns `409 E_IDEMPOTENCY_MISMATCH`.
 pub(crate) fn reply_payload_hash(store_id: &str, req: &ReplyReq) -> String {
     let mut to_sorted = req.to.clone();
     to_sorted.sort();
-    let canonical = json!({
+    let mut waiting_sorted = req.waiting_on.clone();
+    waiting_sorted.sort();
+    sha256_hex_json(&json!({
+        "op": "reply.send",
         "store_id": store_id,
         "thread_id": req.thread_id,
         "node_id": req.node_id,
+        "channel": req.channel,
         "to": to_sorted,
+        "waiting_on": waiting_sorted,
         "body": req.body,
-    });
-    let mut hasher = Sha256::new();
-    hasher.update(canonical.to_string().as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-pub(crate) struct DedupeHit {
-    pub(crate) message: Node,
-    pub(crate) conversation_message: Option<ConversationMessage>,
-    pub(crate) event: Option<StoreEvent>,
-}
-
-pub(crate) fn lookup_send_dedupe(
-    store: &Store,
-    store_id: &str,
-    key: &str,
-    payload_hash: &str,
-) -> Result<Option<Box<DedupeHit>>, ApiErr> {
-    let pk = scoped_dedupe_pk(store_id, key);
-    let Some(rec) = store
-        .table_get::<SendDedupeRecord>(pk.as_str())
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
-    else {
-        return Ok(None);
-    };
-    if rec.payload_hash != payload_hash || rec.store_id != store_id {
-        return Err(ApiErr(
-            StatusCode::CONFLICT,
-            format!("send_dedupe key '{key}' already used with a different reply payload"),
-        ));
-    }
-    let Some(message) = store
-        .node_get(&rec.message_id)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
-    else {
-        return Ok(None);
-    };
-    let conversation_message = ConversationMessage::from_node(&message);
-    let event = if rec.event_seq > 0 {
-        let seq = rec.event_seq as u64;
-        store
-            .events_since(seq.saturating_sub(1), Some(5))
-            .ok()
-            .and_then(|evs| evs.into_iter().find(|e| e.seq == seq))
-    } else {
-        None
-    };
-    Ok(Some(Box::new(DedupeHit {
-        message,
-        conversation_message,
-        event,
-    })))
-}
-
-pub(crate) fn record_send_dedupe(
-    store: &Store,
-    store_id: &str,
-    key: &str,
-    payload_hash: &str,
-    message_id: &str,
-    event_seq: u64,
-) -> Result<(), ApiErr> {
-    let rec = SendDedupeRecord {
-        key: scoped_dedupe_pk(store_id, key),
-        store_id: store_id.to_string(),
-        payload_hash: payload_hash.to_string(),
-        message_id: message_id.to_string(),
-        event_seq: event_seq as i64,
-        created_ms: epoch_now_ms(),
-    };
-    store
-        .table_put(&human_caller(), &rec, None, true)
-        .map(|_| ())
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))
+    }))
 }
 
 #[cfg(test)]
@@ -440,7 +342,17 @@ mod tests {
             thread_id: Some("t2".into()),
             ..Default::default()
         };
+        let r3 = ReplyReq {
+            channel: Some("design".into()),
+            ..r1.clone()
+        };
+        let r4 = ReplyReq {
+            waiting_on: vec!["role:lead".into()],
+            ..r1.clone()
+        };
         assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("default", &r2));
+        assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("default", &r3));
+        assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("default", &r4));
         assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("other", &r1));
     }
 }

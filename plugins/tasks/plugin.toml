@@ -1,0 +1,655 @@
+name = "tasks"
+version = "0.1.0"
+rpc_version = 1
+description = "Unified recursive tasks graph, fail-closed task_dag containment/dependency policies, batched container rollups, configurable badge evaluation, and hybrid clustering."
+cmd = ["impromptu-tasks"]
+handshake = true
+handshake_timeout_ms = 5000
+consumes = ["store.commit.before", "store.commit.after", "cron.tick", "pulse.collect.tasks"]
+emits = [
+    "trace.task_nudge",
+    "pulse.collected",
+]
+lifecycle_emits = [
+    "task.created",
+    "task.updated",
+    "task.approved",
+    "task.unblocked",
+    "task.needs_decision",
+    "task.decided",
+    "task.done",
+    "task.reopened",
+    "task.grouped",
+    "task.proposal_created",
+    "task.force_override",
+    "review.defect_recorded",
+    "review.shift_left",
+    "wait.opened",
+    "wait.resolved",
+    "message",
+    "pulse.signal",
+]
+isolated_edge_kinds = ["derived_from"]
+owns_edges = [
+    "depends_on",
+    "subtask_of",
+    "assigned_to",
+    "review_by",
+    "approves",
+    "requests_changes",
+]
+reads_edges = [
+    "about",
+    "awaits",
+    "blocks",
+    "claims",
+    "relates_to",
+    "replies_to",
+    "superseded_by",
+    "working_on",
+]
+
+[capabilities]
+allow = ["tools", "events.blocking", "events.emit"]
+emit_allow = [
+    "store.commit.apply",
+    "task.created",
+    "task.updated",
+    "task.approved",
+    "task.unblocked",
+    "task.needs_decision",
+    "task.decided",
+    "task.done",
+    "task.reopened",
+    "task.grouped",
+    "task.proposal_created",
+    "task.force_override",
+    "review.defect_recorded",
+    "review.shift_left",
+    "wait.opened",
+    "wait.resolved",
+    "message",
+    "trace.task_nudge",
+    "pulse.signal",
+    "pulse.collected",
+]
+allow_in_subagent = true
+
+[[groups]]
+name = "tasks"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Unified task_* tools, configurable badge evaluator, and decision/provenance helpers."
+tools = [
+    "task_create",
+    "task_update",
+    "task_get",
+    "task_list",
+    "task_review",
+    "task_link",
+    "task_decide",
+    "task_organize",
+    "task_readiness",
+    "task_migrate",
+]
+lifecycle_emits = [
+    "task.created",
+    "task.updated",
+    "task.needs_decision",
+    "task.decided",
+    "task.done",
+    "task.grouped",
+    "task.proposal_created",
+    "task.force_override",
+]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.tasks"
+"x-category" = "plugins"
+"x-title" = "Tasks"
+"x-description" = "Unified recursive tasks configuration, badge defaults, and hybrid organization."
+"x-order" = 42
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+default_tab = { type = "string", enum = ["auto", "attention", "global"], default = "auto", title = "Default Tasks tab", description = "Initial Tasks tab selection when opening Tasks view.", "x-reload" = "hot" }
+override_roles = { type = "array", items = { type = "string", minLength = 1 }, default = ["role:lead", "role:pm", "role:program_manager", "role:owner", "role:admin"], title = "Override roles", description = "Explicit role tags allowed to pass force = true on task updates.", "x-reload" = "hot" }
+store_id = { type = ["string", "null"], minLength = 1, title = "Bound store ID", description = "Optional Store ID bound to task_* tools.", "x-reload" = "hot" }
+expose_task_crud = { type = "boolean", default = true, title = "Expose task_create/update/get/list/review", description = "Expose canonical single-owner task_create, task_update, task_get, task_list, and task_review tools from plugins/tasks (set false only when bridged to an external task board).", "x-reload" = "hot" }
+
+[[groups.config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.tasks.badge"
+"x-category" = "plugins"
+"x-title" = "Tasks Badge"
+"x-description" = "Navigation badge counting preset, scope, and tone."
+"x-order" = 43
+"x-reload" = "hot"
+
+[groups.config_schema."x-sections".properties]
+preset = { type = "string", enum = ["in_progress", "needs_decision", "attention", "active", "open", "none", "custom"], default = "in_progress", title = "Badge preset", description = "Which task states increment the primary Tasks navigation badge (active blocked tasks show separately in the bottom-right corner unless set to none).", "x-reload" = "hot" }
+scope = { type = "string", enum = ["leaves", "roots", "all"], default = "leaves", title = "Badge scope", description = "Whether in_progress/active/open/custom presets and the blocked count cover leaves, roots, or all non-terminal tasks.", "x-reload" = "hot" }
+include_proposals = { type = "boolean", default = true, title = "Include pending proposals", description = "Include pending task_proposal nodes in needs_decision and attention presets.", "x-reload" = "hot" }
+include_owner_blocked = { type = "boolean", default = true, title = "Include owner-blocked tasks", description = "Include status:blocked tasks with blocked_kind = owner in needs_decision and attention presets.", "x-reload" = "hot" }
+tone = { type = "string", enum = ["auto", "accent", "warn", "danger", "neutral", "ok"], default = "auto", title = "Badge tone", description = "Visual tone override or auto based on preset.", "x-reload" = "hot" }
+cap = { type = "integer", minimum = 1, maximum = 999, default = 99, title = "Badge cap", description = "Maximum count displayed before showing N+.", "x-reload" = "hot" }
+statuses = { type = "array", items = { type = "string", enum = ["todo", "in_progress", "in_review", "approved", "needs_decision", "blocked", "done", "archived"] }, default = [], title = "Custom statuses", description = "Status filter applied when preset = custom (empty matches all non-terminal statuses).", "x-reload" = "hot" }
+
+[[groups.config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.tasks.badge.tags"
+"x-category" = "plugins"
+"x-title" = "Tasks Badge Tag Filter"
+"x-description" = "Tag predicate restricting which tasks contribute to the badge."
+"x-order" = 44
+"x-reload" = "hot"
+
+[groups.config_schema."x-sections".properties]
+all = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Required all tags", description = "All tags that must be present on matching tasks.", "x-reload" = "hot" }
+any = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Required any tags", description = "At least one tag that must be present when non-empty.", "x-reload" = "hot" }
+none = { type = "array", items = { type = "string", minLength = 1 }, default = ["superseded"], title = "Excluded tags", description = "Tags excluded from badge counting.", "x-reload" = "hot" }
+prefix = { type = ["string", "null"], minLength = 1, title = "Required tag prefix", description = "Optional tag prefix filter (for example area:).", "x-reload" = "hot" }
+
+[[groups.config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.tasks.organize"
+"x-category" = "plugins"
+"x-title" = "Tasks Auto-Organization"
+"x-description" = "Hybrid deterministic clustering and proposal thresholds."
+"x-order" = 45
+"x-reload" = "hot"
+
+[groups.config_schema."x-sections".properties]
+mode = { type = "string", enum = ["hybrid", "propose_only", "off"], default = "hybrid", title = "Organize mode", description = "Whether bottom-up clustering auto-groups high-confidence clusters, proposes only, or disables clustering.", "x-reload" = "hot" }
+min_cluster_size = { type = "integer", minimum = 2, maximum = 50, default = 3, title = "Minimum cluster size", description = "Minimum standalone leaves required to form a cluster.", "x-reload" = "hot" }
+cluster_window_ms = { type = "integer", minimum = 60000, default = 604800000, title = "Cluster window (ms)", description = "Recency window for candidate standalone leaves (default 7 days).", "x-reload" = "hot" }
+auto_group_threshold = { type = "number", minimum = 0.0, maximum = 1.0, default = 0.85, title = "Auto-group threshold", description = "Minimum similarity score for automatic container creation in hybrid mode.", "x-reload" = "hot" }
+propose_threshold = { type = "number", minimum = 0.0, maximum = 1.0, default = 0.55, title = "Proposal threshold", description = "Minimum similarity score for emitting a pending task_proposal.", "x-reload" = "hot" }
+max_open_proposals = { type = "integer", minimum = 1, maximum = 100, default = 10, title = "Max open proposals", description = "Cap on simultaneous status:pending task_proposal nodes.", "x-reload" = "hot" }
+
+[[groups]]
+name = "task_dag"
+scope = "store"
+kind = "policy"
+default_enabled = true
+description = "Fail-closed subtask_of/depends_on cycle, cross-axis deadlock, premature-start, and container-spoof vetoes plus single-commit batched ancestor rollups."
+requires = ["store"]
+on = ["store.commit.before", "store.commit.after"]
+lifecycle_emits = ["task.unblocked", "task.reopened", "task.done", "task.needs_decision", "task.decided", "pulse.signal"]
+state_reads = ["node:*", "nodes?*", "edges?*"]
+
+[[groups.callbacks]]
+pattern = "store.commit.before"
+mode = "blocking"
+state = "full"
+
+[[groups.callbacks]]
+pattern = "store.commit.after"
+mode = "blocking"
+state = "full"
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+
+[[groups]]
+name = "task_organize"
+scope = "store"
+kind = "policy"
+default_enabled = true
+description = "Periodic bottom-up clustering sweep over standalone tasks on cron.tick."
+requires = ["store"]
+on = ["cron.tick"]
+lifecycle_emits = ["task.grouped", "task.proposal_created", "pulse.signal"]
+state_reads = ["node:*", "nodes?*", "edges?*"]
+
+[[groups.callbacks]]
+pattern = "cron.tick"
+mode = "blocking"
+state = "full"
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+
+[[groups]]
+name = "task_freshness"
+scope = "store"
+kind = "policy"
+default_enabled = false
+description = "Optional bounded trace.task_nudge fallback on cron.tick when pulse is absent."
+requires = ["store"]
+on = ["cron.tick"]
+emits = ["trace.task_nudge"]
+lifecycle_emits = ["pulse.signal"]
+state_reads = ["node:*", "nodes?*", "edges?*"]
+
+[[groups.callbacks]]
+pattern = "cron.tick"
+mode = "blocking"
+state = "full"
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+stale_after_ms = { type = "integer", minimum = 60000, default = 3600000, title = "Stale threshold (ms)", description = "Age before an active task triggers a bounded freshness nudge.", "x-reload" = "hot" }
+cooldown_ms = { type = "integer", minimum = 60000, default = 3600000, title = "Nudge cooldown (ms)", description = "Minimum interval between nudges for the same task.", "x-reload" = "hot" }
+max_nudges_per_sweep = { type = "integer", minimum = 1, maximum = 50, default = 5, title = "Max nudges per sweep", description = "Maximum trace.task_nudge events emitted per cron.tick.", "x-reload" = "hot" }
+
+[[groups]]
+name = "task_pulse"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+description = "Optional Vim-style pulse.collect.tasks contributor for plugins/pulse."
+on = ["pulse.collect.tasks"]
+emits = ["pulse.collected"]
+
+[[groups.callbacks]]
+pattern = "pulse.collect.tasks"
+mode = "blocking"
+state = "none"
+
+[[tools]]
+name = "task_create"
+description = "Create a canonical Store-backed task with typed status/priority/channel tags, atomic assigned_to/review_by staffing edges, subtask_of containment, depends_on DAG prerequisites, and derived_from provenance."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["title"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+id = { type = ["string", "null"] }
+title = { type = "string", minLength = 1, maxLength = 160 }
+summary = { type = ["string", "null"] }
+description = { type = ["string", "null"] }
+status = { anyOf = [{ type = "string", enum = ["todo", "in_progress", "in_review", "approved", "needs_decision", "blocked", "done", "archived"] }, { type = "null" }] }
+priority = { type = ["integer", "null"], minimum = 0, maximum = 4 }
+owner = { type = ["string", "null"] }
+channel = { type = ["string", "null"] }
+thread_id = { type = ["string", "null"] }
+model = { type = ["string", "null"] }
+goal_id = { type = ["string", "null"] }
+allow_unbound = { type = ["boolean", "null"] }
+goal_title = { type = ["string", "null"] }
+goal_summary = { type = ["string", "null"] }
+tags = { type = ["array", "null"], default = [], items = { type = "string" } }
+parent_id = { type = ["string", "null"] }
+pin_parent = { type = ["boolean", "null"] }
+depends_on = { type = ["array", "null"], default = [], items = { type = "string" } }
+relates_to = { type = ["array", "null"], default = [], items = { type = "string" } }
+origin_message_id = { type = ["string", "null"] }
+origins = { type = ["array", "null"], default = [], items = { type = "string" } }
+acceptance = { type = ["array", "null"], default = [], items = { type = "string" } }
+steps = { type = ["array", "null"], default = [], maxItems = 20, items = { type = "string", maxLength = 200 } }
+active_form = { type = ["string", "null"], maxLength = 160 }
+blocked_kind = { anyOf = [{ type = "string", enum = ["dependency", "external", "parked", "owner"] }, { type = "null" }] }
+blocked_reason = { type = ["string", "null"] }
+parked_reason = { type = ["string", "null"] }
+file_scopes = { type = ["array", "null"], default = [], items = { type = "string" } }
+pending_change = {}
+submitted_change = {}
+required_approvals = { type = ["integer", "null"], minimum = 0 }
+reviewers = { type = ["array", "null"], default = [], items = { type = "string" } }
+
+[[tools]]
+name = "task_update"
+description = "Atomically CAS-update a task's status, assigned_to/review_by staffing, typed depends_on prerequisites, steps/active_form progress, and provenance."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["task_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+task_id = { type = "string", minLength = 1 }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+title = { type = ["string", "null"] }
+summary = { type = ["string", "null"] }
+description = { type = ["string", "null"] }
+status = { anyOf = [{ type = "string", enum = ["todo", "in_progress", "in_review", "approved", "needs_decision", "blocked", "done", "archived"] }, { type = "null" }] }
+priority = { type = ["integer", "null"], minimum = 0, maximum = 4 }
+owner = { type = ["string", "null"] }
+claim_if_unassigned = { type = ["boolean", "null"] }
+force = { type = ["boolean", "null"] }
+channel = { type = ["string", "null"] }
+thread_id = { type = ["string", "null"] }
+model = { type = ["string", "null"] }
+tags = { type = ["array", "null"], items = { type = "string" } }
+add_tags = { type = ["array", "null"], default = [], items = { type = "string" } }
+remove_tags = { type = ["array", "null"], default = [], items = { type = "string" } }
+depends_on = { type = ["array", "null"], items = { type = "string" } }
+acceptance = { type = ["array", "null"], items = { type = "string" } }
+steps = { type = ["array", "null"], maxItems = 20, items = { type = "string", maxLength = 200 } }
+active_form = { type = ["string", "null"], maxLength = 160 }
+blocked_kind = { anyOf = [{ type = "string", enum = ["dependency", "external", "parked", "owner"] }, { type = "null" }] }
+blocked_reason = { type = ["string", "null"] }
+parked_reason = { type = ["string", "null"] }
+resolution = { anyOf = [{ type = "string", enum = ["already_shipped", "no_code", "duplicate", "wontfix", "cancelled", "superseded", "ungrouped", "orphan_wrapper"] }, { type = "null" }] }
+clear_resolution = { type = ["boolean", "null"] }
+origin_message_id = { type = ["string", "null"] }
+add_origins = { type = ["array", "null"], default = [], items = { type = "string" } }
+remove_origins = { type = ["array", "null"], default = [], items = { type = "string" } }
+file_scopes = { type = ["array", "null"], items = { type = "string" } }
+pending_change = {}
+submitted_change = {}
+reviewers = { type = ["array", "null"], items = { type = "string" } }
+required_approvals = { type = ["integer", "null"], minimum = 0 }
+comment = { type = ["string", "null"] }
+
+[[tools]]
+name = "task_get"
+description = "Read a single task with its direct subtasks, containment ancestors, typed depends_on/relates_to/derived_from edges, readiness state, and optional event timeline."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["task_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+task_id = { type = "string", minLength = 1 }
+include_timeline = { type = ["boolean", "null"] }
+timeline_limit = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "task_list"
+description = "List tasks filtered by view (global/attention/all), status, owner, reviewer, channel, tag, parent_id, or query string with cursor pagination."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+view = { anyOf = [{ type = "string", enum = ["global", "attention", "all"] }, { type = "null" }] }
+focus = { type = ["string", "null"] }
+scope = { type = ["string", "null"] }
+status = { anyOf = [{ type = "string", enum = ["todo", "in_progress", "in_review", "approved", "needs_decision", "blocked", "done", "archived"] }, { type = "null" }] }
+tag = { type = ["string", "null"] }
+owner = { type = ["string", "null"] }
+reviewer = { type = ["string", "null"] }
+channel = { type = ["string", "null"] }
+parent_id = { type = ["string", "null"] }
+include_archived = { type = ["boolean", "null"] }
+q = { type = ["string", "null"] }
+cursor_ts = { type = ["integer", "null"] }
+cursor_id = { type = ["string", "null"] }
+limit = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "task_review"
+description = "Atomically record a typed review node and approves/requests_changes edge on a task (enforcing self-approval veto, prior opposite-verdict retraction, and quorum promotion)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["task_id", "verdict"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+task_id = { type = "string", minLength = 1 }
+verdict = { type = "string", enum = ["approve", "changes"] }
+comment = { type = ["string", "null"] }
+defect_class = { anyOf = [{ type = "string", enum = ["correctness", "safety", "boundary", "missing_test", "spec_gap", "hygiene", "scope", "concurrency", "doc_drift", "performance", "oss_purity", "other"] }, { type = "null" }] }
+
+[[tools]]
+name = "task_link"
+description = "Atomically CAS-reparent/ungroup a task (with sticky parent_lock) or update depends_on, derived_from, and relates_to edges."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["task_id"]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.task_id]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.parent_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.pin_parent]
+type = ["boolean", "null"]
+
+[tools.parameters.properties.add_depends_on]
+type = "array"
+default = []
+
+[tools.parameters.properties.add_depends_on.items]
+type = "string"
+
+[tools.parameters.properties.remove_depends_on]
+type = "array"
+default = []
+
+[tools.parameters.properties.remove_depends_on.items]
+type = "string"
+
+[tools.parameters.properties.add_origins]
+type = "array"
+default = []
+
+[tools.parameters.properties.add_origins.items]
+type = "string"
+
+[tools.parameters.properties.remove_origins]
+type = "array"
+default = []
+
+[tools.parameters.properties.remove_origins.items]
+type = "string"
+
+[tools.parameters.properties.add_relates_to]
+type = "array"
+default = []
+
+[tools.parameters.properties.add_relates_to.items]
+type = "string"
+
+[tools.parameters.properties.remove_relates_to]
+type = "array"
+default = []
+
+[tools.parameters.properties.remove_relates_to.items]
+type = "string"
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+minimum = 0
+
+[[tools]]
+name = "task_decide"
+description = "Open or resolve a blocking decision on a task, syncing discussion_thread_id and decision_history."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["task_id", "action"]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.task_id]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.action]
+type = "string"
+enum = ["open", "resolve"]
+
+[tools.parameters.properties.kind]
+anyOf = [
+    { type = "string", enum = ["question", "choice", "approval", "escalation"] },
+    { type = "null" },
+]
+
+[tools.parameters.properties.question]
+type = ["string", "null"]
+
+[tools.parameters.properties.options]
+type = "array"
+default = []
+
+[tools.parameters.properties.options.items]
+type = "string"
+
+[tools.parameters.properties.decision_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.answer]
+type = ["string", "null"]
+
+[tools.parameters.properties.resume_status]
+anyOf = [
+    { type = "string", enum = ["todo", "in_progress", "in_review", "approved", "blocked"] },
+    { type = "null" },
+]
+
+[tools.parameters.properties.inbox_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+minimum = 0
+
+[[tools]]
+name = "task_organize"
+description = "Run hybrid bottom-up clustering (with dry_run) or accept/dismiss a pending task_proposal."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.action]
+anyOf = [
+    { type = "string", enum = ["run", "accept", "dismiss"] },
+    { type = "null" },
+]
+
+[tools.parameters.properties.dry_run]
+type = ["boolean", "null"]
+
+[tools.parameters.properties.proposal_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.title]
+type = ["string", "null"]
+
+[[tools]]
+name = "task_readiness"
+description = "Compute own and inherited ancestor depends_on readiness plus transitive unblocks_count for a task."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["task_id"]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.task_id]
+type = "string"
+minLength = 1
+
+[[tools]]
+name = "task_migrate"
+description = "Idempotently migrate legacy task/goal nodes, auto-wrappers, step_of/blocks edges, and container rollups to canonical tasks."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.dry_run]
+type = ["boolean", "null"]
+
+[tools.parameters.properties.backfill_prose_origins]
+type = ["boolean", "null"]
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/tasks.css"]
+widgets = ["tasks.board", "tasks.detail"]
+route = "?view=tasks"
+
+[ui.omnibox]
+enabled = true
+
+[ui.capabilities]
+capabilities = [
+    "ui.read",
+    "ui.navigate",
+    "state.read",
+    "state.write",
+]
+reads = ["tasks:*", "sync:*"]
+writes = ["tasks:*"]
+
+[[ui.chrome]]
+id = "tasks"
+region = "bottom-nav"
+order = 30
+icon = "check-square"
+aria_label = "Tasks"
+view = "tasks"
+
+[[ui.commands]]
+id = "tasks.open"
+title = "Tasks"
+description = "Open the Tasks view (Attention queue and Global semantic-zoom DAG)."
+door = "read"
+target = "?view=tasks"
+aliases = ["tasks", "/tasks"]
+
+[[ui.commands]]
+id = "tasks.attention"
+title = "Tasks: Attention"
+description = "Open Tasks directly on the Attention queue."
+door = "read"
+target = "?view=tasks&tab=attention"
+aliases = ["attention", "/attention"]
+
+[[ui.commands]]
+id = "tasks.global"
+title = "Tasks: Global"
+description = "Open Tasks directly on the Global overview."
+door = "read"
+target = "?view=tasks&tab=global"
+aliases = ["tasks global"]

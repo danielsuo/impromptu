@@ -4,6 +4,7 @@
 //! `QuotaGuard` policy (`policy`), and OOP `impromptu-models` server (`oop_bin`).
 
 pub mod advisor;
+pub mod auto_mode_judge;
 pub mod catalog;
 pub mod catalog_rpc;
 pub mod gemini;
@@ -16,7 +17,7 @@ pub mod router;
 pub mod virtual_model;
 
 pub use catalog_rpc::{
-    CatalogBucketEntry, CatalogDelta, CatalogModelEntry, CatalogSampleEntry, CatalogUsageEvent,
+    CatalogBucketEntry, CatalogDelta, CatalogHealthEvent, CatalogModelEntry,
 };
 pub use plugin_model::{
     exec_model_for, exec_models, reload_model_for, OopModelRouter, PluginModel,
@@ -39,12 +40,13 @@ pub use advisor::{
     DEFAULT_ADVISOR_MAX_CONTEXT_TOKENS, DEFAULT_ADVISOR_MAX_OUTPUT_TOKENS,
     DEFAULT_ADVISOR_MAX_TOTAL_TOKENS, DEFAULT_ADVISOR_SYSTEM_PROMPT, DEFAULT_ADVISOR_TIMEOUT_MS,
 };
+pub use auto_mode_judge::ToollessJudgeHandles;
 pub use policy::{
-    clear_shared_quota_mark, deterministic_quota_jitter_ms, model_swap_event,
-    parse_model_slash_command, parse_store_state_node_key, persist_active_model_meta,
-    quota_cleared_event, quota_cleared_key, quota_mark_key, read_normalized_store_buckets,
-    read_shared_quota_marks, write_shared_quota_mark, ModelCandidates, Models, QuotaBudget,
-    QuotaDecision, QuotaGuard,
+    clear_shared_quota_mark, deterministic_quota_jitter_ms, is_content_safety_block_str,
+    is_safety_finish_reason, model_swap_event, parse_model_slash_command,
+    parse_store_state_node_key, persist_active_model_meta, quota_cleared_event,
+    quota_cleared_key, quota_mark_key, read_normalized_store_buckets, read_shared_quota_marks,
+    write_shared_quota_mark, ModelCandidates, Models, QuotaBudget, QuotaDecision, QuotaGuard,
     QuotaMark, DEFAULT_MAX_QUOTA_COOLDOWN_MS, DEFAULT_MAX_RETRY_AFTER_MS,
     DEFAULT_QUOTA_COOLDOWN_MS, DEFAULT_QUOTA_WAKE_EVENTS, DEFAULT_QUOTA_WAKE_JITTER_MS,
     DEFAULT_WARN_AT_RATIO, EVENT_MODEL_SWAP, EVENT_QUOTA_CLEARED, EVENT_TRACE_QUOTA_COOLDOWN,
@@ -76,11 +78,13 @@ pub use catalog::{
 };
 pub use models::{
     active_models_snapshot, effective_model_health, ensure_model_tables,
-    has_active_models_for_provider, list_active_models, list_registered_model_options,
+    extract_context_tiers, extract_effective_bucket_keys, has_active_models_for_provider,
+    list_active_models, list_registered_model_options,
     model_from_json, model_option_from_json, model_row_matches_target,
     model_row_to_registered_option, model_to_ui_json, pick_default_model, record_model_status,
     status_means_unavailable, upsert_models_for_provider, validate_model_id_syntax,
-    EffectiveModelHealth, Model, RegisteredModelOption, MODEL_OBJECT_KIND,
+    CatalogSourceLink, EffectiveModelHealth, Model, ModelContextTier, RegisteredModelOption,
+    MODEL_OBJECT_KIND,
 };
 pub use oop_bin::{
     build_models_plugin, build_models_plugin_with_gemini, run_models_plugin_io,
@@ -92,7 +96,7 @@ pub use quota::{
     upsert_quota_bucket, BucketBurnState, GuardrailDim, GuardrailHealth, GuardrailSeriesPoint,
     ModelEndpoint, ModelMeta, ModelProbe, QuotaBucket, QuotaBucketMeta, QuotaDialSignal,
     QuotaGuardrail, QuotaGuardrailDims, QuotaMetric5m, QuotaPoolKind, QuotaRegime, QuotaSample,
-    QuotaSharingScope, QuotaSourceLink, SlotWindowKey, SlotWindowSummary,
+    QuotaSharingScope, QuotaSourceLink, QuotaWindow, SlotWindowSummary,
     COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS, MAX_QUOTA_QUERY_LIMIT,
     MAX_QUOTA_SAMPLES_PER_BUCKET, QUOTA_BUCKET_META_KEYS, QUOTA_BURN_WINDOW_LABEL,
     QUOTA_BURN_WINDOW_MS, QUOTA_DIAL_DEFAULT_MODE, QUOTA_SAMPLE_RETENTION_MS,

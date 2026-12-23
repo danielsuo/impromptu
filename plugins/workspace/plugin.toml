@@ -23,6 +23,7 @@ tools = [
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.workspace"
 
 [groups.config_schema.properties]
 root_dir = { type = "string", description = "Sidecar root holding workspace directories and registry records." }

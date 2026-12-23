@@ -8,10 +8,11 @@ import { attachPress } from '../core/press';
 import { type Signal, effect, signal } from '../core/reactive';
 import { defineIcon } from './icon';
 import {
-  type OmniboxTarget, type OmniboxTrigger, type TriggerMatch, emitImp, hidePopoverSafe, isImeComposing, loadTargetDraft,
+  type OmniboxTarget, type OmniboxTrigger, type TriggerMatch, emitImp, hidePopoverSafe, installComposerFocusRestoreGuard, isImeComposing, loadTargetDraft,
   makeEl, makeIcon, matchTrigger, prefersEnterNewline, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft,
   scoreFuzzyQuery, setComboboxAria, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps, watchEnterNewline,
 } from './omnibox';
+import { deleteTextareaRange, matchTokenBackspaceRange } from './omnibox_helpers';
 
 export type ComposerTarget = OmniboxTarget;
 export type ComposerSubmitKey = 'enter' | 'mod-enter';
@@ -108,7 +109,7 @@ export class ImpComposer extends HTMLElement {
   clear(): void { this._closePopup(); this._attachments = []; this._renderChips(); this._setNotice(''); this._setValue('', true, true); this._emitChange(); }
 
   connectedCallback(): void {
-    defineIcon();
+    defineIcon(); installComposerFocusRestoreGuard();
     const initAttr = this.getAttribute('value');
     if (!this._scope) this._scope = this.getAttribute('id') || 'default';
     upgradeProps(this, ['placeholder', 'loading', 'disabled', 'accept', 'maxBytes', 'submitKey', 'target', 'mentions', 'attachments', 'value']);
@@ -176,6 +177,7 @@ export class ImpComposer extends HTMLElement {
     const rowIdx = (ev: Event): number => Number((ev.target as Element | null)?.closest<HTMLElement>('[data-index]')?.dataset['index'] ?? -1);
     ta.addEventListener('compositionstart', () => { this._composing = true; }, { signal: sig });
     ta.addEventListener('compositionend', () => { this._composing = false; this._evalTrigger(); }, { signal: sig });
+    ta.addEventListener('beforeinput', (ev: InputEvent) => { if (ev.inputType === 'deleteContentBackward' && ev.cancelable && !ev.defaultPrevented && !this._composing && !ev.isComposing) this._deleteToken(ev); }, { signal: sig });
     ta.addEventListener('input', () => { this._dismissed = null; this._setValue(ta.value, true, true); }, { signal: sig });
     ta.addEventListener('keydown', (ev: KeyboardEvent) => this._onKeyDown(ev), { signal: sig });
     ta.addEventListener('focus', () => this._syncEnterHint(), { signal: sig });
@@ -279,6 +281,13 @@ export class ImpComposer extends HTMLElement {
     if (ta) { ta.focus({ preventScroll: true }); ta.setSelectionRange(pos, pos); }
     emitImp(this, 'imp-select', { keys: [m.id], item: m });
   }
+  private _deleteToken(ev: Event): boolean {
+    const ta = this._input, del = ta && !this.disabled ? matchTokenBackspaceRange(ta.value, ta.selectionStart ?? 0, ta.selectionEnd ?? 0, TRIGGERS, true) : null;
+    if (!ta || !del) return false;
+    ev.preventDefault(); this._dismissed = null;
+    if (!deleteTextareaRange(ta, del.start, del.end) || this._value !== ta.value) this._setValue(ta.value, true, true);
+    return true;
+  }
   private _onKeyDown(ev: KeyboardEvent): void {
     if (isImeComposing(ev, this._composing)) return;
     const n = this._popOpen.peek() ? this._matches.length : 0, mod = ev.metaKey || ev.ctrlKey, plain = !mod && !ev.altKey;
@@ -288,6 +297,7 @@ export class ImpComposer extends HTMLElement {
       if (ev.key === 'Enter' || ev.key === 'Tab') { ev.preventDefault(); const h = this._matches[this._activeIdx]; if (h) this._pickMention(h); return; }
       if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); this._dismissPopup(); return; }
     }
+    if (ev.key === 'Backspace' && plain && !ev.shiftKey && !ev.defaultPrevented && this._deleteToken(ev)) return;
     if (resolveEnterKeyAction(ev, { enterNewline: this._enterNewline(), composing: this._composing }) === 'submit') { ev.preventDefault(); this.submit(); }
   }
 }

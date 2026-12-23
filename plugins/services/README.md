@@ -34,7 +34,14 @@ Shared Layer-3 runtime services crate used by both `imp` and `ui`, keeping
   `PrincipalRole`, `InstructionProvenance`, `TrustedContext`), persisted
   per-channel ACLs (`ChannelAcl` `"channel_acls"`), and higher-layer
   `ScopedStoreGuard` gating Store operations outside `plugins/store/`.
-- **`elevations`** (`src/elevations.rs`, `src/elevations_capability.rs`):
+- **`contracts`** (`src/contracts/mod.rs`, `src/contracts/check.rs`,
+  `src/contracts/arch.rs`, `src/contracts/arch_gates.rs`): Static plugin
+  contract graph (`ContractGraph`) and monotonic architecture health ratchet
+  (`G1-G11` via `run_arch_check`, `HealthReport`, `HealthMetric`,
+  `HealthViolation`, `render_arch_text`) reusing `PluginManifest` and
+  `ContractGraph` with zero duplicate parsers.
+- **`elevations` & `elevations_capability`** (`src/elevations.rs`,
+  `src/elevations_capability.rs`):
   Audited, time-boxed `Elevation` grants (`"elevations"`) and agent-scope
   `Elevations` capability group (`elevation_request`, `elevation_drop`,
   `elevation_list`, trusted-clock `cron.tick` expiry sweep) with message-cited

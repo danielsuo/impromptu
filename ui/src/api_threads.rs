@@ -3,7 +3,7 @@
 //! - `GET /api/threads/{id}/lineage` (delegates to `branch_lineage` + `query_conversation`)
 //! - `GET /api/threads/branches` (lists `"branch"`-tagged nodes in the store)
 
-use crate::api::run_json_for_store;
+use crate::api::{project_wait_targets, project_waiting_on, run_json_for_store};
 use crate::multistore::extract_store_id_param;
 use crate::server::{parse_req_json, ApiErr, AppState};
 use axum::body::Bytes;
@@ -73,6 +73,7 @@ fn summarize_branch_node(node: &Node) -> Value {
     json!({
         "id": node.id,
         "tags": node.tags,
+        "waiting_on": project_waiting_on(&node.tags),
         "node_version": node.version,
         "owner": node.owner,
         "parent_id": b.get("parent_id").cloned().unwrap_or(Value::Null),
@@ -109,6 +110,7 @@ fn format_root_context_message(root_node: &Node, inherited: bool) -> Option<Valu
         "text": root_text,
         "created_at": root_node.updated_at,
         "inherited": inherited,
+        "waiting_on": project_waiting_on(&root_node.tags),
         "is_root": true,
     }))
 }
@@ -160,6 +162,7 @@ fn format_lineage_messages(
             "text": m.body,
             "created_at": m.created_at,
             "inherited": inherited,
+            "waiting_on": project_wait_targets(&m.waiting_on),
             "is_root": false,
         }));
     }
@@ -333,6 +336,7 @@ pub(crate) async fn handle_get_thread_lineage(
                 "id": id,
                 "is_branch": is_branch,
                 "node_version": node.version,
+                "waiting_on": project_waiting_on(&node.tags),
                 "branch": if is_branch { summarize_branch_node(&node) } else { Value::Null },
                 "lineage": lineage,
                 "children": children,

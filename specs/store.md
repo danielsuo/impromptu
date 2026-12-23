@@ -1,0 +1,153 @@
+---
+title: Domain-Agnostic Typed Graph Store
+status: landed
+summary: Typed nodes, typed edges, O(1) schema registry, and edge backfill.
+updated: 2026-12-22
+---
+
+# Domain-Agnostic Typed Graph Store (`plugins/store/`)
+
+Canonical contract for `impromptu_store`'s typed coordination graph substrate.
+`plugins/store/` stays strictly domain-free (zero `core/` changes, zero
+task/swarm/flywheel/service types or hardcoded domain edge names); owning
+plugins define their concrete Rust node/edge types and register their schemas on
+`StoreHooks` / `ProtectedWrites`.
+
+For crate dependency boundaries, see `ARCHITECTURE.md`. For package structure,
+see `plugins/store/README.md`.
+
+--------------------------------------------------------------------------------
+
+## 1. Canonical Kind Newtypes (`NodeKind` and `EdgeKind`)
+
+`NodeKind` and `EdgeKind` (`plugins/store/src/orm.rs`) wrap validated canonical
+ASCII identifiers:
+
+-   **Grammar**: `^[a-z]([a-z0-9_.:-]*[a-z0-9_.])?$` (`GRAPH_KIND_PATTERN`),
+    `1..=64` bytes (`MAX_GRAPH_KIND_LEN`).
+-   **Rejected inputs**: empty `""`, any leading/trailing/embedded whitespace,
+    uppercase characters, leading digits or punctuation, trailing `:` or `-`,
+    `:::`, path/URL characters, and non-ASCII bytes.
+-   **Tag fixed point**: every valid `NodeKind` satisfies
+    `normalize_tag(k.as_str()) == Ok(k.to_string())`, so projecting `NodeKind`
+    onto `Node.tags` is lossless and directly indexed by `node_tag_index`.
+-   **Boundary enforcement**: `NodeKind` / `EdgeKind` validate on construction
+    (`parse`, `new`, `FromStr`, `TryFrom`, `Deserialize`) and export constrained
+    `JsonSchema`. On the commit boundary (`validate_put_edge_kind`, called from
+    `validate_commit_inputs`, `ProtectedWrites`, and `Store::edge_put_kind`),
+    every `CommitOp::PutEdge` with `kind: Some(...)` rejects empty, whitespace,
+    and malformed kinds across in-memory, SQLite, OOP `core::rpc`
+    (`store/commit`), and external `StoreBackend` implementations.
+-   **Legacy read/delete safety**: `validate_edge_kind` permits `None` and `""`
+    on `StoreRead::Edges`, `Precondition::EdgeExists`, and
+    `CommitOp::DeleteEdge` so pre-existing databases containing `kind = ""` rows
+    open, query, and backfill without error.
+
+--------------------------------------------------------------------------------
+
+## 2. Typed Node and Edge Traits (`TypedNode` and `TypedEdge`)
+
+Owning plugins model domain entities and relationships with strongly typed Rust
+structs and enums instead of ad-hoc JSON maps and raw strings:
+
+-   `TypedNode: Sized + Serialize + DeserializeOwned`:
+    -   `const KIND: &'static str` and `fn kind() -> Result<NodeKind, String>`.
+    -   `fn schema() -> NodeSchema` (typically via
+        `NodeSchema::for_type::<Self>(kind)` over `schemars::JsonSchema`, plus
+        optional `with_allowed_status_tags`, `with_require_status_tag`,
+        `with_field_type`, and `with_deny_unknown_fields`).
+    -   `fn extra_tags(&self) -> Vec<String>` to project structured state (such
+        as `status:<variant>`) onto `Node.tags` alongside `Self::KIND`.
+    -   `to_body` (requires a JSON object) and `from_node` (verifies
+        `Self::KIND` presence in `node.tags` before deserializing `node.body`).
+-   `VersionedNode<T>`: pairs decoded `data: T` with `id`, `kind`, `owner`,
+    `tags`, CAS `version`, and `updated_at`.
+-   `TypedEdge`:
+    -   `const KIND: &'static str` and `fn kind() -> Result<EdgeKind, String>`.
+    -   `fn schema() -> EdgeSchema` declaring `kind`, allowed `from_kinds` /
+        `to_kinds` (`BTreeSet<NodeKind>`), and optional non-node handle targets
+        `from_actor_kinds` / `to_actor_kinds`
+        (`ActorHandleKind::{Human, Agent, Role}`).
+-   `TypedEdgeRecord<E>`: validated `(src, dst: Handle, kind: EdgeKind,
+    created_at)` view checked against `E::KIND`.
+-   `Store` client helpers (`plugins/store/src/store.rs`):
+    -   `put_typed<T>`, `put_typed_cas<T>`, `get_typed<T>`, `query_typed<T>`.
+    -   `link_typed<E>`, `unlink_typed<E>`, `edges_typed<E>`, `edge_put_typed`.
+
+--------------------------------------------------------------------------------
+
+## 3. O(1) `GraphSchemaRegistry` Inside `ProtectedWrites`
+
+`GraphSchemaRegistry` validates registered `NodeSchema`s (delegating recursive
+`json_schema` `properties`, `required`, `additionalProperties` booleans and
+subschemas, `items` / `prefixItems` / `minItems` / `maxItems`, `allOf` / `anyOf`
+/ `oneOf`, local `$ref` / `$defs` / `definitions`, `type`, `enum`, `const`, and
+numeric bounds to `core::rpc`, plus `minLength` / `maxLength` and `not`) and
+`EdgeSchema`s into `HashMap<String, _>` tables at registration time:
+
+-   **Registration**: plugins register via `GraphSchemaProvider`,
+    `StoreHooks::{register_typed_node, register_typed_edge,
+    register_node_schema, register_edge_schema, register_graph_schemas}`
+    (mirrored on `Store`), or `ProtectedWrites::with_schema_registry`.
+    Re-registering an identical schema is idempotent; conflicting definitions
+    fail closed. Calling registration when `ProtectedWrites` is disabled or
+    hooks are detached returns an error.
+-   **Zero extra pre-commit hooks**: enforcement executes inside the existing
+    `ProtectedWrites` hook (`store.commit.before`, priority `-100`) using a
+    single per-commit `Arc<GraphSchemaRegistry>` snapshot—zero new hooks, zero
+    locks held across `.await`, zero subprocesses or external I/O, and automatic
+    read-recorded `Precondition::NodeVersion` CAS guards on referenced edge
+    endpoints.
+-   **Atomic batch semantics**: `PutNode`, `PatchNode`, `AddTags`, `RemoveTags`,
+    `DeleteNode`, `PutEdge`, and `DeleteEdge` validate against final intra-batch
+    state, so atomic status swaps (`[RemoveTags, AddTags]`) and same-commit
+    node-plus-edge creation succeed while registered-kind stripping/swapping,
+    ambiguous multi-kind nodes, duplicate/disallowed `status:*` tags, malformed
+    payloads, and wrong `from_kind -> to_kind` or deleted-endpoint edges fail
+    with `CommitError::Validation` across all callers (`store`, `human:*`,
+    `agent:*`).
+-   **Built-in state KV exemption**: internal `state:<actor>:<key>` and
+    `state:store:<key>` rows carrying sole tag `state` remain valid under strict
+    enforcement (unless a `"state"` `NodeSchema` is explicitly registered),
+    while non-`state:` IDs cannot bypass strict checks with `tags: ["state"]`.
+
+### Migration-Safe vs Strict Enforcement Modes
+
+1.  **Default migration-safe mode** (`enforce_registered_schemas: false`,
+    `require_non_empty_edge_kinds: false`):
+    -   Explicit empty/malformed `PutEdge { kind: Some(...) }` and
+        `edge_put_kind(..., "")` are always rejected.
+    -   Any node or edge matching a registered schema is validated in O(1).
+    -   Unregistered node/edge kinds and legacy `edge_put` (`kind: None`) remain
+        allowed until owning plugins finish registering schemas.
+2.  **Non-empty edge gate** (`set_require_non_empty_edge_kinds(true)`):
+    -   additionally rejects omitted `PutEdge { kind: None }` / `edge_put`.
+3.  **Full strict mode** (`set_enforce_registered_schemas(true)` or
+    `GraphSchemaRegistry::strict()`):
+    -   requires every written node to carry exactly one registered `NodeKind`
+        and satisfy its `NodeSchema`, and requires every written edge to carry a
+        non-empty registered `EdgeKind` whose endpoints satisfy its
+        `EdgeSchema`.
+
+--------------------------------------------------------------------------------
+
+## 4. Idempotent Legacy Edge Migration (`backfill_typed_edges`)
+
+`Store::backfill_typed_edges` (and `impromptu_store::backfill_typed_edges`)
+upgrades pre-existing `kind = ""` and deprecated alias edges using an ordered,
+caller-supplied `&[EdgeBackfillRule]` slice:
+
+-   Each `EdgeBackfillRule` matches `from_kind` (including `""`), optionally
+    filtered by `from_node_kinds`, `to_node_kinds`, and/or `to_actor_kinds`, and
+    targets a validated `EdgeKind` (`to_kind`). First matching rule wins;
+    chained rule sets where `from_kind` overlaps any `to_kind` are rejected so
+    every backfill completes in one idempotent pass.
+-   Rewrites run in bounded 128-edge chunks with `Precondition::EdgeExists` and
+    paired `DeleteEdge(old)` + `PutEdge(to_kind)` in the same atomic commit. If
+    `(src, dst, to_kind)` already exists (in storage or produced earlier in the
+    same pass), the legacy duplicate is removed without re-inserting and counted
+    in `EdgeBackfillReport.deduplicated`.
+-   Re-running `backfill_typed_edges` with the same rules is a no-op (`migrated
+    == 0`, `deduplicated == 0`, zero commits emitted), and backfill works even
+    while `enforce_registered_schemas` is already enabled provided each target
+    `EdgeKind` is registered.

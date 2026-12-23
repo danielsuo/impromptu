@@ -27,10 +27,14 @@ connectors live in their owning plugins and crates.
     / read-recorded CAS / folded `state_patch`, `store.commit.after` with
     monotonic non-recursive `StoreMeta.after_cursor` replay, `StateFn` /
     `StatePutFn` adapter, configurable `ProtectedWrites` (domain rules injected
-    via `ProtectedWritesRules`), and HMAC capability / delegated-tag tokens.
--   `src/orm.rs`: Unopinionated typed table primitives (`TableSchema`, `ColDef`,
+    via `ProtectedWritesRules` plus O(1) `GraphSchemaRegistry` enforcement with
+    zero extra pre-commit hooks), and HMAC capability / delegated-tag tokens.
+-   `src/orm.rs`: Domain-free typed table primitives (`TableSchema`, `ColDef`,
     `ColType`, `SqlVal`, `Filter`, `OrderBy`, `TableQuery`, `StoreRecord`,
-    `store_table!` macro).
+    `store_table!` macro) and typed graph contracts (`NodeKind`, `EdgeKind`,
+    `TypedNode`, `TypedEdge`, `VersionedNode`, `TypedEdgeRecord`, `NodeSchema`,
+    `EdgeSchema`, `GraphSchemaRegistry`, `GraphSchemaProvider`,
+    `EdgeBackfillRule`; see `specs/store.md`).
 -   `src/plugin_bridge.rs`: Declarative plugin-table `Store` bridge
     (`table_decl_to_spec`, `ensure_plugin_tables`, `exec_store_table_rpc`,
     `extract_store_table_and_write`, `row_to_json`,

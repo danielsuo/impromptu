@@ -1,8 +1,10 @@
 //! `impromptu_swarm`: Store-free agent spawning (`Spawn`, `SpawnLimits`, `HostPlacement`,
 //! `process`; `default = []`) plus opt-in `store`-feature symmetric Store-registered multi-agent
-//! coordination (`ActorBridge`, `ActorLiveness`, `TaskDag`, `PathLocks`, `ReviewGate`, `PoolCaps`,
-//! `WakeRouter`, `AttentionCap`, and the `Swarm` bundle + OOP `impromptu-swarm` runner).
+//! coordination (`ActorBridge`, `ActorLiveness`, `PathLocks`, `ReviewGate`, `WakeRouter`,
+//! `AttentionCap`, and the `Swarm` bundle + OOP `impromptu-swarm` runner).
 
+pub mod agent_bundle;
+pub mod agent_types;
 pub mod checkpoint;
 pub mod host_placement;
 pub mod limits;
@@ -28,13 +30,17 @@ pub mod edges;
 #[cfg(feature = "store")]
 pub mod fast_track;
 #[cfg(feature = "store")]
+pub mod goal_pm;
+#[cfg(feature = "store")]
 pub mod goal_sync;
+#[cfg(feature = "store")]
+mod goal_sync_tasks;
 #[cfg(feature = "store")]
 pub mod path_locks;
 #[cfg(feature = "store")]
-pub mod pool_caps;
-#[cfg(feature = "store")]
 pub mod reactions;
+#[cfg(feature = "store")]
+pub mod read_markers;
 #[cfg(feature = "store")]
 pub mod review_gate;
 #[cfg(feature = "store")]
@@ -42,15 +48,24 @@ pub mod role_fork;
 #[cfg(feature = "store")]
 pub mod role_pool;
 #[cfg(feature = "store")]
-pub mod spare_quota;
+pub mod schema;
 #[cfg(feature = "store")]
-pub mod task_dag;
+pub mod spare_quota;
+/// Crate-private constant alias keeping `spare_quota.rs` untouched after `task_dag.rs` deletion.
+#[cfg(feature = "store")]
+pub(crate) mod task_dag {
+    pub(crate) use crate::edges::{STATUS_DONE, STATUS_TODO};
+}
 #[cfg(feature = "store")]
 pub mod task_dispatch;
 #[cfg(feature = "store")]
 pub mod tools;
 #[cfg(feature = "store")]
+pub mod waiting;
+#[cfg(feature = "store")]
 pub mod wake_router;
+#[cfg(feature = "store")]
+mod wake_router_mode;
 
 /// Canonical manifest name of the `swarm` plugin bundle.
 pub const PLUGIN_NAME: &str = "swarm";
@@ -64,6 +79,7 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/activity_preview.js", include_bytes!("../ui/dist/activity_preview.js")),
     ("ui/dist/agent_crud.js", include_bytes!("../ui/dist/agent_crud.js")),
     ("ui/dist/agent_detail.js", include_bytes!("../ui/dist/agent_detail.js")),
+    ("ui/dist/agent_lifecycle.js", include_bytes!("../ui/dist/agent_lifecycle.js")),
     ("ui/dist/agent_sync.js", include_bytes!("../ui/dist/agent_sync.js")),
     ("ui/dist/agents.css", include_bytes!("../ui/dist/agents.css")),
     ("ui/dist/agents.js", include_bytes!("../ui/dist/agents.js")),
@@ -71,22 +87,31 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/agents_pet.js", include_bytes!("../ui/dist/agents_pet.js")),
     ("ui/dist/bus.js", include_bytes!("../ui/dist/bus.js")),
     ("ui/dist/channel_crud.js", include_bytes!("../ui/dist/channel_crud.js")),
+    ("ui/dist/channel_mute.js", include_bytes!("../ui/dist/channel_mute.js")),
     ("ui/dist/channels.js", include_bytes!("../ui/dist/channels.js")),
     ("ui/dist/emoji_catalog.js", include_bytes!("../ui/dist/emoji_catalog.js")),
     ("ui/dist/feed.css", include_bytes!("../ui/dist/feed.css")),
     ("ui/dist/feed.js", include_bytes!("../ui/dist/feed.js")),
+    ("ui/dist/feed_read.js", include_bytes!("../ui/dist/feed_read.js")),
     ("ui/dist/graph.js", include_bytes!("../ui/dist/graph.js")),
     ("ui/dist/history.js", include_bytes!("../ui/dist/history.js")),
+    ("ui/dist/history_cache.js", include_bytes!("../ui/dist/history_cache.js")),
     ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
+    ("ui/dist/mentions.js", include_bytes!("../ui/dist/mentions.js")),
     ("ui/dist/message_body.js", include_bytes!("../ui/dist/message_body.js")),
     ("ui/dist/message_status.js", include_bytes!("../ui/dist/message_status.js")),
     ("ui/dist/mood.js", include_bytes!("../ui/dist/mood.js")),
+    ("ui/dist/outbox.js", include_bytes!("../ui/dist/outbox.js")),
+    ("ui/dist/provenance.css", include_bytes!("../ui/dist/provenance.css")),
+    ("ui/dist/provenance.js", include_bytes!("../ui/dist/provenance.js")),
     ("ui/dist/reactions.css", include_bytes!("../ui/dist/reactions.css")),
     ("ui/dist/reactions.js", include_bytes!("../ui/dist/reactions.js")),
     ("ui/dist/role_pool.js", include_bytes!("../ui/dist/role_pool.js")),
+    ("ui/dist/search_tags.js", include_bytes!("../ui/dist/search_tags.js")),
     ("ui/dist/thread.css", include_bytes!("../ui/dist/thread.css")),
     ("ui/dist/thread.js", include_bytes!("../ui/dist/thread.js")),
     ("ui/dist/tokens.js", include_bytes!("../ui/dist/tokens.js")),
+    ("ui/dist/waiting.js", include_bytes!("../ui/dist/waiting.js")),
 ];
 
 /// Returns compile-time embedded v2 UI assets for `plugins/swarm`.
@@ -94,6 +119,24 @@ pub const fn embedded_ui_assets() -> &'static [(&'static str, &'static [u8])] {
     EMBEDDED_UI_ASSETS
 }
 
+pub use agent_bundle::{
+    narrow_tool_policy_value, read_agent_prompt_file, resolve_bundle_path, strip_yaml_frontmatter,
+    tool_pattern_subsumes, validate_tool_policy_table, BundleResolveOptions, ResolvedAgentType,
+    ResolvedDeployment,
+};
+pub use agent_types::{
+    config_root_with_agent_role_overlay, format_deploy_target, parse_deploy_target_scheme,
+    resolve_agent_and_swarm_models, resolve_effective_agent_config, resolve_role_spawn_bounds,
+    validate_deploy_name, AgentCatalog, AgentCatalogEntry, AgentEntryOrigin, AgentRuntime,
+    AgentRuntimeKind, AgentTypeConfig, AgentTypeId, AllowParentTypes, DeployConfig,
+    DeployStoreBinding, DeployWorkspace, EndpointAgentSpec, ExecAgentSpec, ExecProtocol,
+    ExtendsSpec, ImpAgentSpec, LegacyPoolOverrides, PoolBinding, PoolScope, RestartPolicy,
+    RestartPolicyKind, RoleLifecycle, RoleSpawnBounds, ScopeResolveError, StoreAccessMode,
+    WorkspaceMode, DEFAULT_AGENT_TYPE_UI_ORDER, DEFAULT_RESTART_MAX_BACKOFF_MS,
+    DEFAULT_RESTART_MIN_BACKOFF_MS, MAX_AGENT_EXTENDS_DEPTH, MAX_AGENT_TYPE_DEPTH,
+    MAX_AGENT_TYPE_ID_LEN, MAX_AGENT_TYPE_SEGMENT_LEN, RESERVED_AGENT_TYPE_IDS, TAG_PREFIX_ROLE,
+    TAG_PREFIX_TYPE,
+};
 pub use host_placement::{
     validate_host_uri, HostAffinity, HostPlacement, HostPlacementConfig, HostPlacementState,
     HostSpec, PlacementDecision, PlacementError, PlacementRequest, PreferredUnavailablePolicy,
@@ -105,41 +148,31 @@ pub use limits::{
     SPAWN_LIMITS_NAME, STATE_SPAWN_COUNTS, STATE_SPAWN_RESTART_PREFIX,
 };
 pub use process::{
-    depth_from_env, describe_exit, environ_is_detached_pool_child, environ_value, now_epoch_ms,
-    opt_trimmed, parent_from_env, read_log_tail, reap_process_groups, spawn_process_group,
-    terminate_process_group, validate_child_id, ProcessChild, ProcessSpec, TerminateOutcome,
-    DEFAULT_RELOAD_DRAIN_TIMEOUT_SECS, DEFAULT_STOP_GRACE_MS, ENV_PARENT_AGENT_ID, ENV_SPAWN_DEPTH,
-    ENV_STORE_ADMIN_TOKEN, ENV_STORE_AUTH_TOKEN, MAX_CHILDREN_PER_PARENT,
-    MAX_RELOAD_DRAIN_TIMEOUT_SECS, MAX_SPAWN_DEPTH,
+    depth_from_env, describe_exit, environ_is_detached_fork_child, environ_is_detached_pool_child,
+    environ_value, now_epoch_ms, opt_trimmed, parent_from_env, read_log_tail, reap_process_groups,
+    spawn_process_group, terminate_process_group, validate_child_id, ProcessChild, ProcessSpec,
+    TerminateOutcome, DEFAULT_RELOAD_DRAIN_TIMEOUT_SECS, DEFAULT_STOP_GRACE_MS,
+    ENV_PARENT_AGENT_ID, ENV_SPAWN_DEPTH, ENV_STORE_ADMIN_TOKEN, ENV_STORE_AUTH_TOKEN,
+    MAX_CHILDREN_PER_PARENT, MAX_RELOAD_DRAIN_TIMEOUT_SECS, MAX_SPAWN_DEPTH,
 };
 pub use spawn::{
-    parse_agent_uri, parse_target_uri, validate_default_scheme, validate_endpoint_uri,
-    AfterExitReport, AgentListArgs, AgentReloadArgs, AgentReloadReport, AgentSendArgs,
-    AgentSpawnArgs, AgentStartArgs, AgentStopArgs, BeforeSpawnPatch, ChildExitInfo, ChildSpec,
-    ChildStatus, EscalationAction, InprocChildAuthorizer, InprocForkMode, InprocLifetime,
-    InprocOptions, InprocStateMode, InprocWorkspaceMode, ParsedTargetUri, ProvisionedWorkspace,
-    ReloadAgentOutcome, ReloadItemStatus, RemoteHandle, RemoteTransport, Spawn, SpawnConfig,
-    SpawnExtension, SpawnFileConfig, SpawnHandle, SpawnWorkspace, AGENT_SCHEME,
-    DEFAULT_SPAWN_SCHEME, EVENT_AGENT_EXIT, EVENT_AGENT_MESSAGE, EVENT_AGENT_REPLY,
+    clamp_opt_effort, intersect_opt_peers, is_peer_allowed, is_peer_allowed_roles,
+    normalize_allowed_peers_list, normalize_opt_allowed_peers, parse_agent_uri, parse_target_uri,
+    read_trusted_allowed_peers, read_trusted_effort, validate_default_scheme,
+    validate_endpoint_uri, AfterExitReport, AgentListArgs, AgentReloadArgs, AgentReloadReport,
+    AgentSendArgs, AgentSpawnArgs, AgentStartArgs, AgentStopArgs, BeforeSpawnPatch, ChildExitInfo,
+    ChildSpec, ChildStatus, EscalationAction, InprocChildAuthorizer, InprocForkMode,
+    InprocLifetime, InprocOptions, InprocStateMode, InprocWorkspaceMode, ParsedTargetUri,
+    ProvisionedWorkspace, ReloadAgentOutcome, ReloadItemStatus, RemoteHandle, RemoteTransport,
+    Spawn, SpawnConfig, SpawnExtension, SpawnFileConfig, SpawnHandle, SpawnWorkspace,
+    SupervisorCapabilities, SupervisorConfig, AGENT_SCHEME, DEFAULT_SPAWN_SCHEME,
+    DEFAULT_SUPERVISOR_CONTROL_HANDLE, EVENT_AGENT_EXIT, EVENT_AGENT_MESSAGE, EVENT_AGENT_REPLY,
     EVENT_LOOP_BREAKER_ESCALATE, EVENT_SPAWN_BEFORE, EVENT_SPAWN_EXITED, EVENT_SPAWN_RELOADED,
     EVENT_SPAWN_STARTED, EVENT_TRACE_ESCALATION, EVENT_TURN_ERROR, INPROC_SCHEME, PROC_SCHEME,
     SPAWN_NAME, STATE_SPAWN_CWD_PREFIX, STATE_SPAWN_ENV_PREFIX, STATE_SPAWN_TARGET_PREFIX,
-    STDIO_SCHEME, TOOL_WORKSPACE_CREATE, UNIX_SCHEME,
+    STDIO_SCHEME, STOP_REASON_SUPERVISOR_CONTROL, TOOL_WORKSPACE_CREATE, UNIX_SCHEME,
 };
 
-#[cfg(feature = "store")]
-pub use actor_bridge::{
-    attach_error_escalation, is_ephemeral_agent, load_pending_in_review_cards,
-    prune_agent_state_nodes, register_agent_spec, register_agent_tools,
-    wire_store_agent_lifecycle, ActorBridge, ActorBridgeConfig, ActorLiveness,
-    CapacitySweepReport, CapacityWatchdogConfig, ControlAuthorizer, ErrorRelay,
-    InReviewReconcileConfig, InReviewReconciler, NudgeAction, NudgeKind, PendingReviewCard,
-    StoreAgentSpec, StoreWireResult, StoreWiringOpts, SwarmCapacityWatchdog, WiredStore,
-    ACTOR_BRIDGE_NAME, ACTOR_LIVENESS_NAME, DEFAULT_ACTOR_TTL_MS, DEFAULT_IN_REVIEW_COOLDOWN_MS,
-    DEFAULT_IN_REVIEW_POLL_INTERVAL_MS, DEFAULT_IN_REVIEW_STARTUP_DELAY_MS,
-    EVENT_AGENT_RETIRED, EVENT_TRACE_ACTOR_OFFLINE, HUMAN_SCHEME, IN_REVIEW_RECONCILE_PREFIX,
-    IN_REVIEW_RECONCILE_SOURCE, REPLY_BOUNDARY_PROMPT, TAG_STATUS_STARTING,
-};
 #[cfg(feature = "store")]
 pub use activity::{
     build_delivered_wake_put_op, clear_active_turn_meta, clear_active_turn_patch,
@@ -155,22 +188,37 @@ pub use activity::{
     META_FORK_CONSUMED_SEQS, META_LAST_TURN_DONE_MS, TAG_SWARM_WAKE,
 };
 #[cfg(feature = "store")]
+pub use actor_bridge::{
+    attach_error_escalation, is_ephemeral_agent, load_pending_in_review_cards,
+    prune_agent_state_nodes, register_agent_spec, register_agent_tools, wire_store_agent_lifecycle,
+    ActorBridge, ActorBridgeConfig, ActorLiveness, CapacitySweepReport, CapacityWatchdogConfig,
+    ControlAuthorizer, ErrorRelay, InReviewReconcileConfig, InReviewReconciler, NudgeAction,
+    NudgeKind, PendingReviewCard, StoreAgentSpec, StoreWireResult, StoreWiringOpts,
+    SwarmCapacityWatchdog, WiredStore, ACTOR_BRIDGE_NAME, ACTOR_LIVENESS_NAME,
+    DEFAULT_ACTOR_TTL_MS, DEFAULT_IN_REVIEW_COOLDOWN_MS, DEFAULT_IN_REVIEW_POLL_INTERVAL_MS,
+    DEFAULT_IN_REVIEW_STARTUP_DELAY_MS, EVENT_AGENT_RETIRED, EVENT_TRACE_ACTOR_OFFLINE,
+    EVENT_WAKE_RETRY_EXHAUSTED, HUMAN_SCHEME, IN_REVIEW_RECONCILE_PREFIX,
+    IN_REVIEW_RECONCILE_SOURCE, MAX_WAKE_CRASH_ATTEMPTS, REPLY_BOUNDARY_PROMPT,
+    TAG_STATUS_STARTING,
+};
+#[cfg(feature = "store")]
 pub use actors::{
     actor_active_node_ids, actor_create_agent, actor_cursor_get, actor_cursor_set, actor_delete,
     actor_delete_with_report, actor_get, actor_handles_for, actor_list, actor_merge_meta,
     actor_patch_meta, actor_patch_spec, actor_to_ui_json, actor_update_config, actor_upsert,
     actor_upsert_host_spawn, agent_list, canonical_actor_id, classify_actor_lifecycle,
-    eval_actor_liveness, human_list, is_ephemeral_actor, is_protected_standing_actor,
-    is_retired_actor, is_roster_visible_actor, is_task_dispatch_worker_id, mark_actor_offline,
-    mark_actor_offline_as, mark_actor_retired_as, next_worker_principal, roster_agent_list,
-    set_working_on, strip_actor_prefix, strip_agent_prefix, strip_human_prefix,
-    touch_actor_heartbeat, touch_actor_heartbeat_online_if, validate_custom_agent_tags,
-    validate_new_agent_id, Actor, ActorBody, ActorDeleteReport, ActorLifecycle, ActorUpsertReq,
-    AgentCreateSpec, AgentCrudError, AgentRole, AgentUpdatePatch, META_LIFECYCLE,
-    META_MANUALLY_STOPPED, META_RETIRED, META_RETIRED_AT_MS, META_RETIRED_REASON,
-    RESERVED_AGENT_IDS, TAG_ACTOR, TAG_AGENT, TAG_EPHEMERAL, TAG_HUMAN, TAG_OFFLINE,
-    TAG_PREFIX_EPHEMERAL_FOR, TAG_PREFIX_HOST, TAG_PREFIX_MODEL, TAG_PREFIX_ROLE,
-    TAG_PREFIX_SPAWNED_BY, TAG_RETIRED, TAG_STANDING, TAG_USER_CREATED,
+    collect_registered_agent_types, default_ui_order_for_type, eval_actor_liveness, human_list,
+    is_ephemeral_actor, is_protected_standing_actor, is_retired_actor, is_roster_visible_actor,
+    is_task_dispatch_worker_id, mark_actor_offline, mark_actor_offline_as, mark_actor_retired_as,
+    next_agent_principal, next_worker_principal, roster_agent_list, set_working_on,
+    strip_actor_prefix, strip_agent_prefix, strip_human_prefix, touch_actor_heartbeat,
+    touch_actor_heartbeat_online_if, validate_custom_agent_tags, validate_new_agent_id, Actor,
+    ActorBody, ActorDeleteReport, ActorLifecycle, ActorUpsertReq, AgentCreateSpec, AgentCrudError,
+    AgentUpdatePatch, RegisteredAgentType, META_LIFECYCLE, META_MANUALLY_STOPPED, META_RETIRED,
+    META_RETIRED_AT_MS, META_RETIRED_REASON, RESERVED_AGENT_IDS, TAG_ACTOR, TAG_AGENT,
+    TAG_EPHEMERAL, TAG_HUMAN, TAG_OFFLINE, TAG_PREFIX_EPHEMERAL_FOR, TAG_PREFIX_HOST,
+    TAG_PREFIX_MODEL, TAG_PREFIX_SPAWNED_BY, TAG_RETIRED, TAG_SERVICE, TAG_STANDING,
+    TAG_USER_CREATED,
 };
 #[cfg(feature = "store")]
 pub use attention_cap::{
@@ -185,10 +233,10 @@ pub use channel_policy::{
 };
 #[cfg(feature = "store")]
 pub use conversation::{
-    branch_lineage, fork_conversation, fork_node, is_chat_message_node,
-    is_excluded_chat_post_node, query_conversation, reply_in_store, BranchHop, BranchLineage,
-    BranchLineageQuery, BranchSummary, ConversationMessage, ConversationQuery, ForkOutcome,
-    ForkReq, ReplyOutcome, ReplyReq, BRANCH_TAG, EDGE_KIND_FORKED_FROM, MESSAGE_TAG,
+    branch_lineage, fork_conversation, fork_node, is_chat_message_node, is_excluded_chat_post_node,
+    query_conversation, reply_in_store, BranchHop, BranchLineage, BranchLineageQuery,
+    BranchSummary, ConversationMessage, ConversationQuery, ForkOutcome, ForkReq, ReplyOutcome,
+    ReplyReq, BRANCH_TAG, EDGE_KIND_FORKED_FROM, EXCLUDED_CHAT_POST_TAGS, MESSAGE_TAG,
     THREAD_FORKED_EVENT,
 };
 #[cfg(feature = "store")]
@@ -199,30 +247,72 @@ pub use dedup::{
 };
 #[cfg(feature = "store")]
 pub use edges::{
-    blocking_deps, blocking_deps_with, canonical_channel_for_store, channel_create,
-    channel_delete, channel_update, channel_usage_counts, configure_swarm_store,
-    consolidate_main_channel, dependency_edges_for, dependency_pair, dependent_edges_for,
-    detect_dependency_cycle, is_actor_subject_edge_kind, is_authorized_supervisor_caller,
-    is_dependency_edge_kind, is_node_ready, is_node_resolved_default, is_non_post_node,
-    is_non_post_tag, is_swarm_control_event, is_urgent_event, is_urgent_event_for,
-    is_valid_channel_ident, is_valid_channel_name, is_valid_plugin_channel_name,
-    is_valid_user_channel_name, list_registered_plugin_channels, list_registered_user_channels,
-    node_readiness, parse_channel_name, parse_plugin_channel_node, parse_user_channel_name,
-    parse_user_channel_node, resolve_about_tag_plugin_channel, resolve_node_channel,
-    resolve_node_plugin_channel, steer_in_store, swarm_protected_writes_rules, swarm_watcher_hooks,
-    watcher_cursor_get, watcher_cursor_set, with_swarm_watch_defaults,
-    with_swarm_watcher_defaults, BlockingDep, BlockingDepState, ChannelCreateReq, ChannelCrudError,
-    ChannelDeleteOutcome, ChannelUpdateOutcome, ChannelUpdateReq, ChannelUsageCounts,
-    ConsolidateMainChannelReport, NodeReadiness, RegisteredPluginChannel, RegisteredUserChannel,
-    SteerOutcome, SteerReq, SwarmWatcherHooks, WatcherCursor, ACTOR_SUBJECT_EDGE_KINDS,
-    DEFAULT_STALE_AFTER_SECS, EDGE_KIND_APPROVES, EDGE_KIND_ASSIGNED_TO, EDGE_KIND_BLOCKS,
-    EDGE_KIND_CHILD_OF, EDGE_KIND_CLAIMS, EDGE_KIND_DEPENDS_ON, EDGE_KIND_DISMISSES,
-    EDGE_KIND_PROPOSES, EDGE_KIND_RELATES_TO, EDGE_KIND_REPLIES_TO, EDGE_KIND_REQUESTS_CHANGES,
-    EDGE_KIND_REVIEW_BY, EDGE_KIND_SUBSCRIBES, EDGE_KIND_SUPERSEDED_BY, EDGE_KIND_WORKING_ON,
-    EVENT_CHANNEL_CREATED, EVENT_CHANNEL_DELETED, EVENT_CHANNEL_RENAMED, EVENT_CHANNEL_UPDATED,
-    EVENT_KIND_MESSAGE, EVENT_KIND_SHUTDOWN, EVENT_KIND_STEER, MAIN_CHANNEL, MAIN_CHANNEL_TAG,
-    MAX_CHANNEL_DESCRIPTION_CHARS, NON_POST_NODE_TAGS, PLUGIN_CHANNEL_PREFIX, SWARM_CONTROL_KINDS,
-    SWARM_URGENT_FIELDS, SWARM_URGENT_KINDS, TAG_PLUGIN_CHANNEL, TAG_USER_CHANNEL,
+    blocking_deps, blocking_deps_with, canonical_channel_for_store, channel_create, channel_delete,
+    channel_update, channel_usage_counts, configure_swarm_store, consolidate_main_channel,
+    dependency_edges_for, dependency_pair, dependent_edges_for,
+    derived_work_for_message, derived_work_for_messages, detect_dependency_cycle,
+    is_actor_subject_edge_kind, is_authorized_supervisor_caller, is_dependency_edge_kind,
+    is_node_ready, is_node_resolved_default, is_non_post_node, is_non_post_tag,
+    is_swarm_control_event, is_urgent_event, is_urgent_event_for, is_valid_channel_ident,
+    is_valid_channel_name, is_valid_plugin_channel_name, is_valid_user_channel_name,
+    list_registered_plugin_channels, list_registered_user_channels, node_readiness,
+    origin_message_ids, origin_messages_for, parse_channel_name, parse_plugin_channel_node,
+    parse_user_channel_name, parse_user_channel_node, resolve_about_tag_plugin_channel,
+    resolve_node_channel, resolve_node_plugin_channel, steer_in_store,
+    swarm_protected_writes_rules, swarm_watcher_hooks, watcher_cursor_get, watcher_cursor_set,
+    with_swarm_watch_defaults, with_swarm_watcher_defaults, BlockingDep, BlockingDepState,
+    ChannelCreateReq, ChannelCrudError, ChannelDeleteOutcome, ChannelUpdateOutcome,
+    ChannelUpdateReq, ChannelUsageCounts, ConsolidateMainChannelReport, DerivedWorkKind,
+    DerivedWorkRef, NodeReadiness, OriginMessageRef,
+    RegisteredPluginChannel, RegisteredUserChannel, SteerOutcome, SteerReq, SwarmWatcherHooks,
+    WatcherCursor, ACTOR_SUBJECT_EDGE_KINDS, DEFAULT_SHIFT_LEFT_THRESHOLD,
+    DEFAULT_SHIFT_LEFT_WINDOW_MS, DEFAULT_STALE_AFTER_SECS, DEFECT_ROLLUP_NODE_PREFIX,
+    EDGE_KIND_ABOUT, EDGE_KIND_APPROVES, EDGE_KIND_ASSIGNED_TO, EDGE_KIND_BLOCKS,
+    EDGE_KIND_CHILD_OF, EDGE_KIND_CLAIMS, EDGE_KIND_DEPENDS_ON, EDGE_KIND_DERIVED_FROM,
+    EDGE_KIND_DISMISSES, EDGE_KIND_LEADS, EDGE_KIND_PROPOSES, EDGE_KIND_RELATES_TO,
+    EDGE_KIND_REPLIES_TO, EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_REVIEW_BY, EDGE_KIND_SUBSCRIBES,
+    EDGE_KIND_SUPERSEDED_BY, EDGE_KIND_WORKING_ON, EVENT_CHANNEL_CREATED, EVENT_CHANNEL_DELETED,
+    EVENT_CHANNEL_RENAMED, EVENT_CHANNEL_UPDATED, EVENT_KIND_MESSAGE, EVENT_KIND_SHUTDOWN,
+    EVENT_KIND_STEER, EVENT_REVIEW_DEFECT_RECORDED, EVENT_REVIEW_SHIFT_LEFT, EVENT_TASK_UNBLOCKED,
+    MAIN_CHANNEL, MAIN_CHANNEL_TAG, MAX_CHANNEL_DESCRIPTION_CHARS, NON_POST_NODE_TAGS, NOTE_TAG,
+    PLUGIN_CHANNEL_PREFIX, STATUS_DONE, STATUS_TODO, SWARM_CONTROL_KINDS, SWARM_URGENT_FIELDS,
+    SWARM_URGENT_KINDS, TAG_DEFECT_ROLLUP, TAG_PLUGIN_CHANNEL, TAG_PREFIX_DEFECT, TAG_TASK,
+    TAG_USER_CHANNEL,
+};
+#[cfg(feature = "store")]
+pub use fast_track::{
+    calibrate_fast_track_config, commit_fast_track_state_receipt, evaluate_fast_track,
+    extract_pending_change_id, fast_track_receipt_state_id, format_fast_track_summary,
+    inspect_and_evaluate, is_fast_track_invalidated_for, is_fast_track_receipt_state_id,
+    measure_review_calibration, measure_review_calibration_from_store, normalize_change_id,
+    validate_snapshot_hash, CalibratedFastTrackPolicy, CmdDiffStatProvider, DiffFileStat,
+    DiffInspectRequest, DiffStatProvider, DiffStatReport, FastTrackCalibrationConfig,
+    FastTrackDecision, FastTrackReceipt, FastTrackStateCheck, FastTrackStateReceipt,
+    OptionalDiffProvider, ReviewCalibrationReport, ReviewFastTrackConfig, ScopeCalibrationStats,
+    BODY_FAST_TRACK_APPROVAL, BODY_FAST_TRACK_INVALIDATED, DEFAULT_CALIBRATION_MAX_ESCAPE_PCT,
+    DEFAULT_CALIBRATION_MIN_R1_PASS_PCT, DEFAULT_CALIBRATION_MIN_SAMPLES,
+    DEFAULT_CALIBRATION_WIDENED_NON_TEST_LINES, DEFAULT_CALIBRATION_WIDENED_TOTAL_LINES,
+    DEFAULT_CALIBRATION_WINDOW_MS, DEFAULT_FAST_TRACK_MAX_NON_TEST_LINES,
+    DEFAULT_FAST_TRACK_MAX_TOTAL_LINES, DEFAULT_FAST_TRACK_TIMEOUT_SECS,
+    ENV_FAST_TRACK_SNAPSHOT_HASH, EVENT_REVIEW_FAST_TRACK_APPROVED,
+    EVENT_REVIEW_FAST_TRACK_INVALIDATED, FAST_TRACK_STATE_RECEIPT_VERSION,
+    STATE_FAST_TRACK_RECEIPT_KEY_PREFIX,
+};
+#[cfg(feature = "store")]
+pub use goal_pm::{
+    classify_pm_actor_state, format_active_pm_tasks_index, goal_declared_pm_owner,
+    goal_origin_thread_id, is_goal_terminal_node, is_goal_terminal_status, is_lead_actor_node,
+    is_lead_target_state, is_lead_target_str, is_lead_target_sync, is_pm_instance_principal,
+    is_pm_owner_directive, is_pm_shepherd_actor_node, is_scoped_pm_shepherd_actor,
+    is_scoped_pm_shepherd_node, is_wakeable_pm_shepherd_node, list_active_pm_tasks,
+    resolve_active_pm_for_actor_state, resolve_active_pm_for_actor_sync,
+    resolve_active_pm_for_node_state, resolve_active_pm_for_node_sync,
+    resolve_active_pm_for_task_state, resolve_active_pm_for_task_sync,
+    resolve_escalation_target_for_node, task_pm_actor_id, task_pm_principal,
+    ActivePmTaskIndexEntry, GoalShepherd, GoalShepherdState, ACTIVE_PM_TASKS_INDEX_TAG,
+    EVENT_GOAL_PM_RECEIPT, MAX_ACTIVE_PM_TASKS_INDEX_ENTRIES, META_GOAL_ID, META_ORIGIN_THREAD_ID,
+    PM_OWNER_NEW, PM_OWNER_ROLE, PM_PRINCIPAL_PREFIX, PM_TASK_PRINCIPAL_PREFIX, ROLE_PM,
+    TAG_ROLE_PM,
 };
 #[cfg(feature = "store")]
 pub use goal_sync::{
@@ -239,107 +329,148 @@ pub use path_locks::{
     EVENT_TRACE_LOCK_EXPIRED, EVENT_TRACE_LOCK_RELEASED, PATH_LOCKS_NAME, STATE_LOCKS_INDEX,
 };
 #[cfg(feature = "store")]
-pub use pool_caps::{PoolCaps, PoolCountState, EVENT_TRACE_POOL_CAP_REACHED, POOL_CAPS_NAME};
-#[cfg(feature = "store")]
-pub use fast_track::{
-    evaluate_fast_track, extract_pending_change_id, format_fast_track_summary,
-    inspect_and_evaluate, is_fast_track_invalidated_for, normalize_change_id,
-    validate_snapshot_hash, CmdDiffStatProvider, DiffFileStat, DiffInspectRequest,
-    DiffStatProvider, DiffStatReport, FastTrackDecision, FastTrackReceipt, OptionalDiffProvider,
-    ReviewFastTrackConfig, BODY_FAST_TRACK_APPROVAL, BODY_FAST_TRACK_INVALIDATED,
-    DEFAULT_FAST_TRACK_MAX_NON_TEST_LINES, DEFAULT_FAST_TRACK_MAX_TOTAL_LINES,
-    DEFAULT_FAST_TRACK_TIMEOUT_SECS, ENV_FAST_TRACK_SNAPSHOT_HASH,
-    EVENT_REVIEW_FAST_TRACK_APPROVED, EVENT_REVIEW_FAST_TRACK_INVALIDATED,
-};
-#[cfg(feature = "store")]
-pub use review_gate::{
-    ReviewGate, EDGE_APPROVES, EDGE_ASSIGNED_TO, EDGE_REQUESTS_CHANGES, EDGE_REVIEW_BY,
-    EDGE_WORKING_ON, EVENT_REVIEW_CHANGES_REQUESTED, EVENT_TASK_APPROVED, REVIEW_GATE_NAME,
-};
-#[cfg(feature = "store")]
-pub use role_fork::{
-    canonicalize_json, compact_summary, consume_pending_tail_receipts,
-    derive_state_home_from_tape_path, fork_of_tag, fork_parent_of_actor, fork_parent_of_spec,
-    fork_parent_of_tags, fork_receipt_id, fork_trunk_tag, format_fork_wake_prompt,
-    format_receipt_line, format_tail_receipts_message, is_audit_noise_item, is_fork_actor,
-    is_fork_actor_retired, is_fork_node, is_fork_process_env, is_fork_spec, list_fork_receipts,
-    next_fork_principal, persist_fork_receipt, record_actor_turn_checkpoint, retire_fork_actor,
-    ConsumedForkReceipts, ForkReceipt, ForkReceiptStatus, ForkSkipReason, RoleForkConfig,
-    RoleForkCoordinator, RoleForkPolicy, TurnCheckpoint, WakeForkDecision,
-    DEFAULT_MAX_TAIL_RECEIPTS, ENV_FORK_OF, ENV_FORK_ORIGIN_NODE, ENV_FORK_ORIGIN_THREAD,
-    ENV_FORK_TURN_ID, FORK_FOLLOWUP_SOURCE, FORK_RECEIPT_PREFIX, FORK_RECOVERY_SOURCE,
-    FORK_WAKE_PREFIX, MAX_FORK_PRINCIPAL_LEN, MAX_RECEIPT_NODES, MAX_RECEIPT_SUMMARY_CHARS,
-    META_FORKED_FROM_TURN_ID, META_FORK_OF, META_FORK_ORIGIN_NODE, META_FORK_ORIGIN_THREAD,
-    META_LAST_COMMITTED_TAPE_PATH, META_LAST_COMMITTED_TURN_ID, META_LAST_TURN_STATUS,
-    META_LAST_TURN_SUMMARY, META_SESSION_ID, META_TAPE_STATE_HOME, META_TRACE_ID,
-    PAYLOAD_FORK_DISPATCH_ID, PAYLOAD_FORK_FOLLOWUP, PAYLOAD_FORK_RECOVERY, TAG_FORK_RECEIPT,
-    TAG_FORK_RECEIPT_CONSUMED, TAG_FORK_RECEIPT_DEFERRED, TAG_FORK_RECEIPT_UNCONSUMED,
-    TAG_PREFIX_FORK_OF, TAG_PREFIX_FORK_TRUNK,
-};
-#[cfg(feature = "store")]
 pub use reactions::{
     apply_reaction, apply_reaction_as_actor, catalog_row_pk, ensure_reaction_tables,
     is_valid_unicode_emoji, list_reaction_catalog, parse_reaction_row_pk, reaction_row_pk,
     reactions_for_messages, reconcile_external_message_reactions,
     replace_provider_reaction_catalog, sanitize_reaction_image_url, sanitize_reaction_label,
     summarize_reaction_rows, validate_and_normalize_reaction_commit_ops, validate_provider_id,
-    validate_reaction_before_commit, validate_reaction_key, ExternalReactionInput,
-    MessageReaction, ReactOutcome, ReactReq, ReactionAction, ReactionCatalogEntry,
-    ReactionCatalogRow, ReactionCatalogView, ReactionKind, ReactionSummary,
-    DEFAULT_CATALOG_PROVIDER, DEFAULT_QUICK_REACTIONS, MAX_CATALOG_ITEMS_PER_PROVIDER,
-    MAX_QUICK_REACTIONS, MAX_REACTION_TABLE_QUERY_LIMIT, REACTION_KIND_CUSTOM,
-    REACTION_KIND_UNICODE, REACTION_SOURCE_LOCAL, TABLE_MESSAGE_REACTIONS, TABLE_REACTION_CATALOG,
+    validate_reaction_before_commit, validate_reaction_key, ExternalReactionInput, MessageReaction,
+    ReactOutcome, ReactReq, ReactionAction, ReactionCatalogEntry, ReactionCatalogRow,
+    ReactionCatalogView, ReactionKind, ReactionSummary, DEFAULT_CATALOG_PROVIDER,
+    DEFAULT_QUICK_REACTIONS, MAX_CATALOG_ITEMS_PER_PROVIDER, MAX_QUICK_REACTIONS,
+    MAX_REACTION_TABLE_QUERY_LIMIT, REACTION_KIND_CUSTOM, REACTION_KIND_UNICODE,
+    REACTION_SOURCE_LOCAL, TABLE_MESSAGE_REACTIONS, TABLE_REACTION_CATALOG,
+};
+#[cfg(feature = "store")]
+pub use read_markers::{
+    commit_with_monotonic_read_markers, ensure_read_marker_table, ops_touch_read_markers,
+    parse_read_marker_row_pk, read_marker_row_pk, validate_and_normalize_read_marker_commit_ops,
+    validate_read_marker_before_commit, validate_read_marker_scope_key, UiReadMarker,
+    MAX_READ_MARKER_SCOPE_KEY_BYTES, TABLE_UI_READ_MARKERS,
+};
+#[cfg(feature = "store")]
+pub use review_gate::{
+    check_not_self_approver, ReviewGate, DEFAULT_REQUIRED_APPROVALS, EDGE_APPROVES,
+    EDGE_ASSIGNED_TO, EDGE_REQUESTS_CHANGES, EDGE_REVIEW_BY,
+    EDGE_WORKING_ON, EVENT_REVIEW_CHANGES_REQUESTED, EVENT_TASK_APPROVED, REVIEW_GATE_NAME,
+};
+#[cfg(feature = "store")]
+pub use role_fork::{
+    canonicalize_json, compact_summary, consume_pending_tail_receipts,
+    derive_state_home_from_tape_path, fork_of_tag, fork_parent_of_actor, fork_parent_of_spec,
+    fork_parent_of_tags, fork_prefix_snapshot_path, fork_receipt_id, fork_trunk_tag,
+    format_fork_wake_prompt, format_receipt_line, format_tail_receipts_message, has_fork_inflight,
+    is_audit_noise_item, is_fork_actor, is_fork_actor_retired, is_fork_node, is_fork_process_env,
+    is_fork_spec, is_human_or_external_wake_item, is_live_detached_fork_pid, list_fork_receipts,
+    load_fork_prefix_snapshot, next_fork_principal, persist_fork_receipt,
+    record_actor_turn_checkpoint, retire_fork_actor, terminate_detached_fork_pid,
+    write_fork_prefix_snapshot, ConsumedForkReceipts, ForkPrefixSnapshot, ForkReceipt,
+    ForkReceiptStatus, ForkSkipReason, RoleForkConfig, RoleForkCoordinator, RoleForkPolicy,
+    TurnCheckpoint, WakeForkDecision, DEFAULT_MAX_TAIL_RECEIPTS, ENV_FORK_OF, ENV_FORK_ORIGIN_NODE,
+    ENV_FORK_ORIGIN_THREAD, ENV_FORK_PREFIX_PATH, ENV_FORK_PRINCIPAL, ENV_FORK_TURN_ID,
+    ENV_SWARM_AGENT, FORK_FOLLOWUP_SOURCE, FORK_PREFIX_SNAPSHOT_VERSION, FORK_RECEIPT_PREFIX,
+    FORK_RECOVERY_SOURCE, FORK_WAKE_PREFIX, MAX_FORK_PREFIX_SNAPSHOT_BYTES, MAX_FORK_PRINCIPAL_LEN,
+    MAX_RECEIPT_NODES, MAX_RECEIPT_SUMMARY_CHARS, META_FORKED_FROM_TURN_ID, META_FORK_OF,
+    META_FORK_ORIGIN_NODE, META_FORK_ORIGIN_THREAD, META_LAST_COMMITTED_PREFIX_PATH,
+    META_LAST_COMMITTED_SESSION_ID, META_LAST_COMMITTED_TAPE_PATH, META_LAST_COMMITTED_TURN_ID,
+    META_LAST_TURN_STATUS, META_LAST_TURN_SUMMARY, META_SESSION_ID, META_TAPE_STATE_HOME,
+    META_TRACE_ID, PAYLOAD_FORK_DISPATCH_ID, PAYLOAD_FORK_FOLLOWUP, PAYLOAD_FORK_RECOVERY,
+    TAG_FORK_RECEIPT, TAG_FORK_RECEIPT_CONSUMED, TAG_FORK_RECEIPT_DEFERRED,
+    TAG_FORK_RECEIPT_UNCONSUMED, TAG_PREFIX_FORK_OF, TAG_PREFIX_FORK_TRUNK,
+};
+#[cfg(feature = "store")]
+pub use role_pool::{
+    build_pool_child_spec, delete_role_pool, delete_role_pool_in_store, discover_principal_tape,
+    emit_role_slot_dispatched, finalize_role_slot_run, is_context_overflow_error,
+    is_live_detached_pool_child_pid, is_live_non_zombie_pid, is_live_pool_child_pid,
+    is_role_pool_suppressed, is_scope_terminal_status, load_role_pool_control_state,
+    normalize_pool_role, parse_role_pools_from_root, pool_principal_for_scope,
+    read_role_pools_snapshot, resolve_resume_target, resolve_role_pools, role_pool_resume_warning,
+    role_pools_snapshot_json, role_slot_key, set_role_pool_model, set_role_pool_stopped,
+    terminate_pool_child_pid, PoolSpawnRequest, ResolvedRolePool, RoleDispatchEntry,
+    RolePoolConfig, RolePoolConfigError, RolePoolControlState, RolePoolDeleteUpdate,
+    RolePoolModelUpdate, RolePoolSnapshot, RolePoolStopEntry, RolePoolStopReq, RolePoolStopUpdate,
+    RolePoolsSnapshot, RoleRunReceipt, RoleSlotExit, RoleSlotState, RoleSlotTerminalEvent,
+    RunOutcome, ScopeDispatchRecord, DEFAULT_POOL_MAX_CONCURRENT, EVENT_ROLE_COMPLETED,
+    EVENT_ROLE_DISPATCHED, EVENT_ROLE_ESCALATED, EVENT_ROLE_FAILED, EVENT_ROLE_POOL_RESUMED,
+    EVENT_ROLE_POOL_STOPPED, MAX_ROLE_RUN_RECEIPTS, STATE_ROLE_POOL_STOPPED_NODE_ID,
 };
 #[cfg(feature = "store")]
 pub use spare_quota::{
-    SpareDispatchRecord, SpareQuota, SpareQuotaBucketRow, SpareQuotaState,
+    classify_admission_class, classify_admission_class_with_state, classify_scope_node_admission,
+    evaluate_bucket_scale, is_interactive_role_name, is_quota_scale_enabled_in_config_root,
+    load_quota_scale_state, parse_virtual_model_aliases_from_root, quota_scale_query_for_node,
+    quota_scale_state_from_nodes, read_quota_scale_state, BucketScaleEntry, BucketScaleInput,
+    BucketScaleTransition, DreamWatermarkState, EffectiveQuotaCap, QuotaAdmissionClass,
+    QuotaHeadroomSignal, QuotaScaleConfig, QuotaScalePhase, QuotaScaleQuery, QuotaScaleState,
+    ScaleHold, SpareDispatchRecord, SpareQuota, SpareQuotaBucketRow, SpareQuotaModelRow,
+    SpareQuotaState, DEFAULT_DREAM_COOLDOWN_MS, DEFAULT_DREAM_MAX_INDEX_BYTES,
+    DEFAULT_DREAM_MAX_OBSERVATIONS, DEFAULT_DREAM_MIN_EVIDENCE_SESSIONS,
+    DEFAULT_QUOTA_BUCKET_STALE_AFTER_MS, DEFAULT_QUOTA_SCALE_COOLDOWN_MS,
+    DEFAULT_QUOTA_SCALE_FLOOR_PCT, DEFAULT_QUOTA_SCALE_HYSTERESIS_PCT,
+    DEFAULT_QUOTA_SCALE_MIN_CONCURRENT, DEFAULT_QUOTA_SCALE_START_PCT, DEFAULT_QUOTA_SCALE_STEPS,
     DEFAULT_SPARE_HIGH_PRIORITY_MAX, DEFAULT_SPARE_MAX_DISPATCH_PER_TICK,
     DEFAULT_SPARE_MIN_BACKLOG_PRIORITY, DEFAULT_SPARE_MIN_REMAINING_PCT,
-    DEFAULT_SPARE_RESET_HORIZON_MS, DEFAULT_SPARE_WAKE_ROLE_TAG, EVENT_TRACE_SPARE_QUOTA_DISPATCH,
-    SPARE_QUOTA_NAME, STATE_SPARE_QUOTA_DISPATCHED,
+    DEFAULT_SPARE_RESET_HORIZON_MS, DEFAULT_SPARE_WAKE_ROLE_TAG, EVENT_TRACE_QUOTA_SCALE_CHANGED,
+    EVENT_TRACE_SPARE_QUOTA_DISPATCH, EVENT_TRACE_SPARE_QUOTA_DREAM, FULL_SCALE_BPS,
+    QUOTA_SCALE_P0_RESERVE_SLOTS, SPARE_QUOTA_NAME, STATE_SPARE_QUOTA_DISPATCHED,
+    STATE_SPARE_QUOTA_DREAM, STATE_SPARE_QUOTA_SCALE, STATE_SPARE_QUOTA_SCALE_NODE_ID,
+};
+#[cfg(feature = "store")]
+pub use schema::{
+    branch_node_kind, canonicalize_write_edge_kind, goal_node_kind, message_node_kind,
+    note_node_kind, register_swarm_graph_schemas, register_swarm_schemas_on_store,
+    require_canonical_write_edge_kind, AboutEdge, BlocksEdge, BranchGraphNode, ChildOfEdge,
+    ClaimsEdge, DerivedFromEdge, DismissesEdge, ForkedFromEdge, GoalGraphNode, LeadsEdge, MessageGraphNode, NoteGraphNode,
+    ProposesEdge, RelatesToEdge, RepliesToEdge, StepOfEdge, SubscribesEdge, SupersededByEdge,
+    SwarmSchemaProvider, GOAL_ALLOWED_STATUS_TAGS,
 };
 #[cfg(feature = "store")]
 pub use store_util::status_of;
 #[cfg(feature = "store")]
-pub use task_dag::{
-    reconcile_dependency_event, resolve_node_watch_enabled, try_unblock_node,
-    unblock_ready_dependents, NodeWatch, NodeWatchConfig, TaskDag, UnblockedNode,
-    DEFAULT_NODE_WATCH_ACTOR, DEFAULT_NODE_WATCH_CAS_RETRIES, EVENT_NODE_UNBLOCKED,
-    EVENT_TASK_UNBLOCKED, STATUS_BLOCKED, STATUS_DONE, STATUS_IN_PROGRESS, STATUS_TODO,
-    TASK_DAG_NAME,
-};
-#[cfg(feature = "store")]
-pub use role_pool::{
-    build_pool_child_spec, discover_principal_tape, is_context_overflow_error,
-    is_live_detached_pool_child_pid, is_live_non_zombie_pid, is_live_pool_child_pid,
-    is_scope_terminal_status, normalize_pool_role,
-    parse_role_pools_from_root, pool_principal_for_scope, read_role_pools_snapshot,
-    resolve_resume_target, resolve_role_pools, role_slot_key, set_role_pool_model,
-    terminate_pool_child_pid, PoolBinding,
-    PoolScope, PoolSpawnRequest, ResolvedRolePool, RoleDispatchEntry, RoleLifecycle,
-    RolePoolConfig, RolePoolConfigError, RolePoolModelUpdate, RolePoolSnapshot, RolePoolsSnapshot,
-    RoleRunReceipt, RoleSlotState, RunOutcome, ScopeDispatchRecord, WorkspaceMode,
-    DEFAULT_POOL_MAX_CONCURRENT, EVENT_ROLE_COMPLETED, EVENT_ROLE_DISPATCHED, EVENT_ROLE_ESCALATED,
-    EVENT_ROLE_FAILED, MAX_ROLE_RUN_RECEIPTS,
-};
-#[cfg(feature = "store")]
 pub use task_dispatch::{
-    external_pause_state_ids, extract_task_file_scopes, lock_node_id_for_task, plan_dispatch_cycle,
-    CanaryPromotionGate, CmdCanaryPromotionGate, DispatchLedger, DispatchPlan, DispatchSweepReport,
-    GateError, PlannedDispatch, PromotionReceipt, StaleWorkerFailure, SubmitReceipt,
-    TaskDispatchConfig, TaskDispatchRecord, TaskDispatcher, DEFAULT_LOCK_TTL_MS,
-    DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MAX_CONSECUTIVE_FAILURES,
-    DEFAULT_MAX_ORPHAN_REVIEW_REWAKES, DEFAULT_ORPHAN_REVIEW_GRACE_MS, DEFAULT_POLL_INTERVAL_SECS,
-    DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS, EVENT_TASK_CIRCUIT_OPEN, EVENT_TASK_DISPATCHED,
-    EVENT_TASK_DISPATCH_FAILED, EVENT_TASK_DISPATCH_PAUSE, EVENT_TASK_DISPATCH_RESUME,
-    EVENT_TASK_PROMOTED, GATE_TEMPFAIL_EXIT_CODE, RESOLUTION_ALREADY_SHIPPED,
+    external_pause_state_ids, extract_task_file_scopes, is_task_user_stopped,
+    lock_node_id_for_task, plan_dispatch_cycle, preflight_worker_lifecycle, DispatchLedger,
+    DispatchPauseNotice, DispatchPlan, DispatchSweepReport, PlannedDispatch, StaleWorkerFailure,
+    TaskDispatchConfig, TaskDispatchRecord, TaskDispatcher, WorkerLifecycleAction,
+    WorkerLifecycleError, WorkerLifecycleOutcome, WorkerLifecyclePreflight,
+    WorkerLifecyclePreflightReq, DEFAULT_LOCK_TTL_MS, DEFAULT_MAX_CONCURRENT_TASKS,
+    DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_MAX_ORPHAN_REVIEW_REWAKES,
+    DEFAULT_ORPHAN_REVIEW_GRACE_MS, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS,
+    EVENT_TASK_CIRCUIT_OPEN, EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_FAILED,
+    EVENT_TASK_DISPATCH_PAUSE, EVENT_TASK_DISPATCH_RESUME, EVENT_TASK_PROMOTED,
+    PARKED_STAGE_CANARY, PARKED_STAGE_STOPPED, RESOLUTION_ALREADY_SHIPPED,
     STATE_TASK_DISPATCH_PAUSE, STATE_TASK_DISPATCH_STATE, TAG_CIRCUIT_OPEN, TAG_PARKED,
     TAG_STATUS_APPROVED, TAG_STATUS_IN_REVIEW, TASK_DISPATCH_NAME,
 };
 #[cfg(feature = "store")]
 pub use tools::{
-    attach_oop_swarm_domain_tools, register_swarm_domain_tools, swarm_domain_tool_door,
-    MergeTagsToolArgs, NodeMergeToolArgs, SimilarTagsToolArgs, SWARM_DOMAIN_TOOL_NAMES,
+    attach_oop_swarm_domain_tools, register_swarm_domain_tools, register_waiting_pulse_collector,
+    swarm_domain_tool_door, MergeTagsToolArgs, NodeMergeToolArgs, SimilarTagsToolArgs,
+    SWARM_DOMAIN_TOOL_NAMES,
+};
+#[cfg(feature = "store")]
+pub use waiting::{
+    classify_human_attention, classify_human_attention_for, collect_wait_targets,
+    collect_waiting_for_pulse, collect_waiting_tags, infer_default_human_attention,
+    is_attention_tag, is_human_wait_tag, is_human_wait_tag_for, is_terminal_wait_status,
+    is_waiting_tag, list_active_waits, load_waiting_tag_sources, node_is_stalled,
+    node_should_clear_waits, node_supports_awaits_edge, node_wait_requester, parse_waiting_tags,
+    plan_waiting_tag_ops_async,
+    project_wait_targets, project_waiting_on, project_waiting_on_with_entries,
+    reconcile_waiting_after_commit, register_waiting_graph_schemas, set_waiting_on,
+    set_waiting_on_typed, target_from_waiting_tag, task_has_human_reviewer, validate_wait_reason,
+    validate_waiting_before_commit, validate_waiting_before_commit_async, validate_waiting_tag,
+    validate_waiting_tags, wait_tag_to_actor_handle, wait_target_for_actor,
+    waiting_human_tags_for_handles, ActiveWaitNode, ActiveWaitNodeKind, ActiveWaitsSnapshot,
+    AttentionReason, AwaitsEdge, SetWaitingOnReq, SetWaitingOnResult, WaitEventCtx, WaitTagDelta,
+    WaitTarget, WaitTargetKind, WaitTargetView, WaitingError, WaitingGraphSchemas,
+    ATTENTION_TAG_PREFIX, EDGE_KIND_AWAITS, EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED,
+    MAX_WAIT_REASON_LEN, MAX_WAIT_TARGETS_PER_NODE, PULSE_COLLECT_WAITING, PULSE_SOURCE_WAITING,
+    TERMINAL_WAIT_STATUSES, WAITING_TAG_PREFIX, WAIT_REASON_CHANGES_REQUESTED,
+    WAIT_REASON_CLEARED, WAIT_REASON_CLOSED, WAIT_REASON_DECIDED, WAIT_REASON_REPLACED,
+    WAIT_REASON_REPLIED, WAIT_REASON_REVIEWED, WAIT_REASON_REVIEW_REQUESTED,
 };
 #[cfg(feature = "store")]
 pub use wake_router::{
@@ -355,10 +486,8 @@ pub const SWARM_NAME: &str = "swarm";
 #[cfg(feature = "store")]
 pub const SWARM_STORE_GROUPS: &[&str] = &[
     ACTOR_LIVENESS_NAME,
-    TASK_DAG_NAME,
     PATH_LOCKS_NAME,
     REVIEW_GATE_NAME,
-    POOL_CAPS_NAME,
     WAKE_ROUTER_NAME,
     ATTENTION_CAP_NAME,
     SPARE_QUOTA_NAME,
@@ -366,12 +495,19 @@ pub const SWARM_STORE_GROUPS: &[&str] = &[
     GOAL_SYNC_NAME,
 ];
 
-/// Store-scoped convenience bundle registering the ten OSS multi-agent coordination plugins
+#[cfg(feature = "store")]
+fn default_disabled_goal_sync() -> GoalSync {
+    let mut g = GoalSync::default();
+    g.enabled = false;
+    g
+}
+
+/// Store-scoped convenience bundle registering the OSS multi-agent coordination plugins
 /// onto a Store hook `Context` (`name() == "swarm"`), each individually disableable as an atomic
-/// `core::Plugin` group.
+/// `core::Plugin` group (`plugins/tasks` is the sole owner of `TaskDag` and `goal_sync` is opt-in).
 #[cfg(feature = "store")]
 #[derive(
-    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+    Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
 #[serde(deny_unknown_fields)]
 pub struct Swarm {
@@ -380,13 +516,9 @@ pub struct Swarm {
     #[serde(default)]
     pub actor_liveness: ActorLiveness,
     #[serde(default)]
-    pub task_dag: TaskDag,
-    #[serde(default)]
     pub path_locks: PathLocks,
     #[serde(default)]
     pub review_gate: ReviewGate,
-    #[serde(default)]
-    pub pool_caps: PoolCaps,
     #[serde(default)]
     pub wake_router: WakeRouter,
     #[serde(default)]
@@ -395,8 +527,35 @@ pub struct Swarm {
     pub spare_quota: SpareQuota,
     #[serde(default)]
     pub channel_policy: ChannelPolicy,
-    #[serde(default)]
+    #[serde(default = "default_disabled_goal_sync")]
     pub goal_sync: GoalSync,
+}
+
+#[cfg(feature = "store")]
+impl Default for Swarm {
+    fn default() -> Self {
+        Self {
+            disabled: Vec::new(),
+            actor_liveness: ActorLiveness::default(),
+            path_locks: PathLocks::default(),
+            review_gate: ReviewGate::default(),
+            wake_router: WakeRouter::default(),
+            attention_cap: AttentionCap::default(),
+            spare_quota: SpareQuota::default(),
+            channel_policy: ChannelPolicy::default(),
+            goal_sync: default_disabled_goal_sync(),
+        }
+    }
+}
+
+#[cfg(feature = "store")]
+impl impromptu_store::GraphSchemaProvider for Swarm {
+    fn register_graph_schemas(
+        &self,
+        registry: &mut impromptu_store::GraphSchemaRegistry,
+    ) -> Result<(), String> {
+        schema::register_swarm_graph_schemas(registry)
+    }
 }
 
 #[cfg(feature = "store")]
@@ -422,6 +581,7 @@ impl Swarm {
         let mut cfg = Self::from_config_value(val)?;
         cfg.wake_router = cfg.wake_router.with_config_path(host.config_path.clone())?;
         cfg.review_gate = cfg.review_gate.with_config_path(host.config_path.clone())?;
+        cfg.spare_quota = cfg.spare_quota.with_config_path(host.config_path.clone())?;
         Ok(cfg)
     }
 
@@ -435,6 +595,7 @@ impl Swarm {
                 ));
             }
         }
+        self.spare_quota.validate()?;
         Ok(())
     }
 
@@ -462,40 +623,83 @@ impl impromptu_core::Plugin for Swarm {
                         async move {
                             let (caller, ops) =
                                 store_util::parse_before_commit(&inp.event.payload)?;
+                            let preconditions: Vec<impromptu_store::Precondition> =
+                                match inp.event.payload.get("preconditions") {
+                                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                                        format!("invalid store.commit.before preconditions: {e}")
+                                    })?,
+                                    None => Vec::new(),
+                                };
                             guard
                                 .validate_commit_async(
                                     &caller,
-                                    &[],
+                                    &preconditions,
                                     &ops,
                                     &std::collections::BTreeSet::new(),
                                     &state,
                                 )
                                 .await
                                 .map_err(|e| e.to_string())?;
+                            for op in &ops {
+                                if let impromptu_store::CommitOp::PutEdge { kind, .. } = op {
+                                    schema::require_canonical_write_edge_kind(kind.as_deref())?;
+                                }
+                            }
                             reactions::validate_reaction_before_commit(&caller, &ops)
                                 .map_err(|e| e.to_string())?;
+                            read_markers::validate_read_marker_before_commit(&caller, &ops)
+                                .map_err(|e| e.to_string())?;
+                            waiting::validate_waiting_before_commit_async(&caller, &ops, &state)
+                                .await?;
                             Ok(impromptu_core::Output::default())
                         }
                     },
                 )
                 .with_priority(impromptu_store::PROTECTED_WRITES_PRIORITY),
-                "Enforce swarm actor-subject edge and supervisor control-event caller invariants.",
+                "Enforce swarm actor-subject edge, supervisor control-event, and canonical waiting:* tag invariants.",
                 &[],
-                &[],
+                &["node:*"],
                 &[],
                 &["store"],
             )
             .with_meta_field(
                 "isolated_edge_kinds",
-                serde_json::json!([conversation::EDGE_KIND_FORKED_FROM, edges::EDGE_KIND_CLAIMS]),
+                serde_json::json!([
+                    conversation::EDGE_KIND_FORKED_FROM,
+                    edges::EDGE_KIND_CLAIMS,
+                    edges::EDGE_KIND_DERIVED_FROM,
+                ]),
             ),
         );
-        let groups: [&dyn impromptu_core::Plugin; 10] = [
+        if !(self.is_group_enabled(WAKE_ROUTER_NAME) && self.wake_router.enabled) {
+            ctx.func(impromptu_core::annotate_contract(
+                impromptu_core::Func::on(
+                    "swarm.waiting_reconcile",
+                    [impromptu_store::EVENT_STORE_COMMIT_AFTER],
+                    |inp: impromptu_core::Input, state: Option<impromptu_core::StateFn>| async move {
+                        let Some(sf) = state else {
+                            return Ok(impromptu_core::Output::default());
+                        };
+                        let mut out = impromptu_core::Output::default();
+                        if let Some(ev) =
+                            waiting::reconcile_waiting_after_commit(&inp.event.payload, &sf).await?
+                        {
+                            out = out.with_emit(ev);
+                        }
+                        Ok(out)
+                    },
+                ),
+                "Reconcile waiting:* tags from services request/resolve events and terminal closes when wake_router is disabled.",
+                &[],
+                &["node:*", "edges?*", "tag_entries:*"],
+                &[],
+                &["store"],
+            ));
+        }
+        let groups: [&dyn impromptu_core::Plugin; 8] = [
             &self.actor_liveness,
-            &self.task_dag,
             &self.path_locks,
             &self.review_gate,
-            &self.pool_caps,
             &self.wake_router,
             &self.attention_cap,
             &self.spare_quota,
@@ -514,21 +718,15 @@ impl impromptu_core::Plugin for Swarm {
 /// Shared typed Store-hook state query & batch projection utilities for downstream store plugins.
 #[cfg(feature = "store")]
 pub mod store_util {
+    use impromptu_core::plugin::{
+        CallbackDecl, CallbackMode, EmitMsg, EventParams, HelloParams, PluginPeerSlot, StateView,
+    };
+    use impromptu_core::rpc::{RpcError, RpcErrorCode};
     use impromptu_core::{
         lock_or_recover, matches_event, BoxFut, Context, Event, Func, Input, Plugin, StateFn,
     };
-    use impromptu_core::plugin::{
-        CallbackDecl,
-        CallbackMode,
-        EmitMsg,
-        EventParams,
-        HelloParams,
-        PluginPeerSlot,
-        StateView,
-    };
-    use impromptu_turn::plugin::{EventHandleResult, PluginBuilder};
-    use impromptu_core::rpc::{RpcError, RpcErrorCode};
     use impromptu_store::{normalize_tags, CommitOp, Edge, Node, StoreEvent};
+    use impromptu_turn::plugin::{EventHandleResult, PluginBuilder};
     use serde::de::DeserializeOwned;
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -867,13 +1065,24 @@ pub mod store_util {
         for (group, entry) in group_configs {
             if entry.enabled {
                 disabled.retain(|d| !d.trim().eq_ignore_ascii_case(group));
-            } else if !disabled.iter().any(|d| d.trim().eq_ignore_ascii_case(group)) {
-                disabled.push(group.clone());
-            }
-            if !entry.config.is_null()
-                && !entry.config.as_object().is_some_and(serde_json::Map::is_empty)
-            {
-                obj.insert(group.clone(), entry.config.clone());
+                if group.eq_ignore_ascii_case(crate::GOAL_SYNC_NAME) {
+                    let mut group_obj = entry.config.as_object().cloned().unwrap_or_default();
+                    group_obj.entry("enabled").or_insert(Value::Bool(true));
+                    obj.insert(group.clone(), Value::Object(group_obj));
+                } else if !entry.config.is_null()
+                    && !entry.config.as_object().is_some_and(serde_json::Map::is_empty)
+                {
+                    obj.insert(group.clone(), entry.config.clone());
+                }
+            } else {
+                if !disabled.iter().any(|d| d.trim().eq_ignore_ascii_case(group)) {
+                    disabled.push(group.clone());
+                }
+                if !entry.config.is_null()
+                    && !entry.config.as_object().is_some_and(serde_json::Map::is_empty)
+                {
+                    obj.insert(group.clone(), entry.config.clone());
+                }
             }
         }
         obj.insert(
@@ -924,9 +1133,6 @@ pub mod store_util {
         let from_hello = Arc::clone(&from_config);
         let from_reload = Arc::clone(&from_config);
         let slot_ev = slot.clone();
-        // Give `swarm`'s `store.commit.before` callback headroom for `ReviewGate`'s 15s
-        // `[swarm.review_fast_track]` diff check while staying below the 30s Store RPC timeout.
-        const SWARM_BEFORE_COMMIT_TIMEOUT_MS: u64 = 20_000;
         let cbs: Vec<CallbackDecl> = consumed_events
             .iter()
             .map(|pat| CallbackDecl {
@@ -934,9 +1140,6 @@ pub mod store_util {
                 mode: CallbackMode::Blocking,
                 state: StateView::Full,
                 include_state: true,
-                timeout_ms: (name == crate::SWARM_NAME
-                    && *pat == impromptu_store::EVENT_STORE_COMMIT_BEFORE)
-                    .then_some(SWARM_BEFORE_COMMIT_TIMEOUT_MS),
                 ..CallbackDecl::default()
             })
             .collect();
@@ -947,8 +1150,8 @@ pub mod store_util {
                              factory: &Arc<F>,
                              target: &Arc<RwLock<Vec<Arc<Func>>>>|
          -> Result<Vec<String>, RpcError> {
-            let plugin = factory(merged, host)
-                .map_err(|m| RpcError::new(RpcErrorCode::InvalidParams, m))?;
+            let plugin =
+                factory(merged, host).map_err(|m| RpcError::new(RpcErrorCode::InvalidParams, m))?;
             let mut ctx = Context::new();
             plugin.register(&mut ctx).map_err(|m| RpcError::new(RpcErrorCode::InvalidParams, m))?;
             let active_groups: Vec<String> = ctx.funcs.iter().map(|f| f.name.clone()).collect();
@@ -982,8 +1185,7 @@ pub mod store_util {
                 async move {
                     let merged = merge_store_group_configs(&params.config, &params.group_configs);
                     let host = host_reload.read().unwrap_or_else(|e| e.into_inner()).clone();
-                    let active_groups =
-                        rebuild_funcs(&merged, &host, &from_reload, &funcs_reload)?;
+                    let active_groups = rebuild_funcs(&merged, &host, &from_reload, &funcs_reload)?;
                     let events = if active_groups.is_empty() { Vec::new() } else { cbs_reload };
                     Ok(impromptu_core::plugin::ConfigReloadResult {
                         ok: true,

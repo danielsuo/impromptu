@@ -10,6 +10,7 @@ import { defineList } from '@imp/components/list.js';
 import '@imp/components/popover.js';
 import { defineRow } from '@imp/components/row.js';
 import { DEFAULT_WORKING_HOLD_MS, createMoodTracker, projectAgents, projectStoreGraph, resolveViewerHandle, } from './graph.js';
+import { collectProfileContext, createAgentLink, setMentionText } from './tokens.js';
 import { acquireSwarmBus, attachControlTooltip, collectGraphEdges, makeIconEl, navigateSwarm, observeParams, queryNodes, } from './message_body.js';
 export const SWARM_AGENTS_PET_KIND = 'swarm.agents_pet';
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -36,7 +37,7 @@ export const SWARM_AGENTS_PET_MANIFEST = Object.freeze({
     mode: 'module',
     entry: 'ui/dist/agents_pet.js',
     slot: 'bottom-nav',
-    order: 20,
+    order: 40,
     paramsSchema: SWARM_AGENTS_PET_PARAMS_SCHEMA,
     capabilities: Object.freeze({
         capabilities: Object.freeze(['ui.read', 'ui.navigate', 'state.read']),
@@ -252,9 +253,22 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
             dot.textContent = a.stateLabel;
             const body = doc.createElement('div');
             body.className = 'swarm-pet-pop-row-main';
-            const idEl = Object.assign(doc.createElement('span'), { className: 'swarm-pet-pop-id', textContent: `@${a.id}` });
+            const openAgent = (handle) => {
+                setPopoverOpen(false);
+                navigateSwarm(doc, bus, ctx, { view: 'agents', agent: handle, human: '', focus: '' });
+            };
+            const openHuman = (human) => {
+                setPopoverOpen(false);
+                navigateSwarm(doc, bus, ctx, { view: 'agents', agent: '', human, focus: '' });
+            };
+            const idEl = createAgentLink(doc, a.id, {
+                className: 'swarm-pet-pop-id',
+                onOpenAgent: openAgent,
+                signal: sig,
+            });
             const detail = a.attentionReason || a.activeForm || a.activitySummary || a.role || a.stateLabel;
-            const subEl = Object.assign(doc.createElement('span'), { className: 'swarm-pet-pop-detail', textContent: detail });
+            const subEl = Object.assign(doc.createElement('span'), { className: 'swarm-pet-pop-detail' });
+            setMentionText(subEl, detail, { onOpenAgent: openAgent, onOpenHuman: openHuman, getProfileContext: () => latestProfileCtx, signal: sig });
             body.append(idEl, subEl);
             row.append(dot, body);
             return row;
@@ -378,9 +392,10 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
                 navigateSwarm(doc, bus, ctx, { view: 'chat', focus: a.activeMessageId });
             }
             else {
-                navigateSwarm(doc, bus, ctx, { view: 'agents', q: `@${a.id}` });
+                navigateSwarm(doc, bus, ctx, { view: 'agents', agent: a.id, human: '', focus: '' });
             }
         }, { signal: sig });
+        let latestProfileCtx;
         const tracker = createMoodTracker({
             ...(mountOpts.staleAfterMs !== undefined ? { staleAfterMs: mountOpts.staleAfterMs } : {}),
             ...(mountOpts.offlineTtlMs !== undefined ? { offlineTtlMs: mountOpts.offlineTtlMs } : {}),
@@ -392,9 +407,13 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
             const aq = actorsQuery.value;
             const mq = msgQuery.value;
             const params = paramsSig.value;
+            const syncVal = ctx.state.sync?.value;
             const pNow = typeof params['now'] === 'number' && Number.isFinite(params['now']) ? params['now'] : null;
+            const syncedNow = syncVal?.phase === 'offline' && typeof syncVal.lastSyncedAt === 'number' && Number.isFinite(syncVal.lastSyncedAt)
+                ? syncVal.lastSyncedAt
+                : null;
             void nowSig.value;
-            const nowMs = pNow ?? (mountOpts.now ?? Date.now)();
+            const nowMs = pNow ?? syncedNow ?? (mountOpts.now ?? Date.now)();
             const pQuiet = typeof params['quiet'] === 'boolean' ? params['quiet'] : null;
             const quietSetting = pQuiet ?? quietPersisted.value;
             const staticPose = quietSetting || reducedMotion.value;
@@ -408,6 +427,7 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
                 : resolveViewerHandle(mountOpts.getViewerUserName?.());
             const edges = collectGraphEdges(ctx.state, mq.items, aq.items, undefined, mountOpts.getEdges);
             const graph = mq.items.length > 0 ? projectStoreGraph(mq.items, edges, { selfId }) : null;
+            latestProfileCtx = collectProfileContext(aq.items, graph?.messagesById.values(), selfId);
             const agents = projectAgents(aq.items, edges, nowMs, {
                 ...(staleAfterMs !== undefined ? { staleAfterMs } : {}),
                 ...(offlineTtlMs !== undefined ? { offlineTtlMs } : {}),

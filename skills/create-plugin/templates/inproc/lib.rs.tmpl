@@ -1,0 +1,84 @@
+//! In-process `{{PASCAL}}` plugin (`plugins/{{NAME}}`) implementing `impromptu_core::Plugin`.
+
+use impromptu_core::contracts::annotate_contract;
+use impromptu_core::{Context, Func, Output, Plugin};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const PLUGIN_NAME: &str = "{{NAME}}";
+pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const START_HOOK_NAME: &str = "{{SNAKE}}.on_start";
+
+/// Typed configuration for [`{{PASCAL}}`] (matches `plugin.toml` `config_schema`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct {{PASCAL}}Config {
+    pub enabled: bool,
+    pub label: String,
+}
+
+impl Default for {{PASCAL}}Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            label: PLUGIN_NAME.to_string(),
+        }
+    }
+}
+
+impl {{PASCAL}}Config {
+    /// Validates configuration invariants fail-closed before installation.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.label.trim().is_empty() {
+            return Err(format!("{PLUGIN_NAME}: config.label must not be empty"));
+        }
+        Ok(())
+    }
+
+    /// Parses and validates a JSON configuration object without silent defaults on error.
+    pub fn from_json_value(value: &Value) -> Result<Self, String> {
+        let cfg: Self = serde_json::from_value(value.clone())
+            .map_err(|e| format!("{PLUGIN_NAME}: invalid config: {e}"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+/// Atomic in-process `{{PASCAL}}` plugin group with zero sibling-plugin coupling.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct {{PASCAL}} {
+    pub config: {{PASCAL}}Config,
+}
+
+impl {{PASCAL}} {
+    pub fn new(config: {{PASCAL}}Config) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self { config })
+    }
+}
+
+impl Plugin for {{PASCAL}} {
+    fn name(&self) -> &str {
+        PLUGIN_NAME
+    }
+
+    fn register(&self, ctx: &mut Context) -> Result<(), String> {
+        self.config.validate()?;
+        ctx.extensions.insert(self.config.clone());
+        if !self.config.enabled {
+            return Ok(());
+        }
+        let hook = annotate_contract(
+            Func::on(START_HOOK_NAME, ["app.start"], |_inp, _state| async {
+                Ok(Output::default())
+            }),
+            "Handle app.start for {{NAME}}.",
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        ctx.func(hook);
+        Ok(())
+    }
+}

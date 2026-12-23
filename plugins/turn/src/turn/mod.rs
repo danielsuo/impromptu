@@ -9,12 +9,12 @@ mod wire;
 
 pub use context::{
     effective_turn_directive, event_is_non_turn, event_triggers_turn, overlay_state_keys,
-    ContextTurnExt, EventPartsExt, InputTurnExt, ModelSlot, OutputTurnExt, SystemPrompt,
-    ToolParts, TrustedConfig, TurnForkHook,
+    ContextTurnExt, EventPartsExt, InputTurnExt, ModelSlot, OutputTurnExt, PinnedWireToolSpecs,
+    SystemPrompt, ToolParts, TrustedConfig, TurnForkHook,
 };
 pub use model::{
-    schema_for, ChunkSink, DoorClass, JsonSchema, Message, Model, ModelReply, Part, StreamChunk,
-    ToolCall, ToolResult,
+    schema_for, ChunkSink, DoorClass, JsonSchema, Message, Model, ModelReply, Part,
+    ReasoningEffort, StreamChunk, TokenJob, ToolCall, ToolResult,
 };
 pub use state::{StatePatch, StepDecision, TurnDirective, TurnMutation, TurnPark, TurnState};
 pub use wire::{

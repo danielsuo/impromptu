@@ -4,383 +4,186 @@
  * Unified pointer, touch, pen, keyboard, and assistive-technology click-commit press primitive.
  * Domain-free, zero-dependency headless behavior (`ui/SPEC.md` §3.1).
  */
-const FINE_SLOP_PX = 4;
-const TOUCH_SLOP_PX = 10;
-const TOUCH_HIGHLIGHT_DELAY_MS = 45;
-const LONG_PRESS_MS = 500;
-const MODALITY_TTL_MS = 500;
-const SUPPRESS_CLICK_TTL_MS = 400;
-const NATIVE_BUTTON_INPUT_TYPES = new Set(['button', 'submit', 'reset', 'image']);
-const NATIVE_SPACE_INPUT_TYPES = new Set(['button', 'submit', 'reset', 'image', 'checkbox', 'radio']);
-function nowMs() {
-    return typeof performance !== 'undefined' ? performance.now() : Date.now();
-}
-function pointerModality(pointerType) {
-    if (pointerType === 'touch' || pointerType === 'pen')
-        return pointerType;
-    return 'mouse';
-}
-function isNativeEnterTarget(el) {
-    const tag = el.tagName;
-    if (tag === 'BUTTON' || tag === 'SUMMARY')
-        return true;
-    if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href'))
-        return true;
-    if (tag === 'INPUT') {
-        return NATIVE_BUTTON_INPUT_TYPES.has(el.type.toLowerCase());
-    }
-    return false;
-}
-function isNativeSpaceTarget(el) {
-    const tag = el.tagName;
-    if (tag === 'BUTTON' || tag === 'SUMMARY')
-        return true;
-    if (tag === 'INPUT') {
-        return NATIVE_SPACE_INPUT_TYPES.has(el.type.toLowerCase());
-    }
-    return false;
-}
-function isLinkWithoutButtonRole(el) {
-    const tag = el.tagName;
-    return (tag === 'A' || tag === 'AREA') && el.hasAttribute('href') && el.getAttribute('role') !== 'button';
-}
-function isNestedInteractiveTarget(host, target) {
-    if (!(target instanceof Element) || target === host)
-        return false;
-    const hit = target.closest('button, input, textarea, select, summary, a[href], area[href], [contenteditable=""], [contenteditable="true"]');
-    return hit !== null && hit !== host && host.contains(hit);
-}
-function isPointInside(el, x, y) {
-    const rect = el.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0)
-        return true;
-    return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
-}
-function isComposingKey(ev) {
-    return ev.isComposing || ev.keyCode === 229 || ev.key === 'Process' || ev.key === 'Dead';
-}
-export function attachPress(el, opts) {
-    const { signal } = opts;
-    if (signal.aborted)
+const BTN = new Set(['button', 'submit', 'reset', 'image']), SPC = new Set([...BTN, 'checkbox', 'radio']), now = () => typeof performance !== 'undefined' ? performance.now() : Date.now(), pm = (t) => t === 'touch' || t === 'pen' ? t : 'mouse', isLnk = (el) => (el.tagName === 'A' || el.tagName === 'AREA') && el.hasAttribute('href'), isNat = (el, s, lnk = !1) => {
+    let t = el.tagName;
+    return t === 'BUTTON' || t === 'SUMMARY' || (lnk && isLnk(el)) || (t === 'INPUT' && s.has(el.type.toLowerCase()));
+}, nested = (h, t) => {
+    if (!(t instanceof Element) || t === h)
+        return !1;
+    let k = t.closest('button,input,textarea,select,summary,a[href],area[href],[contenteditable=""],[contenteditable="true"]');
+    return !!k && k !== h && h.contains(k);
+}, inBox = (el, x, y) => {
+    let r = el.getBoundingClientRect();
+    return (!r.width && !r.height) || (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+}, on = (t, e, f, o) => t.addEventListener(e, f, o), isSp = (k) => k === ' ' || k === 'Spacebar';
+export function attachPress(el, o) {
+    let sig = o.signal;
+    if (sig.aborted)
         return;
-    const doc = el.ownerDocument;
-    const win = doc.defaultView;
-    let pressed = false;
-    let activePointer = null;
-    let highlightTimer = null;
-    let longPressTimer = null;
-    let committedPointer = null;
-    let pendingKeyboardUntil = 0;
-    let suppressClickUntil = 0;
-    let spaceActive = false;
-    let spaceCanceled = false;
-    let enterActive = false;
-    const isDisabled = () => Boolean(opts.disabled?.()) ||
-        el.inert ||
-        el.hasAttribute('disabled') ||
-        el.getAttribute('aria-disabled') === 'true';
-    const makeEvent = (modality, src) => ({
-        target: el,
-        modality,
-        shiftKey: src.shiftKey,
-        metaKey: src.metaKey,
-        ctrlKey: src.ctrlKey,
-        altKey: src.altKey,
-    });
-    const setPressed = (next) => {
-        if (pressed === next)
+    let doc = el.ownerDocument, win = doc.defaultView, so = { signal: sig }, po = { passive: !0, signal: sig }, pr = !1, ap = null, ht = null, lt = null, cp = null, ku = 0, su = 0, sa = !1, sc = !1, ea = !1, dis = () => !!o.disabled?.() || el.inert || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true', mk = (modality, s) => ({ target: el, modality, shiftKey: s.shiftKey, metaKey: s.metaKey, ctrlKey: s.ctrlKey, altKey: s.altKey }), setP = (n) => { if (pr !== n) {
+        pr = n;
+        el.toggleAttribute('data-pressed', n);
+        o.onPressChange?.(n);
+    } }, clrT = () => { if (ht !== null) {
+        clearTimeout(ht);
+        ht = null;
+    } if (lt !== null) {
+        clearTimeout(lt);
+        lt = null;
+    } }, rel = () => { clrT(); if (ap) {
+        let c = ap.c;
+        ap = null;
+        c.abort();
+    } }, sup = () => { su = now() + 400; }, unP = () => { if (!sa && !ea)
+        setP(!1); }, cxl = () => { if (ap && !ap.xld) {
+        ap.xld = !0;
+        clrT();
+        cp = null;
+        unP();
+    } }, ab = (s) => { if (ap) {
+        ap.xld = !0;
+        rel();
+        cp = null;
+        if (s)
+            sup();
+        unP();
+    } };
+    on(el, 'pointerdown', (r) => {
+        let e = r;
+        if (dis() || !e.isPrimary || nested(el, e.target) || (e.pointerType === 'mouse' ? e.button !== 0 : e.button > 0))
             return;
-        pressed = next;
-        el.toggleAttribute('data-pressed', next);
-        opts.onPressChange?.(next);
-    };
-    const clearTimers = () => {
-        if (highlightTimer !== null) {
-            clearTimeout(highlightTimer);
-            highlightTimer = null;
-        }
-        if (longPressTimer !== null) {
-            clearTimeout(longPressTimer);
-            longPressTimer = null;
-        }
-    };
-    const releaseActivePointer = () => {
-        clearTimers();
-        if (activePointer !== null) {
-            const ctrl = activePointer.controller;
-            activePointer = null;
-            ctrl.abort();
-        }
-    };
-    const markPointerCanceled = () => {
-        if (activePointer === null || activePointer.canceled)
-            return;
-        activePointer.canceled = true;
-        clearTimers();
-        committedPointer = null;
-        if (!spaceActive && !enterActive) {
-            setPressed(false);
-        }
-    };
-    const abortPointerPress = (suppressClick) => {
-        if (activePointer === null)
-            return;
-        activePointer.canceled = true;
-        releaseActivePointer();
-        committedPointer = null;
-        if (suppressClick) {
-            suppressClickUntil = nowMs() + SUPPRESS_CLICK_TTL_MS;
-        }
-        if (!spaceActive && !enterActive) {
-            setPressed(false);
-        }
-    };
-    el.addEventListener('pointerdown', (ev) => {
-        if (isDisabled() || !ev.isPrimary || isNestedInteractiveTarget(el, ev.target))
-            return;
-        if (ev.pointerType === 'mouse' ? ev.button !== 0 : ev.button > 0)
-            return;
-        releaseActivePointer();
-        committedPointer = null;
-        pendingKeyboardUntil = 0;
-        suppressClickUntil = 0;
-        const modality = pointerModality(ev.pointerType);
-        const slop = modality === 'touch' ? TOUCH_SLOP_PX : FINE_SLOP_PX;
-        const controller = new AbortController();
-        const pointer = {
-            id: ev.pointerId,
-            modality,
-            startX: ev.clientX,
-            startY: ev.clientY,
-            controller,
-            canceled: false,
-            longPressed: false,
-        };
-        activePointer = pointer;
-        if (modality === 'touch') {
-            highlightTimer = setTimeout(() => {
-                highlightTimer = null;
-                if (activePointer === pointer && !pointer.canceled && !pointer.longPressed && !isDisabled()) {
-                    setPressed(true);
-                }
-            }, TOUCH_HIGHLIGHT_DELAY_MS);
-        }
-        else {
-            setPressed(true);
-        }
-        if (opts.onLongPress && (modality === 'touch' || modality === 'pen')) {
-            const mods = {
-                shiftKey: ev.shiftKey,
-                metaKey: ev.metaKey,
-                ctrlKey: ev.ctrlKey,
-                altKey: ev.altKey,
-            };
-            longPressTimer = setTimeout(() => {
-                longPressTimer = null;
-                if (activePointer !== pointer || pointer.canceled || isDisabled())
+        rel();
+        cp = null;
+        ku = su = 0;
+        let m = pm(e.pointerType), sl = m === 'touch' ? 10 : 4, c = new AbortController(), p = ap = { id: e.pointerId, m, x: e.clientX, y: e.clientY, c, xld: !1, lp: !1 }, to = { passive: !0, signal: c.signal }, gt = win ?? doc, ok = (v) => ap === p && v.pointerId === p.id, dOf = (v) => Math.hypot(v.clientX - p.x, v.clientY - p.y);
+        if (m === 'touch')
+            ht = setTimeout(() => { ht = null; if (ap === p && !p.xld && !p.lp && !dis())
+                setP(!0); }, 45);
+        else
+            setP(!0);
+        if (o.onLongPress && m !== 'mouse') {
+            let ev = mk(m, e);
+            lt = setTimeout(() => {
+                lt = null;
+                if (ap !== p || p.xld || dis())
                     return;
-                pointer.longPressed = true;
-                suppressClickUntil = nowMs() + SUPPRESS_CLICK_TTL_MS;
-                setPressed(false);
-                opts.onLongPress?.(makeEvent(modality, mods));
-            }, LONG_PRESS_MS);
+                p.lp = !0;
+                sup();
+                setP(!1);
+                o.onLongPress?.(ev);
+            }, 500);
         }
-        const trackOpts = { passive: true, signal: controller.signal };
-        const globalTarget = win ?? doc;
-        globalTarget.addEventListener('pointermove', (raw) => {
-            const move = raw;
-            if (activePointer !== pointer || move.pointerId !== pointer.id || pointer.canceled)
+        on(gt, 'pointermove', (v) => { let q = v; if (ok(q) && !p.xld && (dOf(q) > sl || !inBox(el, q.clientX, q.clientY)))
+            cxl(); }, to);
+        on(gt, 'pointerup', (v) => {
+            let q = v;
+            if (!ok(q))
                 return;
-            const dist = Math.hypot(move.clientX - pointer.startX, move.clientY - pointer.startY);
-            if (dist > slop || !isPointInside(el, move.clientX, move.clientY)) {
-                markPointerCanceled();
-            }
-        }, trackOpts);
-        globalTarget.addEventListener('pointerup', (raw) => {
-            const up = raw;
-            if (activePointer !== pointer || up.pointerId !== pointer.id)
+            let ins = inBox(el, q.clientX, q.clientY), gd = !p.xld && !p.lp && !dis() && ins && dOf(q) <= sl;
+            rel();
+            unP();
+            cp = gd ? { m: p.m, u: now() + 500 } : null;
+            if (!gd && ins)
+                sup();
+        }, to);
+        let onC = (v) => { if (ok(v))
+            ab(!0); };
+        on(gt, 'pointercancel', onC, to);
+        on(el, 'lostpointercapture', onC, to);
+        on(gt, 'scroll', (v) => { let t = v.target; if (ap === p && (t === doc || t === win || (t instanceof Node && t.contains(el))))
+            cxl(); }, { capture: !0, ...to });
+        if (win)
+            on(win, 'blur', () => ab(!1), to);
+    }, po);
+    on(el, 'keydown', (r) => {
+        let e = r, k = e.key;
+        if (e.isComposing || e.keyCode === 229 || k === 'Process' || k === 'Dead')
+            return;
+        if (k === 'Escape' && sa) {
+            sc = !0;
+            ku = 0;
+            sup();
+            if (!ea && !ap)
+                setP(!1);
+            return;
+        }
+        if (e.defaultPrevented || dis() || nested(el, e.target))
+            return;
+        if (k === 'Enter') {
+            let nat = isNat(el, BTN, !0);
+            if (e.repeat) {
+                nat ? sup() : e.preventDefault();
                 return;
-            const inside = isPointInside(el, up.clientX, up.clientY);
-            const dist = Math.hypot(up.clientX - pointer.startX, up.clientY - pointer.startY);
-            const valid = !pointer.canceled && !pointer.longPressed && !isDisabled() && inside && dist <= slop;
-            releaseActivePointer();
-            if (!spaceActive && !enterActive) {
-                setPressed(false);
             }
-            if (valid) {
-                committedPointer = { modality: pointer.modality, expiresAt: nowMs() + MODALITY_TTL_MS };
-            }
+            su = 0;
+            cp = null;
+            ea = !0;
+            setP(!0);
+            if (nat)
+                ku = now() + 500;
             else {
-                committedPointer = null;
-                if (inside) {
-                    suppressClickUntil = nowMs() + SUPPRESS_CLICK_TTL_MS;
-                }
+                e.preventDefault();
+                o.onPress(mk('keyboard', e));
             }
-        }, trackOpts);
-        globalTarget.addEventListener('pointercancel', (raw) => {
-            const cancel = raw;
-            if (activePointer === pointer && cancel.pointerId === pointer.id) {
-                abortPointerPress(true);
-            }
-        }, trackOpts);
-        el.addEventListener('lostpointercapture', (cap) => {
-            if (activePointer === pointer && cap.pointerId === pointer.id) {
-                abortPointerPress(true);
-            }
-        }, trackOpts);
-        globalTarget.addEventListener('scroll', (sev) => {
-            if (activePointer !== pointer)
-                return;
-            const t = sev.target;
-            if (t === doc || t === win || (t instanceof Node && t.contains(el))) {
-                markPointerCanceled();
-            }
-        }, { capture: true, passive: true, signal: controller.signal });
-        if (win) {
-            win.addEventListener('blur', () => abortPointerPress(false), trackOpts);
         }
-    }, { passive: true, signal });
-    el.addEventListener('keydown', (ev) => {
-        if (isComposingKey(ev))
-            return;
-        if (ev.key === 'Escape' && spaceActive) {
-            spaceCanceled = true;
-            pendingKeyboardUntil = 0;
-            suppressClickUntil = nowMs() + SUPPRESS_CLICK_TTL_MS;
-            if (!enterActive && activePointer === null) {
-                setPressed(false);
+        else if (isSp(k) && !(isLnk(el) && el.getAttribute('role') !== 'button')) {
+            if (!isNat(el, SPC))
+                e.preventDefault();
+            if (!e.repeat) {
+                su = 0;
+                cp = null;
+                sa = !0;
+                sc = !1;
+                setP(!0);
             }
-            return;
         }
-        if (ev.defaultPrevented || isDisabled() || isNestedInteractiveTarget(el, ev.target))
-            return;
-        if (ev.key === 'Enter') {
-            if (ev.repeat) {
-                if (isNativeEnterTarget(el)) {
-                    suppressClickUntil = nowMs() + SUPPRESS_CLICK_TTL_MS;
+    }, so);
+    on(el, 'keyup', (r) => {
+        let e = r, k = e.key;
+        if (k === 'Enter' && ea) {
+            ea = !1;
+            if (!sa && !ap)
+                setP(!1);
+        }
+        else if (isSp(k) && sa) {
+            let x = sc, nat = isNat(el, SPC);
+            sa = sc = !1;
+            if (!ea && !ap)
+                setP(!1);
+            if (x || dis()) {
+                if (nat) {
+                    e.preventDefault();
+                    sup();
                 }
-                else {
-                    ev.preventDefault();
-                }
-                return;
             }
-            suppressClickUntil = 0;
-            committedPointer = null;
-            enterActive = true;
-            setPressed(true);
-            if (isNativeEnterTarget(el)) {
-                pendingKeyboardUntil = nowMs() + MODALITY_TTL_MS;
-            }
+            else if (nat)
+                ku = now() + 500;
             else {
-                ev.preventDefault();
-                opts.onPress(makeEvent('keyboard', ev));
+                e.preventDefault();
+                if (!nested(el, e.target))
+                    o.onPress(mk('keyboard', e));
             }
+        }
+    }, so);
+    on(el, 'blur', () => { sa = sc = ea = !1; ku = 0; if (!ap)
+        setP(!1); }, po);
+    on(el, 'click', (r) => {
+        let e = r, t = now(), d = dis();
+        if (d || t < su) {
+            if (!d)
+                su = 0;
+            cp = null;
+            ku = 0;
+            e.preventDefault();
+            e.stopImmediatePropagation();
             return;
         }
-        if (ev.key === ' ' || ev.key === 'Spacebar') {
-            if (isLinkWithoutButtonRole(el))
-                return;
-            const nativeSpace = isNativeSpaceTarget(el);
-            if (!nativeSpace) {
-                ev.preventDefault();
-            }
-            if (ev.repeat)
-                return;
-            suppressClickUntil = 0;
-            committedPointer = null;
-            spaceActive = true;
-            spaceCanceled = false;
-            setPressed(true);
-        }
-    }, { signal });
-    el.addEventListener('keyup', (ev) => {
-        if (ev.key === 'Enter' && enterActive) {
-            enterActive = false;
-            if (!spaceActive && activePointer === null) {
-                setPressed(false);
-            }
+        if (nested(el, e.target))
             return;
-        }
-        if ((ev.key === ' ' || ev.key === 'Spacebar') && spaceActive) {
-            const canceled = spaceCanceled;
-            spaceActive = false;
-            spaceCanceled = false;
-            if (!enterActive && activePointer === null) {
-                setPressed(false);
-            }
-            const nativeSpace = isNativeSpaceTarget(el);
-            if (canceled || isDisabled()) {
-                if (nativeSpace) {
-                    ev.preventDefault();
-                    suppressClickUntil = nowMs() + SUPPRESS_CLICK_TTL_MS;
-                }
-                return;
-            }
-            if (nativeSpace) {
-                pendingKeyboardUntil = nowMs() + MODALITY_TTL_MS;
-            }
-            else {
-                ev.preventDefault();
-                if (!isNestedInteractiveTarget(el, ev.target)) {
-                    opts.onPress(makeEvent('keyboard', ev));
-                }
-            }
-        }
-    }, { signal });
-    el.addEventListener('blur', () => {
-        spaceActive = false;
-        spaceCanceled = false;
-        enterActive = false;
-        pendingKeyboardUntil = 0;
-        if (activePointer === null) {
-            setPressed(false);
-        }
-    }, { passive: true, signal });
-    el.addEventListener('click', (ev) => {
-        const t = nowMs();
-        if (isDisabled()) {
-            ev.preventDefault();
-            ev.stopImmediatePropagation();
-            committedPointer = null;
-            pendingKeyboardUntil = 0;
-            return;
-        }
-        if (t < suppressClickUntil) {
-            suppressClickUntil = 0;
-            committedPointer = null;
-            pendingKeyboardUntil = 0;
-            ev.preventDefault();
-            ev.stopImmediatePropagation();
-            return;
-        }
-        if (isNestedInteractiveTarget(el, ev.target))
-            return;
-        let modality;
-        if (ev.detail === 0 && t <= pendingKeyboardUntil) {
-            modality = 'keyboard';
-        }
-        else if (committedPointer !== null && t <= committedPointer.expiresAt) {
-            modality = committedPointer.modality;
-        }
-        else if (ev.detail === 0) {
-            modality = 'virtual';
-        }
-        else {
-            const pt = 'pointerType' in ev ? String(ev.pointerType) : '';
-            modality = pt === 'touch' || pt === 'pen' ? pt : 'mouse';
-        }
-        committedPointer = null;
-        pendingKeyboardUntil = 0;
-        opts.onPress(makeEvent(modality, ev));
-    }, { signal });
-    signal.addEventListener('abort', () => {
-        releaseActivePointer();
-        committedPointer = null;
-        pendingKeyboardUntil = 0;
-        suppressClickUntil = 0;
-        spaceActive = false;
-        spaceCanceled = false;
-        enterActive = false;
-        setPressed(false);
-    }, { once: true });
+        let m = e.detail === 0 && t <= ku ? 'keyboard' : cp && t <= cp.u ? cp.m : e.detail === 0 ? 'virtual' : pm('pointerType' in e ? String(e.pointerType) : '');
+        cp = null;
+        ku = 0;
+        o.onPress(mk(m, e));
+    }, so);
+    on(sig, 'abort', () => { rel(); cp = null; ku = su = 0; sa = sc = ea = !1; setP(!1); }, { once: !0 });
 }

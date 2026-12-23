@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-pub const MAX_TOOL_OUTPUT_BYTES: usize = 50 * 1024;
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 12 * 1024;
 const MAX_TOOL_OUTPUT_LINES: usize = 2_000;
 const SPILL_NOTICE_RESERVE: usize = 420;
 const SPILL_MAX_AGE: Duration = Duration::from_secs(24 * 3600);

@@ -6,6 +6,7 @@ pub mod contract;
 mod engine;
 pub mod plugin;
 pub mod policy;
+pub mod quota_window;
 pub mod runtime;
 mod step;
 pub mod tools;
@@ -31,6 +32,7 @@ pub use policy::{
     DEFAULT_ERROR_COOLDOWN_MS, DEFAULT_MAX_ERROR_BACKOFF_MS, DEFAULT_RETRY_BASE_DELAY_MS,
     DEFAULT_RETRY_MAX_DELAY_MS, TURN_ERROR_GUARD_KEY, TURN_RETRY_NAME,
 };
+pub use quota_window::{slot_windows_serde, QuotaWindow, DEFAULT_USAGE_WINDOW_MS};
 pub use runtime::{plugin_builder, run_plugin_io, run_stdio_plugin, TurnRuntime};
 pub use step::repair_unmatched_tool_calls;
 

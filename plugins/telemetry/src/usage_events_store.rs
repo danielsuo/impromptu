@@ -1,0 +1,1792 @@
+//! Store-backed persistence for canonical [`UsageEvent`], [`QuotaProfile`], and
+//! [`QuotaSnapshot`] tables in sibling `telemetry.db` (`usage_events`, `quota_profiles`,
+//! `quota_snapshots`) with deterministic per-attempt `event_id` idempotency and
+//! precedence-ordered cross-source `dedup_key` reconciliation.
+
+use crate::events::{
+    CallOutcome, ContextTier, CostAccounting, ModelTargetRef, ObservationProvenance,
+    PoolHealthSignals, QuotaConstraint, QuotaProfile, QuotaSnapshot, SourceKind, TokenUsage,
+    UsageEvent, WeightedUnits,
+};
+use crate::usage::CostSource;
+use crate::TELEMETRY_DB_FILENAME;
+use impromptu_core::config::opt_trimmed;
+use impromptu_store::{
+    store_table, Caller, CommitOp, Filter, OrderBy, Precondition, SqlVal, Store, StoreRecord,
+    TableQuery,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+
+pub const MAX_USAGE_QUERY_LIMIT: usize = 250_000;
+pub const USAGE_EVENT_RETENTION_MS: i64 = 14 * 86_400_000;
+const STORE_QUERY_PAGE_LIMIT: usize = 5000;
+const BATCH_COMMIT_CHUNK: usize = 250;
+const LEGACY_MIGRATION_DEDUP_TOLERANCE_MS: i64 = 5_000;
+
+/// Resolves the sibling `telemetry.db` [`Store`] handle when supported by `store`'s backend
+/// (falling back to `store.clone()` on distributed multi-writer backends or when `store` itself
+/// already points to `telemetry.db`).
+pub fn telemetry_store(store: &Store) -> Result<Store, String> {
+    if store.path().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+        == Some(TELEMETRY_DB_FILENAME)
+    {
+        return Ok(store.clone());
+    }
+    Ok(store.open_sibling(TELEMETRY_DB_FILENAME)?.unwrap_or_else(|| store.clone()))
+}
+
+store_table! {
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct UsageEventRecord {
+        table: "usage_events",
+        pk: event_id,
+        versioned: true,
+        columns: {
+            event_id: Text,
+            dedup_key: Option<Text>,
+            ts_ms: Int,
+            source_kind: Text,
+            source_id: Text,
+            precedence: Int,
+            host: Text,
+            agent_id: Text,
+            session_id: Option<Text>,
+            task_id: Option<Text>,
+            provider: Text,
+            endpoint: Text,
+            bucket_key: Text,
+            rollup_group: Option<Text>,
+            model: Text,
+            context_tier: Text,
+            http_attempts: Int,
+            completed_turns: Int,
+            errors_429: Int,
+            errors_other: Int,
+            requests_429_tracked: Int,
+            input_uncached: Option<Int>,
+            cache_read: Option<Int>,
+            cache_write_total: Option<Int>,
+            input_tool_use: Option<Int>,
+            output_visible: Option<Int>,
+            output_thought: Option<Int>,
+            billed_usd: Option<Real>,
+            shadow_usd: Option<Real>,
+            latency_ms: Option<Int>,
+            ttft_ms: Option<Int>,
+            token_job: Option<Text>,
+            payload: Json,
+        },
+        indexes: [
+            unique idx_usage_events_dedup(dedup_key),
+            idx_usage_events_ts(ts_ms, event_id),
+            idx_usage_events_task(task_id, ts_ms, event_id),
+            idx_usage_events_endpoint_ts(endpoint, ts_ms, event_id),
+            idx_usage_events_bucket_ts(bucket_key, ts_ms, event_id),
+            idx_usage_events_agent_ts(agent_id, ts_ms, event_id),
+            idx_usage_events_provider_ts(provider, ts_ms, event_id)
+        ],
+    }
+}
+
+store_table! {
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct QuotaProfileRecord {
+        table: "quota_profiles",
+        pk: bucket_key,
+        versioned: true,
+        columns: {
+            bucket_key: Text,
+            rollup_group: Option<Text>,
+            display_name: Text,
+            pool_kind: Text,
+            sharing_scope: Text,
+            stale_after_ms: Int,
+            updated_ms: Int,
+            errors_429_tracked: Bool,
+            constraints: Json,
+            health_signals: Option<Json>,
+        },
+        indexes: [
+            idx_quota_profiles_pool(pool_kind, bucket_key)
+        ],
+    }
+}
+
+store_table! {
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct QuotaSnapshotRecord {
+        table: "quota_snapshots",
+        pk: id,
+        versioned: false,
+        columns: {
+            id: Text,
+            bucket_key: Text,
+            constraint_id: Text,
+            ts_ms: Int,
+            remaining_fraction: Option<Real>,
+            remaining_units: Option<Real>,
+            limit_units: Option<Real>,
+            reset_at_ms: Option<Int>,
+            local_mine: Option<Real>,
+            account_mine: Option<Real>,
+            pool_total: Option<Real>,
+            errors_429: Int,
+            latency_p50_ms: Option<Int>,
+            payload: Json,
+        },
+        indexes: [
+            idx_quota_snapshots_bucket_ts(bucket_key, ts_ms, id),
+            idx_quota_snapshots_ts(ts_ms, id)
+        ],
+    }
+}
+
+fn u64_to_i64_sat(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+impl UsageEventRecord {
+    pub fn from_event(ev: &UsageEvent) -> Result<Self, String> {
+        let clean = ev.clone().normalized()?;
+        let payload = serde_json::to_value(&clean).map_err(|e| e.to_string())?;
+        let tokens = clean.tokens.as_ref();
+        Ok(Self {
+            event_id: clean.event_id,
+            dedup_key: clean.dedup_key,
+            ts_ms: clean.ts_ms,
+            source_kind: clean.provenance.source_kind.as_str().into(),
+            source_id: clean.provenance.source_id,
+            precedence: i64::from(clean.provenance.precedence),
+            host: clean.provenance.host,
+            agent_id: clean.provenance.agent_id,
+            session_id: clean.provenance.session_id,
+            task_id: clean.provenance.task_id,
+            provider: clean.target.provider,
+            endpoint: clean.target.endpoint,
+            bucket_key: clean.target.bucket_key,
+            rollup_group: clean.target.rollup_group,
+            model: clean.target.model,
+            context_tier: clean.target.context_tier.as_str().into(),
+            http_attempts: u64_to_i64_sat(clean.outcome.http_attempts),
+            completed_turns: u64_to_i64_sat(clean.outcome.completed_turns),
+            errors_429: u64_to_i64_sat(clean.outcome.errors_429),
+            errors_other: u64_to_i64_sat(clean.outcome.errors_other),
+            requests_429_tracked: u64_to_i64_sat(clean.outcome.requests_429_tracked),
+            input_uncached: tokens.and_then(|t| t.input_uncached).map(u64_to_i64_sat),
+            cache_read: tokens.and_then(|t| t.cache_read).map(u64_to_i64_sat),
+            cache_write_total: tokens.and_then(|t| t.cache_write_total()).map(u64_to_i64_sat),
+            input_tool_use: tokens.and_then(|t| t.input_tool_use).map(u64_to_i64_sat),
+            output_visible: tokens.and_then(|t| t.output_visible).map(u64_to_i64_sat),
+            output_thought: tokens.and_then(|t| t.output_thought).map(u64_to_i64_sat),
+            billed_usd: clean.cost.as_ref().and_then(|c| c.billed_usd),
+            shadow_usd: clean.cost.as_ref().and_then(|c| c.shadow_usd),
+            latency_ms: clean.outcome.latency_ms.map(u64_to_i64_sat),
+            ttft_ms: clean.outcome.ttft_ms.map(u64_to_i64_sat),
+            token_job: clean.provenance.token_job.map(|j| j.as_str().to_string()),
+            payload,
+        })
+    }
+
+    pub fn into_event(self) -> Result<UsageEvent, String> {
+        serde_json::from_value(self.payload).map_err(|e| format!("decode usage_event payload: {e}"))
+    }
+}
+
+impl QuotaProfileRecord {
+    pub fn from_profile(profile: &QuotaProfile) -> Result<Self, String> {
+        let clean = profile.clone().normalized()?;
+        let constraints = serde_json::to_value(&clean.constraints).map_err(|e| e.to_string())?;
+        let health_signals = clean
+            .health_signals
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            bucket_key: clean.bucket_key,
+            rollup_group: clean.rollup_group,
+            display_name: clean.display_name,
+            pool_kind: clean.pool_kind.as_str().into(),
+            sharing_scope: clean.sharing_scope.as_str().into(),
+            stale_after_ms: clean.stale_after_ms,
+            updated_ms: clean.updated_ms,
+            errors_429_tracked: clean.errors_429_tracked,
+            constraints,
+            health_signals,
+        })
+    }
+
+    pub fn into_profile(self) -> Result<QuotaProfile, String> {
+        let constraints: Vec<QuotaConstraint> =
+            serde_json::from_value(self.constraints).map_err(|e| e.to_string())?;
+        let health_signals: Option<PoolHealthSignals> = self
+            .health_signals
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let pool_kind = serde_json::from_value(Value::String(self.pool_kind)).unwrap_or_default();
+        let sharing_scope =
+            serde_json::from_value(Value::String(self.sharing_scope)).unwrap_or_default();
+        Ok(QuotaProfile {
+            bucket_key: self.bucket_key,
+            rollup_group: self.rollup_group,
+            display_name: self.display_name,
+            pool_kind,
+            sharing_scope,
+            stale_after_ms: self.stale_after_ms,
+            updated_ms: self.updated_ms,
+            errors_429_tracked: self.errors_429_tracked,
+            constraints,
+            health_signals,
+        })
+    }
+}
+
+impl QuotaSnapshotRecord {
+    pub fn from_snapshot(snap: &QuotaSnapshot) -> Result<Self, String> {
+        let clean = snap.clone().normalized()?;
+        let payload = serde_json::to_value(&clean).map_err(|e| e.to_string())?;
+        Ok(Self {
+            id: clean.id,
+            bucket_key: clean.bucket_key,
+            constraint_id: clean.constraint_id,
+            ts_ms: clean.ts_ms,
+            remaining_fraction: clean.remaining_fraction,
+            remaining_units: clean.remaining_units,
+            limit_units: clean.limit_units,
+            reset_at_ms: clean.reset_at_ms,
+            local_mine: clean.local_mine,
+            account_mine: clean.account_mine,
+            pool_total: clean.pool_total,
+            errors_429: u64_to_i64_sat(clean.errors_429),
+            latency_p50_ms: clean.latency_p50_ms.map(u64_to_i64_sat),
+            payload,
+        })
+    }
+
+    pub fn into_snapshot(self) -> Result<QuotaSnapshot, String> {
+        serde_json::from_value(self.payload)
+            .map_err(|e| format!("decode quota_snapshot payload: {e}"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestUsageStats {
+    pub inserted: usize,
+    pub upgraded: usize,
+    pub deduped: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestQuotaStats {
+    pub profiles_upserted: usize,
+    pub snapshots_upserted: usize,
+}
+
+pub fn ensure_usage_events_tables(store: &Store) -> Result<(), String> {
+    let target = telemetry_store(store)?;
+    target.ensure_record_table::<UsageEventRecord>()?;
+    target.ensure_record_table::<QuotaProfileRecord>()?;
+    target.ensure_record_table::<QuotaSnapshotRecord>()?;
+    target.ensure_record_table::<crate::UsageSourceCursor>()?;
+    crate::rollups_store::ensure_usage_rollup_tables(&target)?;
+    Ok(())
+}
+
+pub(crate) fn record_token_sum(rec: &UsageEventRecord) -> i64 {
+    rec.input_uncached
+        .unwrap_or(0)
+        .saturating_add(rec.cache_read.unwrap_or(0))
+        .saturating_add(rec.cache_write_total.unwrap_or(0))
+        .saturating_add(rec.input_tool_use.unwrap_or(0))
+        .saturating_add(rec.output_visible.unwrap_or(0))
+        .saturating_add(rec.output_thought.unwrap_or(0))
+}
+
+pub(crate) fn should_replace_record(
+    existing: &UsageEventRecord,
+    candidate: &UsageEventRecord,
+) -> bool {
+    candidate.precedence > existing.precedence
+        || (candidate.precedence == existing.precedence
+            && candidate.source_id == existing.source_id
+            && record_token_sum(candidate) > record_token_sum(existing))
+}
+
+pub(crate) fn is_conflict_err_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unique constraint failed")
+        || lower.contains("already_exists")
+        || lower.contains("already exists")
+        || lower.contains("sqlite_busy")
+        || lower.contains("database is locked")
+        || lower.contains("aborted")
+        || lower.contains("cas conflict")
+        || lower.contains("precondition")
+        || lower.contains("version mismatch")
+}
+
+/// Validates and ingests canonical [`UsageEvent`] rows into sibling `telemetry.db` (`usage_events`)
+/// with deterministic `event_id` idempotency and precedence-ordered cross-source `dedup_key`
+/// replacement (`LiveTurn(3) > HarnessTranscript(2) > ProviderSyncApi(1) > LegacyBackfill(0)`).
+pub fn ingest_usage(
+    store: &Store,
+    caller: &Caller,
+    events: &[UsageEvent],
+) -> Result<IngestUsageStats, String> {
+    let actor = caller.principal.trim();
+    if actor.is_empty() {
+        return Err("caller principal must not be empty".into());
+    }
+    let target = telemetry_store(store)?;
+    target.ensure_record_table::<UsageEventRecord>()?;
+    crate::rollups_store::ensure_usage_rollup_tables(&target)?;
+    if events.is_empty() {
+        return Ok(IngestUsageStats::default());
+    }
+    crate::rollups_store::mark_or_seed_rollup_backfill_on_ingest(&target, caller)?;
+
+    // 1. Normalize every incoming event, stripping `dedup_key` on retry/zero-token/429 attempts.
+    let mut normalized: Vec<(UsageEvent, UsageEventRecord)> = Vec::with_capacity(events.len());
+    for ev in events {
+        let clean = ev.clone().normalized()?;
+        let rec = UsageEventRecord::from_event(&clean)?;
+        normalized.push((clean, rec));
+    }
+
+    // 2. Deduplicate within the incoming batch by `event_id`, keeping highest precedence (or same-source token growth).
+    let mut by_event_id: Vec<(UsageEvent, UsageEventRecord)> = Vec::with_capacity(normalized.len());
+    let mut eid_pos: HashMap<String, usize> = HashMap::with_capacity(normalized.len());
+    let mut stats = IngestUsageStats::default();
+    for pair in normalized {
+        if let Some(&idx) = eid_pos.get(&pair.1.event_id) {
+            stats.deduped += 1;
+            if should_replace_record(&by_event_id[idx].1, &pair.1) {
+                by_event_id[idx] = pair;
+            }
+        } else {
+            eid_pos.insert(pair.1.event_id.clone(), by_event_id.len());
+            by_event_id.push(pair);
+        }
+    }
+
+    // 3. Deduplicate within the incoming batch by non-null `dedup_key`, keeping highest precedence (or same-source token growth).
+    let mut winners: Vec<(UsageEvent, UsageEventRecord)> = Vec::with_capacity(by_event_id.len());
+    let mut dk_pos: HashMap<String, usize> = HashMap::new();
+    for pair in by_event_id {
+        if let Some(ref dk) = pair.1.dedup_key {
+            if let Some(&idx) = dk_pos.get(dk) {
+                stats.deduped += 1;
+                if should_replace_record(&winners[idx].1, &pair.1) {
+                    winners[idx] = pair;
+                }
+                continue;
+            }
+            dk_pos.insert(dk.clone(), winners.len());
+        }
+        winners.push(pair);
+    }
+
+    // 4. Reconcile against existing Store rows; keep delete+put pairs together in one transaction
+    // alongside incremental `(1m, 1h, 1d)` rollup mutations, retrying individual records on
+    // concurrent unique-key/PK TOCTOU races so concurrent callers converge deterministically.
+    struct ReconcileResult {
+        pres: Vec<Precondition>,
+        ops: Vec<CommitOp>,
+        superseded: Vec<UsageEvent>,
+        inserted: bool,
+        upgraded: bool,
+    }
+
+    fn reconcile_winner(
+        existing_by_eid: Option<(UsageEventRecord, u64)>,
+        existing_by_dk: Option<(UsageEventRecord, u64)>,
+        actor: &str,
+        rec: &UsageEventRecord,
+    ) -> Result<ReconcileResult, String> {
+        let mut pres = Vec::with_capacity(2);
+        let mut ops = Vec::with_capacity(3);
+        let mut superseded = Vec::with_capacity(2);
+        let mut upgraded = false;
+        let mut inserted = false;
+        match (existing_by_eid, existing_by_dk) {
+            (Some((eid_row, eid_ver)), Some((dk_row, dk_ver)))
+                if eid_row.event_id != dk_row.event_id =>
+            {
+                let dominant = if dk_row.precedence >= eid_row.precedence {
+                    &dk_row
+                } else {
+                    &eid_row
+                };
+                if should_replace_record(dominant, rec) {
+                    let eid_pk = eid_row.event_id.clone();
+                    let dk_pk = dk_row.event_id.clone();
+                    pres.push(Precondition::TableVersion {
+                        table: UsageEventRecord::SCHEMA.name.into(),
+                        pk: SqlVal::Text(eid_pk),
+                        expected: eid_ver,
+                    });
+                    pres.push(Precondition::TableVersion {
+                        table: UsageEventRecord::SCHEMA.name.into(),
+                        pk: SqlVal::Text(dk_pk.clone()),
+                        expected: dk_ver,
+                    });
+                    superseded.push(dk_row.into_event()?);
+                    superseded.push(eid_row.into_event()?);
+                    ops.push(CommitOp::table_delete::<UsageEventRecord>(
+                        actor, dk_pk, true,
+                    ));
+                    ops.push(CommitOp::table_put::<UsageEventRecord>(actor, rec, true)?);
+                    upgraded = true;
+                }
+            }
+            (Some((existing, ver)), _) | (None, Some((existing, ver))) => {
+                if should_replace_record(&existing, rec) {
+                    let existing_eid = existing.event_id.clone();
+                    pres.push(Precondition::TableVersion {
+                        table: UsageEventRecord::SCHEMA.name.into(),
+                        pk: SqlVal::Text(existing_eid.clone()),
+                        expected: ver,
+                    });
+                    superseded.push(existing.into_event()?);
+                    if existing_eid != rec.event_id {
+                        pres.push(Precondition::TableVersion {
+                            table: UsageEventRecord::SCHEMA.name.into(),
+                            pk: SqlVal::Text(rec.event_id.clone()),
+                            expected: 0,
+                        });
+                        ops.push(CommitOp::table_delete::<UsageEventRecord>(
+                            actor,
+                            existing_eid,
+                            true,
+                        ));
+                    }
+                    ops.push(CommitOp::table_put::<UsageEventRecord>(actor, rec, true)?);
+                    upgraded = true;
+                }
+            }
+            (None, None) => {
+                pres.push(Precondition::TableVersion {
+                    table: UsageEventRecord::SCHEMA.name.into(),
+                    pk: SqlVal::Text(rec.event_id.clone()),
+                    expected: 0,
+                });
+                ops.push(CommitOp::table_put::<UsageEventRecord>(actor, rec, true)?);
+                inserted = true;
+            }
+        }
+        Ok(ReconcileResult {
+            pres,
+            ops,
+            superseded,
+            inserted,
+            upgraded,
+        })
+    }
+
+    fn build_ops_for_winner(
+        target: &Store,
+        actor: &str,
+        ev: &UsageEvent,
+        rec: &UsageEventRecord,
+    ) -> Result<(Vec<Precondition>, Vec<CommitOp>, bool, bool), String> {
+        let existing_by_eid = target
+            .try_table_get_versioned::<UsageEventRecord>(rec.event_id.as_str())?
+            .map(|v| (v.record, v.version));
+        let existing_by_dk = match rec.dedup_key.as_deref() {
+            Some(dk) => target
+                .table_query_versioned::<UsageEventRecord>(
+                    TableQuery::new()
+                        .filter(Filter::eq("dedup_key", dk))
+                        .limit(1),
+                )?
+                .into_iter()
+                .next()
+                .map(|v| (v.record, v.version)),
+            None => None,
+        };
+        let mut res = reconcile_winner(existing_by_eid, existing_by_dk, actor, rec)?;
+        if res.ops.is_empty() {
+            return Ok((res.pres, res.ops, false, false));
+        }
+        let mut transitions: Vec<(Option<&UsageEvent>, Option<&UsageEvent>)> =
+            Vec::with_capacity(res.superseded.len() + 1);
+        for old in &res.superseded {
+            transitions.push((Some(old), None));
+        }
+        transitions.push((None, Some(ev)));
+        let (rollup_pres, rollup_ops) =
+            crate::rollups_store::build_rollup_commit_ops(target, actor, &transitions)?;
+        res.pres.extend(rollup_pres);
+        res.ops.extend(rollup_ops);
+        Ok((res.pres, res.ops, res.inserted, res.upgraded))
+    }
+
+    fn commit_single_with_retry(
+        target: &Store,
+        caller: &Caller,
+        actor: &str,
+        ev: &UsageEvent,
+        rec: &UsageEventRecord,
+    ) -> Result<(bool, bool, bool), String> {
+        for attempt in 0..16 {
+            let (pres, ops, inserted, upgraded) =
+                build_ops_for_winner(target, actor, ev, rec)?;
+            if ops.is_empty() {
+                return Ok((false, false, true));
+            }
+            match target.commit_as(caller, &pres, &ops) {
+                Ok(_) => return Ok((inserted, upgraded, false)),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if attempt < 15 && is_conflict_err_msg(&msg) {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            ((attempt as u64) + 1).min(5),
+                        ));
+                        continue;
+                    }
+                    return Err(msg);
+                }
+            }
+        }
+        Ok((false, false, true))
+    }
+
+    // Prefetch existing rows in bounded IN-clauses so large batches (e.g., 5k+ backfill events)
+    // run ~25 queries instead of 10k+ per-row round-trips.
+    const PREFETCH_IN_CHUNK: usize = 400;
+    let mut prefetched_by_eid: HashMap<String, (UsageEventRecord, u64)> =
+        HashMap::with_capacity(winners.len());
+    for chunk_recs in winners.chunks(PREFETCH_IN_CHUNK) {
+        let eids: Vec<String> = chunk_recs.iter().map(|(_, r)| r.event_id.clone()).collect();
+        let rows = target.table_query_versioned::<UsageEventRecord>(
+            TableQuery::new()
+                .filter(Filter::is_in("event_id", eids))
+                .limit(PREFETCH_IN_CHUNK),
+        )?;
+        for row in rows {
+            prefetched_by_eid.insert(row.record.event_id.clone(), (row.record, row.version));
+        }
+    }
+    let dks: Vec<String> = winners
+        .iter()
+        .filter_map(|(_, r)| r.dedup_key.clone())
+        .collect();
+    let mut prefetched_by_dk: HashMap<String, (UsageEventRecord, u64)> =
+        HashMap::with_capacity(dks.len());
+    for chunk_dks in dks.chunks(PREFETCH_IN_CHUNK) {
+        let rows = target.table_query_versioned::<UsageEventRecord>(
+            TableQuery::new()
+                .filter(Filter::is_in("dedup_key", chunk_dks.iter().cloned()))
+                .limit(PREFETCH_IN_CHUNK),
+        )?;
+        for row in rows {
+            if let Some(dk) = row.record.dedup_key.clone() {
+                prefetched_by_dk.insert(dk, (row.record, row.version));
+            }
+        }
+    }
+
+    struct PendingWinner<'a> {
+        ev: &'a UsageEvent,
+        rec: &'a UsageEventRecord,
+        pres: Vec<Precondition>,
+        ops: Vec<CommitOp>,
+        superseded: Vec<UsageEvent>,
+        inserted: bool,
+        upgraded: bool,
+    }
+
+    let mut pending: Vec<PendingWinner<'_>> = Vec::with_capacity(winners.len());
+    for (ev, rec) in &winners {
+        let eid_row = prefetched_by_eid.get(&rec.event_id).cloned();
+        let dk_row = rec
+            .dedup_key
+            .as_deref()
+            .and_then(|dk| prefetched_by_dk.get(dk))
+            .cloned();
+        let r = reconcile_winner(eid_row, dk_row, actor, rec)?;
+        if r.ops.is_empty() {
+            stats.deduped += 1;
+        } else {
+            pending.push(PendingWinner {
+                ev,
+                rec,
+                pres: r.pres,
+                ops: r.ops,
+                superseded: r.superseded,
+                inserted: r.inserted,
+                upgraded: r.upgraded,
+            });
+        }
+    }
+
+    // Sort disjoint winners by `(minute_bucket, bucket_key, agent_id, model)` so batch chunks
+    // coalesce shared `(1m, 1h, 1d)` rollup keys before calling `build_rollup_commit_ops`.
+    pending.sort_by(|a, b| {
+        (
+            a.ev.ts_ms.div_euclid(60_000),
+            a.ev.target.bucket_key.as_str(),
+            a.ev.provenance.agent_id.as_str(),
+            a.ev.target.model.as_str(),
+        )
+            .cmp(&(
+                b.ev.ts_ms.div_euclid(60_000),
+                b.ev.target.bucket_key.as_str(),
+                b.ev.provenance.agent_id.as_str(),
+                b.ev.target.model.as_str(),
+            ))
+    });
+
+    let mut chunk: Vec<PendingWinner<'_>> = Vec::new();
+    let mut chunk_ops_len = 0usize;
+    let flush_chunk = |chunk: &mut Vec<PendingWinner<'_>>,
+                       chunk_ops_len: &mut usize,
+                       stats: &mut IngestUsageStats|
+     -> Result<(), String> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let mut flat_pres: Vec<Precondition> = chunk.iter().flat_map(|p| p.pres.clone()).collect();
+        let mut flat_ops: Vec<CommitOp> = chunk.iter().flat_map(|p| p.ops.clone()).collect();
+        let mut transitions: Vec<(Option<&UsageEvent>, Option<&UsageEvent>)> =
+            Vec::with_capacity(chunk.len() * 2);
+        for p in chunk.iter() {
+            for old in &p.superseded {
+                transitions.push((Some(old), None));
+            }
+            transitions.push((None, Some(p.ev)));
+        }
+        let (rollup_pres, rollup_ops) =
+            crate::rollups_store::build_rollup_commit_ops(&target, actor, &transitions)?;
+        flat_pres.extend(rollup_pres);
+        flat_ops.extend(rollup_ops);
+        match target.commit_as(caller, &flat_pres, &flat_ops) {
+            Ok(_) => {
+                for p in chunk.drain(..) {
+                    if p.inserted {
+                        stats.inserted += 1;
+                    } else if p.upgraded {
+                        stats.upgraded += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if !is_conflict_err_msg(&msg) {
+                    return Err(msg);
+                }
+                for p in chunk.drain(..) {
+                    let (ins, upg, ded) =
+                        commit_single_with_retry(&target, caller, actor, p.ev, p.rec)?;
+                    if ins {
+                        stats.inserted += 1;
+                    } else if upg {
+                        stats.upgraded += 1;
+                    } else if ded {
+                        stats.deduped += 1;
+                    }
+                }
+            }
+        }
+        *chunk_ops_len = 0;
+        Ok(())
+    };
+
+    const ROLLUP_CHUNK_LIMIT: usize = 250;
+    for item in pending {
+        let n = item.ops.len();
+        if !chunk.is_empty() && (chunk_ops_len + n > ROLLUP_CHUNK_LIMIT || chunk.len() >= 250) {
+            flush_chunk(&mut chunk, &mut chunk_ops_len, &mut stats)?;
+        }
+        chunk_ops_len += n;
+        chunk.push(item);
+    }
+    flush_chunk(&mut chunk, &mut chunk_ops_len, &mut stats)?;
+
+    Ok(stats)
+}
+
+/// Validates and upserts [`QuotaProfile`] and [`QuotaSnapshot`] rows into sibling `telemetry.db`.
+pub fn ingest_quota(
+    store: &Store,
+    caller: &Caller,
+    profiles: &[QuotaProfile],
+    snapshots: &[QuotaSnapshot],
+) -> Result<IngestQuotaStats, String> {
+    let actor = caller.principal.trim();
+    if actor.is_empty() {
+        return Err("caller principal must not be empty".into());
+    }
+    let target = telemetry_store(store)?;
+    target.ensure_record_table::<QuotaProfileRecord>()?;
+    target.ensure_record_table::<QuotaSnapshotRecord>()?;
+
+    let mut stats = IngestQuotaStats::default();
+    let mut ops: Vec<CommitOp> = Vec::with_capacity(profiles.len() + snapshots.len());
+
+    // Keep latest updated_ms per bucket_key inside the batch.
+    let mut dedup_profiles: HashMap<String, QuotaProfileRecord> = HashMap::new();
+    for p in profiles {
+        let rec = QuotaProfileRecord::from_profile(p)?;
+        match dedup_profiles.get(&rec.bucket_key) {
+            Some(prev) if prev.updated_ms > rec.updated_ms => {}
+            _ => {
+                dedup_profiles.insert(rec.bucket_key.clone(), rec);
+            }
+        }
+    }
+    for (_, rec) in dedup_profiles {
+        let skip = target
+            .try_table_get::<QuotaProfileRecord>(rec.bucket_key.as_str())?
+            .is_some_and(|existing| existing.updated_ms > rec.updated_ms);
+        if !skip {
+            ops.push(CommitOp::table_put::<QuotaProfileRecord>(actor, &rec, true)?);
+            stats.profiles_upserted += 1;
+        }
+    }
+
+    let mut dedup_snaps: HashMap<String, QuotaSnapshotRecord> = HashMap::new();
+    for s in snapshots {
+        let rec = QuotaSnapshotRecord::from_snapshot(s)?;
+        dedup_snaps.insert(rec.id.clone(), rec);
+    }
+    for (_, rec) in dedup_snaps {
+        ops.push(CommitOp::table_put::<QuotaSnapshotRecord>(actor, &rec, true)?);
+        stats.snapshots_upserted += 1;
+    }
+
+    for chunk in ops.chunks(BATCH_COMMIT_CHUNK) {
+        target.commit_as(caller, &[], chunk).map_err(|e| e.to_string())?;
+    }
+
+    Ok(stats)
+}
+
+/// Filter parameters for paginated [`query_usage_events_filtered`] queries over `usage_events`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageEventQuery {
+    pub since_ms: i64,
+    pub until_ms: Option<i64>,
+    pub task_id: Option<String>,
+    pub session_id: Option<String>,
+    pub endpoint: Option<String>,
+    pub bucket_key: Option<String>,
+    pub agent_id: Option<String>,
+    pub model: Option<String>,
+    pub limit: Option<usize>,
+}
+
+fn push_eq_opt(mut q: TableQuery, col: &str, raw: Option<&str>) -> TableQuery {
+    if let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        q = q.filter(Filter::eq(col, v));
+    }
+    q
+}
+
+fn build_usage_event_page_query(
+    q: &UsageEventQuery,
+    cursor_ts: i64,
+    eq_ts: bool,
+    gt_event_id: Option<&str>,
+) -> TableQuery {
+    let mut tq = TableQuery::new();
+    if eq_ts {
+        tq = tq.filter(Filter::eq("ts_ms", cursor_ts));
+        if let Some(id) = gt_event_id {
+            tq = tq.filter(Filter::gt("event_id", id));
+        }
+        tq = tq.order_by(OrderBy::asc("event_id")).limit(STORE_QUERY_PAGE_LIMIT);
+    } else {
+        tq = tq
+            .filter(Filter::gte("ts_ms", cursor_ts))
+            .order_by(OrderBy::asc("ts_ms"))
+            .order_by(OrderBy::asc("event_id"))
+            .limit(STORE_QUERY_PAGE_LIMIT);
+        if let Some(until) = q.until_ms {
+            tq = tq.filter(Filter::lte("ts_ms", until));
+        }
+    }
+    tq = push_eq_opt(tq, "task_id", q.task_id.as_deref());
+    tq = push_eq_opt(tq, "session_id", q.session_id.as_deref());
+    tq = push_eq_opt(tq, "endpoint", q.endpoint.as_deref());
+    tq = push_eq_opt(tq, "bucket_key", q.bucket_key.as_deref());
+    tq = push_eq_opt(tq, "agent_id", q.agent_id.as_deref());
+    push_eq_opt(tq, "model", q.model.as_deref())
+}
+
+fn drain_same_ts_events(
+    store: &Store,
+    q: &UsageEventQuery,
+    ts: i64,
+    after_id: String,
+    out: &mut Vec<UsageEvent>,
+    target_limit: usize,
+) -> Result<(), String> {
+    let mut cursor_id = after_id;
+    while out.len() < target_limit {
+        let page = store.table_query::<UsageEventRecord>(build_usage_event_page_query(
+            q,
+            ts,
+            true,
+            Some(&cursor_id),
+        ))?;
+        let plen = page.len();
+        if plen == 0 {
+            break;
+        }
+        if let Some(last) = page.last() {
+            cursor_id = last.event_id.clone();
+        }
+        for row in page {
+            out.push(row.into_event()?);
+            if out.len() >= target_limit {
+                break;
+            }
+        }
+        if plen < STORE_QUERY_PAGE_LIMIT {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Queries [`UsageEvent`] rows from sibling `telemetry.db` with keyset pagination past 5,000 rows
+/// up to [`MAX_USAGE_QUERY_LIMIT`], ordered by `(ts_ms, event_id)`.
+pub fn query_usage_events_filtered(
+    store: &Store,
+    q: &UsageEventQuery,
+) -> Result<Vec<UsageEvent>, String> {
+    let target = telemetry_store(store)?;
+    target.ensure_record_table::<UsageEventRecord>()?;
+    let target_limit = q.limit.unwrap_or(MAX_USAGE_QUERY_LIMIT).clamp(1, MAX_USAGE_QUERY_LIMIT);
+    let mut out = Vec::new();
+    let mut cursor_ts = q.since_ms.max(0);
+    let mut prev_key: Option<(i64, String)> = None;
+
+    while out.len() < target_limit {
+        if q.until_ms.is_some_and(|u| cursor_ts > u) {
+            break;
+        }
+        let batch = target.table_query::<UsageEventRecord>(build_usage_event_page_query(
+            q, cursor_ts, false, None,
+        ))?;
+        let raw_len = batch.len();
+        if raw_len == 0 {
+            break;
+        }
+        let last_key = batch.last().map(|r| (r.ts_ms, r.event_id.clone()));
+        let mut appended = 0usize;
+        for row in batch {
+            if prev_key
+                .as_ref()
+                .is_some_and(|(pt, pid)| (row.ts_ms, row.event_id.as_str()) <= (*pt, pid.as_str()))
+            {
+                continue;
+            }
+            out.push(row.into_event()?);
+            appended += 1;
+            if out.len() >= target_limit {
+                break;
+            }
+        }
+        if raw_len < STORE_QUERY_PAGE_LIMIT || out.len() >= target_limit {
+            break;
+        }
+        let Some((last_ts, last_id)) = last_key else {
+            break;
+        };
+        if appended == 0 {
+            drain_same_ts_events(&target, q, last_ts, last_id, &mut out, target_limit)?;
+            cursor_ts = last_ts.saturating_add(1);
+            prev_key = None;
+        } else {
+            cursor_ts = last_ts;
+            prev_key = Some((last_ts, last_id));
+        }
+    }
+    Ok(out)
+}
+
+/// Queries [`UsageEvent`] rows from sibling `telemetry.db` ordered by `(ts_ms, event_id)`.
+pub fn query_usage_events(
+    store: &Store,
+    since_ms: i64,
+    until_ms: Option<i64>,
+    bucket_key: Option<&str>,
+    limit: usize,
+) -> Result<Vec<UsageEvent>, String> {
+    query_usage_events_filtered(
+        store,
+        &UsageEventQuery {
+            since_ms,
+            until_ms,
+            bucket_key: bucket_key.map(str::to_string),
+            limit: Some(limit.clamp(1, MAX_USAGE_QUERY_LIMIT)),
+            ..Default::default()
+        },
+    )
+}
+
+/// Prunes [`UsageEventRecord`] rows older than `before_ms` from sibling `telemetry.db` in bounded
+/// keyset pages.
+pub fn prune_usage_events(store: &Store, caller: &Caller, before_ms: i64) -> Result<usize, String> {
+    let target = telemetry_store(store)?;
+    prune_usage_events_on_target(&target, caller, before_ms)
+}
+
+pub(crate) fn prune_usage_events_on_target(
+    target: &Store,
+    caller: &Caller,
+    before_ms: i64,
+) -> Result<usize, String> {
+    target.ensure_record_table::<UsageEventRecord>()?;
+    let actor = caller.principal.trim();
+    if actor.is_empty() {
+        return Err("caller principal must not be empty".into());
+    }
+    let mut deleted = 0usize;
+    loop {
+        let expired = target.table_query::<UsageEventRecord>(
+            TableQuery::new()
+                .filter(Filter::lt("ts_ms", before_ms))
+                .order_by(OrderBy::asc("ts_ms"))
+                .order_by(OrderBy::asc("event_id"))
+                .limit(STORE_QUERY_PAGE_LIMIT),
+        )?;
+        if expired.is_empty() {
+            break;
+        }
+        let batch_len = expired.len();
+        let ops: Vec<CommitOp> = expired
+            .into_iter()
+            .map(|r| CommitOp::table_delete::<UsageEventRecord>(actor, r.event_id, true))
+            .collect();
+        target.commit_as(caller, &[], &ops).map_err(|e| e.to_string())?;
+        deleted += batch_len;
+        if batch_len < STORE_QUERY_PAGE_LIMIT {
+            break;
+        }
+    }
+    Ok(deleted)
+}
+
+/// Queries all [`QuotaProfile`] rows from sibling `telemetry.db`.
+pub fn query_quota_profiles(store: &Store) -> Result<Vec<QuotaProfile>, String> {
+    let target = telemetry_store(store)?;
+    target.ensure_record_table::<QuotaProfileRecord>()?;
+    let rows = target.table_query::<QuotaProfileRecord>(
+        TableQuery::new().order_by(OrderBy::asc("bucket_key")).limit(5000),
+    )?;
+    rows.into_iter().map(QuotaProfileRecord::into_profile).collect()
+}
+
+/// Queries [`QuotaSnapshot`] rows for `bucket_key` (or all buckets if `None`) ordered by `ts_ms`.
+pub fn query_quota_snapshots(
+    store: &Store,
+    bucket_key: Option<&str>,
+    since_ms: i64,
+    limit: usize,
+) -> Result<Vec<QuotaSnapshot>, String> {
+    let target = telemetry_store(store)?;
+    target.ensure_record_table::<QuotaSnapshotRecord>()?;
+    let mut q = TableQuery::new()
+        .filter(Filter::gte("ts_ms", since_ms))
+        .order_by(OrderBy::asc("ts_ms"))
+        .order_by(OrderBy::asc("id"))
+        .limit(limit.clamp(1, 5000));
+    if let Some(bk) = bucket_key.map(str::trim).filter(|s| !s.is_empty()) {
+        q = q.filter(Filter::eq("bucket_key", bk));
+    }
+    let rows = target.table_query::<QuotaSnapshotRecord>(q)?;
+    rows.into_iter().map(QuotaSnapshotRecord::into_snapshot).collect()
+}
+
+// ── Live turn event construction ──────────────────────────────────────────────────────────────
+
+fn read_opt_u64_step(payload: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| {
+        payload
+            .get(*k)
+            .or_else(|| payload.get("meta").and_then(|m| m.get(*k)))
+            .or_else(|| payload.get("usage").and_then(|u| u.get(*k)))
+            .or_else(|| payload.get("reply").and_then(|r| r.get(*k)))
+            .or_else(|| payload.pointer("/reply/meta").and_then(|m| m.get(*k)))
+            .and_then(Value::as_u64)
+    })
+}
+
+pub fn read_str_step(payload: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        payload
+            .get(*k)
+            .or_else(|| payload.get("meta").and_then(|m| m.get(*k)))
+            .or_else(|| payload.get("usage").and_then(|u| u.get(*k)))
+            .or_else(|| payload.get("reply").and_then(|r| r.get(*k)))
+            .or_else(|| payload.pointer("/reply/meta").and_then(|m| m.get(*k)))
+            .and_then(Value::as_str)
+            .and_then(|s| opt_trimmed(Some(s)))
+    })
+}
+
+fn json_obj_or_str_field(row: &Value, field: &str) -> Option<Value> {
+    match row.get(field)? {
+        Value::Object(m) => Some(Value::Object(m.clone())),
+        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+        _ => None,
+    }
+}
+
+pub fn agent_model_from_row(agent_row: &Value) -> Option<String> {
+    let meta = json_obj_or_str_field(agent_row, "meta");
+    let spec = json_obj_or_str_field(agent_row, "spec");
+    meta.as_ref()
+        .and_then(|m| m["runtime_model"].as_str())
+        .or_else(|| spec.as_ref().and_then(|s| s["model"].as_str()))
+        .or_else(|| meta.as_ref().and_then(|m| m["model"].as_str()))
+        .and_then(|s| opt_trimmed(Some(s)))
+}
+
+struct ResolvedStepMeta {
+    clean_agent: String,
+    model: String,
+    provider: String,
+    endpoint: String,
+    bucket_key: String,
+    http_status: Option<i64>,
+    is_429: bool,
+    billed_usd: Option<f64>,
+    shadow_usd: Option<f64>,
+    cost_source: Option<CostSource>,
+    latency_ms: Option<u64>,
+    ttft_ms: Option<u64>,
+}
+
+fn parse_cost_source_str(raw: &str) -> Option<CostSource> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "provider_reported" => Some(CostSource::ProviderReported),
+        "estimated" => Some(CostSource::Estimated),
+        "corp_internal" => Some(CostSource::CorpInternal),
+        "subscription" => Some(CostSource::Subscription),
+        _ => None,
+    }
+}
+
+fn resolve_step_meta(
+    agent_id: &str,
+    model_hint: Option<&str>,
+    model_row: Option<&Value>,
+    agent_row: Option<&Value>,
+    payload: &Value,
+) -> ResolvedStepMeta {
+    let clean_agent = agent_id.trim().to_string();
+    let model = read_str_step(payload, &["model"])
+        .or_else(|| model_hint.and_then(|s| opt_trimmed(Some(s))))
+        .or_else(|| agent_row.and_then(agent_model_from_row))
+        .unwrap_or_else(|| "unknown".into());
+
+    let m_meta = model_row.and_then(|m| json_obj_or_str_field(m, "meta"));
+    let m_provider = model_row
+        .and_then(|m| m.get("provider").and_then(Value::as_str))
+        .and_then(|s| opt_trimmed(Some(s)));
+    let m_surface = m_meta
+        .as_ref()
+        .and_then(|m| m.get("surface").and_then(Value::as_str))
+        .or_else(|| model_row.and_then(|m| m.get("surface").and_then(Value::as_str)))
+        .and_then(|s| opt_trimmed(Some(s)));
+    let m_bucket_key = m_meta
+        .as_ref()
+        .and_then(|m| m.get("bucket_key").and_then(Value::as_str))
+        .and_then(|s| opt_trimmed(Some(s)));
+    let m_bucket_id = model_row
+        .and_then(|m| m.get("bucket_id").and_then(Value::as_str))
+        .and_then(|s| opt_trimmed(Some(s)));
+
+    let provider = read_str_step(payload, &["provider"])
+        .or(m_provider)
+        .or_else(|| model.split_once(':').map(|(p, _)| p.to_string()))
+        .unwrap_or_default();
+    let endpoint = read_str_step(payload, &["endpoint", "surface"])
+        .or(m_surface)
+        .unwrap_or_else(|| provider.clone());
+    let bucket_key = read_str_step(payload, &["bucket_key"])
+        .or(m_bucket_key)
+        .or_else(|| {
+            m_bucket_id.map(|b| {
+                let p = if !endpoint.is_empty() { endpoint.as_str() } else { provider.as_str() };
+                if p.is_empty() {
+                    b
+                } else {
+                    format!("{p}:{b}")
+                }
+            })
+        })
+        .unwrap_or_default();
+    let err_str = payload
+        .get("error")
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+        .unwrap_or_default();
+    let err_low = err_str.to_ascii_lowercase();
+    let err_kind = read_str_step(payload, &["error_kind", "throttle_reason"])
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let http_status = payload
+        .get("http_status")
+        .or_else(|| payload.get("status"))
+        .or_else(|| payload.get("code"))
+        .and_then(Value::as_i64);
+    let is_429 = payload.get("is_429").and_then(Value::as_bool) == Some(true)
+        || http_status == Some(429)
+        || err_kind.contains("rate_limit")
+        || err_kind.contains("quota")
+        || (!err_low.is_empty()
+            && ["429", "rate limit", "quota", "exhausted"].iter().any(|k| err_low.contains(k)));
+    let cost_usd =
+        payload.get("cost_usd").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0);
+    let cost_src = payload.get("cost_source").and_then(Value::as_str).unwrap_or("");
+    let cost_source = parse_cost_source_str(cost_src);
+    let (billed_usd, shadow_usd) = match cost_usd {
+        Some(c) if matches!(cost_src, "corp_internal" | "subscription") => (None, Some(c)),
+        Some(c) => (Some(c), None),
+        None => (None, None),
+    };
+    let latency_ms = ["ms", "latency_ms", "model_ms"].iter().find_map(|k| {
+        payload
+            .get(*k)
+            .or_else(|| payload.get("reply").and_then(|r| r.get(*k)))
+            .and_then(Value::as_u64)
+    });
+    let ttft_ms = read_opt_u64_step(payload, &["ttft_ms"]);
+    ResolvedStepMeta {
+        clean_agent,
+        model,
+        provider,
+        endpoint,
+        bucket_key,
+        http_status,
+        is_429,
+        billed_usd,
+        shadow_usd,
+        cost_source,
+        latency_ms,
+        ttft_ms,
+    }
+}
+
+/// Host/turn context passed to [`build_live_usage_event`] when persisting canonical `UsageEvent`s
+/// from `step.done` or per-attempt `model.error` observations.
+#[derive(Debug, Clone, Default)]
+pub struct LiveEventContext<'a> {
+    pub ts_ms: i64,
+    pub host: &'a str,
+    pub agent_id: &'a str,
+    pub role: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub task_id: Option<&'a str>,
+    pub turn_seq: Option<u64>,
+    pub model_hint: Option<&'a str>,
+    pub model_row: Option<&'a Value>,
+    pub agent_row: Option<&'a Value>,
+    pub is_error_event: bool,
+}
+
+fn live_tokens_from_payload(payload: &Value) -> Option<TokenUsage> {
+    let raw_in = read_opt_u64_step(payload, &["tokens_in", "input_tokens", "in_tok"]);
+    let cache_read = read_opt_u64_step(payload, &["tokens_cached", "cached_tokens", "cached_tok"]);
+    let cw_5m = read_opt_u64_step(payload, &["tokens_cache_write_5m"]);
+    let cw_1h = read_opt_u64_step(payload, &["tokens_cache_write_1h"]);
+    let cw_other = read_opt_u64_step(payload, &["tokens_cache_write_other"]).or_else(|| {
+        read_opt_u64_step(payload, &["tokens_cache_write"])
+            .map(|t| t.saturating_sub(cw_5m.unwrap_or(0).saturating_add(cw_1h.unwrap_or(0))))
+    });
+    let tool_use = read_opt_u64_step(payload, &["tokens_tool_use", "tool_use_prompt_token_count"]);
+    let input_uncached = raw_in
+        .map(|tin| {
+            tin.saturating_sub(cache_read.unwrap_or(0))
+                .saturating_sub(cw_5m.unwrap_or(0))
+                .saturating_sub(cw_1h.unwrap_or(0))
+                .saturating_sub(cw_other.unwrap_or(0))
+                .saturating_sub(tool_use.unwrap_or(0))
+        })
+        .or_else(|| read_opt_u64_step(payload, &["tokens_uncached_input", "input_uncached"]));
+    let output_visible = read_opt_u64_step(payload, &["tokens_out", "output_tokens", "out_tok"]);
+    let output_thought =
+        read_opt_u64_step(payload, &["tokens_thought", "thought_tokens", "think_tok"]);
+    let tu = TokenUsage {
+        input_uncached,
+        cache_read,
+        cache_write_5m: cw_5m,
+        cache_write_1h: cw_1h,
+        cache_write_other: cw_other,
+        input_tool_use: tool_use,
+        output_visible,
+        output_thought,
+        modalities: None,
+    };
+    tu.has_any_tokens().then_some(tu)
+}
+
+/// Builds a canonical [`UsageEvent`] for a live `model.error` attempt or completed `step.done` turn.
+pub fn build_live_usage_event(ctx: &LiveEventContext<'_>, payload: &Value) -> UsageEvent {
+    let meta =
+        resolve_step_meta(ctx.agent_id, ctx.model_hint, ctx.model_row, ctx.agent_row, payload);
+    let attempt_seq = payload
+        .get("attempt_idx")
+        .or_else(|| payload.get("attempt"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let turn_seq = ctx.turn_seq.or_else(|| payload.get("turn").and_then(Value::as_u64));
+    let step_seq = payload.get("step").and_then(Value::as_u64);
+    let provider_request_id =
+        read_str_step(payload, &["provider_request_id", "request_id", "x_request_id"]);
+
+    let tokens = if ctx.is_error_event { None } else { live_tokens_from_payload(payload) };
+    let weighted_units = payload
+        .get("weighted_units")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|value| WeightedUnits {
+            unit: read_str_step(payload, &["quota_unit"]).unwrap_or_else(|| "units".into()),
+            value,
+        });
+    let cost = if !ctx.is_error_event
+        && (meta.billed_usd.is_some()
+            || meta.shadow_usd.is_some()
+            || weighted_units.is_some()
+            || meta.cost_source.is_some())
+    {
+        Some(CostAccounting {
+            billed_usd: meta.billed_usd,
+            shadow_usd: meta.shadow_usd,
+            weighted_units,
+            cost_source: meta.cost_source,
+        })
+    } else {
+        None
+    };
+
+    let is_retry_attempt =
+        payload.get("is_retry").and_then(Value::as_bool) == Some(true) || attempt_seq > 0;
+    let http_status_u16 =
+        meta.http_status.or_else(|| meta.is_429.then_some(429)).and_then(|s| u16::try_from(s).ok());
+    let outcome = if ctx.is_error_event {
+        CallOutcome {
+            http_attempts: 1,
+            completed_turns: 0,
+            errors_429: u64::from(meta.is_429),
+            errors_other: u64::from(!meta.is_429),
+            requests_429_tracked: 1,
+            latency_ms: meta.latency_ms,
+            ttft_ms: None,
+            http_status: http_status_u16,
+            throttle_reason: read_str_step(payload, &["throttle_reason", "error_kind"]),
+            retry_after_ms: read_opt_u64_step(payload, &["retry_after_ms"]),
+            attempt_idx: attempt_seq,
+            is_retry: is_retry_attempt,
+        }
+    } else {
+        CallOutcome {
+            http_attempts: 1,
+            completed_turns: 1,
+            errors_429: 0,
+            errors_other: 0,
+            requests_429_tracked: 1,
+            latency_ms: meta.latency_ms,
+            ttft_ms: meta.ttft_ms,
+            http_status: http_status_u16,
+            throttle_reason: None,
+            retry_after_ms: None,
+            attempt_idx: attempt_seq,
+            is_retry: is_retry_attempt,
+        }
+    };
+
+    let dedup_key = if ctx.is_error_event {
+        None
+    } else {
+        read_str_step(payload, &["dedup_key", "turn_call_id"])
+            .or_else(|| {
+                provider_request_id.as_deref().map(|id| format!("{}:{}", meta.provider, id))
+            })
+            .or_else(|| {
+                ctx.session_id.and_then(|s| opt_trimmed(Some(s))).map(|tid| {
+                    format!("turn:{tid}:{}:{}", turn_seq.unwrap_or(0), step_seq.unwrap_or(0))
+                })
+            })
+    };
+
+    let tier_cutoff_tokens = read_opt_u64_step(payload, &["tier_cutoff_tokens"]).or_else(|| {
+        ctx.model_row
+            .and_then(|r| r.get("meta"))
+            .and_then(|m| m.get("tier_cutoff_tokens"))
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+    });
+    let context_tier =
+        match (tier_cutoff_tokens, tokens.as_ref().and_then(TokenUsage::context_tier_input)) {
+            (Some(cutoff), Some(n)) => {
+                if n > cutoff {
+                    ContextTier::Long
+                } else {
+                    ContextTier::Standard
+                }
+            }
+            _ => ContextTier::Unknown,
+        };
+
+    let token_job = read_str_step(payload, &["token_job"])
+        .and_then(|s| impromptu_turn::TokenJob::parse(&s).ok())
+        .or_else(|| {
+            ctx.agent_row
+                .and_then(|row| json_obj_or_str_field(row, "spec"))
+                .and_then(|spec| spec.get("token_job").and_then(Value::as_str).map(str::to_string))
+                .and_then(|s| impromptu_turn::TokenJob::parse(&s).ok())
+        })
+        .or_else(|| {
+            Some(impromptu_turn::TokenJob::infer_from_role_or_agent(
+                ctx.role,
+                Some(&meta.clean_agent),
+            ))
+        });
+
+    UsageEvent {
+        event_id: String::new(),
+        dedup_key,
+        ts_ms: ctx.ts_ms,
+        provenance: ObservationProvenance {
+            source_kind: SourceKind::LiveTurn,
+            source_id: "live".into(),
+            precedence: SourceKind::LiveTurn.default_precedence(),
+            host: ctx.host.trim().to_string(),
+            agent_id: meta.clean_agent,
+            harness: read_str_step(payload, &["harness"]),
+            role: ctx.role.and_then(|s| opt_trimmed(Some(s))),
+            token_job,
+            session_id: ctx
+                .session_id
+                .and_then(|s| opt_trimmed(Some(s)))
+                .or_else(|| read_str_step(payload, &["session_id", "trace_id"])),
+            task_id: ctx
+                .task_id
+                .and_then(|s| opt_trimmed(Some(s)))
+                .or_else(|| read_str_step(payload, &["task_id"])),
+            turn_seq,
+            step_seq,
+            attempt_seq,
+            file_path_or_id: None,
+            line_or_offset: None,
+            provider_request_id,
+        },
+        target: ModelTargetRef {
+            provider: meta.provider,
+            endpoint: meta.endpoint,
+            bucket_key: meta.bucket_key,
+            rollup_group: read_str_step(payload, &["rollup_group"]),
+            model: meta.model,
+            context_tier,
+            tier_cutoff_tokens,
+            service_tier: read_str_step(payload, &["service_tier"]),
+        },
+        tokens,
+        cost,
+        outcome,
+    }
+}
+
+// ── Offline legacy `usage` table migration ────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct LegacyUsageRow {
+    id: String,
+    ts_ms: i64,
+    agent_id: String,
+    provider: String,
+    endpoint: String,
+    bucket_key: String,
+    model: String,
+    requests: i64,
+    tokens_in: i64,
+    tokens_cached: i64,
+    tokens_cache_write: i64,
+    tokens_out: i64,
+    tokens_thought: i64,
+    weighted_units: Option<f64>,
+    billed_usd: Option<f64>,
+    shadow_usd: Option<f64>,
+    latency_ms: Option<i64>,
+    http_status: Option<i64>,
+    errors_429: i64,
+    source: String,
+}
+
+impl LegacyUsageRow {
+    fn from_row(row: &impromptu_store::RowData) -> Self {
+        let get_str = |k: &str| match row.columns.get(k) {
+            Some(impromptu_store::SqlVal::Text(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let get_i64 = |k: &str| match row.columns.get(k) {
+            Some(impromptu_store::SqlVal::Int(v)) => *v,
+            Some(impromptu_store::SqlVal::Real(v)) => *v as i64,
+            _ => 0,
+        };
+        let get_opt_i64 = |k: &str| match row.columns.get(k) {
+            Some(impromptu_store::SqlVal::Int(v)) => Some(*v),
+            Some(impromptu_store::SqlVal::Real(v)) => Some(*v as i64),
+            _ => None,
+        };
+        let get_opt_f64 = |k: &str| match row.columns.get(k) {
+            Some(impromptu_store::SqlVal::Real(v)) => Some(*v),
+            Some(impromptu_store::SqlVal::Int(v)) => Some(*v as f64),
+            _ => None,
+        };
+        Self {
+            id: get_str("id"),
+            ts_ms: get_i64("ts_ms"),
+            agent_id: get_str("agent_id"),
+            provider: get_str("provider"),
+            endpoint: get_str("endpoint"),
+            bucket_key: get_str("bucket_key"),
+            model: get_str("model"),
+            requests: get_i64("requests"),
+            tokens_in: get_i64("tokens_in"),
+            tokens_cached: get_i64("tokens_cached"),
+            tokens_cache_write: get_i64("tokens_cache_write"),
+            tokens_out: get_i64("tokens_out"),
+            tokens_thought: get_i64("tokens_thought"),
+            weighted_units: get_opt_f64("weighted_units"),
+            billed_usd: get_opt_f64("billed_usd"),
+            shadow_usd: get_opt_f64("shadow_usd"),
+            latency_ms: get_opt_i64("latency_ms"),
+            http_status: get_opt_i64("http_status"),
+            errors_429: get_i64("errors_429"),
+            source: get_str("source"),
+        }
+    }
+}
+
+fn legacy_bare_model(raw: &str) -> &str {
+    raw.split_once(':').map_or(raw, |(_, rest)| rest)
+}
+
+fn legacy_event_id(legacy_id: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"legacy_usage_v1|");
+    h.update(legacy_id.as_bytes());
+    let digest = h.finalize();
+    format!("leg-{}", hex::encode(&digest[..16]))
+}
+
+fn legacy_row_to_event(row: &LegacyUsageRow) -> UsageEvent {
+    let tokens_in_raw = u64::try_from(row.tokens_in.max(0)).unwrap_or(0);
+    let cache_read = u64::try_from(row.tokens_cached.max(0)).unwrap_or(0);
+    let cache_write_other = u64::try_from(row.tokens_cache_write.max(0)).unwrap_or(0);
+    let output_visible = u64::try_from(row.tokens_out.max(0)).unwrap_or(0);
+    let output_thought = u64::try_from(row.tokens_thought.max(0)).unwrap_or(0);
+    let input_uncached = tokens_in_raw.saturating_sub(cache_read).saturating_sub(cache_write_other);
+    let tu = TokenUsage {
+        input_uncached: (tokens_in_raw > 0).then_some(input_uncached),
+        cache_read: (cache_read > 0).then_some(cache_read),
+        cache_write_5m: None,
+        cache_write_1h: None,
+        cache_write_other: (cache_write_other > 0).then_some(cache_write_other),
+        input_tool_use: None,
+        output_visible: (output_visible > 0).then_some(output_visible),
+        output_thought: (output_thought > 0).then_some(output_thought),
+        modalities: None,
+    };
+    let tokens = tu.has_any_tokens().then_some(tu);
+
+    let weighted_units = row
+        .weighted_units
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|value| WeightedUnits { unit: "units".into(), value });
+    let billed_usd = row.billed_usd.filter(|v| v.is_finite() && *v >= 0.0);
+    let shadow_usd = row.shadow_usd.filter(|v| v.is_finite() && *v >= 0.0);
+    let cost = (billed_usd.is_some() || shadow_usd.is_some() || weighted_units.is_some())
+        .then_some(CostAccounting { billed_usd, shadow_usd, weighted_units, cost_source: None });
+
+    let reqs = u64::try_from(row.requests.max(0)).unwrap_or(0);
+    let err429 = u64::try_from(row.errors_429.max(0)).unwrap_or(0);
+    let is_collector = row.source == "collector_1m" || row.id.starts_with("collector_1m:");
+    let requests_429_tracked = if is_collector { reqs } else { u64::from(reqs > 0 || err429 > 0) };
+    let completed_turns = if err429 > 0 && tokens.is_none() {
+        0
+    } else {
+        reqs.saturating_sub(err429).max(u64::from(tokens.is_some()))
+    };
+
+    UsageEvent {
+        event_id: legacy_event_id(&row.id),
+        dedup_key: None,
+        ts_ms: row.ts_ms.max(0),
+        provenance: ObservationProvenance {
+            source_kind: SourceKind::LegacyBackfill,
+            source_id: if row.source.trim().is_empty() {
+                "legacy".into()
+            } else {
+                row.source.trim().to_string()
+            },
+            precedence: SourceKind::LegacyBackfill.default_precedence(),
+            host: String::new(),
+            agent_id: row.agent_id.trim().to_string(),
+            harness: None,
+            role: None,
+            token_job: None,
+            session_id: None,
+            task_id: None,
+            turn_seq: None,
+            step_seq: None,
+            attempt_seq: 0,
+            file_path_or_id: Some(row.id.clone()),
+            line_or_offset: None,
+            provider_request_id: None,
+        },
+        target: ModelTargetRef {
+            provider: row.provider.trim().to_string(),
+            endpoint: row.endpoint.trim().to_string(),
+            bucket_key: row.bucket_key.trim().to_string(),
+            rollup_group: None,
+            model: if row.model.trim().is_empty() {
+                "unknown".into()
+            } else {
+                row.model.trim().to_string()
+            },
+            context_tier: ContextTier::Unknown,
+            tier_cutoff_tokens: None,
+            service_tier: None,
+        },
+        tokens: {
+            let _ = &tokens;
+            tokens.clone()
+        },
+        cost,
+        outcome: CallOutcome {
+            http_attempts: reqs.max(err429).max(u64::from(tokens.is_some())),
+            completed_turns,
+            errors_429: err429,
+            errors_other: 0,
+            requests_429_tracked,
+            latency_ms: row
+                .latency_ms
+                .and_then(|v| (v >= 0).then(|| u64::try_from(v).unwrap_or(u64::MAX))),
+            ttft_ms: None,
+            http_status: row.http_status.and_then(|v| u16::try_from(v).ok()),
+            throttle_reason: None,
+            retry_after_ms: None,
+            attempt_idx: 0,
+            is_retry: false,
+        },
+    }
+}
+
+fn migrate_legacy_usage_table_on(
+    src: &Store,
+    dst: &Store,
+    caller: &Caller,
+) -> Result<usize, String> {
+    let actor = caller.principal.trim();
+    if actor.is_empty() {
+        return Err("caller principal must not be empty".into());
+    }
+    if src.raw_table_query("usage", TableQuery::new().limit(1))?.is_empty() {
+        return Ok(0);
+    }
+
+    dst.ensure_record_table::<UsageEventRecord>()?;
+    let mut existing_events = Vec::new();
+    let mut cursor_ts = 0i64;
+    let mut prev_eid: Option<(i64, String)> = None;
+    loop {
+        let batch = dst.table_query::<UsageEventRecord>(
+            TableQuery::new()
+                .filter(Filter::gte("ts_ms", cursor_ts))
+                .order_by(OrderBy::asc("ts_ms"))
+                .order_by(OrderBy::asc("event_id"))
+                .limit(STORE_QUERY_PAGE_LIMIT),
+        )?;
+        let raw_len = batch.len();
+        if raw_len == 0 {
+            break;
+        }
+        let last_key = batch.last().map(|r| (r.ts_ms, r.event_id.clone()));
+        for row in batch {
+            if prev_eid
+                .as_ref()
+                .is_some_and(|(pt, pid)| (row.ts_ms, row.event_id.as_str()) <= (*pt, pid.as_str()))
+            {
+                continue;
+            }
+            existing_events.push(row);
+        }
+        if raw_len < STORE_QUERY_PAGE_LIMIT {
+            break;
+        }
+        let Some((lts, lid)) = last_key else { break };
+        cursor_ts = lts;
+        prev_eid = Some((lts, lid));
+    }
+
+    // Track non-legacy token-bearing events for strict offline fuzzy dedup (only `tokens > 0`, never 0-token/429).
+    let mut live_token_slots: Vec<(i64, String, String, i64, i64, bool)> = Vec::new();
+    let mut live_minute_slots: HashSet<(i64, String, String)> = HashSet::new();
+    for ev in &existing_events {
+        if ev.source_kind == SourceKind::LegacyBackfill.as_str() {
+            continue;
+        }
+        let bare = legacy_bare_model(&ev.model).to_string();
+        live_minute_slots.insert((ev.ts_ms.div_euclid(60_000), ev.agent_id.clone(), bare.clone()));
+        let tin = ev
+            .input_uncached
+            .unwrap_or(0)
+            .saturating_add(ev.cache_read.unwrap_or(0))
+            .saturating_add(ev.cache_write_total.unwrap_or(0))
+            .saturating_add(ev.input_tool_use.unwrap_or(0));
+        let tout = ev.output_visible.unwrap_or(0);
+        if tin > 0 || tout > 0 {
+            live_token_slots.push((ev.ts_ms, ev.agent_id.clone(), bare, tin, tout, false));
+        }
+    }
+
+    let mut migrated = 0usize;
+    let mut cursor: Option<(i64, String)> = None;
+    loop {
+        let mut q = TableQuery::new()
+            .order_by(OrderBy::asc("ts_ms"))
+            .order_by(OrderBy::asc("id"))
+            .limit(BATCH_COMMIT_CHUNK);
+        if let Some((cts, _)) = cursor.as_ref() {
+            q = q.filter(Filter::gte("ts_ms", *cts));
+        }
+        let raw: Vec<LegacyUsageRow> =
+            src.raw_table_query("usage", q)?.iter().map(LegacyUsageRow::from_row).collect();
+        if raw.is_empty() {
+            break;
+        }
+        let raw_len = raw.len();
+        let last_key = raw.last().map(|r| (r.ts_ms, r.id.clone()));
+        let mut page: Vec<LegacyUsageRow> = raw
+            .into_iter()
+            .filter(|r| {
+                cursor
+                    .as_ref()
+                    .is_none_or(|(cts, cid)| (r.ts_ms, r.id.as_str()) > (*cts, cid.as_str()))
+            })
+            .collect();
+        if page.is_empty() {
+            let Some((cts, _)) = last_key else { break };
+            let cur_cid =
+                cursor.as_ref().filter(|(t, _)| *t == cts).map(|(_, id)| id.as_str()).unwrap_or("");
+            page = src
+                .raw_table_query(
+                    "usage",
+                    TableQuery::new()
+                        .filter(Filter::eq("ts_ms", cts))
+                        .filter(Filter::gt("id", cur_cid))
+                        .order_by(OrderBy::asc("id"))
+                        .limit(BATCH_COMMIT_CHUNK),
+                )?
+                .iter()
+                .map(LegacyUsageRow::from_row)
+                .collect();
+            if page.is_empty() {
+                cursor = Some((cts.saturating_add(1), String::new()));
+                continue;
+            }
+            let next_id = page.last().map(|r| r.id.clone()).unwrap_or_default();
+            cursor = Some((cts, next_id));
+        } else {
+            cursor = page.last().map(|r| (r.ts_ms, r.id.clone()));
+        }
+
+        let mut events_to_ingest = Vec::with_capacity(page.len());
+        for row in &page {
+            let is_collector = row.source == "collector_1m" || row.id.starts_with("collector_1m:");
+            let bare = legacy_bare_model(&row.model);
+            if is_collector
+                && row.errors_429 == 0
+                && live_minute_slots.contains(&(
+                    row.ts_ms.div_euclid(60_000),
+                    row.agent_id.clone(),
+                    bare.to_string(),
+                ))
+            {
+                continue;
+            }
+            // Fuzzy deduplication is strictly bounded to offline migration of historical ID-less
+            // rows with `tokens > 0` (never zero-token / 429 rows).
+            let has_tokens = row.tokens_in > 0 || row.tokens_out > 0;
+            if has_tokens && !is_collector {
+                let matched = live_token_slots
+                    .iter_mut()
+                    .filter(|(ts, ag, m, tin, tout, used)| {
+                        !*used
+                            && *ag == row.agent_id
+                            && m == bare
+                            && *tin == row.tokens_in
+                            && *tout == row.tokens_out
+                            && (*ts - row.ts_ms).abs() <= LEGACY_MIGRATION_DEDUP_TOLERANCE_MS
+                    })
+                    .min_by_key(|(ts, ..)| (*ts - row.ts_ms).abs());
+                if let Some(slot) = matched {
+                    slot.5 = true;
+                    continue;
+                }
+            }
+            events_to_ingest.push(legacy_row_to_event(row));
+        }
+
+        if !events_to_ingest.is_empty() {
+            let st = ingest_usage(dst, caller, &events_to_ingest)?;
+            migrated += st.inserted + st.upgraded;
+        }
+        let del_ops: Vec<CommitOp> = page
+            .iter()
+            .map(|r| CommitOp::TableDelete {
+                table: "usage".into(),
+                pk: SqlVal::Text(r.id.clone()),
+                actor: actor.into(),
+                silent: true,
+            })
+            .collect();
+        src.commit_as(caller, &[], &del_ops).map_err(|e| e.to_string())?;
+        if raw_len < BATCH_COMMIT_CHUNK && cursor.as_ref().is_none_or(|(_, id)| id.is_empty()) {
+            break;
+        }
+    }
+    if src.raw_table_query("usage", TableQuery::new().limit(1))?.is_empty() {
+        let _ = src.drop_table("usage")?;
+    }
+    Ok(migrated)
+}
+
+/// Idempotently migrates legacy `usage` rows (from primary `store` and/or sibling `telemetry.db`)
+/// into canonical `usage_events` (`SourceKind::LegacyBackfill`, `precedence = 0`), deleting copied
+/// rows and dropping empty legacy `usage` tables. Zero DDL is executed when no legacy `usage`
+/// table exists.
+pub fn migrate_legacy_usage_to_events(store: &Store, caller: &Caller) -> Result<usize, String> {
+    let tel_path = store.path().map(crate::telemetry_db_path_for_store);
+    let has_primary_legacy =
+        !store.raw_table_query("usage", TableQuery::new().limit(1))?.is_empty();
+    let has_tel_file = tel_path.as_ref().is_some_and(|p| p.exists());
+    if !has_primary_legacy && !has_tel_file {
+        return Ok(0);
+    }
+    let target = telemetry_store(store)?;
+    let mut migrated = 0usize;
+    if has_primary_legacy && !std::ptr::eq(store, &target) && store.path() != target.path() {
+        migrated += migrate_legacy_usage_table_on(store, &target, caller)?;
+    }
+    if has_tel_file || std::ptr::eq(store, &target) || store.path() == target.path() {
+        migrated += migrate_legacy_usage_table_on(&target, &target, caller)?;
+    }
+    Ok(migrated)
+}

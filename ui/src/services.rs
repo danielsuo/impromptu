@@ -24,7 +24,7 @@ pub(crate) const MAX_QUOTA_HISTORY_CACHE_ENTRIES: usize = 64;
 pub(crate) const MAX_STATE_CACHE_ENTRIES: usize = 16;
 
 pub(crate) const OBSERVATORY_TABLES: &[&str] =
-    &["models", "quota_buckets", "quota_samples", "usage", "agents"];
+    &["models", "quota_buckets", "quota_samples", "usage", "usage_events", "agents"];
 pub(crate) const OBSERVATORY_EVENTS: &[&str] = &[
     "quota.updated",
     "usage.synced",
@@ -69,6 +69,99 @@ pub(crate) fn resolved_config_stamp(
     let resolved = impromptu_core::config::resolve_config_path(cfg_path);
     let stamp = resolved.as_deref().and_then(file_len_mtime);
     (resolved, stamp)
+}
+
+/// Symlink-aware filesystem metadata stamp used to invalidate cached plugin registry and manifest
+/// checks immediately on edits, replacements, deletions, or symlink swaps without re-reading TOML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PathMetaStamp {
+    kind: u8,
+    len: u64,
+    mtime_ns: u128,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+impl PathMetaStamp {
+    fn from_metadata(m: &std::fs::Metadata) -> Self {
+        let ft = m.file_type();
+        let kind = if ft.is_symlink() {
+            2
+        } else if ft.is_dir() {
+            1
+        } else if ft.is_file() {
+            0
+        } else {
+            3
+        };
+        let mtime_ns = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        #[cfg(unix)]
+        let (ino, ctime) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (m.ino(), (m.ctime(), m.ctime_nsec()))
+        };
+        Self {
+            kind,
+            len: m.len(),
+            mtime_ns,
+            #[cfg(unix)]
+            ino,
+            #[cfg(unix)]
+            ctime,
+        }
+    }
+
+    pub(crate) fn is_symlink(self) -> bool {
+        self.kind == 2
+    }
+}
+
+pub(crate) fn path_lstat_stamp(path: &Path) -> Option<PathMetaStamp> {
+    std::fs::symlink_metadata(path).ok().map(|m| PathMetaStamp::from_metadata(&m))
+}
+
+const MAX_CONFIG_HASH_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ConfigFileStamp {
+    explicit: Option<(PathMetaStamp, Option<u64>)>,
+    resolved_path: Option<PathBuf>,
+    resolved: Option<(PathMetaStamp, Option<u64>)>,
+}
+
+fn single_config_stamp(path: &Path) -> Option<(PathMetaStamp, Option<u64>)> {
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp = PathMetaStamp::from_metadata(&meta);
+    let content_hash = if meta.is_file() && meta.len() <= MAX_CONFIG_HASH_BYTES {
+        std::fs::read(path).ok().map(|bytes| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            h.finish()
+        })
+    } else {
+        None
+    };
+    Some((stamp, content_hash))
+}
+
+/// Stamps both the explicit `cfg_path` and `resolve_config_path(cfg_path)` (including a content
+/// hash for small configs) so same-tick same-length `config.toml` rewrites always invalidate.
+pub(crate) fn config_content_stamp(cfg_path: Option<&Path>) -> ConfigFileStamp {
+    let explicit = cfg_path.and_then(single_config_stamp);
+    let resolved_path = impromptu_core::config::resolve_config_path(cfg_path);
+    let resolved = match resolved_path.as_deref() {
+        Some(rp) if Some(rp) == cfg_path => explicit,
+        Some(rp) => single_config_stamp(rp),
+        None => None,
+    };
+    ConfigFileStamp { explicit, resolved_path, resolved }
 }
 
 fn sqlite_change_sig(store_path: &Path) -> u64 {
@@ -158,7 +251,40 @@ struct CatalogCacheSlot {
 }
 
 use impromptu_models::{BucketBurnState, QuotaBucket};
+use impromptu_services::plugin_bridge::PluginRecord;
 use impromptu_store::VersionedRow;
+
+pub(crate) const PLUGIN_REGISTRY_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PluginRegistryKey {
+    store_path: PathBuf,
+    cfg_path: Option<PathBuf>,
+    plugin_roots: Vec<PathBuf>,
+    builtin_roots: Vec<PathBuf>,
+    embedded_key: Vec<(String, usize, usize)>,
+    stack_env: Option<String>,
+}
+
+/// Cached, stamp-validated output of `seed_and_list_plugins_with_builtins` + disabled-set and
+/// attachment-source resolution shared across `GET /`, `/api/mvp/plugins`, and `/plugin-assets/*`.
+#[derive(Debug)]
+pub(crate) struct PluginRegistrySnapshot {
+    pub records: Vec<VersionedRow<PluginRecord>>,
+    pub disabled: BTreeSet<String>,
+    pub attachment_sources: Vec<crate::api_attachments::AttachmentSourceDescriptor>,
+}
+
+#[derive(Clone)]
+struct PluginRegistrySlot {
+    snap: Arc<PluginRegistrySnapshot>,
+    cached_at: Instant,
+    head_seq: u64,
+    db_stamp: DbFileStamp,
+    cfg_stamp: ConfigFileStamp,
+    watched_paths: Vec<PathBuf>,
+    manifest_stamp: u64,
+}
 
 #[derive(Debug)]
 pub(crate) struct ObservatoryCacheEntry {
@@ -167,14 +293,15 @@ pub(crate) struct ObservatoryCacheEntry {
     pub slim_models: Vec<Value>,
     pub default_model: Option<String>,
     pub quota_buckets: Vec<Value>,
+    pub slim_quota_buckets: Vec<Value>,
     pub bucket_rows: Vec<VersionedRow<QuotaBucket>>,
     pub switch_plan: Vec<Value>,
     pub usage_summary: Value,
+    pub usage_stale: bool,
     pub slot_rollups: Vec<Value>,
     pub slim_slot_rollups: Vec<Value>,
     pub endpoint_rollups: Vec<Value>,
     pub mine_usage_summary: Value,
-    pub models_json_bytes: std::sync::OnceLock<axum::body::Bytes>,
 }
 
 impl ObservatoryCacheEntry {
@@ -182,6 +309,7 @@ impl ObservatoryCacheEntry {
         self.default_model == other.default_model
             && self.usage_summary == other.usage_summary
             && self.mine_usage_summary == other.mine_usage_summary
+            && self.slim_quota_buckets == other.slim_quota_buckets
             && self.quota_buckets == other.quota_buckets
             && self.switch_plan == other.switch_plan
             && self.slim_slot_rollups == other.slim_slot_rollups
@@ -216,17 +344,62 @@ struct ObservatorySlot {
     prewarmed: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct ModelsSummaryProjection {
+    pub models: Vec<Value>,
+    pub default_model: Option<String>,
+    pub models_marker: u64,
+    pub head_seq: u64,
+    pub db_stamp: DbFileStamp,
+    pub cfg_stamp: ConfigFileStamp,
+    pub cached_at: Instant,
+}
+
+#[derive(Clone)]
+pub(crate) struct AgentsSummaryProjection {
+    pub agents: Vec<Value>,
+    pub head_seq: u64,
+    pub db_stamp: DbFileStamp,
+    pub stale_after_secs: u64,
+    pub cached_at: Instant,
+}
+
 #[derive(Default)]
 pub(crate) struct ObservatoryStoreCache {
     snapshot: Option<ObservatorySlot>,
     usage_summary: Option<UsageSummarySlot>,
+    models_projection: Option<ModelsSummaryProjection>,
+    agents_projection: Option<AgentsSummaryProjection>,
     pub burn_by_bucket: HashMap<String, BucketBurnState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct QuotaHistoryCacheKey {
+pub(crate) struct QuotaSummaryCacheKey {
     pub store_path: PathBuf,
     pub store_id: String,
+    pub window: String,
+    pub provider: Option<String>,
+    pub surface: Option<String>,
+    pub bucket_key: Option<String>,
+}
+
+#[derive(Clone)]
+struct QuotaSummarySlot {
+    body: axum::body::Bytes,
+    gzip_body: Option<axum::body::Bytes>,
+    cached_at: Instant,
+    head_seq: u64,
+    db_stamp: DbFileStamp,
+    telemetry_stamp: DbFileStamp,
+    quota_buckets_marker: u64,
+    silent_marker: SilentTableMarker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct UsageQueryCacheKey {
+    pub store_path: PathBuf,
+    pub store_id: String,
+    pub include_series: bool,
     pub window: String,
     pub endpoint: Option<String>,
     pub bucket: Option<String>,
@@ -329,7 +502,7 @@ fn hash_pk_markers(rows: &[(String, u64, i64)]) -> u64 {
     h.finish()
 }
 
-fn quota_buckets_marker_from_rows(rows: &[VersionedRow<QuotaBucket>]) -> u64 {
+pub(crate) fn quota_buckets_marker_from_rows(rows: &[VersionedRow<QuotaBucket>]) -> u64 {
     let mut markers: Vec<(String, u64, i64)> =
         rows.iter().map(|r| (r.record.bucket_key.clone(), r.version, r.updated_at)).collect();
     markers.sort();
@@ -340,6 +513,76 @@ fn try_query_quota_buckets_marker(store: &Store) -> Option<u64> {
     let target = impromptu_telemetry::telemetry_store(store).ok()?;
     let rows = try_query_versioned_pk_markers::<QuotaBucket>(&target, |r| &r.bucket_key).ok()?;
     Some(hash_pk_markers(&rows))
+}
+
+pub(crate) fn try_query_models_marker(store: &Store) -> Option<u64> {
+    let rows = try_query_versioned_pk_markers::<impromptu_models::Model>(store, |r| &r.id).ok()?;
+    Some(hash_pk_markers(&rows))
+}
+
+fn payload_has_actor_or_agent_tag(payload: &Value) -> bool {
+    let has_tag = |arr: Option<&Value>| {
+        arr.and_then(Value::as_array)
+            .is_some_and(|ts| ts.iter().any(|t| matches!(t.as_str(), Some("actor" | "agent"))))
+    };
+    has_tag(payload.get("tags"))
+        || has_tag(payload.get("added"))
+        || has_tag(payload.get("removed"))
+}
+
+fn is_quota_summary_invalidating_event(ev: &impromptu_store::StoreEvent) -> bool {
+    if matches!(
+        ev.kind.as_str(),
+        "quota.updated"
+            | "models.refresh"
+            | "config.updated"
+            | "settings.changed"
+            | "agent.start"
+            | "agent.stop"
+            | "agent.delete"
+            | "agent.spawn"
+            | "agent.retired"
+            | "agent.paged_out"
+            | "agent.paged_in"
+    ) {
+        return true;
+    }
+    if ev.kind.starts_with("agent.") {
+        return true;
+    }
+    if matches!(
+        ev.kind.as_str(),
+        "node.put" | "node.deleted" | "node.tags_added" | "node.tags_removed"
+    ) {
+        let target_is_agent = ev.target.starts_with("agent:")
+            || ev
+                .payload
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("agent:"));
+        if target_is_agent || payload_has_actor_or_agent_tag(&ev.payload) {
+            return true;
+        }
+        // `node.deleted` does not carry `tags` in its payload; invalidate unless it targets a
+        // non-agent entity prefix (`msg-`, `task-`, `post-`, `kn-`, `goal-`, `blob-`).
+        if ev.kind == "node.deleted"
+            && !ev.target.starts_with("msg-")
+            && !ev.target.starts_with("task-")
+            && !ev.target.starts_with("post-")
+            && !ev.target.starts_with("kn-")
+            && !ev.target.starts_with("goal-")
+            && !ev.target.starts_with("blob-")
+        {
+            return true;
+        }
+    }
+    if ev.kind.starts_with("table.") {
+        return matches!(
+            ev.payload.get("table").and_then(Value::as_str),
+            None | Some("models") | Some("quota_buckets") | Some("quota_samples") | Some("agents")
+        );
+    }
+    false
 }
 
 pub(crate) fn query_silent_catalog_marker(store: &Store) -> SilentCatalogMarker {
@@ -363,61 +606,75 @@ pub(crate) fn query_silent_catalog_marker(store: &Store) -> SilentCatalogMarker 
     ]))
 }
 
-pub(crate) fn query_silent_usage_marker(store: &Store) -> SilentTableMarker {
-    use impromptu_models::QuotaSample;
-    use impromptu_store::{OrderBy, TableQuery};
-    use impromptu_telemetry::UsageRecord;
+pub(crate) fn quota_sample_marker_from_row(r: &impromptu_models::QuotaSample) -> (i64, String, u64) {
     use std::hash::{Hash, Hasher};
 
-    // Both `usage` and `quota_samples` set `versioned: false` and live in sibling `telemetry.db`
-    // (when file-backed), so fingerprint their mutable counters to catch silent in-place
-    // minute-bucket upserts sharing the same `(ts_ms, id)`.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        r.remaining_fraction.map(f64::to_bits),
+        r.requests,
+        r.tokens_in,
+        r.tokens_cached,
+        r.tokens_out,
+        r.tokens_thought,
+        r.errors_429,
+        r.latency_p50_ms.map(f64::to_bits),
+    )
+        .hash(&mut h);
+    (r.ts_ms, r.id.clone(), h.finish())
+}
+
+pub(crate) fn query_quota_samples_marker(store: &Store) -> Option<(i64, String, u64)> {
+    use impromptu_models::QuotaSample;
+    use impromptu_store::{OrderBy, TableQuery};
+
+    let sample_target = impromptu_models::telemetry_store(store).unwrap_or_else(|_| store.clone());
+    sample_target
+        .try_table_query::<QuotaSample>(TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1))
+        .ok()
+        .and_then(|rows| rows.first().map(quota_sample_marker_from_row))
+}
+
+pub(crate) fn query_silent_usage_marker(store: &Store) -> SilentTableMarker {
+    use impromptu_store::{OrderBy, TableQuery};
+    use impromptu_telemetry::UsageEventRecord;
+    use std::hash::{Hash, Hasher};
+
+    // Both `usage_events` and `quota_samples` set `versioned: false` and live in sibling
+    // `telemetry.db` (when file-backed), so fingerprint their mutable counters to catch silent
+    // in-place upserts sharing the same `(ts_ms, event_id)`.
     let usage_target = impromptu_telemetry::telemetry_store(store).unwrap_or_else(|_| store.clone());
     let latest_usage = usage_target
-        .table_query::<UsageRecord>(TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1))
+        .table_query::<UsageEventRecord>(TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1))
         .ok()
         .and_then(|rows| {
             rows.into_iter().next().map(|r| {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 (
-                    r.requests,
-                    r.tokens_in,
-                    r.tokens_cached,
-                    r.tokens_cache_write,
-                    r.tokens_out,
-                    r.tokens_thought,
-                    r.errors_429,
-                    r.weighted_units.map(f64::to_bits),
-                    r.billed_usd.map(f64::to_bits),
-                    r.shadow_usd.map(f64::to_bits),
-                    r.latency_ms,
-                    r.http_status,
+                    (
+                        r.http_attempts,
+                        r.completed_turns,
+                        r.input_uncached,
+                        r.cache_read,
+                        r.cache_write_total,
+                        r.input_tool_use,
+                        r.output_visible,
+                        r.output_thought,
+                    ),
+                    (
+                        r.errors_429,
+                        r.errors_other,
+                        r.billed_usd.map(f64::to_bits),
+                        r.shadow_usd.map(f64::to_bits),
+                        r.latency_ms,
+                        r.ttft_ms,
+                    ),
                 )
                     .hash(&mut h);
-                (r.ts_ms, r.id, h.finish())
+                (r.ts_ms, r.event_id, h.finish())
             })
         });
-    let sample_target = impromptu_models::telemetry_store(store).unwrap_or_else(|_| store.clone());
-    let latest_sample = sample_target
-        .table_query::<QuotaSample>(TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1))
-        .ok()
-        .and_then(|rows| {
-            rows.into_iter().next().map(|r| {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (
-                    r.remaining_fraction.map(f64::to_bits),
-                    r.requests,
-                    r.tokens_in,
-                    r.tokens_cached,
-                    r.tokens_out,
-                    r.tokens_thought,
-                    r.errors_429,
-                    r.latency_p50_ms.map(f64::to_bits),
-                )
-                    .hash(&mut h);
-                (r.ts_ms, r.id, h.finish())
-            })
-        });
+    let latest_sample = query_quota_samples_marker(store);
     (latest_usage, latest_sample)
 }
 
@@ -552,8 +809,11 @@ fn put_bounded_slot<K: Eq + std::hash::Hash + Clone, V>(
 
 pub(crate) struct UiReadCache {
     catalog: StdRwLock<HashMap<PathBuf, CatalogCacheSlot>>,
+    plugin_registry: StdRwLock<HashMap<PluginRegistryKey, PluginRegistrySlot>>,
+    plugin_registry_flight: StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>,
     pub observatory: StdRwLock<HashMap<PathBuf, ObservatoryStoreCache>>,
-    quota_history: StdRwLock<HashMap<QuotaHistoryCacheKey, QuotaHistorySlot>>,
+    quota_history: StdRwLock<HashMap<UsageQueryCacheKey, QuotaHistorySlot>>,
+    quota_summary: StdRwLock<HashMap<QuotaSummaryCacheKey, QuotaSummarySlot>>,
     state_snapshot: StdRwLock<HashMap<StateCacheKey, StateCacheSlot>>,
     federated_snapshot: StdRwLock<HashMap<FederatedStateCacheKey, FederatedStateCacheSlot>>,
     tags_snapshot: StdRwLock<HashMap<PathBuf, TagsCacheSlot>>,
@@ -564,9 +824,11 @@ pub(crate) struct UiReadCache {
     frontend_gen: StdMutex<Option<watch::Receiver<u64>>>,
     observatory_refreshing: StdMutex<HashSet<PathBuf>>,
     observatory_flight: StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>,
+    usage_flight: StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>,
     catalog_refreshing: StdMutex<HashSet<PathBuf>>,
     catalog_flight: StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>,
-    quota_history_refreshing: StdMutex<HashSet<QuotaHistoryCacheKey>>,
+    quota_history_refreshing: StdMutex<HashSet<UsageQueryCacheKey>>,
+    quota_summary_refreshing: StdMutex<HashSet<QuotaSummaryCacheKey>>,
     state_inflight: StdMutex<HashMap<StateInflightKey, watch::Receiver<StateInflightVal>>>,
     pub catalog_ttl: Duration,
     pub observatory_ttl: Duration,
@@ -583,12 +845,41 @@ impl Default for UiReadCache {
     }
 }
 
+pub(crate) enum QuotaSummarySwrProbe {
+    Hit {
+        pair: (axum::body::Bytes, Option<axum::body::Bytes>),
+        needs_bg: bool,
+    },
+    TelemetryOnlyChanged {
+        head_seq: u64,
+        db_stamp: DbFileStamp,
+        prev_qb_marker: u64,
+        prev_samples_marker: Option<(i64, String, u64)>,
+        pair: (axum::body::Bytes, Option<axum::body::Bytes>),
+        ttl_expired: bool,
+    },
+    Miss,
+}
+
+pub(crate) struct QuotaSummaryPut {
+    pub key: QuotaSummaryCacheKey,
+    pub head_seq: u64,
+    pub db_stamp: DbFileStamp,
+    pub silent_marker: SilentTableMarker,
+    pub quota_buckets_marker: Option<u64>,
+    pub body: axum::body::Bytes,
+    pub gzip_body: Option<axum::body::Bytes>,
+}
+
 impl UiReadCache {
     pub(crate) fn new() -> Self {
         Self {
             catalog: StdRwLock::new(HashMap::new()),
+            plugin_registry: StdRwLock::new(HashMap::new()),
+            plugin_registry_flight: StdMutex::new(HashMap::new()),
             observatory: StdRwLock::new(HashMap::new()),
             quota_history: StdRwLock::new(HashMap::new()),
+            quota_summary: StdRwLock::new(HashMap::new()),
             state_snapshot: StdRwLock::new(HashMap::new()),
             federated_snapshot: StdRwLock::new(HashMap::new()),
             tags_snapshot: StdRwLock::new(HashMap::new()),
@@ -599,9 +890,11 @@ impl UiReadCache {
             frontend_gen: StdMutex::new(None),
             observatory_refreshing: StdMutex::new(HashSet::new()),
             observatory_flight: StdMutex::new(HashMap::new()),
+            usage_flight: StdMutex::new(HashMap::new()),
             catalog_refreshing: StdMutex::new(HashSet::new()),
             catalog_flight: StdMutex::new(HashMap::new()),
             quota_history_refreshing: StdMutex::new(HashSet::new()),
+            quota_summary_refreshing: StdMutex::new(HashSet::new()),
             state_inflight: StdMutex::new(HashMap::new()),
             catalog_ttl: CATALOG_CACHE_TTL,
             observatory_ttl: OBSERVATORY_CACHE_TTL,
@@ -632,8 +925,137 @@ impl UiReadCache {
 
     pub(crate) fn invalidate_catalog(&self) {
         rw_write(&self.catalog).clear();
+        rw_write(&self.plugin_registry).clear();
+        for entry in rw_write(&self.observatory).values_mut() {
+            entry.models_projection = None;
+        }
         *rw_write(&self.construction_mode) = None;
         self.invalidate_state();
+    }
+
+    fn try_get_plugin_registry(
+        &self,
+        key: &PluginRegistryKey,
+        store: &Store,
+        store_path: &Path,
+        cfg_path: Option<&Path>,
+    ) -> Option<Arc<PluginRegistrySnapshot>> {
+        let slot = rw_read(&self.plugin_registry)
+            .get(key)
+            .filter(|s| s.cached_at.elapsed() < PLUGIN_REGISTRY_CACHE_TTL)
+            .cloned()?;
+        if config_content_stamp(cfg_path) != slot.cfg_stamp {
+            return None;
+        }
+        let cur_db_stamp = db_file_stamp(store_path);
+        if cur_db_stamp.is_none() || cur_db_stamp != slot.db_stamp {
+            let (cur_seq, changed) =
+                store_events_touch_any(store, slot.head_seq, &["plugins"], &[]).ok()?;
+            if changed || (cur_seq == slot.head_seq && cur_db_stamp != slot.db_stamp) {
+                return None;
+            }
+            if cur_seq > slot.head_seq || cur_db_stamp != slot.db_stamp {
+                if let Some(st) = rw_write(&self.plugin_registry).get_mut(key) {
+                    if Arc::ptr_eq(&st.snap, &slot.snap) {
+                        st.head_seq = st.head_seq.max(cur_seq);
+                        st.db_stamp = cur_db_stamp;
+                    }
+                }
+            }
+        }
+        if hash_plugin_registry_paths(&slot.watched_paths) != slot.manifest_stamp {
+            return None;
+        }
+        Some(slot.snap)
+    }
+
+    /// Returns a stamp-validated, single-flight-deduplicated [`PluginRegistrySnapshot`] so shell
+    /// renders and concurrent `/plugin-assets/*` requests avoid repeating full plugin discovery,
+    /// TOML parsing, and Store seeding on every file while still failing closed on any config,
+    /// manifest, symlink, or `plugins` table change.
+    pub(crate) fn get_or_seed_plugin_registry(
+        &self,
+        store: &Store,
+        store_path: &Path,
+        cfg_path: Option<&Path>,
+        plugin_roots: &[PathBuf],
+        builtin_roots: &[PathBuf],
+        embedded_packs: &[crate::asset_pack::EmbeddedPluginAssetPack],
+    ) -> Result<Arc<PluginRegistrySnapshot>, String> {
+        let key = PluginRegistryKey {
+            store_path: store_path.to_path_buf(),
+            cfg_path: cfg_path.map(Path::to_path_buf),
+            plugin_roots: plugin_roots.to_vec(),
+            builtin_roots: builtin_roots.to_vec(),
+            embedded_key: embedded_packs
+                .iter()
+                .map(|p| (p.plugin.to_string(), p.assets.as_ptr() as usize, p.assets.len()))
+                .collect(),
+            stack_env: std::env::var(impromptu_core::stack::STACK_ENV_VAR).ok(),
+        };
+        if let Some(hit) = self.try_get_plugin_registry(&key, store, store_path, cfg_path) {
+            return Ok(hit);
+        }
+        let flight = {
+            let mut g = self.plugin_registry_flight.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                g.entry(store_path.to_path_buf()).or_insert_with(|| Arc::new(StdMutex::new(()))),
+            )
+        };
+        let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = self.try_get_plugin_registry(&key, store, store_path, cfg_path) {
+            return Ok(hit);
+        }
+        let cfg_stamp = config_content_stamp(cfg_path);
+        let (records, issues) = crate::plugins::seed_and_list_plugins_with_builtins_and_issues(
+            store,
+            cfg_path,
+            plugin_roots,
+            builtin_roots,
+        )?;
+        let mut disabled =
+            crate::plugins::disabled_plugin_names_from_records(&records, cfg_path)?;
+        for rec in &records {
+            if !rec.record.enabled || rec.record.removed {
+                disabled.insert(rec.record.name.clone());
+            }
+        }
+        let attachment_sources =
+            crate::api_attachments::discover_attachment_sources_from_records(
+                &records,
+                &disabled,
+                cfg_path,
+                embedded_packs,
+            )?;
+        let watched_paths =
+            collect_plugin_registry_watch_paths(plugin_roots, builtin_roots, &records);
+        let manifest_stamp = hash_plugin_registry_paths(&watched_paths);
+        let db_stamp = db_file_stamp(store_path);
+        let head_seq = store.head_seq().unwrap_or(0);
+        let snap = Arc::new(PluginRegistrySnapshot { records, disabled, attachment_sources });
+        // Only cache clean discoveries so a missing/malformed manifest listed in config is
+        // immediately re-evaluated once repaired.
+        if issues.is_empty() && config_content_stamp(cfg_path) == cfg_stamp {
+            let mut g = rw_write(&self.plugin_registry);
+            if g.len() >= 16 && !g.contains_key(&key) {
+                g.clear();
+            }
+            g.insert(
+                key,
+                PluginRegistrySlot {
+                    snap: Arc::clone(&snap),
+                    cached_at: Instant::now(),
+                    head_seq,
+                    db_stamp,
+                    cfg_stamp,
+                    watched_paths,
+                    manifest_stamp,
+                },
+            );
+        } else {
+            rw_write(&self.plugin_registry).remove(&key);
+        }
+        Ok(snap)
     }
 
     pub(crate) fn has_catalog(&self, store_path: &Path) -> bool {
@@ -736,11 +1158,15 @@ impl UiReadCache {
             Some(p) => {
                 if let Some(entry) = g.get_mut(p) {
                     entry.snapshot = None;
+                    entry.models_projection = None;
+                    entry.agents_projection = None;
                 }
             }
             None => {
                 for entry in g.values_mut() {
                     entry.snapshot = None;
+                    entry.models_projection = None;
+                    entry.agents_projection = None;
                 }
             }
         }
@@ -751,6 +1177,41 @@ impl UiReadCache {
             None => qh.clear(),
         }
         drop(qh);
+        let mut qs = rw_write(&self.quota_summary);
+        match store_path {
+            Some(p) => qs.retain(|k, _| k.store_path != p),
+            None => qs.clear(),
+        }
+        drop(qs);
+        self.invalidate_state();
+    }
+
+    /// Invalidates cached usage/quota query responses after silent background rollup backfill
+    /// commits while preserving any non-zero Observatory snapshot for SWR refresh so foreground
+    /// `/api/state` never stalls on a cold 24h rebuild (still hard-invalidating zero-usage or
+    /// stamp-less in-memory/remote stores).
+    pub(crate) fn invalidate_usage_rollups(&self, store_path: &Path) {
+        let has_tel_file = telemetry_db_stamp(store_path).is_some();
+        let mut g = rw_write(&self.observatory);
+        if let Some(entry) = g.get_mut(store_path) {
+            if let Some(ref mut us) = entry.usage_summary {
+                us.telemetry_stamp = None;
+            }
+            let drop_snap = !has_tel_file
+                || entry.snapshot.as_ref().is_some_and(|s| {
+                    s.snap.usage_summary.get("requests").and_then(Value::as_u64).unwrap_or(0) == 0
+                });
+            if drop_snap {
+                entry.snapshot = None;
+            } else if let Some(ref mut s) = entry.snapshot {
+                s.telemetry_stamp = None;
+            }
+            entry.models_projection = None;
+            entry.agents_projection = None;
+        }
+        drop(g);
+        rw_write(&self.quota_history).retain(|k, _| k.store_path != store_path);
+        rw_write(&self.quota_summary).retain(|k, _| k.store_path != store_path);
         self.invalidate_state();
     }
 
@@ -1021,10 +1482,10 @@ impl UiReadCache {
         );
     }
 
-    pub(crate) fn try_get_quota_history_swr(
+    pub(crate) fn try_get_usage_query_swr(
         &self,
         store: &Store,
-        key: &QuotaHistoryCacheKey,
+        key: &UsageQueryCacheKey,
     ) -> (Option<axum::body::Bytes>, bool) {
         let slot = match rw_read(&self.quota_history).get(key).cloned() {
             Some(s) => s,
@@ -1085,6 +1546,9 @@ impl UiReadCache {
                     | Some("quota_buckets")
                     | Some("quota_samples")
                     | Some("usage")
+                    | Some("usage_events")
+                    | Some("quota_profiles")
+                    | Some("quota_snapshots")
                     | Some("agents") => return (None, false),
                     _ => {}
                 }
@@ -1115,9 +1579,9 @@ impl UiReadCache {
         (Some(slot.body), ttl_expired)
     }
 
-    pub(crate) fn put_quota_history(
+    pub(crate) fn put_usage_query(
         &self,
-        key: QuotaHistoryCacheKey,
+        key: UsageQueryCacheKey,
         head_seq: u64,
         db_stamp: DbFileStamp,
         silent_marker: SilentTableMarker,
@@ -1148,13 +1612,294 @@ impl UiReadCache {
         );
     }
 
-    pub(crate) fn begin_quota_history_refresh(
+    pub(crate) fn begin_usage_query_refresh(
         self: &Arc<Self>,
-        key: &QuotaHistoryCacheKey,
-    ) -> Option<QuotaHistoryRefreshGuard> {
+        key: &UsageQueryCacheKey,
+    ) -> Option<UsageQueryRefreshGuard> {
         let mut guard =
             self.quota_history_refreshing.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(key.clone()).then(|| QuotaHistoryRefreshGuard {
+        guard.insert(key.clone()).then(|| UsageQueryRefreshGuard {
+            cache: Arc::clone(self),
+            key: key.clone(),
+        })
+    }
+
+    pub(crate) fn try_get_models_summary_projection(
+        &self,
+        store: &Store,
+        store_path: &Path,
+        cfg_path: Option<&Path>,
+    ) -> Option<(Vec<Value>, Option<String>)> {
+        let slot = rw_read(&self.observatory)
+            .get(store_path)
+            .and_then(|e| e.models_projection.as_ref())
+            .filter(|p| p.cached_at.elapsed() < self.catalog_ttl)
+            .cloned()?;
+        if config_content_stamp(cfg_path) != slot.cfg_stamp {
+            return None;
+        }
+        let cur_stamp = db_file_stamp(store_path);
+        if cur_stamp.is_some() && cur_stamp == slot.db_stamp {
+            return Some((slot.models, slot.default_model));
+        }
+        let (cur_seq, changed) = store_events_touch_any(
+            store,
+            slot.head_seq,
+            &["models"],
+            &["models.refresh", "config.updated", "settings.changed"],
+        )
+        .ok()?;
+        if changed {
+            return None;
+        }
+        if cur_seq == slot.head_seq && cur_stamp != slot.db_stamp {
+            let cur_marker = try_query_models_marker(store)?;
+            if cur_marker != slot.models_marker {
+                return None;
+            }
+        }
+        if let Some(p) = rw_write(&self.observatory)
+            .get_mut(store_path)
+            .and_then(|e| e.models_projection.as_mut())
+        {
+            p.head_seq = p.head_seq.max(cur_seq);
+            p.db_stamp = cur_stamp;
+        }
+        Some((slot.models, slot.default_model))
+    }
+
+    pub(crate) fn put_models_summary_projection(
+        &self,
+        store: &Store,
+        store_path: &Path,
+        cfg_path: Option<&Path>,
+        models: Vec<Value>,
+        default_model: Option<String>,
+    ) {
+        let models_marker = try_query_models_marker(store).unwrap_or(0);
+        let head_seq = store.head_seq().unwrap_or(0);
+        let db_stamp = db_file_stamp(store_path);
+        let cfg_stamp = config_content_stamp(cfg_path);
+        rw_write(&self.observatory).entry(store_path.to_path_buf()).or_default().models_projection =
+            Some(ModelsSummaryProjection {
+                models,
+                default_model,
+                models_marker,
+                head_seq,
+                db_stamp,
+                cfg_stamp,
+                cached_at: Instant::now(),
+            });
+    }
+
+    pub(crate) fn try_get_agents_summary_projection(
+        &self,
+        store: &Store,
+        store_path: &Path,
+        stale_after_secs: u64,
+    ) -> Option<Vec<Value>> {
+        let slot = rw_read(&self.observatory)
+            .get(store_path)
+            .and_then(|e| e.agents_projection.as_ref())
+            .filter(|p| {
+                p.stale_after_secs == stale_after_secs && p.cached_at.elapsed() < self.observatory_ttl
+            })
+            .cloned()?;
+        let cur_stamp = db_file_stamp(store_path);
+        if cur_stamp.is_some() && cur_stamp == slot.db_stamp {
+            return Some(slot.agents);
+        }
+        let cur_seq = store.head_seq().ok()?;
+        if cur_seq < slot.head_seq {
+            return None;
+        }
+        if cur_seq == slot.head_seq {
+            // `db_stamp` changed with identical `head_seq` -> fail closed.
+            return None;
+        }
+        let events = store.events_since(slot.head_seq, Some(512)).ok()?;
+        if events.is_empty()
+            || events.first().is_some_and(|e| e.seq > slot.head_seq + 1)
+            || events.len() >= 512
+            || events.last().is_none_or(|e| e.seq < cur_seq)
+        {
+            return None;
+        }
+        for ev in &events {
+            if ev.kind.starts_with("agent.")
+                || matches!(
+                    ev.kind.as_str(),
+                    "node.put" | "node.deleted" | "node.tags_added" | "node.tags_removed"
+                )
+                    && (ev.target.starts_with("agent:")
+                        || ev
+                            .payload
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| id.starts_with("agent:"))
+                        || payload_has_actor_or_agent_tag(&ev.payload)
+                        || (ev.kind == "node.deleted"
+                            && !ev.target.starts_with("msg-")
+                            && !ev.target.starts_with("task-")
+                            && !ev.target.starts_with("post-")
+                            && !ev.target.starts_with("kn-")
+                            && !ev.target.starts_with("goal-")
+                            && !ev.target.starts_with("blob-")))
+                || (ev.kind.starts_with("table.")
+                    && matches!(
+                        ev.payload.get("table").and_then(Value::as_str),
+                        None | Some("agents")
+                    ))
+            {
+                return None;
+            }
+        }
+        if let Some(p) = rw_write(&self.observatory)
+            .get_mut(store_path)
+            .and_then(|e| e.agents_projection.as_mut())
+        {
+            p.head_seq = p.head_seq.max(cur_seq);
+            p.db_stamp = cur_stamp;
+        }
+        Some(slot.agents)
+    }
+
+    pub(crate) fn put_agents_summary_projection(
+        &self,
+        store: &Store,
+        store_path: &Path,
+        stale_after_secs: u64,
+        agents: Vec<Value>,
+    ) {
+        let head_seq = store.head_seq().unwrap_or(0);
+        let db_stamp = db_file_stamp(store_path);
+        rw_write(&self.observatory).entry(store_path.to_path_buf()).or_default().agents_projection =
+            Some(AgentsSummaryProjection {
+                agents,
+                head_seq,
+                db_stamp,
+                stale_after_secs,
+                cached_at: Instant::now(),
+            });
+    }
+
+    pub(crate) fn probe_quota_summary_swr(
+        &self,
+        store: &Store,
+        key: &QuotaSummaryCacheKey,
+    ) -> QuotaSummarySwrProbe {
+        let slot = match rw_read(&self.quota_summary).get(key).cloned() {
+            Some(s) => s,
+            None => return QuotaSummarySwrProbe::Miss,
+        };
+        let cur_stamp = db_file_stamp(&key.store_path);
+        let cur_tel_stamp = telemetry_db_stamp(&key.store_path);
+        let tel_changed = cur_tel_stamp != slot.telemetry_stamp;
+        let ttl_expired = slot.cached_at.elapsed() >= self.observatory_ttl;
+        if !tel_changed && cur_stamp.is_some() && cur_stamp == slot.db_stamp {
+            return QuotaSummarySwrProbe::Hit {
+                pair: (slot.body, slot.gzip_body),
+                needs_bg: ttl_expired,
+            };
+        }
+        if tel_changed
+            && cur_stamp.is_some()
+            && cur_stamp == slot.db_stamp
+            && cur_tel_stamp.is_some()
+        {
+            return QuotaSummarySwrProbe::TelemetryOnlyChanged {
+                head_seq: slot.head_seq,
+                db_stamp: cur_stamp,
+                prev_qb_marker: slot.quota_buckets_marker,
+                prev_samples_marker: slot.silent_marker.1,
+                pair: (slot.body, slot.gzip_body),
+                ttl_expired,
+            };
+        }
+        let Ok(cur_seq) = store.head_seq() else {
+            return QuotaSummarySwrProbe::Miss;
+        };
+        if cur_seq < slot.head_seq {
+            return QuotaSummarySwrProbe::Miss;
+        }
+        if tel_changed
+            && ((cur_tel_stamp.is_none() && slot.telemetry_stamp.is_some())
+                || try_query_quota_buckets_marker(store) != Some(slot.quota_buckets_marker)
+                || query_quota_samples_marker(store) != slot.silent_marker.1)
+        {
+            return QuotaSummarySwrProbe::Miss;
+        }
+        if cur_seq > slot.head_seq {
+            let Ok(events) = store.events_since(slot.head_seq, Some(512)) else {
+                return QuotaSummarySwrProbe::Miss;
+            };
+            if events.is_empty() || events.first().is_some_and(|e| e.seq > slot.head_seq + 1) {
+                return QuotaSummarySwrProbe::Miss;
+            }
+            if events.iter().any(is_quota_summary_invalidating_event) {
+                return QuotaSummarySwrProbe::Miss;
+            }
+            if events.len() >= 512 || events.last().is_none_or(|e| e.seq < cur_seq) {
+                return QuotaSummarySwrProbe::Miss;
+            }
+        } else if cur_stamp != slot.db_stamp {
+            return QuotaSummarySwrProbe::Miss;
+        }
+        if !tel_changed && query_quota_samples_marker(store) != slot.silent_marker.1 {
+            return QuotaSummarySwrProbe::Miss;
+        }
+        if let Some(st) = rw_write(&self.quota_summary).get_mut(key) {
+            if st.head_seq < cur_seq {
+                st.head_seq = cur_seq;
+            }
+            st.db_stamp = cur_stamp;
+            st.telemetry_stamp = cur_tel_stamp;
+        }
+        QuotaSummarySwrProbe::Hit {
+            pair: (slot.body, slot.gzip_body),
+            needs_bg: ttl_expired,
+        }
+    }
+
+    pub(crate) fn touch_quota_summary_telemetry_stamp(&self, key: &QuotaSummaryCacheKey) {
+        let cur_tel_stamp = telemetry_db_stamp(&key.store_path);
+        if let Some(st) = rw_write(&self.quota_summary).get_mut(key) {
+            st.telemetry_stamp = cur_tel_stamp;
+        }
+    }
+
+    pub(crate) fn put_quota_summary(&self, store: &Store, put: QuotaSummaryPut) {
+        let telemetry_stamp = telemetry_db_stamp(&put.key.store_path);
+        let quota_buckets_marker = put
+            .quota_buckets_marker
+            .or_else(|| try_query_quota_buckets_marker(store))
+            .unwrap_or(0);
+        let mut g = rw_write(&self.quota_summary);
+        put_bounded_slot(
+            &mut g,
+            MAX_QUOTA_HISTORY_CACHE_ENTRIES,
+            put.key,
+            QuotaSummarySlot {
+                body: put.body,
+                gzip_body: put.gzip_body,
+                cached_at: Instant::now(),
+                head_seq: put.head_seq,
+                db_stamp: put.db_stamp,
+                telemetry_stamp,
+                quota_buckets_marker,
+                silent_marker: put.silent_marker,
+            },
+            |s| s.cached_at,
+        );
+    }
+
+    pub(crate) fn begin_quota_summary_refresh(
+        self: &Arc<Self>,
+        key: &QuotaSummaryCacheKey,
+    ) -> Option<QuotaSummaryRefreshGuard> {
+        let mut guard =
+            self.quota_summary_refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key.clone()).then(|| QuotaSummaryRefreshGuard {
             cache: Arc::clone(self),
             key: key.clone(),
         })
@@ -1168,7 +1913,7 @@ impl UiReadCache {
         let slot = rw_read(&self.observatory)
             .get(store_path)
             .and_then(|s| s.snapshot.as_ref())
-            .filter(|s| s.snap.cached_at.elapsed() < self.observatory_ttl)
+            .filter(|s| !s.snap.usage_stale && s.snap.cached_at.elapsed() < self.observatory_ttl)
             .cloned()?;
         let cur_stamp = db_file_stamp(store_path);
         let cur_tel_stamp = telemetry_db_stamp(store_path);
@@ -1234,6 +1979,30 @@ impl UiReadCache {
         None
     }
 
+    pub(crate) fn has_stale_usage_summary(&self, store_path: &Path) -> bool {
+        let g = rw_read(&self.observatory);
+        g.get(store_path)
+            .and_then(|e| e.usage_summary.as_ref())
+            .is_some_and(|slot| {
+                slot.summary.get("requests").and_then(Value::as_u64).unwrap_or(0) > 0
+            })
+    }
+
+    /// Returns the most recently cached non-zero `usage_summary` regardless of `telemetry.db`
+    /// stamp or `meta_digest` drift so foreground SWR hard-misses on `models` / `quota_buckets`
+    /// can rebuild immediately without blocking on a multi-second 24h usage scan.
+    pub(crate) fn try_get_stale_usage_summary(&self, store_path: &Path) -> Option<Value> {
+        let g = rw_read(&self.observatory);
+        let slot = g.get(store_path)?.usage_summary.as_ref()?;
+        let reqs = slot.summary.get("requests").and_then(Value::as_u64).unwrap_or(0);
+        (reqs > 0).then(|| slot.summary.clone())
+    }
+
+    pub(crate) fn usage_flight_lock(&self, store_path: &Path) -> Arc<StdMutex<()>> {
+        let mut g = self.usage_flight.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(g.entry(store_path.to_path_buf()).or_insert_with(|| Arc::new(StdMutex::new(()))))
+    }
+
     pub(crate) fn put_usage_summary(
         &self,
         store_path: &Path,
@@ -1291,6 +2060,20 @@ impl UiReadCache {
         let changed = {
             let mut g = rw_write(&self.observatory);
             let entry = g.entry(store_path.to_path_buf()).or_default();
+            if let Some(prev) = entry.snapshot.as_ref() {
+                // Never let a slower background refresh regress `head_seq`, nor let a racing
+                // stale-usage fast rebuild overwrite a fresh snapshot at the same `head_seq` and
+                // `quota_buckets` marker.
+                if slot.head_seq < prev.head_seq
+                    || (slot.snap.usage_stale
+                        && !prev.snap.usage_stale
+                        && slot.head_seq == prev.head_seq
+                        && slot.quota_buckets_marker == prev.quota_buckets_marker
+                        && slot.db_stamp == prev.db_stamp)
+                {
+                    return;
+                }
+            }
             let changed =
                 entry.snapshot.as_ref().is_none_or(|prev| !prev.snap.state_fields_eq(&slot.snap));
             entry.snapshot = Some(slot);
@@ -1408,8 +2191,10 @@ impl UiReadCache {
             if cur_stamp != slot.db_stamp {
                 return (None, false);
             }
-            let needs_bg = tel_changed || slot.snap.cached_at.elapsed() >= self.observatory_ttl;
-            if slot.prewarmed && !tel_changed {
+            let needs_bg = slot.snap.usage_stale
+                || tel_changed
+                || slot.snap.cached_at.elapsed() >= self.observatory_ttl;
+            if slot.prewarmed && !tel_changed && !slot.snap.usage_stale {
                 if let Some(st) =
                     rw_write(&self.observatory).get_mut(store_path).and_then(|e| e.snapshot.as_mut())
                 {
@@ -1424,7 +2209,9 @@ impl UiReadCache {
         if events.is_empty() || events.first().is_some_and(|e| e.seq > slot.head_seq + 1) {
             return (None, false);
         }
-        let mut soft_changed = tel_changed || slot.snap.cached_at.elapsed() >= self.observatory_ttl;
+        let mut soft_changed = slot.snap.usage_stale
+            || tel_changed
+            || slot.snap.cached_at.elapsed() >= self.observatory_ttl;
         for ev in &events {
             if matches!(ev.kind.as_str(), "quota.updated" | "usage.synced" | "models.refresh") {
                 return (None, false);
@@ -1435,10 +2222,12 @@ impl UiReadCache {
             if ev.kind.starts_with("table.") {
                 match ev.payload.get("table").and_then(Value::as_str) {
                     None | Some("models") | Some("quota_buckets") => return (None, false),
-                    Some("usage") | Some("quota_samples") if has_zero_usage => {
+                    Some("usage") | Some("usage_events") | Some("quota_samples")
+                        if has_zero_usage =>
+                    {
                         return (None, false);
                     }
-                    Some("quota_samples") | Some("usage") | Some("agents") => {
+                    Some("quota_samples") | Some("usage") | Some("usage_events") | Some("agents") => {
                         soft_changed = true;
                     }
                     _ => {}
@@ -1465,6 +2254,69 @@ impl UiReadCache {
             }
         }
         (Some(slot.snap), soft_changed)
+    }
+
+    /// Returns `true` when an explicit `usage.synced` event landed after the cached observatory
+    /// snapshot (so callers honoring synchronous post-sync visibility do not reuse stale usage).
+    pub(crate) fn observatory_saw_usage_synced(
+        &self,
+        store: &Store,
+        store_path: &Path,
+        cur_seq: u64,
+    ) -> bool {
+        let Some(prev_seq) = rw_read(&self.observatory)
+            .get(store_path)
+            .and_then(|s| s.snapshot.as_ref())
+            .map(|s| s.head_seq)
+        else {
+            return false;
+        };
+        if cur_seq <= prev_seq {
+            return false;
+        }
+        let Ok(events) = store.events_since(prev_seq, Some(512)) else {
+            return false;
+        };
+        events.iter().any(|ev| ev.kind == "usage.synced")
+    }
+
+    pub(crate) fn observatory_stamp_differs(
+        &self,
+        store_path: &Path,
+        cur_stamp: DbFileStamp,
+    ) -> bool {
+        rw_read(&self.observatory)
+            .get(store_path)
+            .and_then(|s| s.snapshot.as_ref())
+            .is_some_and(|slot| slot.db_stamp != cur_stamp)
+    }
+
+    pub(crate) fn observatory_needs_proactive_refresh(
+        &self,
+        store: &Store,
+        store_path: &Path,
+    ) -> bool {
+        let Some(prev_seq) = rw_read(&self.observatory)
+            .get(store_path)
+            .and_then(|s| s.snapshot.as_ref())
+            .map(|s| s.head_seq)
+        else {
+            return false;
+        };
+        let Ok(cur_seq) = store.head_seq() else {
+            return false;
+        };
+        if cur_seq <= prev_seq {
+            return false;
+        }
+        store_events_touch_any_at(
+            store,
+            cur_seq,
+            prev_seq,
+            &["models", "quota_buckets"],
+            &["usage.synced", "quota.updated", "models.refresh"],
+        )
+        .unwrap_or(false)
     }
 
     pub(crate) fn begin_observatory_refresh(self: &Arc<Self>, store_path: &Path) -> Option<RefreshGuard> {
@@ -1503,15 +2355,30 @@ impl Drop for RefreshGuard {
     }
 }
 
-pub(crate) struct QuotaHistoryRefreshGuard {
+pub(crate) struct UsageQueryRefreshGuard {
     cache: Arc<UiReadCache>,
-    key: QuotaHistoryCacheKey,
+    key: UsageQueryCacheKey,
 }
 
-impl Drop for QuotaHistoryRefreshGuard {
+impl Drop for UsageQueryRefreshGuard {
     fn drop(&mut self) {
         self.cache
             .quota_history_refreshing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+pub(crate) struct QuotaSummaryRefreshGuard {
+    cache: Arc<UiReadCache>,
+    key: QuotaSummaryCacheKey,
+}
+
+impl Drop for QuotaSummaryRefreshGuard {
+    fn drop(&mut self) {
+        self.cache
+            .quota_summary_refreshing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.key);
@@ -1629,6 +2496,57 @@ fn collect_manifest_paths_for_records(
     paths.sort();
     paths.dedup();
     paths
+}
+
+fn collect_plugin_registry_watch_paths(
+    plugin_roots: &[PathBuf],
+    builtin_roots: &[PathBuf],
+    rows: &[VersionedRow<PluginRecord>],
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for r in rows {
+        let raw = r.path.trim();
+        if !raw.is_empty() {
+            let p = PathBuf::from(raw);
+            if p.file_name().and_then(|n| n.to_str()) == Some("plugin.toml") {
+                if let Some(parent) = p.parent() {
+                    paths.push(parent.to_path_buf());
+                }
+                paths.push(p);
+            } else {
+                paths.push(p.join("plugin.toml"));
+                paths.push(p);
+            }
+        }
+    }
+    for root in plugin_roots.iter().chain(builtin_roots.iter()) {
+        paths.push(root.clone());
+        paths.push(root.join("plugin.toml"));
+        if let Ok(rd) = std::fs::read_dir(root) {
+            for ent in rd.flatten() {
+                let sub = ent.path();
+                paths.push(sub.join("plugin.toml"));
+                paths.push(sub);
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn hash_plugin_registry_paths(paths: &[PathBuf]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in paths {
+        p.hash(&mut h);
+        let ls = path_lstat_stamp(p);
+        ls.hash(&mut h);
+        if ls.is_some_and(PathMetaStamp::is_symlink) {
+            std::fs::metadata(p).ok().map(|m| PathMetaStamp::from_metadata(&m)).hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 fn hash_manifest_paths(paths: &[PathBuf]) -> u64 {
@@ -1996,41 +2914,63 @@ mod read_cache_tests {
     use super::*;
     use impromptu_models::ensure_model_tables;
     use impromptu_store::{epoch_now_ms, human_caller};
-    use impromptu_telemetry::{append_usage_batch, ensure_usage_tables, UsageRecord};
+    use impromptu_telemetry::{
+        ensure_usage_events_tables, ingest_usage, CallOutcome, ModelTargetRef,
+        ObservationProvenance, SourceKind, TokenUsage, UsageEvent,
+    };
+
+    fn test_usage_event(id: &str, ts_ms: i64, tok_in: u64, tok_out: u64, reqs: u64) -> UsageEvent {
+        UsageEvent {
+            event_id: id.into(),
+            dedup_key: None,
+            ts_ms,
+            provenance: ObservationProvenance {
+                source_kind: SourceKind::LiveTurn,
+                source_id: "live".into(),
+                precedence: SourceKind::LiveTurn.default_precedence(),
+                host: "local".into(),
+                agent_id: "w0".into(),
+                ..Default::default()
+            },
+            target: ModelTargetRef {
+                provider: "provider-a".into(),
+                endpoint: "api-v1".into(),
+                bucket_key: "primary:b0".into(),
+                model: "provider-a/m0".into(),
+                ..Default::default()
+            },
+            tokens: Some(TokenUsage {
+                input_uncached: Some(tok_in),
+                output_visible: Some(tok_out),
+                ..Default::default()
+            }),
+            cost: None,
+            outcome: CallOutcome {
+                http_attempts: reqs,
+                completed_turns: reqs,
+                requests_429_tracked: 1,
+                ..Default::default()
+            },
+        }
+    }
 
     #[test]
     fn remote_non_file_store_silent_write_invalidates_quota_history_cache() {
         let store = impromptu_store::in_memory_store();
         ensure_model_tables(&store).unwrap();
-        ensure_usage_tables(&store).unwrap();
+        ensure_usage_events_tables(&store).unwrap();
         let caller = human_caller();
         let now = epoch_now_ms();
         let remote_path = PathBuf::from("/nonexistent/remote-rpc-store");
         assert!(db_file_stamp(&remote_path).is_none());
 
-        append_usage_batch(
-            &store,
-            &caller,
-            &[UsageRecord {
-                id: "u1".into(),
-                ts_ms: now - 1000,
-                agent_id: "w0".into(),
-                model: "provider-a/m0".into(),
-                provider: "provider-a".into(),
-                endpoint: "api-v1".into(),
-                bucket_key: "primary:b0".into(),
-                tokens_in: 100,
-                tokens_out: 50,
-                requests: 1,
-                ..Default::default()
-            }],
-        )
-        .unwrap();
+        ingest_usage(&store, &caller, &[test_usage_event("u1", now - 1000, 100, 50, 1)]).unwrap();
 
         let cache = UiReadCache::new();
-        let key = QuotaHistoryCacheKey {
+        let key = UsageQueryCacheKey {
             store_path: remote_path.clone(),
             store_id: "primary".into(),
+            include_series: true,
             window: "24h".into(),
             endpoint: None,
             bucket: None,
@@ -2046,7 +2986,7 @@ mod read_cache_tests {
         };
         let seq = store.head_seq().unwrap();
         let marker = query_silent_usage_marker(&store);
-        cache.put_quota_history(
+        cache.put_usage_query(
             key.clone(),
             seq,
             db_file_stamp(&remote_path),
@@ -2055,30 +2995,13 @@ mod read_cache_tests {
             true,
         );
         // Steady-state hit with db_stamp == None.
-        let (hit, _) = cache.try_get_quota_history_swr(&store, &key);
+        let (hit, _) = cache.try_get_usage_query_swr(&store, &key);
         assert!(hit.is_some());
 
         // Silent write keeps head_seq unchanged AND db_stamp == None: must invalidate immediately!
-        append_usage_batch(
-            &store,
-            &caller,
-            &[UsageRecord {
-                id: "u2".into(),
-                ts_ms: now,
-                agent_id: "w0".into(),
-                model: "provider-a/m0".into(),
-                provider: "provider-a".into(),
-                endpoint: "api-v1".into(),
-                bucket_key: "primary:b0".into(),
-                tokens_in: 200,
-                tokens_out: 75,
-                requests: 1,
-                ..Default::default()
-            }],
-        )
-        .unwrap();
+        ingest_usage(&store, &caller, &[test_usage_event("u2", now, 200, 75, 1)]).unwrap();
         assert_eq!(store.head_seq().unwrap(), seq);
-        let (after, _) = cache.try_get_quota_history_swr(&store, &key);
+        let (after, _) = cache.try_get_usage_query_swr(&store, &key);
         assert!(after.is_none(), "remote Store (db_stamp==None) must invalidate on silent append");
     }
 
@@ -2110,15 +3033,16 @@ mod read_cache_tests {
             slim_models: vec![],
             default_model: None,
             quota_buckets: vec![],
+            slim_quota_buckets: vec![],
             bucket_rows: vec![],
             usage_summary: serde_json::json!({}),
+            usage_stale: false,
             slot_rollups: vec![],
             slim_slot_rollups: vec![],
             endpoint_rollups: vec![],
             mine_usage_summary: serde_json::json!({}),
             switch_plan: vec![],
             cached_at: Instant::now(),
-            models_json_bytes: std::sync::OnceLock::new(),
         });
         cache.put_observatory(&store_path, 1, obs);
         assert!(
@@ -2329,34 +3253,18 @@ mod read_cache_tests {
         let db = dir.path().join("store.db");
         let store = impromptu_store::open_store_path(&db).unwrap();
         ensure_model_tables(&store).unwrap();
-        ensure_usage_tables(&store).unwrap();
+        ensure_usage_events_tables(&store).unwrap();
         ensure_quota_tables(&store).unwrap();
         let caller = human_caller();
         let now = epoch_now_ms();
-        append_usage_batch(
-            &store,
-            &caller,
-            &[UsageRecord {
-                id: "u-init".into(),
-                ts_ms: now - 1000,
-                agent_id: "w0".into(),
-                model: "provider-a/m0".into(),
-                provider: "provider-a".into(),
-                endpoint: "api-v1".into(),
-                bucket_key: "primary:b0".into(),
-                tokens_in: 100,
-                tokens_out: 50,
-                requests: 1,
-                ..Default::default()
-            }],
-        )
-        .unwrap();
+        ingest_usage(&store, &caller, &[test_usage_event("u-init", now - 1000, 100, 50, 1)]).unwrap();
 
         let seq0 = store.head_seq().unwrap();
         let cache = UiReadCache::new();
-        let qkey = QuotaHistoryCacheKey {
+        let qkey = UsageQueryCacheKey {
             store_path: db.clone(),
             store_id: "default".into(),
+            include_series: true,
             window: "24h".into(),
             endpoint: None,
             bucket: None,
@@ -2370,7 +3278,7 @@ mod read_cache_tests {
             since_override: None,
             until_override: None,
         };
-        cache.put_quota_history(
+        cache.put_usage_query(
             qkey.clone(),
             seq0,
             db_file_stamp(&db),
@@ -2402,19 +3310,20 @@ mod read_cache_tests {
             slim_models: vec![],
             default_model: None,
             quota_buckets: vec![],
+            slim_quota_buckets: vec![],
             bucket_rows: vec![],
             usage_summary: serde_json::json!({}),
+            usage_stale: false,
             slot_rollups: vec![],
             slim_slot_rollups: vec![],
             endpoint_rollups: vec![],
             mine_usage_summary: serde_json::json!({}),
             switch_plan: vec![],
             cached_at: Instant::now(),
-            models_json_bytes: std::sync::OnceLock::new(),
         });
         cache.put_observatory(&db, seq0, obs);
         // Re-populate state_snapshot & quota_history (put_observatory calls invalidate_state()).
-        cache.put_quota_history(
+        cache.put_usage_query(
             qkey.clone(),
             seq0,
             db_file_stamp(&db),
@@ -2430,7 +3339,7 @@ mod read_cache_tests {
             axum::body::Bytes::from_static(b"{\"ok\":true}"),
         );
 
-        assert!(cache.try_get_quota_history_swr(&store, &qkey).0.is_some());
+        assert!(cache.try_get_usage_query_swr(&store, &qkey).0.is_some());
         assert!(cache.try_get_observatory(&store, &db).is_some());
         assert!(cache.try_get_state_bytes_checked(&store, &skey, &sstamp).is_some());
 
@@ -2451,7 +3360,7 @@ mod read_cache_tests {
         .unwrap();
         assert_eq!(store.head_seq().unwrap(), seq0);
         assert!(
-            cache.try_get_quota_history_swr(&store, &qkey).0.is_none(),
+            cache.try_get_usage_query_swr(&store, &qkey).0.is_none(),
             "quota_history cache must invalidate on silent telemetry.db write"
         );
         assert!(
@@ -2475,13 +3384,13 @@ mod read_cache_tests {
         let db = dir.path().join("store.db");
         let store = impromptu_store::open_store_path(&db).unwrap();
         ensure_model_tables(&store).unwrap();
-        ensure_usage_tables(&store).unwrap();
+        ensure_usage_events_tables(&store).unwrap();
         ensure_quota_tables(&store).unwrap();
         ensure_skill_tables(&store).unwrap();
         let caller = human_caller();
         let now = epoch_now_ms();
 
-        // Seed a large skill body and a usage record in sibling `telemetry.db`.
+        // Seed a large skill body and a usage event in sibling `telemetry.db`.
         let big_skill = Skill {
             name: "big-skill".into(),
             description: "large content".into(),
@@ -2492,24 +3401,7 @@ mod read_cache_tests {
             user_invocable: true,
         };
         store.commit(&[], &[CommitOp::table_put("ui", &big_skill, true).unwrap()]).unwrap();
-        append_usage_batch(
-            &store,
-            &caller,
-            &[UsageRecord {
-                id: "u-1".into(),
-                ts_ms: now - 5_000,
-                agent_id: "w0".into(),
-                model: "provider-a/m0".into(),
-                provider: "provider-a".into(),
-                endpoint: "api-v1".into(),
-                bucket_key: "primary:b0".into(),
-                tokens_in: 100,
-                tokens_out: 25,
-                requests: 3,
-                ..Default::default()
-            }],
-        )
-        .unwrap();
+        ingest_usage(&store, &caller, &[test_usage_event("u-1", now - 5_000, 100, 25, 3)]).unwrap();
 
         let mut raw_cache = UiReadCache::new();
         raw_cache.state_ttl = Duration::from_millis(150);
@@ -2632,24 +3524,7 @@ mod read_cache_tests {
 
         // 4. Silent `telemetry.db` tick with non-zero cached usage returns SWR `(Some, true)`
         //    from `try_get_observatory_swr_at`, while `quota_buckets` upsert still hard-misses.
-        append_usage_batch(
-            &store,
-            &caller,
-            &[UsageRecord {
-                id: "u-2".into(),
-                ts_ms: now,
-                agent_id: "w0".into(),
-                model: "provider-a/m0".into(),
-                provider: "provider-a".into(),
-                endpoint: "api-v1".into(),
-                bucket_key: "primary:b0".into(),
-                tokens_in: 50,
-                tokens_out: 10,
-                requests: 2,
-                ..Default::default()
-            }],
-        )
-        .unwrap();
+        ingest_usage(&store, &caller, &[test_usage_event("u-2", now, 50, 10, 2)]).unwrap();
         let (swr_snap, needs_bg) = cache.try_get_observatory_swr_at(&store, &db, seq1);
         assert!(swr_snap.is_some() && needs_bg, "telemetry tick should trigger SWR");
         upsert_quota_bucket(

@@ -1,25 +1,56 @@
 //! Swarm domain Store-routed agent tools (`node_readiness`, `store_reply`, `store_conversation`,
 //! `store_fork`, `store_branch_lineage`, `tags_merge`, `tags_similar`, `node_merge`,
-//! `task_create`, `task_update`, `task_review`, `goal_upsert`, `channel_subscribe`,
-//! `channel_unsubscribe`).
+//! `goal_upsert`, `channel_subscribe`, `channel_unsubscribe`, `store_react`, `set_waiting_on`).
+//!
+//! Task tools (`task_create`, `task_update`, `task_list`, `task_get`, `task_review`,
+//! `task_propose`, `task_readiness`, `task_rollup`) are owned solely by `plugins/tasks`.
 
 use crate::conversation::{
-    branch_lineage, fork_conversation, query_conversation, reply_in_store, BranchLineageQuery,
-    ConversationQuery, ForkReq, ReplyReq,
+    branch_lineage, fork_conversation, query_conversation, reply_in_store_with_peers,
+    BranchLineageQuery, ConversationQuery, ForkReq, ReplyReq,
 };
 use crate::dedup::{
     find_similar_tags_and_nodes, merge_tags, node_merge, MergeTagsReq, NodeMergeReq,
 };
 use crate::edges::{
-    channel_subscribe, channel_unsubscribe, node_readiness, task_create, task_review, task_update,
-    workflow_caller, ChannelSubReq, TaskCreateReq, TaskReviewReq, TaskUpdateReq,
+    channel_subscribe, channel_unsubscribe, node_readiness, workflow_caller, ChannelSubReq,
 };
 use crate::goal_sync::{goal_upsert, map_goal_sync_commit_error, GoalUpsertReq};
 use crate::reactions::{apply_reaction, ReactReq};
-use impromptu_core::Context;
-use impromptu_turn::{DoorClass, FuncToolExt, JsonSchema};
+use crate::waiting::{
+    collect_waiting_for_pulse, set_waiting_on, waiting_pulse_store_hint, SetWaitingOnReq,
+    PULSE_COLLECT_WAITING,
+};
+use impromptu_core::{Context, Func, Input, Output};
 use impromptu_store::{store_tool_routed_meta, Caller, CommitError, Store, StoreRouter};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, DoorClass, FuncToolExt, JsonSchema};
 use serde::Deserialize;
+use serde_json::json;
+
+/// Registers the optional, non-tool read-only `pulse.collect.waiting` pull contributor `Func`
+/// (zero dependency on any `pulse` crate; keeps `SWARM_DOMAIN_TOOL_NAMES` and `ContractGraph` clean).
+pub fn register_waiting_pulse_collector(ctx: &mut Context, tools: &StoreRouter) {
+    if ctx.funcs.iter().any(|f| f.name == PULSE_COLLECT_WAITING) {
+        return;
+    }
+    let reg = tools.clone();
+    let func = Func::on(PULSE_COLLECT_WAITING, [] as [&str; 0], move |inp: Input, _state| {
+        let reg = reg.clone();
+        async move {
+            let payload = inp.event.payload;
+            let store_hint = waiting_pulse_store_hint(&payload)?;
+            let store = reg.resolve(store_hint.as_deref())?.store.clone();
+            let value =
+                tokio::task::spawn_blocking(move || collect_waiting_for_pulse(&store, &payload))
+                    .await
+                    .map_err(|e| format!("{PULSE_COLLECT_WAITING}: {e}"))??;
+            Ok(Output { value, ..Output::default() })
+        }
+    })
+    .with_meta_field("plugin", json!("actor_bridge"))
+    .with_door(DoorClass::Read);
+    ctx.func(func);
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -86,13 +117,11 @@ pub const SWARM_DOMAIN_TOOL_NAMES: &[&str] = &[
     "tags_merge",
     "tags_similar",
     "node_merge",
-    "task_create",
-    "task_update",
-    "task_review",
     "goal_upsert",
     "channel_subscribe",
     "channel_unsubscribe",
     "store_react",
+    "set_waiting_on",
 ];
 
 pub fn swarm_domain_tool_door(name: &str) -> Option<DoorClass> {
@@ -104,13 +133,11 @@ pub fn swarm_domain_tool_door(name: &str) -> Option<DoorClass> {
         | "store_fork"
         | "tags_merge"
         | "node_merge"
-        | "task_create"
-        | "task_update"
-        | "task_review"
         | "goal_upsert"
         | "channel_subscribe"
         | "channel_unsubscribe"
-        | "store_react" => Some(DoorClass::TwoWay),
+        | "store_react"
+        | "set_waiting_on" => Some(DoorClass::TwoWay),
         _ => None,
     }
 }
@@ -133,17 +160,8 @@ fn swarm_domain_tool_description(name: &'static str) -> &'static str {
         "node_merge" => {
             "CAS-guarded structural node merge copying tags, repointing edges, and recording a superseded_by edge"
         }
-        "task_create" => {
-            "Create a typed task node over the Store graph with assigned_to/review_by edges and an audit post"
-        }
-        "task_update" => {
-            "Update a task node with CAS claim_if_unassigned, engine wl:* tag protection, and quiet active_form/steps progress"
-        }
-        "task_review" => {
-            "Atomically record a review node and approves/requests_changes edge on a task, retracting any prior opposite verdict"
-        }
         "goal_upsert" => {
-            "Create or update a typed goal node and its task --step_of--> node:<goal> edges over the Store graph with CAS"
+            "Create or update a typed goal node and its task --step_of--> node:<goal> and derived_from provenance edges over the Store graph with CAS (pass origin_message_id on human-originated goals)"
         }
         "channel_subscribe" => {
             "Subscribe the caller to the main channel or a thread via a subscribes edge and clear any sticky opt-out"
@@ -153,6 +171,9 @@ fn swarm_domain_tool_description(name: &'static str) -> &'static str {
         }
         "store_react" => {
             "Add, remove, or toggle an emoji or custom reaction on a Store message idempotently"
+        }
+        "set_waiting_on" => {
+            "Add, remove, set, or clear canonical waiting:<target> tags on any existing Store node with optional CAS and paired wait.opened/wait.resolved events"
         }
         _ => name,
     }
@@ -188,16 +209,50 @@ pub fn register_swarm_domain_tools(ctx: &mut Context, tools: &StoreRouter) {
         |a: &ReadinessArgs| a.store.as_deref(),
         |s, _, a| node_readiness(&s, &a.id),
     );
-    add_swarm_tool(
-        ctx,
-        tools,
-        "store_reply",
-        |a: &ReplyReq| a.store.as_deref(),
-        |s, c, a| {
-            reject_store_principal(&c)?;
-            reply_in_store(&s, &c, a).map_err(String::from)
-        },
-    );
+    {
+        let reg = tools.clone();
+        let mut reply_fn = Func::tool_typed::<ReplyReq, _, _>(
+            "store_reply",
+            swarm_domain_tool_description("store_reply"),
+            move |a, inp| {
+                let reg = reg.clone();
+                let trusted = inp.ctx().map(|c| c.trusted().clone());
+                async move {
+                    let ctx_peers = match trusted.as_deref() {
+                        Some(t) => crate::spawn::read_trusted_allowed_peers(t)?,
+                        None => None,
+                    };
+                    let slot = reg.resolve(a.store.as_deref())?.clone();
+                    let c = trusted.as_deref().map_or_else(
+                        || slot.default_caller.clone(),
+                        |t| {
+                            impromptu_store::caller_for_store_ctx(
+                                t,
+                                Some(&slot.alias),
+                                t.get("spawn_id").and_then(serde_json::Value::as_str),
+                                &slot.default_caller,
+                            )
+                        },
+                    );
+                    let s = slot.store;
+                    let out = tokio::task::spawn_blocking(move || {
+                        reject_store_principal(&c)?;
+                        reply_in_store_with_peers(&s, &c, a, ctx_peers.as_deref())
+                            .map_err(String::from)
+                    })
+                    .await
+                    .map_err(|e| format!("store_reply: {e}"))??;
+                    serde_json::to_string(&out)
+                        .map(impromptu_core::Output::text)
+                        .map_err(|e| e.to_string())
+                }
+            },
+        );
+        if let Some(meta) = reply_fn.meta.as_object_mut() {
+            meta.insert("plugin".to_string(), serde_json::json!("actor_bridge"));
+        }
+        ctx.tool(reply_fn);
+    }
     add_swarm_tool(
         ctx,
         tools,
@@ -277,27 +332,6 @@ pub fn register_swarm_domain_tools(ctx: &mut Context, tools: &StoreRouter) {
     add_swarm_tool(
         ctx,
         tools,
-        "task_create",
-        |a: &TaskCreateReq| a.store.as_deref(),
-        |s, c, a| task_create(&s, &c, a).map_err(format_workflow_error),
-    );
-    add_swarm_tool(
-        ctx,
-        tools,
-        "task_update",
-        |a: &TaskUpdateReq| a.store.as_deref(),
-        |s, c, a| task_update(&s, &c, a).map_err(format_workflow_error),
-    );
-    add_swarm_tool(
-        ctx,
-        tools,
-        "task_review",
-        |a: &TaskReviewReq| a.store.as_deref(),
-        |s, c, a| task_review(&s, &c, a).map_err(format_workflow_error),
-    );
-    add_swarm_tool(
-        ctx,
-        tools,
         "goal_upsert",
         |a: &GoalUpsertReq| a.store.as_deref(),
         |s, c, a| goal_upsert(&s, &c, a).map_err(format_workflow_error),
@@ -323,6 +357,16 @@ pub fn register_swarm_domain_tools(ctx: &mut Context, tools: &StoreRouter) {
         |a: &ReactReq| a.store.as_deref(),
         |s, c, a| apply_reaction(&s, &c, a).map_err(format_workflow_error),
     );
+    add_swarm_tool(
+        ctx,
+        tools,
+        "set_waiting_on",
+        |a: &SetWaitingOnReq| a.store.as_deref(),
+        |s, c, a| {
+            reject_store_principal(&c)?;
+            set_waiting_on(&s, &c, a)
+        },
+    );
     for f in &mut ctx.funcs {
         if f.is_tool() {
             if let Some(door) = swarm_domain_tool_door(&f.name) {
@@ -330,6 +374,7 @@ pub fn register_swarm_domain_tools(ctx: &mut Context, tools: &StoreRouter) {
             }
         }
     }
+    register_waiting_pulse_collector(ctx, tools);
 }
 
 #[derive(Debug, Clone, Default)]
@@ -462,7 +507,7 @@ fn open_oop_swarm_store_tools(hello_ctx: &OopSwarmToolCtx) -> Result<StoreRouter
     }
 }
 
-/// Attaches Swarm's 14 domain tools (`tools/list` + lazy `tools/call` over `store/*` RPC) to an
+/// Attaches Swarm's 16 domain tools (`tools/list` + lazy `tools/call` over `store/*` RPC) to an
 /// OOP [`impromptu_turn::plugin::PluginBuilder`] with zero database access during handshake or
 /// `store.commit.*` callbacks, honoring `HelloParams.host.{config_path, store_target, principal}`,
 /// `IMP_STORE_TARGET`, and `IMP_STORE_AUTH_TOKEN`'s bound principal.
@@ -511,11 +556,7 @@ pub fn attach_oop_swarm_domain_tools(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        *lock_or_recover(&hello_ctx_w) = OopSwarmToolCtx {
-            config_path,
-            store_target,
-            principal,
-        };
+        *lock_or_recover(&hello_ctx_w) = OopSwarmToolCtx { config_path, store_target, principal };
         *lock_or_recover(&cache_w) = None;
         Ok(())
     });

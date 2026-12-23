@@ -534,3 +534,1411 @@ async fn http_unified_inbox_approvals_reviews_and_digests_round_trip() {
     u.end().await;
 }
 
+#[tokio::test]
+async fn typed_waiting_on_projections_and_ui_commit_validation() {
+    use impromptu_store::{human_caller, Caller, Handle};
+    use impromptu_swarm::{
+        configure_swarm_store, fork_conversation, reply_in_store, set_waiting_on, ForkReq,
+        ReplyReq, SetWaitingOnReq, WaitTarget, WaitTargetView, EDGE_KIND_DERIVED_FROM,
+        WAITING_TAG_PREFIX,
+    };
+
+    let (u, _db, store) = Ui::start_seeded("waiting_projections.db", |_, _| {}, |c| c).await;
+    configure_swarm_store(&store);
+    let human = human_caller();
+    let worker = Caller::new("agent:worker1");
+    let t_alice = WaitTarget::parse("human:alice").unwrap();
+    let t_owner = WaitTarget::parse("human:owner").unwrap();
+    let t_ci = WaitTarget::parse("external:ci").unwrap();
+    let t_rev = WaitTarget::parse("role:reviewer").unwrap();
+    let bad_tag = format!("{WAITING_TAG_PREFIX}foo:bar");
+    let bad_dash = format!("-{WAITING_TAG_PREFIX}human:owner");
+    let bad_case = format!("{WAITING_TAG_PREFIX}human:Alice");
+
+    // Seed inbox node, message thread + reply, derived task, and forked branch with waits.
+    store
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("inbox_wait_1".into()),
+                tags: vec!["inbox".into(), t_owner.to_tag(), t_alice.to_tag()],
+                owner: "agent:worker1".into(),
+                body: json!({
+                    "kind": "input_request",
+                    "inbox_kind": "input_request",
+                    "prompt": "Approve?",
+                    "status": "pending",
+                }),
+            }],
+        )
+        .unwrap();
+
+    let root = reply_in_store(
+        &store,
+        &worker,
+        ReplyReq {
+            body: "Need sign-off".into(),
+            waiting_on: vec!["human:alice".into(), "external:ci".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .message;
+    let reply = reply_in_store(
+        &store,
+        &worker,
+        ReplyReq {
+            body: "Also review".into(),
+            thread_id: Some(root.id.clone()),
+            waiting_on: vec!["role:reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .message;
+
+    store
+        .commit(
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-wait-1".into()),
+                    tags: vec![
+                        "task".into(),
+                        "status:in_progress".into(),
+                        t_alice.to_tag(),
+                        t_ci.to_tag(),
+                    ],
+                    owner: "agent:worker1".into(),
+                    body: json!({
+                        "title": "Ship typed waits",
+                        "status": "in_progress",
+                        "priority": 1,
+                        "origin_message_id": root.id,
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:worker1".into(),
+                    src: "task-wait-1".into(),
+                    dst: Handle::Node(root.id.clone()),
+                    kind: Some(EDGE_KIND_DERIVED_FROM.into()),
+                },
+            ],
+        )
+        .unwrap();
+
+    let forked = fork_conversation(
+        &store,
+        &human,
+        ForkReq {
+            parent_id: root.id.clone(),
+            title: Some("Alt branch".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    set_waiting_on(
+        &store,
+        &human,
+        SetWaitingOnReq {
+            node_id: forked.branch.id.clone(),
+            add: vec!["human:owner".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. GET /api/inbox projects sorted `WaitTargetView`s.
+    let inbox_r = raw_http(u.addr, "GET", "/api/inbox?status=pending", &[], None).await;
+    assert_eq!(inbox_r.status, 200);
+    let inbox_j: Value = serde_json::from_str(inbox_r.body()).unwrap();
+    let inbox_item = inbox_j["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "inbox_wait_1")
+        .unwrap();
+    let inbox_waits: Vec<WaitTargetView> =
+        serde_json::from_value(inbox_item["waiting_on"].clone()).unwrap();
+    assert_eq!(
+        inbox_waits,
+        vec![WaitTargetView::from(&t_alice), WaitTargetView::from(&t_owner)]
+    );
+    assert_eq!(
+        inbox_item["waiting_on"][0],
+        json!({ "kind": "human", "id": "alice", "wait_target": "human:alice" })
+    );
+
+    // 2. GET /api/feed (channel + thread + `derived_goals`) projects `WaitTargetView` with `since_ms`.
+    let feed_r = raw_http(u.addr, "GET", "/api/feed", &[], None).await;
+    assert_eq!(feed_r.status, 200);
+    let feed_j: Value = serde_json::from_str(feed_r.body()).unwrap();
+    let post = feed_j["posts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == root.id)
+        .unwrap();
+    let post_waits: Vec<WaitTargetView> =
+        serde_json::from_value(post["waiting_on"].clone()).unwrap();
+    assert_eq!(post_waits.len(), 2);
+    assert_eq!(post_waits[0].wait_target, t_alice);
+    assert!(post_waits[0].since_ms.is_some());
+    assert_eq!(post_waits[1].wait_target, t_ci);
+    let dg_waits: Vec<WaitTargetView> =
+        serde_json::from_value(feed_j["derived_goals"][&root.id][0]["waiting_on"].clone()).unwrap();
+    assert_eq!(dg_waits, vec![WaitTargetView::from(&t_alice), WaitTargetView::from(&t_ci)]);
+
+    let tfeed_r = raw_http(
+        u.addr,
+        "GET",
+        &format!("/api/feed?thread_root_id={}", root.id),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(tfeed_r.status, 200);
+    let tfeed_j: Value = serde_json::from_str(tfeed_r.body()).unwrap();
+    let root_waits: Vec<WaitTargetView> =
+        serde_json::from_value(tfeed_j["root"]["waiting_on"].clone()).unwrap();
+    assert_eq!(root_waits.len(), 2);
+    let rep_val = tfeed_j["replies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == reply.id)
+        .unwrap();
+    let rep_waits: Vec<WaitTargetView> =
+        serde_json::from_value(rep_val["waiting_on"].clone()).unwrap();
+    assert_eq!(rep_waits.len(), 1);
+    assert_eq!(rep_waits[0].wait_target, t_rev);
+
+    // 3. GET /api/threads/branches & /api/threads/{id}/lineage project `waiting_on`.
+    let br_r = raw_http(u.addr, "GET", "/api/threads/branches", &[], None).await;
+    assert_eq!(br_r.status, 200);
+    let br_j: Value = serde_json::from_str(br_r.body()).unwrap();
+    assert_eq!(
+        br_j["items"][0]["waiting_on"],
+        json!([{ "kind": "human", "id": "owner", "wait_target": "human:owner" }])
+    );
+    let lin_r = raw_http(
+        u.addr,
+        "GET",
+        &format!("/api/threads/{}/lineage", forked.branch.id),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(lin_r.status, 200);
+    let lin_j: Value = serde_json::from_str(lin_r.body()).unwrap();
+    assert_eq!(
+        lin_j["waiting_on"],
+        json!([{ "kind": "human", "id": "owner", "wait_target": "human:owner" }])
+    );
+    let lin_root = lin_j["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == root.id)
+        .unwrap();
+    let lin_root_waits: Vec<WaitTargetView> =
+        serde_json::from_value(lin_root["waiting_on"].clone()).unwrap();
+    assert_eq!(lin_root_waits, vec![WaitTargetView::from(&t_alice), WaitTargetView::from(&t_ci)]);
+
+    // 4. GET /api/tasks and GET /api/tasks/{id} project `waiting_on` (compatible with tasks UI).
+    let tasks_r = raw_http(u.addr, "GET", "/api/tasks?view=all", &[], None).await;
+    assert_eq!(tasks_r.status, 200);
+    let tasks_j: Value = serde_json::from_str(tasks_r.body()).unwrap();
+    let task_row = tasks_j["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "task-wait-1")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_value::<Vec<WaitTargetView>>(task_row["waiting_on"].clone()).unwrap(),
+        vec![WaitTargetView::from(&t_alice), WaitTargetView::from(&t_ci)]
+    );
+    let task_r = raw_http(u.addr, "GET", "/api/tasks/task-wait-1", &[], None).await;
+    assert_eq!(task_r.status, 200);
+    let task_j: Value = serde_json::from_str(task_r.body()).unwrap();
+    assert_eq!(
+        serde_json::from_value::<Vec<WaitTargetView>>(task_j["task"]["waiting_on"].clone())
+            .unwrap(),
+        vec![WaitTargetView::from(&t_alice), WaitTargetView::from(&t_ci)]
+    );
+
+    // 5. UI write endpoints reject malformed wait tags with HTTP 400 (even without OOP swarm hook).
+    let ct = [("content-type", "application/json")];
+    for (path, body) in [
+        ("/api/node", json!({ "id": "ui-bad-node", "tags": ["note", bad_case], "body": {} })),
+        (
+            "/api/commit",
+            json!({ "ops": [{ "PutNode": { "id": "ui-bad-1", "tags": ["note", bad_tag], "body": {} } }] }),
+        ),
+        (
+            "/api/commit",
+            json!({ "ops": [{ "AddTags": { "id": "task-wait-1", "tags": [bad_dash] } }] }),
+        ),
+        (
+            "/api/commit",
+            json!({ "ops": [{ "RemoveTags": { "id": "task-wait-1", "tags": [bad_tag] } }] }),
+        ),
+        ("/api/tags", json!({ "tag": bad_case })),
+        ("/api/tags/apply", json!({ "node_id": "task-wait-1", "add": [bad_tag] })),
+        ("/api/tags/apply", json!({ "node_ids": ["task-wait-1"], "remove": [bad_tag] })),
+        ("/api/tags/merge", json!({ "source_tag": "topic", "target_tag": bad_tag })),
+        ("/api/tasks", json!({ "title": "Bad tag task", "tags": [bad_tag] })),
+    ] {
+        let s = body.to_string();
+        let r = raw_http(u.addr, "POST", path, &ct, Some(&s)).await;
+        assert_eq!(r.status, 400, "POST {path} with {s} returned {}: {}", r.status, r.body());
+    }
+    for patch in [
+        json!({ "tags": [bad_tag] }),
+        json!({ "add_tags": [bad_dash] }),
+        json!({ "remove_tags": [bad_tag] }),
+    ] {
+        let patch_body = patch.to_string();
+        let patch_r =
+            raw_http(u.addr, "PATCH", "/api/tasks/task-wait-1", &ct, Some(&patch_body)).await;
+        assert_eq!(
+            patch_r.status,
+            400,
+            "PATCH /api/tasks with {patch_body} returned {}: {}",
+            patch_r.status,
+            patch_r.body()
+        );
+    }
+
+    // 6. GET /api/waiting indexes active waits (resolving reply root & linked task origins,
+    //    excluding terminal work), and POST /api/nodes/{id}/waiting clears idempotently
+    //    with paired wait.resolved events, CAS, and RBAC/untrusted enforcement.
+    store
+        .commit(
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-wait-done".into()),
+                    tags: vec!["task".into(), "status:cancelled".into(), t_alice.to_tag()],
+                    owner: "agent:worker1".into(),
+                    body: json!({ "title": "Cancelled", "status": "cancelled", "origin_message_id": root.id }),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-wait-superseded".into()),
+                    tags: vec!["task".into(), "status:in_progress".into(), "superseded".into(), t_alice.to_tag()],
+                    owner: "agent:worker1".into(),
+                    body: json!({ "title": "Superseded", "status": "in_progress", "origin_message_id": root.id }),
+                },
+            ],
+        )
+        .unwrap();
+    let wait_r = raw_http(u.addr, "GET", "/api/waiting", &[], None).await;
+    assert_eq!(wait_r.status, 200, "GET /api/waiting: {}", wait_r.body());
+    let wait_j: Value = serde_json::from_str(wait_r.body()).unwrap();
+    assert_eq!(wait_j["ok"], true);
+    let wait_items = wait_j["items"].as_array().unwrap();
+    assert!(wait_items.iter().all(|i| i["node_id"] != "task-wait-done" && i["node_id"] != "task-wait-superseded"));
+    let w_rep = wait_items.iter().find(|i| i["node_id"] == reply.id).unwrap();
+    assert_eq!(w_rep["kind"], "message");
+    assert_eq!(w_rep["thread_id"], root.id);
+    assert_eq!(w_rep["waiting_on"][0]["wait_target"], "role:reviewer");
+    let w_task = wait_items.iter().find(|i| i["node_id"] == "task-wait-1").unwrap();
+    assert_eq!(w_task["kind"], "task");
+    assert!(w_task["linked_message_ids"].as_array().unwrap().contains(&json!(root.id)));
+
+    // Untrusted, mismatched node_id, embedded store, malformed target, missing node, and stale CAS.
+    let untrusted_r = raw_http(
+        u.addr,
+        "POST",
+        &format!("/api/nodes/{}/waiting", root.id),
+        &[("content-type", "application/json"), ("x-impromptu-provenance", "untrusted_data")],
+        Some(r#"{"remove":["human:alice"]}"#),
+    )
+    .await;
+    assert_eq!(untrusted_r.status, 403, "untrusted: {}", untrusted_r.body());
+    let mismatch_r = raw_http(
+        u.addr,
+        "POST",
+        &format!("/api/nodes/{}/waiting", root.id),
+        &ct,
+        Some(r#"{"node_id":"other","remove":["human:alice"]}"#),
+    )
+    .await;
+    assert_eq!(mismatch_r.status, 400);
+    let bad_store_r = raw_http(
+        u.addr,
+        "POST",
+        &format!("/api/nodes/{}/waiting", root.id),
+        &ct,
+        Some(r#"{"store":"other","remove":["human:alice"]}"#),
+    )
+    .await;
+    assert_eq!(bad_store_r.status, 400);
+    let bad_target_r = raw_http(
+        u.addr,
+        "POST",
+        &format!("/api/nodes/{}/waiting", root.id),
+        &ct,
+        Some(r#"{"remove":["foo:bar"]}"#),
+    )
+    .await;
+    assert_eq!(bad_target_r.status, 400);
+    let missing_r = raw_http(
+        u.addr,
+        "POST",
+        "/api/nodes/no-such-wait-node/waiting",
+        &ct,
+        Some(r#"{"remove":["human:alice"]}"#),
+    )
+    .await;
+    assert_eq!(missing_r.status, 404);
+    let cas_r = raw_http(
+        u.addr,
+        "POST",
+        &format!("/api/nodes/{}/waiting", root.id),
+        &ct,
+        Some(r#"{"remove":["human:alice"],"expected_version":999}"#),
+    )
+    .await;
+    assert_eq!(cas_r.status, 409);
+
+    // Non-human agent cannot directly clear an inbox wait.
+    let agent_inbox_r = raw_http(
+        u.addr,
+        "POST",
+        "/api/nodes/inbox_wait_1/waiting",
+        &[("content-type", "application/json"), ("x-impromptu-principal", "agent:worker1")],
+        Some(r#"{"remove":["human:owner"]}"#),
+    )
+    .await;
+    assert_eq!(agent_inbox_r.status, 403, "agent inbox: {}", agent_inbox_r.body());
+
+    // Clear human:alice on root -> emits exactly 1 wait.resolved; second call is idempotent no-op.
+    let before_seq = store.head_seq().unwrap();
+    let clr1 = raw_http(
+        u.addr,
+        "POST",
+        &format!("/api/nodes/{}/waiting", root.id),
+        &ct,
+        Some(r#"{"remove":["human:alice"],"reason":"cleared"}"#),
+    )
+    .await;
+    assert_eq!(clr1.status, 200, "clr1: {}", clr1.body());
+    let clr1_j: Value = serde_json::from_str(clr1.body()).unwrap();
+    assert_eq!(clr1_j["changed"], true);
+    assert_eq!(clr1_j["removed"], json!(["human:alice"]));
+    assert_eq!(
+        serde_json::from_value::<Vec<WaitTargetView>>(clr1_j["waiting_on"].clone()).unwrap(),
+        vec![WaitTargetView::from(&t_ci)]
+    );
+    let clr2 = raw_http(
+        u.addr,
+        "POST",
+        &format!("/api/nodes/{}/waiting", root.id),
+        &ct,
+        Some(r#"{"remove":["human:alice"],"reason":"cleared"}"#),
+    )
+    .await;
+    assert_eq!(clr2.status, 200, "clr2: {}", clr2.body());
+    let clr2_j: Value = serde_json::from_str(clr2.body()).unwrap();
+    assert_eq!(clr2_j["changed"], false);
+    assert_eq!(clr2_j["version"], clr1_j["version"]);
+    let resolved_evs: Vec<_> = store
+        .events_since(before_seq, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == impromptu_swarm::EVENT_WAIT_RESOLVED)
+        .collect();
+    assert_eq!(resolved_evs.len(), 1);
+    assert_eq!(resolved_evs[0].payload["node_id"], root.id);
+    assert_eq!(resolved_evs[0].payload["wait_target"], "human:alice");
+    assert_eq!(resolved_evs[0].payload["reason"], "cleared");
+    assert_eq!(resolved_evs[0].payload["requester"], "agent:worker1");
+
+    u.end().await;
+}
+
+#[tokio::test]
+async fn inbox_task_review_uses_canonical_task_review_preserving_tags_owner_edges_and_self_veto() {
+    use impromptu_store::{Caller, Handle};
+    use impromptu_tasks::{review_task_in_store as task_review, ReviewVerdict, TaskReviewReq};
+    use impromptu_swarm::{
+        EDGE_KIND_APPROVES, EDGE_KIND_ASSIGNED_TO, EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_REVIEW_BY,
+    };
+
+    let (u, _, store) = Ui::start_seeded("canon_inbox_task_review", |_, _| {}, |cfg| cfg).await;
+    let edges_of = |st: &impromptu_store::Store, tid: &str, kind: &str| {
+        st.edge_list(None, Some(&format!("node:{tid}")))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .collect::<Vec<_>>()
+    };
+    let ct = [("content-type", "application/json")];
+
+    let worker = Caller::new("agent:worker-impl");
+    let human = Caller::new("human:owner");
+    let peer = Caller::new("agent:reviewer-peer");
+
+    // 1. Multi-reviewer (quorum = 2) task with rich tags + `owner = agent:worker-impl`.
+    store
+        .commit_as(
+            &worker,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-canon-q2".into()),
+                    tags: vec![
+                        "task".into(),
+                        "status:in_review".into(),
+                        "priority:p0".into(),
+                        "channel:impromptu".into(),
+                        "waiting:human:owner".into(),
+                    ],
+                    owner: "agent:worker-impl".into(),
+                    body: json!({
+                        "title": "Unify review engine",
+                        "status": "in_review",
+                        "owner": "agent:worker-impl",
+                        "required_approvals": 2,
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:worker-impl".into(),
+                    src: "agent:worker-impl".into(),
+                    dst: Handle::Node("task-canon-q2".into()),
+                    kind: Some(EDGE_KIND_ASSIGNED_TO.into()),
+                },
+            ],
+        )
+        .unwrap();
+    store
+        .edge_put_kind(
+            &human,
+            "human:owner",
+            &Handle::Node("task-canon-q2".into()),
+            EDGE_KIND_REVIEW_BY,
+        )
+        .unwrap();
+    store
+        .edge_put_kind(
+            &peer,
+            "agent:reviewer-peer",
+            &Handle::Node("task-canon-q2".into()),
+            EDGE_KIND_REVIEW_BY,
+        )
+        .unwrap();
+
+    // 1a. First inbox approve (1/2) + duplicate approve (still 1/2): preserves tags & `node.owner`,
+    //     clears `waiting:human:owner`, and writes canonical `approves` edge + `review` node.
+    for msg in ["lgtm 1/2", "dup lgtm"] {
+        let res = raw_http(
+            u.addr,
+            "POST",
+            "/api/inbox/task-canon-q2/respond",
+            &ct,
+            Some(&json!({ "verdict": "approve", "comment": msg }).to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 200, "body={}", res.body());
+    }
+    let mid = store.node_get("task-canon-q2").unwrap().unwrap();
+    assert_eq!(mid.owner, "agent:worker-impl", "must never clobber node.owner");
+    assert!(mid.has_tag("status:in_review") && !mid.has_tag("status:approved"));
+    assert!(mid.has_tag("priority:p0") && mid.has_tag("channel:impromptu"));
+    assert!(!mid.has_tag("waiting:human:owner"));
+    let approve_edges = edges_of(&store, "task-canon-q2", EDGE_KIND_APPROVES);
+    assert_eq!(approve_edges.len(), 1);
+    assert_eq!(approve_edges[0].src, "human:owner");
+
+    // 1b. Peer approves -> reaches 2/2 quorum seamlessly on the same canonical edge set!
+    task_review(
+        &store,
+        &peer,
+        TaskReviewReq {
+            task_id: "task-canon-q2".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("lgtm 2/2".into()),
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    let approved = store.node_get("task-canon-q2").unwrap().unwrap();
+    assert_eq!(approved.owner, "agent:worker-impl");
+    assert!(approved.has_tag("status:approved") && !approved.has_tag("status:in_review"));
+    assert!(approved.has_tag("priority:p0") && approved.has_tag("channel:impromptu"));
+    assert_eq!(approved.body["status"], "approved");
+
+    // 2. Single-reviewer (1/1) inbox approve updates BOTH `status:approved` tag and `body.status`
+    //    with zero stale `status:in_review`, preserving `node.owner` and non-status tags.
+    store
+        .commit_as(
+            &worker,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("task-canon-q1".into()),
+                tags: vec![
+                    "task".into(),
+                    "status:in_review".into(),
+                    "priority:p1".into(),
+                    "channel:impromptu".into(),
+                ],
+                owner: "agent:worker-impl".into(),
+                body: json!({
+                    "title": "Single pass task",
+                    "status": "in_review",
+                    "owner": "agent:worker-impl",
+                    "reviewers": ["human:owner"],
+                    "required_approvals": 1,
+                }),
+            }],
+        )
+        .unwrap();
+    let r_q1 = raw_http(
+        u.addr,
+        "POST",
+        "/api/inbox/task-canon-q1/respond",
+        &ct,
+        Some(r#"{"verdict":"approve","comment":"clean ship"}"#),
+    )
+    .await;
+    assert_eq!(r_q1.status, 200, "body={}", r_q1.body());
+    let n_q1 = store.node_get("task-canon-q1").unwrap().unwrap();
+    assert_eq!(n_q1.owner, "agent:worker-impl");
+    assert!(n_q1.has_tag("status:approved") && !n_q1.has_tag("status:in_review"));
+    assert!(n_q1.has_tag("priority:p1") && n_q1.has_tag("channel:impromptu"));
+    assert_eq!(n_q1.body["status"], "approved");
+    assert_eq!(edges_of(&store, "task-canon-q1", EDGE_KIND_APPROVES).len(), 1);
+
+    // 3. Inbox `changes` verdict removes `status:in_review`, flips to `status:in_progress`,
+    //    preserves `node.owner` & tags, writes `requests_changes` edge + `review` node, and projects
+    //    cleanly in `GET /api/inbox?status=resolved`.
+    store
+        .commit_as(
+            &worker,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("task-canon-chg".into()),
+                tags: vec!["task".into(), "status:in_review".into(), "priority:p1".into()],
+                owner: "agent:worker-impl".into(),
+                body: json!({
+                    "title": "Changes bounce task",
+                    "status": "in_review",
+                    "owner": "agent:worker-impl",
+                    "reviewers": ["human:owner"],
+                    "required_approvals": 1,
+                }),
+            }],
+        )
+        .unwrap();
+    let r_chg = raw_http(
+        u.addr,
+        "POST",
+        "/api/inbox/task-canon-chg/respond",
+        &ct,
+        Some(r#"{"verdict":"changes","comment":"add edge-case test"}"#),
+    )
+    .await;
+    assert_eq!(r_chg.status, 200, "body={}", r_chg.body());
+    let n_chg = store.node_get("task-canon-chg").unwrap().unwrap();
+    assert_eq!(n_chg.owner, "agent:worker-impl");
+    assert!(n_chg.has_tag("status:in_progress") && !n_chg.has_tag("status:in_review"));
+    assert!(n_chg.has_tag("priority:p1"));
+    assert_eq!(n_chg.body["status"], "in_progress");
+    let chg_edges = edges_of(&store, "task-canon-chg", EDGE_KIND_REQUESTS_CHANGES);
+    assert_eq!(chg_edges.len(), 1);
+    assert_eq!(chg_edges[0].src, "human:owner");
+    let resolved = raw_http(u.addr, "GET", "/api/inbox?status=resolved", &[], None).await;
+    let rj: Value = serde_json::from_str(resolved.body()).unwrap();
+    let item = rj["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "task-canon-chg")
+        .expect("changes-bounced task projected from canonical review node");
+    assert_eq!(item["verdict"], "changes");
+    assert_eq!(item["comment"], "add edge-case test");
+
+    // 4. Self-approval via inbox UI is rejected (403 FORBIDDEN), leaving task untouched.
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("task-self-owned".into()),
+                tags: vec!["task".into(), "status:in_review".into()],
+                owner: "human:owner".into(),
+                body: json!({
+                    "title": "Human-authored task",
+                    "status": "in_review",
+                    "owner": "human:owner",
+                    "reviewers": ["human:owner"],
+                    "required_approvals": 1,
+                }),
+            }],
+        )
+        .unwrap();
+    let r_self = raw_http(
+        u.addr,
+        "POST",
+        "/api/inbox/task-self-owned/respond",
+        &ct,
+        Some(r#"{"verdict":"approve","comment":"self lgtm"}"#),
+    )
+    .await;
+    assert_eq!(
+        r_self.status,
+        403,
+        "expected self-approval 403, got {}: {}",
+        r_self.status,
+        r_self.body()
+    );
+    let n_self = store.node_get("task-self-owned").unwrap().unwrap();
+    assert!(n_self.has_tag("status:in_review") && !n_self.has_tag("status:approved"));
+    assert!(edges_of(&store, "task-self-owned", EDGE_KIND_APPROVES).is_empty());
+
+    // 5. Self-approval via outgoing `assigned_to` (`task -> human:owner`, creator `agent:lead`)
+    //    is also rejected (403 FORBIDDEN).
+    let lead = Caller::new("agent:lead");
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-self-assigned".into()),
+                    tags: vec!["task".into(), "status:in_review".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "Human-assigned task",
+                        "status": "in_review",
+                        "required_approvals": 1,
+                    }),
+                },
+                CommitOp::PutEdge {
+                    src: "task-self-assigned".into(),
+                    dst: Handle::Human("owner".into()),
+                    kind: Some(EDGE_KIND_ASSIGNED_TO.into()),
+                    actor: "agent:lead".into(),
+                },
+            ],
+        )
+        .unwrap();
+    let r_self_asgn = raw_http(
+        u.addr,
+        "POST",
+        "/api/inbox/task-self-assigned/respond",
+        &ct,
+        Some(r#"{"verdict":"approve","comment":"self lgtm via assigned_to"}"#),
+    )
+    .await;
+    assert_eq!(
+        r_self_asgn.status,
+        403,
+        "expected assigned_to self-approval 403, got {}: {}",
+        r_self_asgn.status,
+        r_self_asgn.body()
+    );
+    let n_self_asgn = store.node_get("task-self-assigned").unwrap().unwrap();
+    assert!(n_self_asgn.has_tag("status:in_review") && !n_self_asgn.has_tag("status:approved"));
+    assert!(edges_of(&store, "task-self-assigned", EDGE_KIND_APPROVES).is_empty());
+
+    u.end().await;
+}
+
+#[tokio::test]
+async fn unified_inbox_projects_and_resolves_all_four_attention_reasons_without_duplicates() {
+    use impromptu_services::inbox::{
+        create_decision_inbox_node, create_inbox_node_and_emit, DecisionInboxReq,
+        DecisionPromptKind, InboxCreateSpec, DIGEST_CREATED_EVENT, INBOX_KIND_DIGEST,
+    };
+    use impromptu_store::{Caller, Handle, NodePutReq};
+    use impromptu_swarm::{
+        configure_swarm_store, set_waiting_on_typed, AttentionReason, AwaitsEdge, SetWaitingOnReq,
+        EDGE_KIND_APPROVES,
+    };
+
+    let (u, _, store) = Ui::start_seeded(
+        "unified_inbox_four_attention",
+        |s, _| {
+            configure_swarm_store(s);
+            let _ = s.register_schema_provider(&impromptu_services::InboxGraphSchemas);
+        },
+        |c| c,
+    )
+    .await;
+    let ct = [("content-type", "application/json")];
+    let worker = Caller::agent("worker1").unwrap();
+    let awaits_of = |st: &impromptu_store::Store, nid: &str| {
+        st.edges_typed::<AwaitsEdge>(Some(nid), None).unwrap()
+    };
+    let approves_of = |st: &impromptu_store::Store, tid: &str| {
+        st.edge_list(None, Some(&format!("node:{tid}")))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EDGE_KIND_APPROVES)
+            .collect::<Vec<_>>()
+    };
+
+    // 1. Decision: task waiting on human + linked canonical `decision_request` InboxNode via
+    // `inbox_for` -> edge case 1: unified inbox surfaces ONLY the InboxNode (zero duplicates).
+    store
+        .node_put(
+            &worker,
+            NodePutReq {
+                id: Some("task-attn-dec".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                body: json!({
+                    "title": "Decision-blocked task",
+                    "status": "blocked",
+                    "owner": "agent:worker1",
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    set_waiting_on_typed(
+        &store,
+        &worker,
+        SetWaitingOnReq {
+            node_id: "task-attn-dec".into(),
+            set: Some(vec!["role:human".into()]),
+            reason: Some("blocked on decision".into()),
+            attention_reason: Some(AttentionReason::Decision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (dec_id, _) = create_decision_inbox_node(
+        &store,
+        DecisionInboxReq {
+            decision_kind: DecisionPromptKind::Choice,
+            question: "Ship option A or B?".into(),
+            title: Some("Architecture ruling".into()),
+            context: None,
+            options: vec!["Option A".into(), "Option B".into()],
+            requested_by: "agent:worker1".into(),
+            target_handles: vec!["role:human".into()],
+            subject: Some(Handle::Node("task-attn-dec".into())),
+            metadata: None,
+        },
+    )
+    .unwrap();
+
+    // 2. Review: task in `in_review` naming human reviewer -> resolved via canonical `task_review`.
+    store
+        .node_put(
+            &worker,
+            NodePutReq {
+                id: Some("task-attn-rev".into()),
+                tags: vec!["task".into(), "status:in_review".into()],
+                body: json!({
+                    "title": "Review-ready task",
+                    "status": "in_review",
+                    "owner": "agent:worker1",
+                    "reviewers": ["role:human"],
+                    "required_approvals": 1,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    set_waiting_on_typed(
+        &store,
+        &worker,
+        SetWaitingOnReq {
+            node_id: "task-attn-rev".into(),
+            set: Some(vec!["role:human".into()]),
+            reason: Some("ready for review".into()),
+            attention_reason: Some(AttentionReason::Review),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 3. Triage: pending digest InboxNode (`attention:triage`).
+    let (dig_id, _) = create_inbox_node_and_emit(
+        &store,
+        InboxCreateSpec {
+            id_prefix: "inbox_digest",
+            node_owner: "agent:lead".into(),
+            event_kind: DIGEST_CREATED_EVENT.to_string(),
+            event_actor: "agent:lead".into(),
+            handles: vec!["role:human".into()],
+        },
+        |id| {
+            json!({
+                "request_id": id,
+                "inbox_kind": INBOX_KIND_DIGEST,
+                "status": "pending",
+                "title": "Wave 2 checkpoint digest",
+                "prompt": "All 4 checks green.",
+                "principal": "agent:lead",
+            })
+        },
+    )
+    .unwrap();
+
+    // 4. Stalled: worker-stalled task escalated to human (`attention:stalled`).
+    store
+        .node_put(
+            &worker,
+            NodePutReq {
+                id: Some("task-attn-stalled".into()),
+                tags: vec!["task".into(), "status:in_progress".into()],
+                body: json!({
+                    "title": "Stalled worker task",
+                    "status": "in_progress",
+                    "owner": "agent:worker1",
+                    "stalled": true,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    set_waiting_on_typed(
+        &store,
+        &worker,
+        SetWaitingOnReq {
+            node_id: "task-attn-stalled".into(),
+            set: Some(vec!["role:human".into()]),
+            reason: Some("lease expired after max retries".into()),
+            attention_reason: Some(AttentionReason::Stalled),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 5. Fail-closed autonomous agent handoffs (`waiting:agent:worker1`, `waiting:role:reviewer`)
+    // MUST NEVER leak into the human `/api/inbox` queue unless explicitly escalated to human.
+    store
+        .node_put(
+            &worker,
+            NodePutReq {
+                id: Some("task-agent-only".into()),
+                tags: vec!["task".into(), "status:in_review".into()],
+                body: json!({
+                    "title": "Autonomous reviewer handoff",
+                    "status": "in_review",
+                    "owner": "agent:worker1",
+                    "reviewers": ["agent:reviewer1"],
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    set_waiting_on_typed(
+        &store,
+        &worker,
+        SetWaitingOnReq {
+            node_id: "task-agent-only".into(),
+            set: Some(vec!["role:reviewer".into(), "agent:worker1".into()]),
+            reason: Some("autonomous peer review".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        impromptu_swarm::classify_human_attention(
+            &store.node_get("task-agent-only").unwrap().unwrap()
+        ),
+        None
+    );
+
+    // Single projection returns exactly 4 items (1 per reason, zero duplicate for task-attn-dec,
+    // zero leakage of autonomous `task-agent-only`).
+    let list = raw_http(u.addr, "GET", "/api/inbox", &[], None).await;
+    assert_eq!(list.status, 200, "{}", list.body());
+    let lj: Value = serde_json::from_str(list.body()).unwrap();
+    assert_eq!(lj["pending_count"], json!(4), "body: {lj}");
+    assert_eq!(
+        lj["by_attention"],
+        json!({ "decision": 1, "review": 1, "triage": 1, "stalled": 1 })
+    );
+    let ids: Vec<&str> =
+        lj["items"].as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
+    assert!(ids.contains(&dec_id.as_str()) && !ids.contains(&"task-attn-dec"), "ids={ids:?}");
+
+    // Filter by each orthogonal AttentionReason; invalid filter returns 400.
+    for (reason, expected_id) in [
+        ("decision", dec_id.as_str()),
+        ("review", "task-attn-rev"),
+        ("triage", dig_id.as_str()),
+        ("stalled", "task-attn-stalled"),
+    ] {
+        let filtered =
+            raw_http(u.addr, "GET", &format!("/api/inbox?attention={reason}"), &[], None).await;
+        assert_eq!(filtered.status, 200, "reason={reason}: {}", filtered.body());
+        let fj: Value = serde_json::from_str(filtered.body()).unwrap();
+        let arr = fj["items"].as_array().unwrap();
+        assert_eq!(arr.len(), 1, "reason={reason}: {fj}");
+        assert_eq!(arr[0]["id"], json!(expected_id));
+        assert_eq!(arr[0]["attention_reason"], json!(reason));
+    }
+    assert_eq!(raw_http(u.addr, "GET", "/api/inbox?attention=urgent", &[], None).await.status, 400);
+
+    // Resolve all 4 items through `/api/inbox/:id/respond`.
+    let r_dec = raw_http(
+        u.addr,
+        "POST",
+        &format!("/api/inbox/{dec_id}/respond"),
+        &ct,
+        Some(r#"{"answer":"Option A"}"#),
+    )
+    .await;
+    assert_eq!(r_dec.status, 200, "{}", r_dec.body());
+    let dec_j: Value = serde_json::from_str(r_dec.body()).unwrap();
+    assert_eq!(dec_j["item"]["status"], json!("responded"));
+    // Resolving the linked decision_request automatically clears the `inbox_for` subject task's
+    // human decision wait and `AwaitsEdge` so it does not re-appear as a stale duplicate.
+    let dec_subj = store.node_get("task-attn-dec").unwrap().unwrap();
+    assert!(!dec_subj.tags.iter().any(|t| t.starts_with("waiting:") || t.starts_with("attention:")));
+    assert!(awaits_of(&store, "task-attn-dec").is_empty());
+
+    let r_rev = raw_http(
+        u.addr,
+        "POST",
+        "/api/inbox/task-attn-rev/respond",
+        &ct,
+        Some(r#"{"verdict":"approve","comment":"ship it"}"#),
+    )
+    .await;
+    assert_eq!(r_rev.status, 200, "{}", r_rev.body());
+    let rev_node = store.node_get("task-attn-rev").unwrap().unwrap();
+    assert!(rev_node.has_tag("status:approved"));
+    assert_eq!(approves_of(&store, "task-attn-rev").len(), 1);
+    assert!(awaits_of(&store, "task-attn-rev").is_empty());
+
+    let r_dig = raw_http(
+        u.addr,
+        "POST",
+        &format!("/api/inbox/{dig_id}/respond"),
+        &ct,
+        Some(r#"{"action":"acknowledge"}"#),
+    )
+    .await;
+    assert_eq!(r_dig.status, 200, "{}", r_dig.body());
+
+    let r_stl = raw_http(
+        u.addr,
+        "POST",
+        "/api/inbox/task-attn-stalled/respond",
+        &ct,
+        Some(r#"{"action":"resolve"}"#),
+    )
+    .await;
+    assert_eq!(r_stl.status, 200, "{}", r_stl.body());
+    assert!(awaits_of(&store, "task-attn-stalled").is_empty());
+
+    let after_res = raw_http(u.addr, "GET", "/api/inbox", &[], None).await;
+    let after: Value = serde_json::from_str(after_res.body()).unwrap();
+    assert_eq!(after["pending_count"], json!(0), "after={after}");
+    assert_eq!(
+        after["by_attention"],
+        json!({ "decision": 0, "review": 0, "triage": 0, "stalled": 0 })
+    );
+
+    u.end().await;
+}
+
+/// R2 regression test covering:
+/// - P0: `POST /api/inbox/{elev_inbox_id}/respond` enforces HTTP caller/provenance and configured
+///   `TenancyMode` owner checks (rejecting non-owner member `human:bob`, agent `agent:worker1`,
+///   unqualified `x-impromptu-principal: human`, and `x-impromptu-provenance: untrusted_data`
+///   with `403 FORBIDDEN`, and approving only as configured owner `human:alice`).
+/// - P1: Linked `Choice` `decision_request` exposes `choices` in `GET /api/inbox`, rejects invalid
+///   choices on `POST /api/inbox/{task_id}/respond` without task/inbox split-brain, and resolves
+///   both task + `InboxNode` on a valid choice.
+/// - P2: Non-decision `inbox_for` item (`digest`) never hides an open decision on its target task,
+///   and legacy tagless/fieldless `input_request` rows resolve cleanly under `InboxGraphSchemas`.
+#[tokio::test]
+async fn inbox_elevation_rbac_choice_validation_and_legacy_compat() {
+    use impromptu_services::elevations::{
+        elevation_inbox_node_id, request_elevation, Elevation, ElevationRequest, PowerGroup,
+    };
+    use impromptu_services::inbox::InboxCreateSpec;
+    use impromptu_services::rbac::{PrincipalRole, TenancyMode, TrustedContext};
+    use impromptu_services::{
+        create_decision_inbox_node, create_typed_inbox_node_and_emit,
+        register_inbox_graph_schemas, DecisionInboxReq, DecisionPromptKind, InboxItemKind,
+        InboxNode, DIGEST_CREATED_EVENT,
+    };
+    use impromptu_store::{Caller, GraphSchemaRegistry, Handle};
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:alice"]
+
+[plugins.rbac.tenancy.members]
+"human:bob" = "member"
+"#,
+    )
+    .unwrap();
+
+    // Seed a legacy tagless/fieldless `input_request` row BEFORE the UI server installs
+    // `configure_swarm_store` (`WaitingGraphSchemas` + `InboxGraphSchemas`), proving legacy
+    // `store.db` rows resolve and upgrade cleanly when `InboxGraphSchemas` is enforced on `/respond`.
+    let (u, _db, store) = Ui::start_seeded(
+        "inbox_r2_rbac_choice.db",
+        |seed_store, _| {
+            seed_store
+                .commit_as(
+                    &Caller::agent("worker1").unwrap(),
+                    &[],
+                    &[
+                        CommitOp::PutNode {
+                            id: Some("legacy_input_1".into()),
+                            tags: vec!["inbox".into()],
+                            owner: "agent:worker1".into(),
+                            body: json!({
+                                "kind": "input_request",
+                                "prompt": "Legacy prompt?",
+                                "status": "pending",
+                            }),
+                        },
+                        CommitOp::PutNode {
+                            id: Some("custom-http-node".into()),
+                            tags: vec!["custom_widget".into()],
+                            owner: "agent:worker1".into(),
+                            body: json!({ "title": "Custom tagged node" }),
+                        },
+                    ],
+                )
+                .unwrap();
+        },
+        |mut cfg| {
+            cfg.config_path = Some(cfg_path.clone());
+            cfg
+        },
+    )
+    .await;
+    let w1 = Caller::agent("worker1").unwrap();
+
+    // 1. P0: Request a Tier-3 elevation and verify strict RBAC enforcement on `/respond`.
+    let mut members = BTreeMap::new();
+    members.insert("human:bob".to_string(), PrincipalRole::Member);
+    let tenancy = TenancyMode::multi_user(["human:alice"], members);
+    let lead_ctx = TrustedContext::for_turn("agent:lead", "human:alice", None, false, tenancy);
+    let elev = request_elevation(
+        &store,
+        &lead_ctx,
+        ElevationRequest {
+            power_group: PowerGroup::BoardConfig,
+            scopes: vec![],
+            reason: "update board policy".into(),
+            ttl_ms: 600_000,
+        },
+        1_700_000_000_000,
+    )
+    .unwrap();
+    let elev_inbox_id = elevation_inbox_node_id(&elev.id);
+    let elev_path = format!("/api/inbox/{elev_inbox_id}/respond");
+
+    for (label, hdrs, body) in [
+        (
+            "non-owner human:bob approve",
+            vec![
+                ("content-type", "application/json"),
+                ("x-impromptu-principal", "human:bob"),
+            ],
+            r#"{"decision":"approve"}"#,
+        ),
+        (
+            "non-owner human:bob deny",
+            vec![
+                ("content-type", "application/json"),
+                ("x-impromptu-principal", "human:bob"),
+            ],
+            r#"{"decision":"deny","reason":"nope"}"#,
+        ),
+        (
+            "agent:worker1 approve",
+            vec![
+                ("content-type", "application/json"),
+                ("x-impromptu-principal", "agent:worker1"),
+            ],
+            r#"{"decision":"approve"}"#,
+        ),
+        (
+            "agent:lead self-approve",
+            vec![
+                ("content-type", "application/json"),
+                ("x-impromptu-principal", "agent:lead"),
+            ],
+            r#"{"decision":"approve"}"#,
+        ),
+        (
+            "unqualified bare human impersonation",
+            vec![
+                ("content-type", "application/json"),
+                ("x-impromptu-principal", "human"),
+            ],
+            r#"{"decision":"approve"}"#,
+        ),
+        (
+            "untrusted_data provenance even with owner header",
+            vec![
+                ("content-type", "application/json"),
+                ("x-impromptu-principal", "human:alice"),
+                ("x-impromptu-provenance", "untrusted_data"),
+            ],
+            r#"{"decision":"approve"}"#,
+        ),
+    ] {
+        let res = raw_http(u.addr, "POST", &elev_path, &hdrs, Some(body)).await;
+        assert_eq!(res.status, 403, "{label}: status={} body={}", res.status, res.body());
+        let cur = store.table_get::<Elevation>(elev.id.as_str()).unwrap().unwrap();
+        assert_eq!(cur.status, "pending", "{label} mutated elevation: {cur:?}");
+    }
+
+    let ok_elev = raw_http(
+        u.addr,
+        "POST",
+        &elev_path,
+        &[
+            ("content-type", "application/json"),
+            ("x-impromptu-principal", "human:alice"),
+        ],
+        Some(r#"{"decision":"approve"}"#),
+    )
+    .await;
+    assert_eq!(ok_elev.status, 200, "owner approve: {}", ok_elev.body());
+    let approved = store.table_get::<Elevation>(elev.id.as_str()).unwrap().unwrap();
+    assert_eq!(approved.status, "active");
+    assert_eq!(approved.approved_by.as_deref(), Some("human:alice"));
+
+    // 2. P1: Linked `Choice` decision_request exposes `choices` and blocks invalid answer on task.
+    let (dec_id, _) = create_decision_inbox_node(
+        &store,
+        DecisionInboxReq {
+            question: "Choose transport".into(),
+            decision_kind: DecisionPromptKind::Choice,
+            title: None,
+            options: vec!["stdio".into(), "unix_socket".into()],
+            context: Some("Plugin IPC transport".into()),
+            requested_by: "agent:worker1".into(),
+            target_handles: vec![],
+            subject: None,
+            metadata: None,
+        },
+    )
+    .unwrap();
+    store
+        .commit_as(
+            &w1,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("task-choice-1".into()),
+                tags: vec!["task".into(), "status:needs_decision".into()],
+                owner: "agent:worker1".into(),
+                body: json!({
+                    "title": "Wire IPC",
+                    "status": "needs_decision",
+                    "previous_status": "in_progress",
+                    "decision": {
+                        "id": "dec-ipc",
+                        "kind": "question",
+                        "question": "Choose transport",
+                        "requested_by": "agent:worker1",
+                        "requested_at_ms": 1_700_000_000_000_i64,
+                        "inbox_id": dec_id,
+                    }
+                }),
+            }],
+        )
+        .unwrap();
+
+    // P2(a): A pending `digest` pointing at `task-digest-subj` via `inbox_for` must NOT hide that
+    // task's own open decision.
+    store
+        .commit_as(
+            &w1,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("task-digest-subj".into()),
+                tags: vec!["task".into(), "status:needs_decision".into()],
+                owner: "agent:worker1".into(),
+                body: json!({
+                    "title": "Task with both open decision and digest",
+                    "status": "needs_decision",
+                    "decision": {
+                        "id": "dec-2",
+                        "kind": "question",
+                        "question": "Proceed?",
+                        "requested_by": "agent:worker1",
+                        "requested_at_ms": 1_700_000_000_000_i64,
+                    }
+                }),
+            }],
+        )
+        .unwrap();
+    let (_dig_id, _) = create_typed_inbox_node_and_emit(
+        &store,
+        InboxCreateSpec {
+            id_prefix: "inbox_dig_subj",
+            node_owner: "agent:lead".into(),
+            event_kind: DIGEST_CREATED_EVENT.into(),
+            event_actor: "agent:lead".into(),
+            handles: vec!["role:human".into()],
+        },
+        Some(Handle::Node("task-digest-subj".into())),
+        |_| InboxNode::pending(InboxItemKind::Digest).with_field("summary", json!("Status summary")),
+    )
+    .unwrap();
+
+    let get_res = raw_http(u.addr, "GET", "/api/inbox?status=pending", &[], None).await;
+    assert_eq!(get_res.status, 200);
+    let listing: Value = serde_json::from_str(get_res.body()).unwrap();
+    let items = listing["items"].as_array().unwrap();
+    let dec_item = items.iter().find(|it| it["id"] == json!(dec_id)).expect("choice item");
+    assert_eq!(dec_item["choices"], json!(["stdio", "unix_socket"]));
+    assert_eq!(dec_item["prompt"], json!("Choose transport"));
+    assert!(
+        items.iter().any(|it| it["id"] == json!("task-digest-subj")),
+        "digest must not hide open decision on task-digest-subj: {items:?}"
+    );
+
+    let alice_ct = [
+        ("content-type", "application/json"),
+        ("x-impromptu-principal", "human:alice"),
+    ];
+    let bad_choice = raw_http(
+        u.addr,
+        "POST",
+        "/api/inbox/task-choice-1/respond",
+        &alice_ct,
+        Some(r#"{"answer":"http"}"#),
+    )
+    .await;
+    assert_eq!(bad_choice.status, 400, "bad choice: {}", bad_choice.body());
+    assert!(
+        bad_choice.body().contains("not one of allowed options"),
+        "bad choice body: {}",
+        bad_choice.body()
+    );
+    // Neither task nor linked InboxNode moved.
+    assert!(store.node_get("task-choice-1").unwrap().unwrap().has_tag("status:needs_decision"));
+    assert!(store.node_get(&dec_id).unwrap().unwrap().has_tag("status:pending"));
+
+    let good_choice = raw_http(
+        u.addr,
+        "POST",
+        "/api/inbox/task-choice-1/respond",
+        &alice_ct,
+        Some(r#"{"answer":"unix_socket"}"#),
+    )
+    .await;
+    assert_eq!(good_choice.status, 200, "good choice: {}", good_choice.body());
+    assert!(!store.node_get("task-choice-1").unwrap().unwrap().has_tag("status:needs_decision"));
+    let dec_resolved = store.node_get(&dec_id).unwrap().unwrap();
+    assert!(dec_resolved.has_tag("status:responded"), "tags={:?}", dec_resolved.tags);
+    assert_eq!(dec_resolved.body["answer"], json!("unix_socket"));
+
+    // 3. P2(b)+(c): Legacy tagless `status: "pending"` `input_request` linked via `inbox_for`
+    //    preserves its subject's decision wait when a sibling decision resolves, and resolves
+    //    cleanly under strict `InboxGraphSchemas` via `InboxNode::from_body_compat` upgrade.
+    store
+        .commit_as(
+            &w1,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("msg-shared-subj".into()),
+                    tags: vec![
+                        "message".into(),
+                        "waiting:role:human".into(),
+                        "attention:decision".into(),
+                    ],
+                    owner: "agent:worker1".into(),
+                    body: json!({ "text": "Shared subject with two prompts" }),
+                },
+                CommitOp::put_typed_edge::<impromptu_services::InboxSubjectEdge>(
+                    "agent:worker1",
+                    "legacy_input_1",
+                    Handle::Node("msg-shared-subj".into()),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+    let (sib_dec_id, _) = create_decision_inbox_node(
+        &store,
+        DecisionInboxReq {
+            question: "Sibling decision".into(),
+            decision_kind: DecisionPromptKind::Question,
+            title: None,
+            options: vec![],
+            context: None,
+            requested_by: "agent:worker1".into(),
+            target_handles: vec![],
+            subject: Some(Handle::Node("msg-shared-subj".into())),
+            metadata: None,
+        },
+    )
+    .unwrap();
+    let sib_ok = raw_http(
+        u.addr,
+        "POST",
+        &format!("/api/inbox/{sib_dec_id}/respond"),
+        &alice_ct,
+        Some(r#"{"answer":"yes"}"#),
+    )
+    .await;
+    assert_eq!(sib_ok.status, 200, "sib: {}", sib_ok.body());
+    // Subject wait preserved because tagless `legacy_input_1` is still `body.status == "pending"`.
+    let subj_mid = store.node_get("msg-shared-subj").unwrap().unwrap();
+    assert!(subj_mid.has_tag("waiting:role:human"), "tags={:?}", subj_mid.tags);
+    assert!(subj_mid.has_tag("attention:decision"), "tags={:?}", subj_mid.tags);
+
+    let legacy_ok = raw_http(
+        u.addr,
+        "POST",
+        "/api/inbox/legacy_input_1/respond",
+        &alice_ct,
+        Some(r#"{"text":"upgraded cleanly"}"#),
+    )
+    .await;
+    assert_eq!(legacy_ok.status, 200, "legacy: {}", legacy_ok.body());
+    let legacy_after = store.node_get("legacy_input_1").unwrap().unwrap();
+    assert!(legacy_after.has_tag("status:responded"));
+    assert_eq!(legacy_after.body["responded_by"], json!("human:alice"));
+    let mut reg = GraphSchemaRegistry::new();
+    register_inbox_graph_schemas(&mut reg).unwrap();
+    reg.validate_node(Some("legacy_input_1"), None, &legacy_after.tags, &legacy_after.body)
+        .expect("upgraded legacy input_request must satisfy strict InboxGraphSchemas");
+    // Generic `POST /api/nodes/{id}/waiting` on a custom-tagged node succeeds under strict
+    // `configure_swarm_store` (`AwaitsEdge::schema()`).
+    let custom_wait = raw_http(
+        u.addr,
+        "POST",
+        "/api/nodes/custom-http-node/waiting",
+        &alice_ct,
+        Some(r#"{"add":["human:alice"]}"#),
+    )
+    .await;
+    assert_eq!(custom_wait.status, 200, "custom_wait: {}", custom_wait.body());
+    // Once the last pending prompt (`legacy_input_1`) resolves, subject decision wait clears too.
+    let subj_end = store.node_get("msg-shared-subj").unwrap().unwrap();
+    assert!(!subj_end.has_tag("waiting:role:human"), "tags={:?}", subj_end.tags);
+    assert!(!subj_end.has_tag("attention:decision"), "tags={:?}", subj_end.tags);
+    // Also test `POST /api/tasks/task-digest-subj/decide` still succeeds while digest stays pending.
+    let dig_task_ok = raw_http(
+        u.addr,
+        "POST",
+        "/api/inbox/task-digest-subj/respond",
+        &alice_ct,
+        Some(r#"{"answer":"proceed"}"#),
+    )
+    .await;
+    assert_eq!(dig_task_ok.status, 200, "dig_task: {}", dig_task_ok.body());
+
+    u.end().await;
+}
+

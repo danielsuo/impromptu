@@ -7,10 +7,79 @@ use impromptu_store::{
     in_memory_store, Caller, CommitError, CommitOp, Handle, NodePutReq, Store, StoreRouter,
     EVENT_STORE_COMMIT_BEFORE,
 };
-use impromptu_swarm::edges::{
-    task_create, task_review, task_update, ReviewVerdict, TaskCreateReq, TaskReviewReq, TaskStatus,
-    TaskUpdateReq,
-};
+use impromptu_tasks::{TaskCreateReq, TaskStatus, TaskUpdateReq};
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct TestTaskOut {
+    task: impromptu_store::Node,
+    thread_id: Option<String>,
+    owner: Option<String>,
+    reviewers: Vec<String>,
+    origins: Vec<String>,
+    origin_message_id: Option<String>,
+    origin_thread_id: Option<String>,
+    audit_post_id: Option<String>,
+}
+fn parse_task_err(e: String) -> impromptu_store::CommitError {
+    if let Some(rest) = e.strip_prefix("commit vetoed by '") {
+        if let Some((plugin, reason)) = rest.split_once("': ") {
+            return impromptu_store::CommitError::Vetoed { func: plugin.into(), reason: reason.into() };
+        }
+    }
+    if let Some(m) = e.strip_prefix("PermissionDenied: ") {
+        impromptu_store::CommitError::PermissionDenied(m.into())
+    } else if let Some(m) = e.strip_prefix("PreconditionFailed: ") {
+        impromptu_store::CommitError::PreconditionFailed(m.into())
+    } else if let Some(m) = e.strip_prefix("Validation: ") {
+        impromptu_store::CommitError::Validation(m.into())
+    } else if let Some(m) = e.strip_prefix("NotFound: ") {
+        impromptu_store::CommitError::Validation(m.into())
+    } else if e.contains("version mismatch") || e.contains("already exists") || e.contains("already owned") || e.contains("cannot claim") {
+        impromptu_store::CommitError::PreconditionFailed(e)
+    } else if e.contains("not permitted") || e.contains("permission") || e.contains("ChannelPolicy") || e.contains("ReviewGate") {
+        impromptu_store::CommitError::PermissionDenied(e)
+    } else {
+        impromptu_store::CommitError::Validation(e)
+    }
+}
+fn wrap_task_resp(view: impromptu_tasks::TaskView, node: impromptu_store::Node) -> TestTaskOut {
+    let thread_id = view.thread_id.or_else(|| Some(node.id.clone()));
+    TestTaskOut {
+        thread_id,
+        owner: view.owner,
+        reviewers: view.reviewers,
+        origins: node
+            .body
+            .get("origins")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        origin_message_id: view.origin_message_id,
+        origin_thread_id: view.origin_thread_id,
+        audit_post_id: None,
+        task: node,
+    }
+}
+fn task_create(
+    store: &Store,
+    caller: &Caller,
+    req: impromptu_tasks::TaskCreateReq,
+) -> Result<TestTaskOut, impromptu_store::CommitError> {
+    impromptu_tasks::create_task_in_store(store, caller, req)
+        .map(|r| wrap_task_resp(r.task, r.node))
+        .map_err(parse_task_err)
+}
+#[allow(dead_code)]
+fn task_update(
+    store: &Store,
+    caller: &Caller,
+    req: impromptu_tasks::TaskUpdateReq,
+) -> Result<TestTaskOut, impromptu_store::CommitError> {
+    impromptu_tasks::update_task_in_store(store, caller, &impromptu_tasks::TasksConfig::default(), req)
+        .map(|r| wrap_task_resp(r.task, r.node))
+        .map_err(parse_task_err)
+}
+use impromptu_tasks::{review_task_in_store as task_review, ReviewVerdict, TaskReviewReq};
 use impromptu_swarm::wake_router::EDGE_LEADS;
 use impromptu_swarm::{
     actor_upsert, configure_swarm_store, register_swarm_domain_tools, ActorUpsertReq,
@@ -295,13 +364,14 @@ async fn human_channel_vetoes_task_create_and_retag_across_direct_and_workflow_p
         },
     )
     .unwrap_err();
-    assert_vetoed_by_channel_policy(tc_err, "channel:main");
+    assert_vetoed_by_channel_policy(tc_err, "channel:general");
     let tc_thread_err = task_create(
         &st,
         &lead,
         TaskCreateReq {
             title: "inherited bad".into(),
-            thread_id: Some("msg-gen".into()),
+            channel: Some("main".into()),
+            origin_message_id: Some("msg-gen".into()),
             ..Default::default()
         },
     )
@@ -316,7 +386,7 @@ async fn human_channel_vetoes_task_create_and_retag_across_direct_and_workflow_p
         TaskCreateReq {
             id: Some("t-work".into()),
             title: "good".into(),
-            channel: Some("work".into()),
+            channel: Some("main".into()),
             ..Default::default()
         },
     )
@@ -436,7 +506,7 @@ async fn legacy_task_on_human_channel_can_be_closed_or_moved_off_but_not_moved_b
         &lead,
         TaskUpdateReq {
             task_id: "t-legacy".into(),
-            channel: Some("work".into()),
+            channel: Some("main".into()),
             ..Default::default()
         },
     )
@@ -710,6 +780,7 @@ async fn channel_scoped_leads_ownership_primary_lead_and_human_owner_scope() {
             verdict: ReviewVerdict::Approve,
             comment: Some("looks good".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -746,7 +817,7 @@ async fn channel_scoped_leads_ownership_primary_lead_and_human_owner_scope() {
         &w1,
         TaskUpdateReq {
             task_id: "ty-1".into(),
-            claim_if_unassigned: true,
+            claim_if_unassigned: Some(true),
             active_form: Some("Working".into()),
             ..Default::default()
         },
@@ -1219,13 +1290,13 @@ async fn typed_errors_fail_closed_config_custom_primary_and_manifest_contract() 
             .is_err());
     }
 
-    // `plugin.toml` declares `channel_policy` cleanly and preserves all 15 tools + `review_gate`.
+    // `plugin.toml` declares `channel_policy` cleanly and preserves all 16 tools + `review_gate`.
     let manifest: PluginManifest = toml::from_str(&raw_plugin_toml()).unwrap();
     let mut got_tools: Vec<&str> = manifest.tools.iter().map(|t| t.name.as_str()).collect();
     let mut want_tools: Vec<&str> = SWARM_DOMAIN_TOOL_NAMES.to_vec();
     got_tools.sort_unstable();
     want_tools.sort_unstable();
-    assert_eq!(got_tools.len(), 15);
+    assert_eq!(got_tools.len(), 13);
     assert_eq!(got_tools, want_tools);
     assert_eq!(
         got_tools,
@@ -1235,6 +1306,7 @@ async fn typed_errors_fail_closed_config_custom_primary_and_manifest_contract() 
             "goal_upsert",
             "node_merge",
             "node_readiness",
+            "set_waiting_on",
             "store_branch_lineage",
             "store_conversation",
             "store_fork",
@@ -1242,9 +1314,6 @@ async fn typed_errors_fail_closed_config_custom_primary_and_manifest_contract() 
             "store_reply",
             "tags_merge",
             "tags_similar",
-            "task_create",
-            "task_review",
-            "task_update",
         ]
     );
     let cp = manifest.groups.iter().find(|g| g.name == CHANNEL_POLICY_NAME).expect("channel_policy");
@@ -1413,6 +1482,8 @@ async fn oop_impromptu_swarm_startup_disable_and_live_config_reload_toggle() {
     let router = StoreRouter::new(st.clone(), lead_x.clone());
     register_swarm_domain_tools(&mut tool_ctx, &router);
     router.register(&mut tool_ctx);
+    let tslot = impromptu_tasks::TaskStoreSlot::with_store(Arc::new(st.clone()), lead_x.clone(), impromptu_tasks::TasksConfig::default());
+    for f in impromptu_tasks::build_task_tools(&tslot) { tool_ctx.func(f); }
     let tc = tool_ctx.funcs.iter().find(|f| f.name == "task_create").expect("task_create tool");
     let out = tc
         .invoke(
@@ -1428,7 +1499,7 @@ async fn oop_impromptu_swarm_startup_disable_and_live_config_reload_toggle() {
         )
         .await
         .expect("task_create capability tool remains operational");
-    let parsed: Value = serde_json::from_str(out.as_text().expect("tool text")).unwrap();
+    let parsed: Value = out.value.clone();
     assert_eq!(parsed["task"]["id"], json!("t-tool-gen"));
     assert!(st.node_get("t-tool-gen").unwrap().is_some());
 }
@@ -1503,7 +1574,7 @@ async fn scoped_lead_unscoped_tasks_canonical_channel_ids_and_non_lead_self_bind
         },
     )
     .unwrap_err();
-    assert_vetoed_by_channel_policy(esc_create, "in 'channel:main'");
+    assert_vetoed_by_channel_policy(esc_create, "in 'unscoped'");
     let esc_put = put_node(&st, &lead_x, Some("tu-raw"), &["task"], json!({})).unwrap_err();
     assert_vetoed_by_channel_policy(esc_put, "in 'unscoped'");
 

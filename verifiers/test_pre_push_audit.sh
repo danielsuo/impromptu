@@ -34,7 +34,46 @@ case "${cmd}" in
   init)
     mkdir -p "${dir}/.git"
     ;;
-  config|add|commit)
+  config|add)
+    ;;
+  commit)
+    rm -rf "${dir}/.git/head_snap"
+    mkdir -p "${dir}/.git/head_snap"
+    (
+      cd "${dir}"
+      find . -path './.git' -prune -o -type f -print0 | while IFS= read -r -d '' f; do
+        rel="${f#./}"
+        mkdir -p ".git/head_snap/$(dirname "${rel}")"
+        cp -p "${rel}" ".git/head_snap/${rel}"
+      done
+    )
+    ;;
+  diff)
+    if [[ -d "${dir}/.git/head_snap" ]]; then
+      (
+        cd "${dir}"
+        {
+          (cd .git/head_snap && find . -type f -print) | while IFS= read -r f; do
+            rel="${f#./}"
+            if [[ ! -f "${rel}" ]] || ! cmp -s "${rel}" ".git/head_snap/${rel}"; then
+              printf '%s\n' "${rel}"
+            fi
+          done
+        } | LC_ALL=C sort -u
+      )
+    fi
+    ;;
+  checkout)
+    [[ "${1:-}" == "--" ]] && shift
+    for rel in "$@"; do
+      if [[ -f "${dir}/.git/head_snap/${rel}" ]]; then
+        mkdir -p "${dir}/$(dirname "${rel}")"
+        cp -p "${dir}/.git/head_snap/${rel}" "${dir}/${rel}"
+      fi
+    done
+    ;;
+  mv)
+    mv "${dir}/$1" "${dir}/$2"
     ;;
   rev-parse)
     if [[ "${1:-}" == "--show-toplevel" ]]; then
@@ -44,9 +83,19 @@ case "${cmd}" in
       fi
       exit 128
     fi
+    if [[ "${1:-}" == "--verify" && "${2:-}" == "HEAD" ]]; then
+      [[ -d "${dir}/.git/head_snap" ]] && { echo "0000000"; exit 0; }
+      exit 128
+    fi
     ;;
   ls-files)
-    # Emulate `git ls-files -z -co --exclude-standard` for hermetic sandboxes without git.
+    # Emulate `git ls-files` (`-z -co` and `--others`) for hermetic sandboxes without git.
+    nul=0
+    others_only=0
+    for a in "$@"; do
+      [[ "${a}" == "-z" ]] && nul=1
+      [[ "${a}" == "--others" ]] && others_only=1
+    done
     (
       cd "${dir}"
       ignores=()
@@ -58,6 +107,9 @@ case "${cmd}" in
       fi
       find . -path './.git' -prune -o -type f -print0 | while IFS= read -r -d '' f; do
         rel="${f#./}"
+        if [[ "${others_only}" -eq 1 && -f ".git/head_snap/${rel}" ]]; then
+          continue
+        fi
         skip=0
         for ig in "${ignores[@]+${ignores[@]}}"; do
           if [[ "${rel}" == "${ig}" || "${rel}" == "${ig}/"* ]]; then
@@ -65,7 +117,13 @@ case "${cmd}" in
             break
           fi
         done
-        [[ "${skip}" -eq 0 ]] && printf '%s\0' "${rel}"
+        if [[ "${skip}" -eq 0 ]]; then
+          if [[ "${nul}" -eq 1 ]]; then
+            printf '%s\0' "${rel}"
+          else
+            printf '%s\n' "${rel}"
+          fi
+        fi
       done
     )
     ;;
@@ -510,14 +568,24 @@ EOF
   PASS_COUNT=$((PASS_COUNT + 1))
 fi
 
-# 12. G1-OSS: internal-symbol leaks in TODO.md & OSS tests + .github/workflows/release.yml path checks.
-G1_TODO_LEAK="${TMP_ROOT}/g1_todo_leak"
-init_clean_git_repo "${G1_TODO_LEAK}"
-printf '# Roadmap\n- Track %s%s/foo\n' "goo" "gle3" > "${G1_TODO_LEAK}/TODO.md"
+# 12. G1-OSS: internal-symbol leaks in specs/**/*.md & OSS tests + .github/workflows/release.yml path checks.
+G1_SPEC_LEAK="${TMP_ROOT}/g1_spec_leak"
+init_clean_git_repo "${G1_SPEC_LEAK}"
+mkdir -p "${G1_SPEC_LEAK}/specs"
+printf '# Roadmap\n- Track %s%s/foo\n' "goo" "gle3" > "${G1_SPEC_LEAK}/specs/roadmap.md"
 assert_fail_contains \
-  "pre_push_audit.sh catches internal-symbol leak in TODO.md" \
-  "TODO.md:2" \
-  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${G1_TODO_LEAK}" --skip-tests
+  "pre_push_audit.sh catches internal-symbol leak in specs/roadmap.md" \
+  "specs/roadmap.md:2" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${G1_SPEC_LEAK}" --skip-tests
+
+G1_SPEC_EXTRA_LEAK="${TMP_ROOT}/g1_spec_extra_leak"
+init_clean_git_repo "${G1_SPEC_EXTRA_LEAK}"
+mkdir -p "${G1_SPEC_EXTRA_LEAK}/specs/adr"
+printf '# ADR\n- See %s/999999999\n' "cl" > "${G1_SPEC_EXTRA_LEAK}/specs/adr/0001-leak.md"
+assert_fail_contains \
+  "pre_push_audit.sh catches scoped CL leak in specs/adr/*.md" \
+  "specs/adr/0001-leak.md:2" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${G1_SPEC_EXTRA_LEAK}" --skip-tests
 
 G1_TEST_LEAK="${TMP_ROOT}/g1_test_leak"
 init_clean_git_repo "${G1_TEST_LEAK}"
@@ -628,5 +696,121 @@ assert_fail_contains \
   "monorepo mode auto-loads oss_denylist.txt and catches leaks in .md" \
   "new_oss_dir/notes.md:1" \
   env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${MONO_DIR}" --skip-tests
+
+# 14. Write-protected UI invariant guard & unbypassable UI/plugin-only/mixed-diff gate.
+INV_REPO="${TMP_ROOT}/inv_repo"
+init_clean_git_repo "${INV_REPO}"
+mkdir -p "${INV_REPO}/ui/tests" "${INV_REPO}/plugins/swarm/ui" "${INV_REPO}/plugins/workbench/src" "${INV_REPO}/verifiers"
+printf '// static invariant baseline\n' > "${INV_REPO}/ui/tests/invariants.test.ts"
+printf '// cdp invariant baseline\n' > "${INV_REPO}/ui/tests/invariants_cdp.test.ts"
+printf '.feed { min-width: 0; }\n' > "${INV_REPO}/plugins/swarm/ui/feed.css"
+printf 'pub fn ok() {}\n' > "${INV_REPO}/plugins/workbench/src/lib.rs"
+INV_LOG="${TMP_ROOT}/inv_calls.log"
+FAKE_NODE="${TMP_ROOT}/fake_node.sh"
+cat > "${FAKE_NODE}" <<'EOF'
+#!/usr/bin/env bash
+printf 'node %s\n' "$*" >> "${INV_TEST_LOG}"
+printf 'node_py_no_bytecode=%s\n' "${PYTHONDONTWRITEBYTECODE-<unset>}" >> "${INV_TEST_LOG}"
+if [[ "${INV_FAIL_STATIC:-0}" == "1" && "$*" == *"ui/tests/invariants.test.ts"* ]]; then
+  exit 1
+fi
+exit 0
+EOF
+chmod +x "${FAKE_NODE}"
+cat > "${INV_REPO}/verifiers/doctor.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'doctor %s\n' "$*" >> "${INV_TEST_LOG}"
+printf 'doctor_py_no_bytecode=%s\n' "${PYTHONDONTWRITEBYTECODE-<unset>}" >> "${INV_TEST_LOG}"
+exit "${INV_FAIL_DOCTOR:-0}"
+EOF
+chmod +x "${INV_REPO}/verifiers/doctor.sh"
+git -C "${INV_REPO}" add -A
+git -C "${INV_REPO}" commit -qm "seed ui invariants"
+
+run_inv_audit() {
+  env -u IMPROMPTU_UI_INVARIANT_CHANGE -u IMPROMPTU_UI_INVARIANT_REASON -u IMP_CHANGED_FILES \
+    -u PYTHONDONTWRITEBYTECODE \
+    HOME="${TMP_ROOT}/empty_home" NODE_BIN="${FAKE_NODE}" INV_TEST_LOG="${INV_LOG}" \
+    "$@" "${AUDIT_SH}" --root "${INV_REPO}" --fast
+}
+
+# 14a. Backend-only diff does not run UI invariants or UI doctor.
+: > "${INV_LOG}"
+printf 'pub fn ok() -> u8 { 1 }\n' > "${INV_REPO}/plugins/workbench/src/lib.rs"
+assert_pass "backend-only diff passes without invoking UI invariant gate" run_inv_audit
+if [[ -s "${INV_LOG}" ]]; then
+  echo "  ✗ FAIL: backend-only diff unexpectedly invoked UI gate: $(cat "${INV_LOG}")" >&2
+  exit 1
+fi
+
+# 14b. Mixed Rust + plugin-only CSS diff triggers invariants.test.ts + doctor --ui-only --strict.
+: > "${INV_LOG}"
+printf '.feed { min-width: 1px; }\n' > "${INV_REPO}/plugins/swarm/ui/feed.css"
+assert_pass "mixed Rust+plugin-UI diff runs invariants + ui doctor" run_inv_audit
+if ! grep -q "ui/tests/invariants.test.ts" "${INV_LOG}" || ! grep -q -- "--ui-only --skip-build-fe --strict" "${INV_LOG}"; then
+  echo "  ✗ FAIL: mixed Rust+UI diff missed invariants or doctor: $(cat "${INV_LOG}")" >&2
+  exit 1
+fi
+if ! grep -q '^node_py_no_bytecode=1$' "${INV_LOG}" || ! grep -q '^doctor_py_no_bytecode=1$' "${INV_LOG}"; then
+  echo "  ✗ FAIL: pre_push_audit.sh did not export PYTHONDONTWRITEBYTECODE=1 to child checks: $(cat "${INV_LOG}")" >&2
+  exit 1
+fi
+
+# 14c. Plugin-only CSS diff fails closed when invariants.test.ts fails or NODE_BIN is invalid,
+# and triggers targeted CDP invariant pattern in non-fast mode.
+git -C "${INV_REPO}" checkout -- plugins/workbench/src/lib.rs
+assert_fail_contains \
+  "plugin-only CSS diff fails closed on failing invariants.test.ts" \
+  "UI static invariant suite failed" \
+  run_inv_audit INV_FAIL_STATIC=1
+assert_fail_contains \
+  "plugin-only CSS diff fails closed on invalid NODE_BIN" \
+  "node runtime not found" \
+  run_inv_audit NODE_BIN="${TMP_ROOT}/missing_node"
+: > "${INV_LOG}"
+assert_pass \
+  "plugin-only CSS diff runs targeted CDP invariants in full --skip-tests mode" \
+  env -u IMPROMPTU_UI_INVARIANT_CHANGE -u IMPROMPTU_UI_INVARIANT_REASON -u IMP_CHANGED_FILES \
+    HOME="${TMP_ROOT}/empty_home" NODE_BIN="${FAKE_NODE}" INV_TEST_LOG="${INV_LOG}" \
+    "${AUDIT_SH}" --root "${INV_REPO}" --skip-tests
+if ! grep -q -- "--test-name-pattern=INV-SCROLL-01|INV-FOCUS-02|INV-FEED-04|INV-LAYOUT-05 ui/tests/invariants_cdp.test.ts" "${INV_LOG}"; then
+  echo "  ✗ FAIL: plugin-only CSS diff missed targeted CDP invariant run: $(cat "${INV_LOG}")" >&2
+  exit 1
+fi
+git -C "${INV_REPO}" checkout -- plugins/swarm/ui/feed.css
+
+# 14d. Modifying, deleting, or renaming ui/tests/invariants*.test.ts fails closed without
+# BOTH IMPROMPTU_UI_INVARIANT_CHANGE=1 and non-empty IMPROMPTU_UI_INVARIANT_REASON;
+# IMP_CHANGED_FILES cannot mask a real VCS edit.
+printf '// weakened\n' >> "${INV_REPO}/ui/tests/invariants.test.ts"
+assert_fail_contains \
+  "unapproved invariant edit fails closed" \
+  "IMPROMPTU_UI_INVARIANT_CHANGE=1" \
+  run_inv_audit
+assert_fail_contains \
+  "IMP_CHANGED_FILES cannot mask unapproved invariant edit" \
+  "IMPROMPTU_UI_INVARIANT_CHANGE=1" \
+  run_inv_audit IMP_CHANGED_FILES="README.md"
+assert_fail_contains \
+  "invariant edit without reason fails closed" \
+  "empty IMPROMPTU_UI_INVARIANT_REASON" \
+  run_inv_audit IMPROMPTU_UI_INVARIANT_CHANGE=1 IMPROMPTU_UI_INVARIANT_REASON="   "
+assert_pass \
+  "invariant edit with explicit opt-in and reason passes" \
+  run_inv_audit IMPROMPTU_UI_INVARIANT_CHANGE=1 IMPROMPTU_UI_INVARIANT_REASON="append new invariant"
+git -C "${INV_REPO}" checkout -- ui/tests/invariants.test.ts
+
+rm -f "${INV_REPO}/ui/tests/invariants_cdp.test.ts"
+assert_fail_contains \
+  "unapproved invariant deletion fails closed" \
+  "ui/tests/invariants_cdp.test.ts" \
+  run_inv_audit
+git -C "${INV_REPO}" checkout -- ui/tests/invariants_cdp.test.ts
+
+git -C "${INV_REPO}" mv ui/tests/invariants_cdp.test.ts ui/tests/renamed_cdp.test.ts
+assert_fail_contains \
+  "unapproved invariant rename fails closed" \
+  "ui/tests/invariants_cdp.test.ts" \
+  run_inv_audit
 
 echo "=== [test_pre_push_audit] ALL ${PASS_COUNT} ASSERTIONS PASSED ==="

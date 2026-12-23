@@ -5,7 +5,9 @@ use super::inproc::{
 };
 use super::proc_launch::ProcessOverrides;
 use super::types::{
-    ChildSpec, ProvisionedWorkspace, RemoteHandle, RemoteTransport, SpawnConfig, SpawnWorkspace,
+    clamp_opt_effort, intersect_opt_peers, normalize_opt_allowed_peers, read_trusted_allowed_peers,
+    read_trusted_effort, ChildSpec, ProvisionedWorkspace, RemoteHandle, RemoteTransport,
+    SpawnConfig, SpawnWorkspace,
 };
 use super::uri::{
     parse_emit_scheme, parse_target_uri, validate_default_scheme, validate_endpoint_uri,
@@ -147,19 +149,17 @@ impl SpawnHandle {
             ParsedTargetUri::Inproc { uri, .. } => {
                 let query = uri.split_once('?').map(|(_, q)| q);
                 let opts = match query {
-                    Some(q) => {
-                        PartialInprocOptions::parse(q)?.apply_with_override(cfg.inproc, spec.inproc)?
-                    }
+                    Some(q) => PartialInprocOptions::parse(q)?
+                        .apply_with_override(cfg.inproc, spec.inproc)?,
                     None => spec.inproc.unwrap_or(cfg.inproc),
                 };
                 spec.inproc = Some(opts);
                 ResolvedTopology::Inproc(opts)
             }
             ParsedTargetUri::Proc { .. } => ResolvedTopology::Proc,
-            ParsedTargetUri::Stdio { program, args, .. } => ResolvedTopology::Stdio {
-                program: program.clone(),
-                args: args.clone(),
-            },
+            ParsedTargetUri::Stdio { program, args, .. } => {
+                ResolvedTopology::Stdio { program: program.clone(), args: args.clone() }
+            }
             ParsedTargetUri::Agent { .. } => {
                 return Err(format!(
                     "target URI '{}' is a logical actor handle, not a transport URI; specify inproc://<name>, proc://<name>, stdio://<cmd>, unix:///path.sock, http(s)://..., ui://<id>, or a registered remote scheme",
@@ -267,10 +267,15 @@ impl SpawnHandle {
         if is_reload {
             clear_reload_workspace(&mut spec, &mut topology);
         }
-        validate_cwd_and_workspace(spec.cwd.as_deref(), spec.workspace.as_ref(), inproc_ws_mode(&topology))?;
-        let jail_ref_ctx: Option<Context> = caller_ctx.cloned().or_else(|| {
-            self.shared.base_ctx.read().unwrap_or_else(|e| e.into_inner()).clone()
-        });
+        validate_cwd_and_workspace(
+            spec.cwd.as_deref(),
+            spec.workspace.as_ref(),
+            inproc_ws_mode(&topology),
+        )?;
+        let jail_ref_ctx: Option<Context> = caller_ctx
+            .cloned()
+            .or_else(|| self.shared.base_ctx.read().unwrap_or_else(|e| e.into_inner()).clone());
+        apply_economy_and_peer_bounds(&cfg, &mut spec, jail_ref_ctx.as_ref())?;
         if let Some(ref cwd) = spec.cwd {
             enforce_parent_jail_containment(jail_ref_ctx.as_ref(), "child cwd", cwd)?;
         }
@@ -432,10 +437,8 @@ impl SpawnHandle {
         self.clear_hook_overrides(&principal);
         before_res?;
         if let Some(ref ext) = cfg.extension {
-            ext.before_external_register(&cfg.self_principal, spec, &endpoint, is_reload)
-                .await?;
-            ext.after_started(&cfg.self_principal, spec, None, &endpoint, 0, is_reload)
-                .await?;
+            ext.before_external_register(&cfg.self_principal, spec, &endpoint, is_reload).await?;
+            ext.after_started(&cfg.self_principal, spec, None, &endpoint, 0, is_reload).await?;
         }
         lock_or_recover(&self.shared.externals).insert(
             principal.clone(),
@@ -464,7 +467,10 @@ impl SpawnHandle {
     async fn run_before_spawn_stage(
         &self,
         mut s: BeforeStageCtx<'_>,
-    ) -> Result<(BTreeMap<String, String>, Option<PathBuf>, BTreeMap<String, String>, Vec<String>), String> {
+    ) -> Result<
+        (BTreeMap<String, String>, Option<PathBuf>, BTreeMap<String, String>, Vec<String>),
+        String,
+    > {
         let effective_parent = s
             .caller_ctx
             .and_then(caller_principal_from_ctx_ref)
@@ -483,6 +489,9 @@ impl SpawnHandle {
                 "inproc": s.spec.inproc,
                 "role": s.spec.role,
                 "model": s.spec.model,
+                "effort": s.spec.effort,
+                "token_job": s.spec.token_job,
+                "allowed_peers": s.spec.allowed_peers,
                 "channel": s.spec.channel,
                 "cwd": s.spec.cwd,
                 "workspace": s.spec.workspace,
@@ -512,9 +521,8 @@ impl SpawnHandle {
         let mut ext_env = BTreeMap::new();
         let mut ext_args = Vec::new();
         if let Some(ref ext) = s.cfg.extension {
-            let patch = ext
-                .before_spawn(&s.cfg.self_principal, s.spec, s.child_depth, s.is_reload)
-                .await?;
+            let patch =
+                ext.before_spawn(&s.cfg.self_principal, s.spec, s.child_depth, s.is_reload).await?;
             if let Some(resolved) = patch.resolved_spec {
                 let orig_principal = s.spec.principal.clone();
                 *s.spec = resolved;
@@ -534,8 +542,7 @@ impl SpawnHandle {
         s: &mut BeforeStageCtx<'_>,
         orig_principal: &str,
     ) -> Result<(), String> {
-        if !s.inproc_explicit
-            && parse_emit_scheme(&s.spec.target).as_deref() != Some(INPROC_SCHEME)
+        if !s.inproc_explicit && parse_emit_scheme(&s.spec.target).as_deref() != Some(INPROC_SCHEME)
         {
             s.spec.inproc = None;
         }
@@ -571,7 +578,12 @@ impl SpawnHandle {
             s.spec.cwd.as_deref(),
             s.spec.workspace.as_ref(),
             inproc_ws_mode(s.topology),
-        )
+        )?;
+        let parent_ref_ctx: Option<Context> = s
+            .caller_ctx
+            .cloned()
+            .or_else(|| self.shared.base_ctx.read().unwrap_or_else(|e| e.into_inner()).clone());
+        apply_economy_and_peer_bounds(s.cfg, s.spec, parent_ref_ctx.as_ref())
     }
 
     async fn launch_topology(
@@ -691,15 +703,22 @@ impl SpawnHandle {
         if let Some(opts) = f.inproc_opts {
             started_payload["inproc"] = json!(opts);
         }
+        if let Some(ef) = f.spec.effort {
+            started_payload["effort"] = json!(ef);
+        }
+        if let Some(tj) = f.spec.token_job {
+            started_payload["token_job"] = json!(tj);
+        }
+        if let Some(ref ap) = f.spec.allowed_peers {
+            started_payload["allowed_peers"] = json!(ap);
+        }
         if let Some(ref cwd) = f.spec.cwd {
             started_payload["cwd"] = json!(cwd);
         }
         if let Some(ws) = f.provisioned_workspace {
             stamp_workspace_fields(&mut started_payload, ws);
         }
-        let _ = self
-            .dispatch_lifecycle(Event::new(EVENT_SPAWN_STARTED, started_payload))
-            .await;
+        let _ = self.dispatch_lifecycle(Event::new(EVENT_SPAWN_STARTED, started_payload)).await;
 
         let mut reply = json!({
             "ok": true,
@@ -717,6 +736,15 @@ impl SpawnHandle {
         });
         if let Some(opts) = f.inproc_opts {
             reply["inproc"] = json!(opts);
+        }
+        if let Some(ef) = f.spec.effort {
+            reply["effort"] = json!(ef);
+        }
+        if let Some(tj) = f.spec.token_job {
+            reply["token_job"] = json!(tj);
+        }
+        if let Some(ref ap) = f.spec.allowed_peers {
+            reply["allowed_peers"] = json!(ap);
         }
         if let Some(ref cwd) = f.spec.cwd {
             reply["cwd"] = json!(cwd);
@@ -755,12 +783,12 @@ impl SpawnHandle {
             return Ok(None);
         };
         let requested_backend = opt_trimmed(req.backend.as_deref());
-        let base_opt = caller_ctx.cloned().or_else(|| {
-            self.shared.base_ctx.read().unwrap_or_else(|e| e.into_inner()).clone()
+        let base_opt = caller_ctx
+            .cloned()
+            .or_else(|| self.shared.base_ctx.read().unwrap_or_else(|e| e.into_inner()).clone());
+        let has_tool = base_opt.as_ref().is_some_and(|c| {
+            c.funcs.iter().any(|f| f.is_tool() && f.name == TOOL_WORKSPACE_CREATE)
         });
-        let has_tool = base_opt
-            .as_ref()
-            .is_some_and(|c| c.funcs.iter().any(|f| f.is_tool() && f.name == TOOL_WORKSPACE_CREATE));
         if !has_tool {
             return Err(match requested_backend {
                 Some(backend) => format!(
@@ -814,16 +842,13 @@ impl SpawnHandle {
             args: Value::Object(args),
             signature: None,
         };
-        let tool_res = ws_ctx
-            .invoke_tool_checked(call, 0, 0, &ws_queue, &cfg.shutdown)
-            .await
-            .map_err(|_| {
-                "workspace provisioning cancelled: supervisor is shutting down".to_string()
-            })?;
+        let tool_res =
+            ws_ctx.invoke_tool_checked(call, 0, 0, &ws_queue, &cfg.shutdown).await.map_err(
+                |_| "workspace provisioning cancelled: supervisor is shutting down".to_string(),
+            )?;
         let raw = tool_res.output?;
-        let prov: ProvisionedWorkspace = serde_json::from_str(&raw).map_err(|e| {
-            format!("invalid '{TOOL_WORKSPACE_CREATE}' response payload: {e}")
-        })?;
+        let prov: ProvisionedWorkspace = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid '{TOOL_WORKSPACE_CREATE}' response payload: {e}"))?;
         validate_non_flag_path("workspace.path", &prov.path)?;
         if require_local_dir && !prov.path.is_dir() {
             return Err(format!(
@@ -836,8 +861,7 @@ impl SpawnHandle {
         spec.cwd = Some(prov.path.clone());
         spec.workspace = None;
         spec.env.insert("IMP_WORKSPACE_ID".into(), prov.id.clone());
-        spec.env
-            .insert("IMP_WORKSPACE_PATH".into(), prov.path.to_string_lossy().into_owned());
+        spec.env.insert("IMP_WORKSPACE_PATH".into(), prov.path.to_string_lossy().into_owned());
         if spec.meta.is_null() {
             spec.meta = json!({});
         }
@@ -910,8 +934,7 @@ fn validate_cwd_and_workspace(
     workspace: Option<&SpawnWorkspace>,
     inproc_ws: InprocWorkspaceMode,
 ) -> Result<(), String> {
-    let wants_provision =
-        workspace.is_some() || !matches!(inproc_ws, InprocWorkspaceMode::Inherit);
+    let wants_provision = workspace.is_some() || !matches!(inproc_ws, InprocWorkspaceMode::Inherit);
     if cwd.is_some() && wants_provision {
         return Err(
             "cannot specify both 'cwd' and 'workspace'; pass either an existing directory or an explicit workspace mode"
@@ -938,10 +961,34 @@ fn stamp_workspace_fields(target: &mut Value, ws: &ProvisionedWorkspace) {
 
 pub(super) fn clean_opt_list(list: Option<Vec<String>>) -> Option<Vec<String>> {
     list.map(|items| {
-        items
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
+        items.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
     })
+}
+
+fn apply_economy_and_peer_bounds(
+    cfg: &SpawnConfig,
+    spec: &mut ChildSpec,
+    parent_ctx: Option<&Context>,
+) -> Result<(), String> {
+    spec.allowed_peers = normalize_opt_allowed_peers(spec.allowed_peers.take(), "allowed_peers")?;
+    let role_bounds = if let Some(cp) = cfg.config_path.as_deref().filter(|p| p.is_file()) {
+        let root = impromptu_core::config::load_config_json(cp)?;
+        crate::agent_types::resolve_role_spawn_bounds(&root, cp, spec.role.as_deref())?
+    } else {
+        crate::agent_types::RoleSpawnBounds::default()
+    };
+    let (parent_effort, parent_peers) = match parent_ctx {
+        Some(c) => {
+            let t = c.trusted();
+            (read_trusted_effort(&t)?, read_trusted_allowed_peers(&t)?)
+        }
+        None => (None, None),
+    };
+    let ceil_effort = clamp_opt_effort(role_bounds.effort, parent_effort);
+    spec.effort = clamp_opt_effort(spec.effort, ceil_effort);
+    spec.token_job = spec.token_job.or(role_bounds.token_job);
+    let ceil_peers =
+        intersect_opt_peers(parent_peers.as_deref(), role_bounds.allowed_peers.as_deref());
+    spec.allowed_peers = intersect_opt_peers(ceil_peers.as_deref(), spec.allowed_peers.as_deref());
+    Ok(())
 }

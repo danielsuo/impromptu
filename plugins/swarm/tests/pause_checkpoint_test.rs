@@ -18,7 +18,7 @@ use impromptu_swarm::checkpoint::{
     DEFAULT_SUPERVISOR_LEASE, ENV_SUPERVISOR_LEASE_MS, MAX_CONSECUTIVE_CHECKPOINT_RESUMES,
     PAUSE_CHECKPOINT_SCHEMA_VERSION,
 };
-use impromptu_swarm::edges::{task_review, ReviewVerdict, TaskReviewReq};
+use impromptu_tasks::{review_task_in_store as task_review, ReviewVerdict, TaskReviewReq};
 use impromptu_swarm::{
     actor_upsert_host_spawn, attach_error_escalation, status_of, wire_store_agent_lifecycle,
     ActorBridge, ActorBridgeConfig, ActorUpsertReq, AgentStopArgs, DispatchLedger, PoolBinding,
@@ -286,6 +286,11 @@ fn put_task(store: &Store, id: &str, status: &str, tags: &[&str], body_extra: Va
         for (k, v) in src {
             dst.insert(k.clone(), v.clone());
         }
+    }
+    if matches!(status, "approved" | "done")
+        && body.get("required_approvals").is_none()
+    {
+        body["required_approvals"] = json!(0);
     }
     store
         .node_put(
@@ -1151,6 +1156,7 @@ async fn run_pool_child_harness(scenario: String) -> Result<(), String> {
                             verdict: ReviewVerdict::Approve,
                             comment,
                             store: None,
+                            defect_class: None,
                         },
                     )
                     .map_err(|e| e.to_string())
@@ -2786,4 +2792,461 @@ async fn e2e_detached_oneshot_lease_expires_cleanly_without_checkpoint() {
     let ckpt_path =
         checkpoint_path_for_principal(&root.path().join("spawn_state"), "triage-os1").unwrap();
     assert!(!ckpt_path.exists(), "oneshot pool child must NOT write pause_checkpoint.json");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_aborted_turn_error_preserves_pause_checkpoint_and_uncheckpointed_restart_resumes() {
+    let root = TempDir::new().unwrap();
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+max_concurrent_tasks = 4
+max_consecutive_failures = 2
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 4
+workspace_mode = "none"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 4
+"#,
+    )
+    .unwrap();
+
+    let (wrapper, log_dir, _ctrl_dir) =
+        write_child_wrapper(root.path(), "complete_clean", None, None);
+    let store = open_mem_store(Some(&cfg_path));
+    let (spawn, _bridge, _ctx, disp) =
+        build_supervisor(store.clone(), root.path(), wrapper, &cfg_path, None, true);
+    let spawn_state = root.path().join("spawn_state");
+
+    // 1. Worker interrupted with valid pause checkpoint + `"aborted"` `last_turn_error.status`
+    //    MUST auto-resume; worker with `"model_error"` MUST discard checkpoint and start fresh.
+    put_task(&store, "t-abort", "in_progress", &[], json!({ "dispatched_worker": "worker-t-abort", "file_scopes": ["src/abort.rs"] }));
+    put_task(&store, "t-fatal", "in_progress", &[], json!({ "dispatched_worker": "worker-t-fatal", "file_scopes": ["src/fatal.rs"] }));
+    put_task(&store, "t-unckpt-w", "in_progress", &[], json!({ "dispatched_worker": "worker-t-unckpt-w", "file_scopes": ["src/unckpt_w.rs"] }));
+    put_task(&store, "t-unckpt-r", "in_review", &[], json!({ "dispatched_worker": "worker-other", "file_scopes": ["src/unckpt_r.rs"] }));
+
+    let mut ledger = DispatchLedger::default();
+    for (tid, principal, role, binding, err_status, with_ckpt) in [
+        ("t-abort", "worker-t-abort", "worker", PoolBinding::TaskClaim, Some("aborted"), true),
+        ("t-fatal", "worker-t-fatal", "worker", PoolBinding::TaskClaim, Some("model_error"), true),
+        ("t-unckpt-w", "worker-t-unckpt-w", "worker", PoolBinding::TaskClaim, None, false),
+        ("t-unckpt-r", "reviewer-t-unckpt-r", "reviewer", PoolBinding::TaskReview, None, false),
+    ] {
+        let tape = spawn_state
+            .join(principal)
+            .join("impromptu/trajectories/2026-12-20")
+            .join(format!("{principal}.jsonl"));
+        fs::create_dir_all(tape.parent().unwrap()).unwrap();
+        fs::write(&tape, "{\"kind\":\"header\"}\n").unwrap();
+        if with_ckpt {
+            let ckpt = PauseCheckpoint {
+                schema_version: PAUSE_CHECKPOINT_SCHEMA_VERSION,
+                principal: principal.into(),
+                role: role.into(),
+                scope_id: tid.into(),
+                trace_id: format!("tr-{tid}"),
+                tape_path: Some(tape.to_string_lossy().into_owned()),
+                shutdown_reason: ShutdownReason::Sigterm,
+                created_at_ms: 1234,
+                ..Default::default()
+            };
+            let cp = checkpoint_path_for_principal(&spawn_state, principal).unwrap();
+            write_checkpoint_atomic(&cp, &ckpt).unwrap();
+        }
+        if let Some(status) = err_status {
+            impromptu_swarm::actor_upsert_host_spawn(
+                &store,
+                &Caller::new(principal),
+                impromptu_swarm::ActorUpsertReq {
+                    id: Some(principal.into()),
+                    tags: vec!["actor".into(), "ephemeral".into()],
+                    meta: Some(json!({
+                        "last_turn_error": { "status": status, "error": format!("turn {status}") }
+                    })),
+                    ..Default::default()
+                },
+                &["actor".to_string()],
+            )
+            .unwrap();
+        }
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            format!("{role}#1"),
+            RoleSlotState {
+                role: role.into(),
+                seat: 1,
+                binding,
+                lifecycle: RoleLifecycle::Scoped,
+                principal: principal.into(),
+                attempt: 1,
+                round: 1,
+                active: true,
+                trace_id: Some(format!("tr-{tid}")),
+                tape_path: Some(tape.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        ledger.tasks.insert(
+            tid.into(),
+            TaskDispatchRecord {
+                last_worker: Some(principal.into()),
+                role_slots: slots,
+                ..Default::default()
+            },
+        );
+    }
+    let ledger_id = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some(ledger_id),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ledger).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let s1 = disp.run_once().await.unwrap();
+    let d_abort = s1.dispatched.iter().find(|d| d.task_id == "t-abort").unwrap_or_else(|| {
+        panic!("t-abort resumed; s1={s1:?}; ledger={:?}", disp.load_ledger().unwrap().tasks.get("t-abort"))
+    });
+    assert!(d_abort.resumed, "aborted turn_error must preserve pause_checkpoint: {s1:?}");
+    assert_eq!(d_abort.worker_id, "worker-t-abort");
+
+    let d_unckpt_w = s1.dispatched.iter().find(|d| d.task_id == "t-unckpt-w").expect("t-unckpt-w resumed");
+    assert!(d_unckpt_w.resumed, "uncheckpointed restart worker must auto-resume: {s1:?}");
+    assert_eq!(d_unckpt_w.worker_id, "worker-t-unckpt-w");
+
+    let d_unckpt_r =
+        s1.role_dispatched.iter().find(|d| d.scope_id == "t-unckpt-r").expect("t-unckpt-r resumed");
+    assert!(d_unckpt_r.resumed, "uncheckpointed restart reviewer must auto-resume: {s1:?}");
+    assert_eq!(d_unckpt_r.principal, "reviewer-t-unckpt-r");
+
+    // Fatal model_error must discard checkpoint and NOT resume worker-t-fatal.
+    let fatal_cp = checkpoint_path_for_principal(&spawn_state, "worker-t-fatal").unwrap();
+    assert!(!fatal_cp.exists(), "fatal model_error must discard pause_checkpoint.json");
+    assert!(
+        !s1.dispatched.iter().any(|d| d.task_id == "t-fatal" && d.resumed),
+        "fatal model_error must never resume: {s1:?}"
+    );
+    let _ = log_dir;
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inactive_interrupted_slot_fails_closed_on_invalid_or_exhausted_checkpoint() {
+    let root = TempDir::new().unwrap();
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+max_concurrent_tasks = 4
+max_consecutive_failures = 2
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 4
+workspace_mode = "none"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 4
+"#,
+    )
+    .unwrap();
+
+    let (wrapper, log_dir, _ctrl_dir) =
+        write_child_wrapper(root.path(), "complete_clean", None, None);
+    let store = open_mem_store(Some(&cfg_path));
+    let (spawn, _bridge, _ctx, disp) =
+        build_supervisor(store.clone(), root.path(), wrapper, &cfg_path, None, true);
+    let spawn_state = root.path().join("spawn_state");
+
+    put_task(&store, "t-inv", "in_progress", &["core"], json!({ "dispatched_worker": "worker-inv" }));
+    put_task(&store, "t-exh", "in_progress", &["core"], json!({ "dispatched_worker": "worker-exh" }));
+    put_task(&store, "t-ok", "in_review", &["core"], json!({ "dispatched_worker": "worker-other" }));
+
+    let mut ledger = DispatchLedger::default();
+    for (tid, principal, role, binding, streak, err_status, progress) in [
+        ("t-inv", "worker-inv", "worker", PoolBinding::TaskClaim, 0u32, Some("model_error"), false),
+        ("t-exh", "worker-exh", "worker", PoolBinding::TaskClaim, 3u32, None, false),
+        ("t-ok", "reviewer-ok", "reviewer", PoolBinding::TaskReview, 1u32, None, false),
+    ] {
+        let tape = spawn_state
+            .join(principal)
+            .join("impromptu/trajectories/2026-12-20")
+            .join(format!("{principal}.jsonl"));
+        fs::create_dir_all(tape.parent().unwrap()).unwrap();
+        fs::write(&tape, "{\"kind\":\"turn.start\"}\n").unwrap();
+        let ckpt = PauseCheckpoint {
+            schema_version: PAUSE_CHECKPOINT_SCHEMA_VERSION,
+            principal: principal.into(),
+            role: role.into(),
+            scope_id: tid.into(),
+            trace_id: format!("tr-{tid}"),
+            tape_path: Some(tape.to_string_lossy().into_owned()),
+            shutdown_reason: ShutdownReason::Sigterm,
+            created_at_ms: 1234,
+            step: if progress { 2 } else { 0 },
+            ..Default::default()
+        };
+        write_checkpoint_atomic(&checkpoint_path_for_principal(&spawn_state, principal).unwrap(), &ckpt)
+            .unwrap();
+        if let Some(st) = err_status {
+            impromptu_swarm::actor_upsert_host_spawn(
+                &store,
+                &Caller::new(principal),
+                impromptu_swarm::ActorUpsertReq {
+                    id: Some(principal.into()),
+                    tags: vec!["actor".into(), "ephemeral".into()],
+                    meta: Some(json!({ "last_turn_error": { "status": st, "error": "fatal" } })),
+                    ..Default::default()
+                },
+                &["actor".to_string()],
+            )
+            .unwrap();
+        }
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            format!("{role}#1"),
+            RoleSlotState {
+                role: role.into(),
+                seat: 1,
+                binding,
+                lifecycle: RoleLifecycle::Scoped,
+                principal: principal.into(),
+                attempt: 1,
+                round: 1,
+                active: false,
+                resumable: true,
+                retired: false,
+                pending_resume: false,
+                consecutive_checkpoint_resumes: streak,
+                last_outcome: Some(RunOutcome::Interrupted),
+                trace_id: Some(format!("tr-{tid}")),
+                tape_path: Some(tape.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        ledger.tasks.insert(
+            tid.into(),
+            TaskDispatchRecord {
+                last_worker: (role == "worker").then(|| principal.into()),
+                role_slots: slots,
+                ..Default::default()
+            },
+        );
+    }
+    let ledger_id = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some(ledger_id),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ledger).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let rep = disp.run_once().await.unwrap();
+    assert!(
+        !rep.dispatched.iter().any(|d| d.task_id == "t-inv" && d.resumed),
+        "invalid checkpoint on inactive Interrupted slot must fail closed: {rep:?}"
+    );
+    assert!(
+        !rep.dispatched.iter().any(|d| d.task_id == "t-exh" && d.resumed),
+        "exhausted checkpoint on inactive Interrupted slot must fail closed: {rep:?}"
+    );
+    let ok = rep
+        .role_dispatched
+        .iter()
+        .find(|d| d.scope_id == "t-ok")
+        .expect("valid inactive Interrupted reviewer must resume");
+    assert!(ok.resumed);
+    let after = disp.load_ledger().unwrap();
+    assert!(!after.tasks["t-inv"].role_slots["worker#1"].resumable);
+    assert!(!after.tasks["t-exh"].role_slots["worker#1"].resumable);
+    assert_eq!(after.tasks["t-ok"].role_slots["reviewer#1"].consecutive_checkpoint_resumes, 2);
+
+    let _ = log_dir;
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pool_role_normal_exit_without_recorded_exit_completes_and_oneshot_sigterm_does_not_respawn() {
+    let root = TempDir::new().unwrap();
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+max_concurrent_tasks = 4
+max_consecutive_failures = 2
+
+[swarm.pools.auditor]
+lifecycle = "scoped"
+binding = "role"
+max_concurrent = 2
+workspace_mode = "none"
+
+[swarm.pools.oneshot_auditor]
+lifecycle = "oneshot"
+binding = "role"
+max_concurrent = 2
+workspace_mode = "none"
+"#,
+    )
+    .unwrap();
+
+    let (wrapper, _log_dir, _ctrl_dir) =
+        write_child_wrapper(root.path(), "complete_clean", None, None);
+    let store = open_mem_store(Some(&cfg_path));
+    let (spawn, _bridge, _ctx, disp) =
+        build_supervisor(store.clone(), root.path(), wrapper, &cfg_path, None, false);
+    let spawn_state = root.path().join("spawn_state");
+
+    // Seed `disp`'s `active_boot_token` in the ledger first via one non-empty sweep so the
+    // subsequent sweep observes `!supervisor_restarted`.
+    put_task(&store, "t-seed", "done", &[], json!({}));
+    let mut seed_ledger = DispatchLedger::default();
+    seed_ledger.tasks.insert("t-seed".into(), TaskDispatchRecord::default());
+    let ledger_id = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some(ledger_id.clone()),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&seed_ledger).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let _ = disp.run_once().await.unwrap();
+
+    put_task(&store, "t-role-done", "in_progress", &[], json!({ "roles": ["auditor"] }));
+
+    let mut ledger = disp.load_ledger().unwrap();
+    assert!(ledger.active_boot_token.is_some());
+    let aud_tape = spawn_state
+        .join("auditor-t-role-done")
+        .join("impromptu/trajectories/2026-12-20/auditor-t-role-done.jsonl");
+    fs::create_dir_all(aud_tape.parent().unwrap()).unwrap();
+    fs::write(&aud_tape, "{\"kind\":\"header\"}\n").unwrap();
+
+    let mut slots1 = BTreeMap::new();
+    slots1.insert(
+        "auditor#1".into(),
+        RoleSlotState {
+            role: "auditor".into(),
+            seat: 1,
+            binding: PoolBinding::Role,
+            lifecycle: RoleLifecycle::Scoped,
+            principal: "auditor-t-role-done".into(),
+            attempt: 1,
+            round: 1,
+            active: true,
+            trace_id: Some("tr-aud".into()),
+            tape_path: Some(aud_tape.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    );
+    ledger.tasks.insert("t-role-done".into(), TaskDispatchRecord { role_slots: slots1, ..Default::default() });
+
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some(ledger_id.clone()),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ledger).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // `!supervisor_restarted` + no `RecordedExit` on `auditor-t-role-done`: MUST complete cleanly
+    // (`RunOutcome::Completed`) rather than being misclassified as `Interrupted`.
+    let s1 = disp.run_once().await.unwrap();
+    assert!(
+        !s1.role_dispatched.iter().any(|d| d.scope_id == "t-role-done"),
+        "clean normal Role exit without RecordedExit must not respawn: {s1:?}"
+    );
+    let after1 = disp.load_ledger().unwrap();
+    assert_eq!(after1.tasks["t-role-done"].role_slots["auditor#1"].last_outcome, Some(RunOutcome::Completed));
+    assert!(!after1.tasks["t-role-done"].role_slots["auditor#1"].pending_resume);
+
+    // For `oneshot_auditor`, simulate `supervisor_restarted = true` on a new dispatcher:
+    // `slot.resumable` must be `false`, `slot.pending_resume` must be `false`, and it must not
+    // respawn from scratch (`[P1-1]`).
+    put_task(&store, "t-oneshot-sig", "in_progress", &[], json!({ "roles": ["oneshot_auditor"] }));
+    let mut ledger2 = disp.load_ledger().unwrap();
+    let mut slots2 = BTreeMap::new();
+    slots2.insert(
+        "oneshot_auditor#1".into(),
+        RoleSlotState {
+            role: "oneshot_auditor".into(),
+            seat: 1,
+            binding: PoolBinding::Role,
+            lifecycle: RoleLifecycle::Oneshot,
+            principal: "oneshot_auditor-t-oneshot-sig".into(),
+            attempt: 1,
+            round: 1,
+            active: true,
+            trace_id: Some("tr-one".into()),
+            ..Default::default()
+        },
+    );
+    ledger2.tasks.insert("t-oneshot-sig".into(), TaskDispatchRecord { role_slots: slots2, ..Default::default() });
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some(ledger_id),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ledger2).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let (wrapper2, _log_dir2, _ctrl_dir2) =
+        write_child_wrapper(root.path(), "complete_clean", None, None);
+    let (spawn2, _b2, _c2, disp2) =
+        build_supervisor(store.clone(), root.path(), wrapper2, &cfg_path, None, true);
+    let s2 = disp2.run_once().await.unwrap();
+    assert!(
+        !s2.role_dispatched.iter().any(|d| d.scope_id == "t-oneshot-sig"),
+        "oneshot Role must not respawn from scratch on restart: {s2:?}"
+    );
+    let after2 = disp2.load_ledger().unwrap();
+    let one_slot = &after2.tasks["t-oneshot-sig"].role_slots["oneshot_auditor#1"];
+    assert_eq!(one_slot.last_outcome, Some(RunOutcome::Interrupted));
+    assert!(!one_slot.resumable);
+    assert!(!one_slot.pending_resume);
+    assert!(one_slot.retired);
+
+    spawn.handle().shutdown_all().await;
+    spawn2.handle().shutdown_all().await;
 }

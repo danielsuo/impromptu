@@ -1,5 +1,6 @@
 // <imp-split> — N-pane resizable split with zero-reparent responsive modes, zoom & edge-peek (ui/SPEC.md §§6.2, 6.4, 7.3 #72).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
+import { isElementInert } from '../core/focus';
 import { attachDrag } from '../core/gesture';
 import type { SplitBreakpoint, SplitMode, SplitOrientation, TrackSize } from '../core/layout';
 import { attachPress } from '../core/press';
@@ -406,8 +407,8 @@ export class ImpSplit extends HTMLElement {
     if (!had) {
       this._peekAc?.abort();
       const pac = (this._peekAc = new AbortController());
-      pane.addEventListener('pointerleave', () => { if (!pane.matches(':focus-within')) this.closePeek(); }, { signal: pac.signal });
-      pane.addEventListener('focusout', (ev: FocusEvent) => { if (!(ev.relatedTarget instanceof Node && pane.contains(ev.relatedTarget)) && !pane.matches(':hover')) this.closePeek(); }, { signal: pac.signal });
+      pane.addEventListener('pointerleave', (ev) => { if (ev.pointerType !== 'touch' && !isElementInert(pane) && !pane.matches(':focus-within')) this.closePeek(); }, { signal: pac.signal });
+      pane.addEventListener('focusout', (ev: FocusEvent) => { const r = ev.relatedTarget; if (isElementInert(pane) || (r instanceof Element && r.closest('[data-imp-preserve-overlays]'))) return; if (!(r instanceof Node && pane.contains(r)) && !pane.matches(':hover')) this.closePeek(); }, { signal: pac.signal });
     }
   }
 }

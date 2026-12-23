@@ -1,0 +1,385 @@
+/* Zone A mobile companion shell styles — semantic --imp-* tokens, logical properties,
+ * safe-area insets, >= 44px touch targets, and 120Hz compositor-only motion. */
+@layer widgets {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    min-block-size: 100dvh;
+    background-color: var(--imp-bg);
+    color: var(--imp-fg);
+    font-family: var(--imp-font-sans);
+    overflow-x: clip;
+  }
+
+  .imp-za {
+    box-sizing: border-box;
+    min-block-size: 100dvh;
+    inline-size: 100%;
+    max-inline-size: 100%;
+    padding-block-start: calc(var(--imp-space-4) + var(--imp-inset-top, env(safe-area-inset-top, 0px)));
+    padding-block-end: calc(
+      var(--imp-space-6) + max(var(--imp-inset-bottom, env(safe-area-inset-bottom, 0px)), var(--imp-inset-kb, 0px))
+    );
+    padding-inline-start: calc(var(--imp-space-4) + var(--imp-inset-left, env(safe-area-inset-left, 0px)));
+    padding-inline-end: calc(var(--imp-space-4) + var(--imp-inset-right, env(safe-area-inset-right, 0px)));
+    background-color: var(--imp-bg);
+    color: var(--imp-fg);
+    overflow-x: clip;
+  }
+
+  .imp-za-stage {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-4);
+    inline-size: 100%;
+    max-inline-size: 36rem;
+    min-inline-size: 0;
+    margin-inline: auto;
+  }
+
+  /* Enforce >= 44px mobile touch targets across every Zone A control. */
+  .imp-za imp-button {
+    min-block-size: var(--imp-touch-min);
+    min-inline-size: var(--imp-touch-min);
+    max-inline-size: 100%;
+    white-space: normal;
+    text-align: center;
+  }
+
+  .imp-za imp-field {
+    inline-size: 100%;
+    min-inline-size: 0;
+  }
+
+  .imp-za imp-input {
+    inline-size: 100%;
+    min-inline-size: 0;
+    min-block-size: var(--imp-touch-min);
+  }
+
+  .imp-za imp-input > [data-part='control'] {
+    min-block-size: calc(var(--imp-touch-min) - 2 * var(--imp-border-width));
+    font-size: var(--imp-fs-md);
+  }
+
+  .imp-za imp-textarea {
+    inline-size: 100%;
+    min-inline-size: 0;
+    min-block-size: var(--imp-touch-min);
+  }
+
+  .imp-za imp-textarea textarea {
+    min-block-size: var(--imp-touch-min);
+    font-size: var(--imp-fs-md);
+  }
+
+  .imp-za imp-select {
+    inline-size: 100%;
+    min-inline-size: 0;
+  }
+
+  .imp-za imp-select .imp-select-trigger,
+  .imp-za imp-select [role='option'] {
+    min-block-size: var(--imp-touch-min);
+    min-inline-size: var(--imp-touch-min);
+  }
+
+  .imp-za imp-switch {
+    inline-size: 100%;
+    min-block-size: var(--imp-touch-min);
+    min-inline-size: var(--imp-touch-min);
+    gap: var(--imp-space-3);
+  }
+
+  .imp-za imp-tabs [role='tab'] {
+    min-block-size: var(--imp-touch-min);
+    min-inline-size: var(--imp-touch-min);
+  }
+
+  .imp-za imp-callout .imp-callout-dismiss,
+  .imp-za imp-dialog button,
+  .imp-za imp-confirm-gate button {
+    min-block-size: var(--imp-touch-min);
+    min-inline-size: var(--imp-touch-min);
+  }
+
+  .imp-za-header,
+  .imp-za-demo-bar {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-za-demo-bar {
+    padding: var(--imp-space-3);
+    border: var(--imp-border-width) solid var(--imp-border);
+    border-radius: var(--imp-radius-lg);
+    background-color: var(--imp-surface-1);
+    box-shadow: var(--imp-shadow-1);
+  }
+
+  .imp-za-demo-bar .imp-za-btn-row > imp-button {
+    flex: 1 1 auto;
+  }
+
+  .imp-za-msg > imp-button {
+    align-self: flex-start;
+  }
+
+  .imp-za-header-row,
+  .imp-za-row-between {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-za-header-start,
+  .imp-za-header-actions,
+  .imp-za-brand,
+  .imp-za-server-trailing {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-za-brand-name {
+    font-size: var(--imp-fs-base);
+    font-weight: var(--imp-fw-semibold);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-za-title,
+  .imp-za-demo-title {
+    margin: 0;
+    font-size: var(--imp-fs-xl);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-heading);
+    letter-spacing: var(--imp-track-display);
+    color: var(--imp-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-za-demo-title {
+    font-size: var(--imp-fs-lg);
+  }
+
+  .imp-za-subtitle {
+    margin: 0;
+    font-size: var(--imp-fs-base);
+    line-height: var(--imp-lh-prose);
+    color: var(--imp-fg-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-za-section-title {
+    margin: 0;
+    font-size: var(--imp-fs-md);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-heading);
+    color: var(--imp-fg);
+  }
+
+  .imp-za-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-3);
+    min-inline-size: 0;
+    padding: var(--imp-space-4);
+    border: var(--imp-border-width) solid var(--imp-border);
+    border-radius: var(--imp-radius-lg);
+    background-color: var(--imp-surface-1);
+    box-shadow: var(--imp-shadow-1);
+  }
+
+  .imp-za-server-card[data-active='true'] {
+    border-color: var(--imp-accent);
+  }
+
+  .imp-za-server-open {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--imp-space-2);
+    inline-size: 100%;
+    min-inline-size: 0;
+    min-block-size: var(--imp-touch-min);
+    padding: var(--imp-space-2);
+    border: var(--imp-border-width) solid transparent;
+    border-radius: var(--imp-radius-md);
+    background-color: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition-property: opacity, transform;
+    transition-duration: var(--imp-duration-fast);
+    transition-timing-function: var(--imp-ease-standard);
+  }
+
+  .imp-za-server-open:focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: 2px;
+  }
+
+  .imp-za-server-open:active {
+    transform: scale(var(--imp-scale-press-wide));
+  }
+
+  .imp-za-server-open:disabled {
+    opacity: 0.65;
+    cursor: default;
+  }
+
+  .imp-za-server-name,
+  .imp-za-probe-name,
+  .imp-za-msg-author {
+    font-size: var(--imp-fs-md);
+    font-weight: var(--imp-fw-semibold);
+    color: var(--imp-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-za-server-url,
+  .imp-za-server-times,
+  .imp-za-msg-time {
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-prose);
+    color: var(--imp-fg-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-za-probe-box {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+    padding: var(--imp-space-3);
+    border: var(--imp-border-width) solid var(--imp-border);
+    border-radius: var(--imp-radius-md);
+    background-color: var(--imp-surface-2);
+  }
+
+  .imp-za-hint-slot:empty {
+    display: none;
+  }
+
+  .imp-za-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+  }
+
+  .imp-za-badges-center {
+    justify-content: center;
+  }
+
+  .imp-za-btn-row,
+  .imp-za-card-actions,
+  .imp-za-dialog-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-za-card-actions {
+    padding-block-start: var(--imp-space-2);
+    border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+  }
+
+  .imp-za-dialog-actions {
+    justify-content: flex-end;
+  }
+
+  .imp-za-btn-stack,
+  .imp-za-list,
+  .imp-za-footer {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-3);
+    min-inline-size: 0;
+  }
+
+  .imp-za-grow {
+    flex: 1 1 auto;
+  }
+
+  .imp-za-full {
+    inline-size: 100%;
+  }
+
+  .imp-za-code-input > [data-part='control'] {
+    font-family: var(--imp-font-mono);
+    letter-spacing: var(--imp-track-caps);
+    text-transform: uppercase;
+  }
+
+  .imp-za-kv {
+    display: grid;
+    grid-template-columns: minmax(6.5rem, auto) minmax(0, 1fr);
+    gap: var(--imp-space-2) var(--imp-space-3);
+    margin: 0;
+    inline-size: 100%;
+    min-inline-size: 0;
+    text-align: start;
+  }
+
+  .imp-za-kv-key {
+    font-size: var(--imp-fs-xs);
+    font-weight: var(--imp-fw-medium);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-za-kv-val {
+    margin: 0;
+    font-size: var(--imp-fs-sm);
+    color: var(--imp-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-za-mono {
+    font-family: var(--imp-font-mono);
+  }
+
+  .imp-za-tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .imp-za-callout-text,
+  .imp-za-msg-body,
+  .imp-za-agent-note,
+  .imp-za-footnote {
+    margin: 0;
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-za-agent-note {
+    padding: var(--imp-space-2) var(--imp-space-3);
+    border-radius: var(--imp-radius-sm);
+    background-color: var(--imp-surface-2);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-za-footnote {
+    font-size: var(--imp-fs-xs);
+    color: var(--imp-fg-subtle);
+    text-align: center;
+  }
+
+  .imp-za imp-state-card {
+    inline-size: 100%;
+    min-inline-size: 0;
+    box-sizing: border-box;
+  }
+}

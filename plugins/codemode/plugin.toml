@@ -1,8 +1,8 @@
 name = "codemode"
 version = "0.1.0"
 rpc_version = 1
-description = "Opt-in Code Mode plugin providing progressive tool_search and sandboxed JavaScript tool_execute for single-turn multi-tool composition."
-default_enabled = false
+description = "Default-on Code Mode plugin providing progressive tool_search and sandboxed JavaScript tool_execute for lazy tool discovery and single-turn multi-tool composition."
+default_enabled = true
 cmd = ["impromptu-codemode"]
 handshake = true
 handshake_timeout_ms = 5000
@@ -11,9 +11,21 @@ handshake_timeout_ms = 5000
 allow = ["tools", "tools.invoke"]
 allow_in_subagent = true
 
+[[groups]]
+name = "codemode"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Progressive tool_search and sandboxed JavaScript tool_execute composition."
+tools = ["tool_search", "tool_execute"]
+
 [config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.codemode"
+"x-category" = "plugins"
+"x-title" = "Code Mode"
+"x-description" = "Progressive tool_search and sandboxed JavaScript tool_execute execution budgets."
 
 [config_schema.properties]
 timeout_ms = { type = "integer", minimum = 1, maximum = 60000, default = 10000, description = "Maximum wall-clock execution time per tool_execute call in milliseconds." }

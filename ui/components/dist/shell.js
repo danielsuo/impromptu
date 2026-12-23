@@ -2,7 +2,7 @@
 // @generated
 // <imp-shell> — 100dvh chromeless-first workspace root, skip link, F6 ring & safeWorkRect solver (ui/SPEC.md §§6.2, 6.4, 7.3 #71).
 import { attachDrivable } from '../core/drivable.js';
-import { computeSafeWorkRect, ensureFocusVisible, getActiveModalRoot, isElementInert, isElementVisible, resolveViewportTier, } from '../core/focus.js';
+import { computeSafeWorkRect, ensureFocusVisible, getActiveModalRoot, isEditableElement, isElementInert, isElementVisible, resolveViewportTier, } from '../core/focus.js';
 import { signal } from '../core/reactive.js';
 export const SHELL_SLOTS = Object.freeze(['topbar', 'rail', 'main', 'drawer', 'bottombar', 'float']);
 const ZERO_INSETS = Object.freeze({ top: 0, bottom: 0, start: 0, end: 0 });
@@ -33,6 +33,10 @@ export class ImpShell extends HTMLElement {
     _mo = null;
     _raf = null;
     _drivable = null;
+    _baseW = 0;
+    _baseH = 0;
+    _layKb = false;
+    _vvOn = false;
     get skipLabel() { return this.getAttribute('skip-label') || 'Skip to main content'; }
     set skipLabel(v) { if (v)
         this.setAttribute('skip-label', v);
@@ -75,14 +79,25 @@ export class ImpShell extends HTMLElement {
         const sr = this.getBoundingClientRect(), rtl = win.getComputedStyle(this).direction === 'rtl';
         const pcs = this._probe ? win.getComputedStyle(this._probe) : null;
         const [saT, saB, saL, saR] = pcs ? [px(pcs.paddingBlockStart), px(pcs.paddingBlockEnd), px(pcs.paddingInlineStart), px(pcs.paddingInlineEnd)] : [0, 0, 0, 0];
-        const safeArea = { top: saT, bottom: saB, start: rtl ? saR : saL, end: rtl ? saL : saR };
-        const extKb = px(win.getComputedStyle(doc.documentElement).getPropertyValue('--imp-inset-kb'));
-        const vv = win.visualViewport;
-        const vvKb = vv && sr.height > 0 && Math.abs(sr.bottom - win.innerHeight) <= 2 && Math.abs((vv.scale || 1) - 1) < 0.05
-            ? Math.max(0, Math.round(sr.bottom - (vv.offsetTop + vv.height))) : 0;
+        const extKb = px(win.getComputedStyle(doc.documentElement).getPropertyValue('--imp-inset-kb')), thr = this.kbThreshold;
+        const [vw, vh, ae] = [win.innerWidth, win.innerHeight, doc.activeElement], ed = isEditableElement(ae) || ae?.tagName === 'IFRAME';
+        const mob = (vw > 0 && vw <= 768) || Boolean(win.matchMedia?.('(pointer: coarse), (hover: none) and (any-pointer: coarse)').matches);
+        const atBot = sr.height > 0 && Math.abs(sr.bottom - vh) <= 2, vv = win.visualViewport, vvOk = Boolean(vv && atBot && Math.abs((vv.scale || 1) - 1) < 0.05);
+        const rawT = vvOk && Math.abs(sr.top) <= 2 ? Math.max(0, Math.min(vh, Math.round(vv.offsetTop))) : 0;
+        const rawB = vvOk ? Math.max(0, Math.round(sr.bottom - (vv.offsetTop + vv.height))) : 0, vvUse = rawT + rawB > 0 && (rawT + rawB >= thr || extKb > 0 || this._vvOn || (mob && ed));
+        const [vvTop, vvKb] = vvUse ? [rawT, rawB] : [0, 0];
+        this._vvOn = vvTop + vvKb > 0;
+        if (Math.abs(vw - this._baseW) > 2 || vh > this._baseH || (!ed && !this._layKb)) {
+            this._baseW = vw;
+            this._baseH = vh;
+            this._layKb = false;
+        }
+        this._layKb = Boolean(atBot && mob && this._baseH - vh >= 120 && (ed || this._layKb));
         const setV = (k, v) => { if (this.style.getPropertyValue(k) !== v)
             this.style.setProperty(k, v); };
-        const keyboardPx = Math.max(extKb, vvKb), kbOn = keyboardPx >= this.kbThreshold;
+        const rawKb = Math.max(extKb, vvKb), keyboardPx = sr.height > 0 ? Math.min(Math.max(0, Math.round(sr.height) - vvTop), rawKb) : rawKb, kbOn = keyboardPx + vvTop >= thr || this._layKb;
+        const safeArea = { top: saT + vvTop, bottom: kbOn ? 0 : Math.max(0, saB - keyboardPx), start: rtl ? saR : saL, end: rtl ? saL : saR };
+        setV('--_shell-vv-top', `${vvTop}px`);
         setV('--imp-inset-kb', `${keyboardPx}px`);
         this.toggleAttribute('data-kb-open', kbOn);
         this._kbOpen.value = kbOn;
@@ -140,7 +155,7 @@ export class ImpShell extends HTMLElement {
         const next = mkRect(sr.left + (rtl ? insets.end : insets.start), sr.top + insets.top, sr.width - insets.start - insets.end, sr.height - insets.top - insets.bottom);
         for (const k of ['top', 'bottom', 'start', 'end'])
             setV(`--imp-reserve-${k}`, `${insets[k]}px`);
-        setV('--_shell-main-reserve-bottom', `${Math.max(0, insets.bottom - (chrome.some((c) => c.slot === 'bottombar') ? bB : 0))}px`);
+        setV('--_shell-main-reserve-bottom', `${Math.max(0, insets.bottom - (chrome.some((c) => c.slot === 'bottombar') ? bB : keyboardPx))}px`);
         if (!this.hasAttribute('data-safe-work-rect'))
             this.setAttribute('data-safe-work-rect', '');
         const tier = resolveViewportTier(sr.width || win.innerWidth);
@@ -197,7 +212,7 @@ export class ImpShell extends HTMLElement {
         if (win)
             this._bindVv(win);
         if (typeof ResizeObserver === 'function') {
-            this._ro = new ResizeObserver(() => this.measure());
+            this._ro = new ResizeObserver(sched);
             this._syncRo();
         }
         if (typeof MutationObserver === 'function') {

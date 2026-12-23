@@ -1,38 +1,21 @@
 //! Manifest-vs-builder schema parity and live OOP JSON-RPC stdio contract tests for
-//! `impromptu-feedback` (`feedback` agent capability + `feedback_flywheel` store policy).
+//! `impromptu-feedback` (`feedback` agent capability).
 
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str, validate_hello_surface_methods, HostContext, PluginPolicyConfig,
+    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+};
+use impromptu_core::rpc::{MethodSpec, RpcError, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
 use impromptu_feedback::{
     feedback_host_methods, feedback_plugin_methods, find_feedback_bin, methods, plugin_builder,
-    promoted_task_id_for_feedback, FeedbackListReq, FeedbackPromoteReq, FeedbackResolveReq,
-    FeedbackSubmitReq, FeedbackSyncReq, FEEDBACK_CONSUMED_EVENTS, FEEDBACK_FLYWHEEL_NAME,
-    FEEDBACK_NODE_KIND, FEEDBACK_PLUGIN_TOML, METHOD_FEEDBACK_LIST, METHOD_FEEDBACK_PROMOTE,
-    METHOD_FEEDBACK_RESOLVE, METHOD_FEEDBACK_SUBMIT, METHOD_FEEDBACK_SYNC, PLUGIN_NAME,
-    RPC_VERSION,
-};
-use impromptu_core::plugin::{
-    parse_plugin_manifest_str,
-    validate_hello_surface_methods,
-    HostContext,
-    PluginPolicyConfig,
-    METHOD_PLUGIN_HELLO,
-    METHOD_PLUGIN_SHUTDOWN,
-    METHOD_STATE_GET,
-    METHOD_TOOLS_CALL,
-    METHOD_TOOLS_LIST,
-};
-use impromptu_turn::plugin::validate_hello_methods;
-use impromptu_core::rpc::{
-    MethodSpec,
-    RpcError,
-    RpcErrorCode,
-    RpcPeer,
-    RpcRegistry,
-    RPC_METHODS_METHOD,
+    FeedbackListReq, FeedbackSubmitReq, FEEDBACK_CONSUMED_EVENTS, FEEDBACK_PLUGIN_TOML,
+    METHOD_FEEDBACK_LIST, METHOD_FEEDBACK_SUBMIT, PLUGIN_NAME, RPC_VERSION,
 };
 use impromptu_store::{
-    run_unix_store_server, Caller, CommitOp, MemoryBackend, NodePutReq, OpenedStore, Precondition,
-    Store, StoreAfterCommit, StoreBackend, StoreOpenParams, StoreServerOpener, STORE_SOCKET_ENV,
+    run_unix_store_server, MemoryBackend, OpenedStore, Store, StoreBackend, StoreOpenParams,
+    StoreServerOpener, STORE_SOCKET_ENV,
 };
+use impromptu_turn::plugin::validate_hello_methods;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
@@ -60,11 +43,7 @@ fn sorted_string_array(schema: &Value, pointer: &str) -> Vec<String> {
     let mut items: Vec<String> = schema
         .pointer(pointer)
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
     items.sort();
     items
@@ -75,41 +54,30 @@ fn plugin_toml_matches_builder_tools_callbacks_and_schemas() {
     let plugin_methods = feedback_plugin_methods();
     assert!(feedback_host_methods().is_empty());
     for spec in &methods() {
-        spec.validate()
-            .unwrap_or_else(|e| panic!("invalid MethodSpec {}: {e}", spec.method));
+        spec.validate().unwrap_or_else(|e| panic!("invalid MethodSpec {}: {e}", spec.method));
     }
     validate_hello_methods(PLUGIN_NAME, &plugin_methods).unwrap();
     validate_hello_surface_methods(PLUGIN_NAME, true, true, false, false, &plugin_methods).unwrap();
 
     let builder = plugin_builder();
     let builder_methods = builder.method_specs().unwrap();
-    assert_eq!(
-        method_specs_by_name(builder_methods),
-        method_specs_by_name(plugin_methods.clone())
-    );
+    assert_eq!(method_specs_by_name(builder_methods), method_specs_by_name(plugin_methods.clone()));
 
     let (spec, _) = parse_plugin_manifest_str(
         PLUGIN_NAME,
         &std::env::temp_dir(),
         FEEDBACK_PLUGIN_TOML,
-        Some(&PluginPolicyConfig {
-            grant_manifest: true,
-            ..Default::default()
-        }),
+        Some(&PluginPolicyConfig { grant_manifest: true, ..Default::default() }),
     )
     .expect("parse plugin.toml");
 
     assert_eq!(spec.name, PLUGIN_NAME);
     assert_eq!(spec.rpc_version, RPC_VERSION);
-    assert_eq!(spec.groups.len(), 2);
+    assert_eq!(spec.groups.len(), 1);
     assert!(spec
         .groups
         .iter()
         .any(|g| g.name == PLUGIN_NAME && g.scope.as_deref() == Some("agent")));
-    assert!(spec
-        .groups
-        .iter()
-        .any(|g| g.name == FEEDBACK_FLYWHEEL_NAME && g.scope.as_deref() == Some("store")));
 
     let manifest_tools: Vec<String> = spec.tools.iter().map(|t| t.name.clone()).collect();
     let builder_decls = builder.tool_decls();
@@ -138,11 +106,8 @@ fn plugin_toml_matches_builder_tools_callbacks_and_schemas() {
         .chain(spec.groups.iter().flat_map(|g| g.callbacks.iter()))
         .map(|c| c.pattern.clone())
         .collect();
-    let mut expected_patterns: BTreeSet<String> = FEEDBACK_CONSUMED_EVENTS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    expected_patterns.insert("store.commit.after".to_string());
+    let expected_patterns: BTreeSet<String> =
+        FEEDBACK_CONSUMED_EVENTS.iter().map(|s| (*s).to_string()).collect();
     assert_eq!(cb_patterns, expected_patterns);
 
     let specs = method_specs_by_name(plugin_methods);
@@ -154,9 +119,6 @@ fn plugin_toml_matches_builder_tools_callbacks_and_schemas() {
         RPC_METHODS_METHOD,
         METHOD_FEEDBACK_SUBMIT,
         METHOD_FEEDBACK_LIST,
-        METHOD_FEEDBACK_PROMOTE,
-        METHOD_FEEDBACK_RESOLVE,
-        METHOD_FEEDBACK_SYNC,
     ] {
         assert!(specs.contains_key(m), "missing RPC method spec '{m}'");
     }
@@ -215,9 +177,9 @@ async fn oop_stdio_binary_roundtrips_tools_and_feedback_rpcs_over_store_socket()
             json!({
                 "rpc_version": RPC_VERSION,
                 "agent_id": "worker-fb-test",
-                "config": { "auto_promote": true },
+                "config": { "default_scopes": ["ui/**"] },
                 "group_configs": {
-                    "feedback": { "enabled": true, "config": { "auto_promote": true } }
+                    "feedback": { "enabled": true, "config": { "default_scopes": ["ui/**"] } }
                 },
                 "host": HostContext {
                     store_target: Some("memory".into()),
@@ -233,9 +195,9 @@ async fn oop_stdio_binary_roundtrips_tools_and_feedback_rpcs_over_store_socket()
     assert_eq!(hello["name"], json!(PLUGIN_NAME));
     assert_eq!(hello["events"].as_array().unwrap().len(), 1);
     assert_eq!(hello["events"][0]["pattern"], json!("turn.start"));
-    assert_eq!(hello["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(hello["tools"].as_array().unwrap().len(), 2);
 
-    // 2. Submit via `tools/call` `feedback_submit` -> auto-promotes P0 task.
+    // 2. Submit via `tools/call` `feedback_submit` -> persists open feedback without creating tasks.
     let submit_res: Value = peer
         .call(
             METHOD_TOOLS_CALL,
@@ -255,40 +217,19 @@ async fn oop_stdio_binary_roundtrips_tools_and_feedback_rpcs_over_store_socket()
         .await
         .expect("tools/call feedback_submit");
     let parsed_submit: Value = serde_json::from_str(submit_res["text"].as_str().unwrap()).unwrap();
-    let fb_id = parsed_submit["feedback"]["id"]
-        .as_str()
+    let fb_id = parsed_submit["feedback"]["id"].as_str().unwrap().to_string();
+    assert_eq!(parsed_submit["feedback"]["status"], json!("open"));
+    assert!(store
+        .node_query(impromptu_store::NodeQuery { tags: vec!["task".into()], ..Default::default() })
         .unwrap()
-        .to_string();
-    let task_id = parsed_submit["promoted_task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(parsed_submit["task_created"], json!(true));
-    assert_eq!(task_id, promoted_task_id_for_feedback(&fb_id));
+        .is_empty());
 
-    // 3. `feedback/promote` RPC is idempotent (created = false).
-    let promote_rpc: Value = peer
-        .call(
-            METHOD_FEEDBACK_PROMOTE,
-            serde_json::to_value(FeedbackPromoteReq {
-                id: fb_id.clone(),
-                ..Default::default()
-            })
-            .unwrap(),
-            timeout,
-            None,
-        )
-        .await
-        .expect("feedback/promote");
-    assert_eq!(promote_rpc["created"], json!(false));
-    assert_eq!(promote_rpc["task_id"], json!(task_id));
-
-    // 4. `feedback/list` returns triaged item.
+    // 3. `feedback/list` returns the open item.
     let list_rpc: Value = peer
         .call(
             METHOD_FEEDBACK_LIST,
             serde_json::to_value(FeedbackListReq {
-                status: Some("triaged".into()),
+                status: Some("open".into()),
                 ..Default::default()
             })
             .unwrap(),
@@ -297,192 +238,20 @@ async fn oop_stdio_binary_roundtrips_tools_and_feedback_rpcs_over_store_socket()
         )
         .await
         .expect("feedback/list");
-    assert_eq!(list_rpc["counts"]["triaged"], json!(1));
+    assert_eq!(list_rpc["counts"]["open"], json!(1));
     assert_eq!(list_rpc["items"][0]["id"], json!(fb_id));
 
-    // 5. Mark task done in the backing Store server, then `feedback/sync` resolves feedback.
-    let task_node = store.node_get(&task_id).unwrap().unwrap();
-    let mut done_body = task_node.body.clone();
-    done_body["status"] = json!("done");
-    store
-        .commit_as(
-            &Caller::human("ui").unwrap(),
-            &[Precondition::NodeVersion {
-                id: task_id.clone(),
-                expected: task_node.version,
-            }],
-            &[CommitOp::PutNode {
-                id: Some(task_id.clone()),
-                tags: vec!["task".into(), "status:done".into()],
-                owner: task_node.owner.clone(),
-                body: done_body,
-            }],
-        )
-        .unwrap();
-
-    let sync_rpc: Value = peer
-        .call(
-            METHOD_FEEDBACK_SYNC,
-            serde_json::to_value(FeedbackSyncReq::default()).unwrap(),
-            timeout,
-            None,
-        )
+    // 4. `feedback/submit` RPC applies configured `default_scopes` when explicit scopes are omitted.
+    let rpc_sub: Value = peer
+        .call(METHOD_FEEDBACK_SUBMIT, json!({ "title": "Header padding off" }), timeout, None)
         .await
-        .expect("feedback/sync");
-    assert_eq!(sync_rpc["resolved_feedback"], json!([fb_id]));
+        .expect("feedback/submit");
+    assert_eq!(rpc_sub["feedback"]["context"]["file_scopes"], json!(["ui/**"]));
 
-    let resolved_rpc: Value = peer
-        .call(
-            METHOD_FEEDBACK_RESOLVE,
-            serde_json::to_value(FeedbackResolveReq {
-                id: fb_id.clone(),
-                triage_note: Some("Verified fixed".into()),
-                ..Default::default()
-            })
-            .unwrap(),
-            timeout,
-            None,
-        )
-        .await
-        .expect("feedback/resolve");
-    assert_eq!(resolved_rpc["updated"][0]["status"], json!("resolved"));
-    assert_eq!(
-        resolved_rpc["updated"][0]["triage_note"],
-        json!("Verified fixed")
-    );
-
-    let _ = peer
-        .call(METHOD_PLUGIN_SHUTDOWN, json!({}), timeout, None)
-        .await;
+    let _ = peer.call(METHOD_PLUGIN_SHUTDOWN, json!({}), timeout, None).await;
     peer.close();
     let _ = child.wait().await;
     store_task.abort();
-}
-
-#[tokio::test]
-async fn oop_store_scope_feedback_flywheel_promotes_and_resolves_via_host_state_rpc() {
-    let store = Arc::new(Store::from_backend_unhooked(Arc::new(MemoryBackend::new())));
-    let caller = Caller::human("ui").unwrap();
-
-    // Seed an open feedback node in Store.
-    let fb_node = store
-        .node_put(
-            &caller,
-            NodePutReq {
-                id: Some("fb-oop-fw-1".into()),
-                expected_version: None,
-                tags: vec![FEEDBACK_NODE_KIND.into(), "status:open".into()],
-                body: json!({
-                    "title": "OOP flywheel hook test",
-                    "body": "Verify host/state_read roundtrip",
-                    "status": "open",
-                    "context": { "file_scopes": ["ui/assets/app.js"] },
-                }),
-            },
-        )
-        .unwrap();
-
-    // Wire in-memory bidirectional RPC streams between host (serving `host/state_read`) and
-    // `impromptu_feedback::run_plugin_io(...)` configured as Store-scope `feedback_flywheel`.
-    let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
-    let (host_r, host_w) = tokio::io::split(host_stream);
-    let (plug_r, plug_w) = tokio::io::split(plugin_stream);
-
-    let plugin_task = tokio::spawn(async move {
-        impromptu_feedback::run_plugin_io(BufReader::new(plug_r), plug_w)
-            .await
-            .unwrap();
-    });
-
-    let store_for_host = Arc::clone(&store);
-    let mut reg = RpcRegistry::new();
-    let _ = reg.register_rpc(METHOD_STATE_GET, move |params: Value| {
-        let store = Arc::clone(&store_for_host);
-        async move {
-            let key = params.get("key").and_then(Value::as_str).unwrap_or("");
-            if let Some(id) = key.strip_prefix("node:") {
-                let n = store
-                    .node_get(id)
-                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
-                return Ok(json!({ "value": n }));
-            }
-            if key.starts_with("edges?") {
-                let mut src = None;
-                let mut dst = None;
-                let mut kind = None;
-                for pair in key.trim_start_matches("edges?").split('&') {
-                    if let Some((k, v)) = pair.split_once('=') {
-                        match k {
-                            "src" => src = Some(v.to_string()),
-                            "dst" => dst = Some(v.to_string()),
-                            "kind" => kind = Some(v.to_string()),
-                            _ => {}
-                        }
-                    }
-                }
-                let edges = store
-                    .edge_list_kind(src.as_deref(), dst.as_deref(), kind.as_deref())
-                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
-                return Ok(json!({ "value": edges }));
-            }
-            Ok(json!({ "value": Value::Null }))
-        }
-    });
-
-    let peer = RpcPeer::spawn(BufReader::new(host_r), host_w, reg);
-    let timeout = Some(Duration::from_secs(5));
-
-    let hello: Value = peer
-        .call(
-            METHOD_PLUGIN_HELLO,
-            json!({
-                "rpc_version": RPC_VERSION,
-                "agent_id": "store",
-                "config": {},
-                "group_configs": {
-                    FEEDBACK_FLYWHEEL_NAME: { "enabled": true, "config": { "default_priority": 0 } }
-                },
-                "host": HostContext::default(),
-            }),
-            timeout,
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(hello["tools"].as_array().unwrap().is_empty());
-    assert_eq!(hello["events"].as_array().unwrap().len(), 1);
-    assert_eq!(hello["events"][0]["pattern"], json!("store.commit.after"));
-
-    let ev_res: Value = peer
-        .call(
-            "event/handle",
-            json!({
-                "kind": "store.commit.after",
-                "turn": 0,
-                "payload": { "seq": 1, "kind": "node.put", "target": fb_node.id }
-            }),
-            timeout,
-            None,
-        )
-        .await
-        .unwrap();
-    let emits = ev_res["emit"].as_array().unwrap();
-    assert_eq!(emits.len(), 1);
-    assert_eq!(emits[0]["kind"], json!("store.commit.apply"));
-    let apply: StoreAfterCommit = serde_json::from_value(emits[0]["payload"].clone()).unwrap();
-    store
-        .commit_as(&Caller::store(), &apply.preconditions, &apply.ops)
-        .unwrap();
-
-    let task_id = promoted_task_id_for_feedback(&fb_node.id);
-    let task_node = store.node_get(&task_id).unwrap().expect("task committed");
-    assert_eq!(task_node.body["priority"], json!(0));
-
-    let _ = peer
-        .call(METHOD_PLUGIN_SHUTDOWN, json!({}), timeout, None)
-        .await;
-    peer.close();
-    let _ = plugin_task.await;
 }
 
 #[tokio::test]
@@ -516,18 +285,18 @@ async fn foreign_store_id_fails_closed_and_group_configs_stay_isolated() {
     let peer = RpcPeer::spawn(stdout, stdin, RpcRegistry::new());
     let timeout = Some(Duration::from_secs(5));
 
-    // Handshake with agent-only config under params.config (including store_id="bound-store"):
-    // FeedbackFlywheelConfig must NOT fail deny_unknown_fields on agent-group config keys.
+    // Handshake with bound `store_id="bound-store"` and verify extra unknown group entries in
+    // `group_configs` do not bleed into `FeedbackConfig`.
     let hello: Value = peer
         .call(
             METHOD_PLUGIN_HELLO,
             json!({
                 "rpc_version": RPC_VERSION,
                 "agent_id": "worker-iso-test",
-                "config": { "sync_on_turn_start": false, "store_id": "bound-store" },
+                "config": { "store_id": "bound-store" },
                 "group_configs": {
                     "feedback": { "enabled": true, "config": {} },
-                    "feedback_flywheel": { "enabled": true, "config": { "default_priority": 0 } }
+                    "unrelated_group": { "enabled": true, "config": { "other_key": 1 } }
                 },
                 "host": HostContext {
                     store_target: Some("memory".into()),
@@ -538,24 +307,13 @@ async fn foreign_store_id_fails_closed_and_group_configs_stay_isolated() {
             None,
         )
         .await
-        .expect("hello must keep feedback and feedback_flywheel configs isolated");
-    assert_eq!(hello["tools"].as_array().unwrap().len(), 4);
+        .expect("hello must keep feedback group config isolated");
+    assert_eq!(hello["tools"].as_array().unwrap().len(), 2);
 
-    // Foreign store_id must fail closed on submit, list, promote, and resolve.
+    // Foreign store_id must fail closed on submit and list.
     for (method, params) in [
-        (
-            METHOD_FEEDBACK_SUBMIT,
-            json!({ "title": "Foreign", "store_id": "other-store" }),
-        ),
+        (METHOD_FEEDBACK_SUBMIT, json!({ "title": "Foreign", "store_id": "other-store" })),
         (METHOD_FEEDBACK_LIST, json!({ "store_id": "other-store" })),
-        (
-            METHOD_FEEDBACK_PROMOTE,
-            json!({ "id": "fb-1", "store_id": "other-store" }),
-        ),
-        (
-            METHOD_FEEDBACK_RESOLVE,
-            json!({ "id": "fb-1", "store_id": "other-store" }),
-        ),
     ] {
         let err = peer
             .call(method, params, timeout, None)
@@ -581,14 +339,9 @@ async fn foreign_store_id_fails_closed_and_group_configs_stay_isolated() {
             None,
         )
         .await;
-    assert!(
-        bad_reload.is_err(),
-        "unknown feedback config key must be rejected"
-    );
+    assert!(bad_reload.is_err(), "unknown feedback config key must be rejected");
 
-    let _ = peer
-        .call(METHOD_PLUGIN_SHUTDOWN, json!({}), timeout, None)
-        .await;
+    let _ = peer.call(METHOD_PLUGIN_SHUTDOWN, json!({}), timeout, None).await;
     peer.close();
     let _ = child.wait().await;
     store_task.abort();
@@ -615,133 +368,9 @@ async fn spawn_test_store_socket(
 }
 
 #[tokio::test]
-async fn oop_store_scope_accepts_reserved_store_host_principal_and_env() {
+async fn oop_accepts_reserved_store_host_principal_and_falls_back_to_plugin_agent() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
-    let store = Arc::new(Store::from_backend_unhooked(Arc::clone(&backend)));
-    let caller = Caller::human("ui").unwrap();
-    let fb_node = store
-        .node_put(
-            &caller,
-            NodePutReq {
-                id: Some("fb-oop-store-principal-1".into()),
-                expected_version: None,
-                tags: vec![FEEDBACK_NODE_KIND.into(), "status:open".into()],
-                body: json!({
-                    "title": "Store OOP principal=store regression",
-                    "body": "Verify host.principal=\"store\" boots and handles store.commit.after",
-                    "status": "open",
-                    "context": { "file_scopes": ["plugins/feedback/src/lib.rs"] },
-                }),
-            },
-        )
-        .unwrap();
-
-    // 1. In-memory duplex host simulating `impromptu-store` sending `host.principal = Some("store")`
-    //    alongside `agent_id = "store"` and `feedback_flywheel` enabled.
-    let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
-    let (host_r, host_w) = tokio::io::split(host_stream);
-    let (plug_r, plug_w) = tokio::io::split(plugin_stream);
-    let plugin_task = tokio::spawn(async move {
-        impromptu_feedback::run_plugin_io(BufReader::new(plug_r), plug_w)
-            .await
-            .unwrap();
-    });
-
-    let store_for_host = Arc::clone(&store);
-    let mut reg = RpcRegistry::new();
-    let _ = reg.register_rpc(METHOD_STATE_GET, move |params: Value| {
-        let store = Arc::clone(&store_for_host);
-        async move {
-            let key = params.get("key").and_then(Value::as_str).unwrap_or("");
-            if let Some(id) = key.strip_prefix("node:") {
-                let n = store
-                    .node_get(id)
-                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
-                return Ok(json!({ "value": n }));
-            }
-            if key.starts_with("edges?") {
-                let mut src = None;
-                let mut dst = None;
-                let mut kind = None;
-                for pair in key.trim_start_matches("edges?").split('&') {
-                    if let Some((k, v)) = pair.split_once('=') {
-                        match k {
-                            "src" => src = Some(v.to_string()),
-                            "dst" => dst = Some(v.to_string()),
-                            "kind" => kind = Some(v.to_string()),
-                            _ => {}
-                        }
-                    }
-                }
-                let edges = store
-                    .edge_list_kind(src.as_deref(), dst.as_deref(), kind.as_deref())
-                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
-                return Ok(json!({ "value": edges }));
-            }
-            Ok(json!({ "value": Value::Null }))
-        }
-    });
-
-    let peer = RpcPeer::spawn(BufReader::new(host_r), host_w, reg);
     let timeout = Some(Duration::from_secs(5));
-    let hello: Value = peer
-        .call(
-            METHOD_PLUGIN_HELLO,
-            json!({
-                "rpc_version": RPC_VERSION,
-                "agent_id": "store",
-                "config": {},
-                "group_configs": {
-                    FEEDBACK_FLYWHEEL_NAME: { "enabled": true, "config": { "default_priority": 0 } }
-                },
-                "host": HostContext {
-                    store_target: Some("default".into()),
-                    principal: Some("store".into()),
-                    ..Default::default()
-                },
-            }),
-            timeout,
-            None,
-        )
-        .await
-        .expect("plugin/hello must accept host.principal=\"store\" for Store OOP plugins");
-    assert_eq!(hello["events"].as_array().unwrap().len(), 1);
-    assert_eq!(hello["events"][0]["pattern"], json!("store.commit.after"));
-
-    let ev_res: Value = peer
-        .call(
-            "event/handle",
-            json!({
-                "kind": "store.commit.after",
-                "turn": 0,
-                "payload": { "seq": 1, "kind": "node.put", "target": fb_node.id }
-            }),
-            timeout,
-            None,
-        )
-        .await
-        .expect("event/handle store.commit.after");
-    let emits = ev_res["emit"].as_array().unwrap();
-    assert_eq!(emits.len(), 1);
-    assert_eq!(emits[0]["kind"], json!("store.commit.apply"));
-    let apply: StoreAfterCommit = serde_json::from_value(emits[0]["payload"].clone()).unwrap();
-    store
-        .commit_as(&Caller::store(), &apply.preconditions, &apply.ops)
-        .unwrap();
-    let task_id = promoted_task_id_for_feedback(&fb_node.id);
-    assert!(
-        store.node_get(&task_id).unwrap().is_some(),
-        "flywheel must promote feedback node when booted with host.principal=\"store\""
-    );
-
-    let _ = peer
-        .call(METHOD_PLUGIN_SHUTDOWN, json!({}), timeout, None)
-        .await;
-    peer.close();
-    let _ = plugin_task.await;
-
-    // 2. Real `impromptu-feedback` binary with `IMP_PRINCIPAL="Store"` and `host.principal=" STORE "`
-    //    must fall back to `Caller::agent(PLUGIN_NAME)` ("agent:feedback").
     let (_dir, sock_path, store_task) = spawn_test_store_socket(backend).await;
     let bin = find_feedback_bin().expect("impromptu-feedback binary");
     let mut child = Command::new(&bin)
@@ -761,9 +390,9 @@ async fn oop_store_scope_accepts_reserved_store_host_principal_and_env() {
             json!({
                 "rpc_version": RPC_VERSION,
                 "agent_id": "store",
-                "config": { "auto_promote": false },
+                "config": {},
                 "group_configs": {
-                    "feedback": { "enabled": true, "config": { "auto_promote": false } }
+                    "feedback": { "enabled": true, "config": {} }
                 },
                 "host": HostContext {
                     store_target: Some("memory".into()),
@@ -778,22 +407,15 @@ async fn oop_store_scope_accepts_reserved_store_host_principal_and_env() {
         .expect(
             "plugin/hello must filter case-insensitive store on host.principal and IMP_PRINCIPAL",
         );
-    assert_eq!(bin_hello["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(bin_hello["tools"].as_array().unwrap().len(), 2);
 
     let submit_res: Value = bin_peer
-        .call(
-            METHOD_FEEDBACK_SUBMIT,
-            json!({ "title": "Fallback caller check", "promote": false }),
-            timeout,
-            None,
-        )
+        .call(METHOD_FEEDBACK_SUBMIT, json!({ "title": "Fallback caller check" }), timeout, None)
         .await
         .expect("feedback/submit with fallback Caller::agent(PLUGIN_NAME)");
     assert_eq!(submit_res["feedback"]["owner"], json!("agent:feedback"));
 
-    let _ = bin_peer
-        .call(METHOD_PLUGIN_SHUTDOWN, json!({}), timeout, None)
-        .await;
+    let _ = bin_peer.call(METHOD_PLUGIN_SHUTDOWN, json!({}), timeout, None).await;
     bin_peer.close();
     let _ = child.wait().await;
     store_task.abort();
@@ -806,11 +428,9 @@ async fn hello_preserves_valid_principals_and_rejects_invalid_principals() {
     let bin = find_feedback_bin().expect("impromptu-feedback binary");
     let timeout = Some(Duration::from_secs(5));
 
-    for (raw_principal, expected_owner) in [
-        ("lead", "agent:lead"),
-        ("agent:worker1", "agent:worker1"),
-        ("human:owner", "human:owner"),
-    ] {
+    for (raw_principal, expected_owner) in
+        [("lead", "agent:lead"), ("agent:worker1", "agent:worker1"), ("human:owner", "human:owner")]
+    {
         let mut child = Command::new(&bin)
             .env(STORE_SOCKET_ENV, &sock_path)
             .stdin(Stdio::piped())
@@ -828,9 +448,9 @@ async fn hello_preserves_valid_principals_and_rejects_invalid_principals() {
                 json!({
                     "rpc_version": RPC_VERSION,
                     "agent_id": "store",
-                    "config": { "auto_promote": false },
+                    "config": {},
                     "group_configs": {
-                        "feedback": { "enabled": true, "config": { "auto_promote": false } }
+                        "feedback": { "enabled": true, "config": {} }
                     },
                     "host": HostContext {
                         store_target: Some("memory".into()),
@@ -849,7 +469,7 @@ async fn hello_preserves_valid_principals_and_rejects_invalid_principals() {
         let submit_res: Value = peer
             .call(
                 METHOD_FEEDBACK_SUBMIT,
-                json!({ "title": format!("Check {raw_principal}"), "promote": false }),
+                json!({ "title": format!("Check {raw_principal}") }),
                 timeout,
                 None,
             )
@@ -857,9 +477,7 @@ async fn hello_preserves_valid_principals_and_rejects_invalid_principals() {
             .unwrap();
         assert_eq!(submit_res["feedback"]["owner"], json!(expected_owner));
 
-        let _ = peer
-            .call(METHOD_PLUGIN_SHUTDOWN, json!({}), timeout, None)
-            .await;
+        let _ = peer.call(METHOD_PLUGIN_SHUTDOWN, json!({}), timeout, None).await;
         peer.close();
         let _ = child.wait().await;
     }
@@ -894,7 +512,7 @@ async fn hello_preserves_valid_principals_and_rejects_invalid_principals() {
             .expect_err("invalid principal must be rejected");
         assert_eq!(
             err.code,
-            RpcErrorCode::InvalidParams as i64,
+            impromptu_core::rpc::RpcErrorCode::InvalidParams as i64,
             "unexpected error for '{invalid_principal}': {err:?}"
         );
         peer.close();

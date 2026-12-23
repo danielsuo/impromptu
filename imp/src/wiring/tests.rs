@@ -1913,3 +1913,209 @@ async fn run_heartbeat_fast_turn_child_fork_app_start_error_and_drop() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(actor_get(&store, "w-fast").unwrap().unwrap().version, ver_after_stop);
 }
+
+#[test]
+fn wiring_loads_agent_bundle_prompt_and_effective_tool_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cos_dir = tmp.path().join("agents/cos");
+    std::fs::create_dir_all(&cos_dir).unwrap();
+    std::fs::write(
+        cos_dir.join("AGENT.md"),
+        "---\nname: cos\ndescription: test\n---\n\n# Chief of Staff\nStay concise.\n",
+    )
+    .unwrap();
+    let cfg = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+[agents.cos]
+bundle = "agents/cos"
+trust_domain = "personal"
+
+[agents.cos-rw]
+bundle = "agents/cos"
+[agents.cos-rw.tool_policy]
+max_door = "two_way"
+deny = ["run_shell_command"]
+"#,
+    )
+    .unwrap();
+
+    let mut ctx = Context::default();
+    let opts = StoreWiringOpts {
+        cfg_path: Some(&cfg),
+        principal: Some("cos"),
+        role: Some("cos"),
+        auto_shared_store: false,
+        ephemeral_when_unconfigured: Some(impromptu_store::EphemeralStoreMode::Memory),
+        ..Default::default()
+    };
+    let wire =
+        wire_store_agent_context(&mut ctx, Some(&cfg), None, Some("cos"), Some("cos"), opts)
+            .unwrap();
+    assert_eq!(wire.resolved_role.as_deref(), Some("cos"));
+    let sp = ctx.system_prompt();
+    assert!(sp.contains("# Chief of Staff"), "prompt missing body: {sp}");
+    assert!(!sp.contains("name: cos"), "frontmatter leaked: {sp}");
+
+    let cos_tp = store_swarm::load_effective_tool_policy(Some(&cfg), Some("cos")).unwrap();
+    assert!(cos_tp.is_none());
+    let pol =
+        impromptu_services::ToolPolicy::resolve_for_role(Some("cos"), cos_tp.as_ref(), false);
+    assert_eq!(pol.max_door, Some(impromptu_turn::DoorClass::Read));
+    assert!(pol.deny.iter().any(|d| d == "run_shell_command"));
+
+    let rw_tp = store_swarm::load_effective_tool_policy(Some(&cfg), Some("cos-rw"))
+        .unwrap()
+        .expect("explicit tool_policy");
+    assert_eq!(rw_tp.max_door, Some(impromptu_turn::DoorClass::TwoWay));
+}
+
+#[tokio::test]
+async fn wire_tool_access_wires_auto_mode_judge_and_records_telemetry_and_audit() {
+    use impromptu_turn::{
+        ChunkSink, ContextTurnExt, DoorClass, Message, Model, ModelReply, ToolAuthorizer, ToolCall,
+        TurnState,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct FakeJudgeModel {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for FakeJudgeModel {
+        async fn complete(
+            &self,
+            messages: &[Message],
+            tools: &[serde_json::Value],
+            on_chunk: ChunkSink<'_>,
+        ) -> Result<ModelReply, String> {
+            self.complete_cancellable(
+                messages,
+                tools,
+                impromptu_core::CancellationToken::new(),
+                on_chunk,
+            )
+            .await
+        }
+
+        async fn complete_cancellable(
+            &self,
+            _messages: &[Message],
+            tools: &[serde_json::Value],
+            _cancel: impromptu_core::CancellationToken,
+            _on_chunk: impromptu_turn::ChunkSink<'_>,
+        ) -> Result<ModelReply, String> {
+            assert!(tools.is_empty(), "auto_mode judge must be invoked tool-lessly");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut meta = serde_json::Map::new();
+            meta.insert("tokens_in".into(), json!(77));
+            meta.insert("tokens_out".into(), json!(19));
+            Ok(ModelReply {
+                text: r#"{"decision":"allow","confidence":0.93,"reason":"safe cargo check"}"#.into(),
+                meta,
+                ..Default::default()
+            })
+        }
+
+        fn model_id(&self) -> Option<String> {
+            Some("judge-fake".into())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = impromptu_store::in_memory_store();
+    let cfg_p = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_p,
+        r#"
+[plugins.tool_policy]
+require_one_way_confirmation = true
+
+[plugins.tool_policy.auto_mode]
+enabled = true
+timeout_ms = 500
+min_confidence = 0.85
+"#,
+    )
+    .unwrap();
+
+    let judge_calls = Arc::new(AtomicUsize::new(0));
+    let mut ctx = Context::default();
+    ctx.set_model(Arc::new(FakeJudgeModel { calls: judge_calls.clone() }));
+    let base_policy =
+        impromptu_services::ToolPolicy::from_role_and_env(Some("worker"), None, false)
+            .apply_config_path(Some(&cfg_p))
+            .unwrap();
+    ctx.install(&base_policy).unwrap();
+
+    let w = StoreWireResult {
+        store: Some(store.clone()),
+        resolved_store_path: None,
+        effective_principal: Some("worker1".into()),
+        resolved_role: Some("worker".into()),
+        ..Default::default()
+    };
+    crate::wiring::wire_tool_access_with_cfg(
+        &mut ctx,
+        &w,
+        &GetInput::reject_headless(),
+        Some(&cfg_p),
+    )
+    .unwrap();
+
+    let auth = ctx
+        .extensions
+        .get::<Arc<dyn ToolAuthorizer>>()
+        .expect("ToolAuthorizer registered");
+    let res = auth
+        .check_call(
+            &TurnState::default(),
+            &ToolCall {
+                id: "c1".into(),
+                name: "run_shell_command".into(),
+                args: json!({"command": "cargo check"}),
+                signature: None,
+            },
+            DoorClass::OneWay,
+        )
+        .await;
+    assert!(res.is_ok(), "auto_mode judge should allow cargo check: {res:?}");
+    assert_eq!(judge_calls.load(Ordering::SeqCst), 1);
+
+    // Tier-3 tool MUST bypass the judge and hit headless confirm refusal.
+    let tier3 = auth
+        .check_call(
+            &TurnState::default(),
+            &ToolCall {
+                id: "c2".into(),
+                name: "elevation_request".into(),
+                args: json!({}),
+                signature: None,
+            },
+            DoorClass::OneWay,
+        )
+        .await;
+    assert!(tier3.is_err(), "Tier-3 must never be auto-approved");
+    assert_eq!(judge_calls.load(Ordering::SeqCst), 1);
+
+    let audits = store
+        .table_query::<impromptu_services::policy::PolicyAuditRecord>(
+            impromptu_store::TableQuery::new().limit(10),
+        )
+        .unwrap();
+    assert_eq!(audits.len(), 2);
+    let allowed_row = audits.iter().find(|r| r.tool_name == "run_shell_command").unwrap();
+    assert_eq!(allowed_row.decision, "allow");
+    assert_eq!(allowed_row.tokens_in, 77);
+    assert_eq!(allowed_row.tokens_out, 19);
+    let tier3_row = audits.iter().find(|r| r.tool_name == "elevation_request").unwrap();
+    assert_eq!(tier3_row.decision, "tier3_blocked");
+    assert!(tier3_row.tier3_blocked);
+
+    let events = store.events_since(0, Some(50)).unwrap();
+    assert!(events.iter().any(|e| e.kind == "policy.auto_mode"));
+    assert!(events.iter().any(|e| e.kind == "model.judge.completed"));
+}

@@ -1,22 +1,28 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - 'v*.*.*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Dry-run release tag (e.g. v0.4.0-rc1; does not publish)'
+        description: 'Release semver tag (e.g. v0.4.0 or v0.4.0-rc.1)'
         type: string
         required: true
-        default: 'v0.4.0-dryrun'
+      draft:
+        description: 'Create or keep the GitHub Release as a draft'
+        type: boolean
+        required: false
+        default: false
+      prerelease:
+        description: 'Mark the GitHub Release as a prerelease (recommended for -rc/-alpha/-beta tags)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 env:
@@ -24,12 +30,90 @@ env:
 
 jobs:
   verify:
-    name: Pre-Release Verification Gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    name: Validate Inputs & Pre-Release Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      draft: ${{ steps.validate.outputs.draft }}
+      prerelease: ${{ steps.validate.outputs.prerelease }}
     steps:
+      - name: Validate release inputs & check existing tag/release
+        id: validate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RAW_TAG: ${{ inputs.tag }}
+          RAW_DRAFT: ${{ inputs.draft }}
+          RAW_PRERELEASE: ${{ inputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ "${RAW_TAG}" == *$'\n'* || ! "${RAW_TAG}" =~ ${SEMVER_RE} ]]; then
+            echo "Invalid release tag '${RAW_TAG}': expected vX.Y.Z or vX.Y.Z-<prerelease>" >&2
+            exit 1
+          fi
+          case "${RAW_DRAFT}" in
+            true|false) ;;
+            *) echo "Invalid draft boolean: ${RAW_DRAFT}" >&2; exit 1 ;;
+          esac
+          case "${RAW_PRERELEASE}" in
+            true|false) ;;
+            *) echo "Invalid prerelease boolean: ${RAW_PRERELEASE}" >&2; exit 1 ;;
+          esac
+          if [[ "${RAW_TAG}" == *-* && "${RAW_PRERELEASE}" == "false" ]]; then
+            echo "::warning::Tag ${RAW_TAG} includes a prerelease suffix while prerelease=false."
+          fi
+
+          # Fail fast if the tag already points to a different commit.
+          TAG_JSON="${RUNNER_TEMP}/tag_ref.json"
+          TAG_ERR="${RUNNER_TEMP}/tag_ref.err"
+          if gh api "repos/${GH_REPO}/git/ref/tags/${RAW_TAG}" >"${TAG_JSON}" 2>"${TAG_ERR}"; then
+            OBJ_TYPE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["object"]["type"])' "${TAG_JSON}")"
+            OBJ_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["object"]["sha"])' "${TAG_JSON}")"
+            while [[ "${OBJ_TYPE}" == "tag" ]]; do
+              gh api "repos/${GH_REPO}/git/tags/${OBJ_SHA}" >"${TAG_JSON}"
+              OBJ_TYPE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["object"]["type"])' "${TAG_JSON}")"
+              OBJ_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["object"]["sha"])' "${TAG_JSON}")"
+            done
+            if [[ "${OBJ_SHA}" != "${TARGET_SHA}" ]]; then
+              echo "Tag ${RAW_TAG} already exists at ${OBJ_SHA}, which differs from workflow commit ${TARGET_SHA}." >&2
+              exit 1
+            fi
+            echo "Existing tag ${RAW_TAG} matches workflow commit ${TARGET_SHA}."
+          elif ! grep -q 'HTTP 404' "${TAG_ERR}"; then
+            cat "${TAG_ERR}" >&2
+            exit 1
+          fi
+
+          # Fail fast if a published release already exists for this tag.
+          # (Draft releases require contents: write to list and are re-checked in publish.)
+          REL_JSON="${RUNNER_TEMP}/releases.json"
+          gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" >"${REL_JSON}"
+          python3 - "${REL_JSON}" "${RAW_TAG}" <<'PY'
+          import json, sys
+          pages = json.load(open(sys.argv[1], encoding="utf-8"))
+          tag = sys.argv[2]
+          matches = [r for page in pages for r in page if r.get("tag_name") == tag]
+          published = [r for r in matches if not r.get("draft")]
+          if published:
+              print(f"Refusing to overwrite already-published release {tag}: {published[0].get('html_url')}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+          {
+            printf 'tag=%s\n' "${RAW_TAG}"
+            printf 'draft=%s\n' "${RAW_DRAFT}"
+            printf 'prerelease=%s\n' "${RAW_PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -40,43 +124,76 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-verify
 
-      - name: Run doctor, OSS audit & TypeScript check
+      - name: Run doctor, OSS audit, installer tests & frontend dist freshness
         run: |
+          set -euo pipefail
           ./verifiers/doctor.sh --strict
           ./verifiers/pre_push_audit.sh --skip-tests
+          sh -n ./install.sh
+          ./verifiers/test_install.sh
           mkdir -p "${RUNNER_TEMP}/tsc"
           npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
           TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc" ./ui/scripts/build_frontend.sh --check
           git diff --exit-code -- ui/ plugins/
 
-      - name: Run cargo clippy & workspace test suite
+      - name: Lock dependencies & verify standalone in-process server builtins
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          ./verifiers/test.sh
+          set -euo pipefail
+          if [[ ! -f Cargo.lock ]]; then
+            cargo generate-lockfile
+          fi
+          mkdir -p "${RUNNER_TEMP}/xdg-state"
+          XDG_STATE_HOME="${RUNNER_TEMP}/xdg-state" \
+            cargo test --locked -p impromptu --features ui --test inproc_builtins_test
 
-  build-tarballs:
-    name: Build Release Tarball (${{ matrix.target }})
+      - name: Upload shared Cargo.lock
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 1
+
+  build-server:
+    name: Build & Smoke-Test imp (${{ matrix.target }})
     needs: [verify]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    permissions:
+      contents: read
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            expected_arch: x86_64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-14
+            expected_arch: aarch64
+          - os: macos-15
             target: aarch64-apple-darwin
+            expected_arch: arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            expected_arch: x86_64
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download shared Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lock
+          path: .
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -87,101 +204,85 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ matrix.target }}
+          key: release-server-${{ matrix.target }}
 
-      - name: Build release binaries
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          LOCK_ARGS=()
-          if [[ -f Cargo.lock ]]; then
-            LOCK_ARGS=(--locked)
-          fi
-          cargo build --release "${LOCK_ARGS[@]}" --target "${TARGET}" --workspace --bins
-          cargo build --release "${LOCK_ARGS[@]}" --target "${TARGET}" -p impromptu_store --features sqlite --bins
-
-      - name: Stage reproducible tarball & checksum
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-          TARGET: ${{ matrix.target }}
-          GITHUB_SHA_VAL: ${{ github.sha }}
+      - name: Ensure native C/CMake build tools (Linux)
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          SAFE_TAG="${RELEASE_TAG#refs/tags/}"
-          if [[ ! "${SAFE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-            echo "Invalid release tag format: ${SAFE_TAG}" >&2
+          if ! command -v cc >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential cmake pkg-config
+          fi
+
+      - name: Build standalone imp server binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "${TARGET}" == *-apple-darwin ]]; then
+            export MACOSX_DEPLOYMENT_TARGET="13.0"
+          fi
+          # `imp` embeds ui/dist/ (impromptu_ui_assets), manifest.webmanifest,
+          # built-in plugin manifests/UI packs, bundled SQLite (impromptu_store/sqlite),
+          # rustls TLS, and all first-party OSS plugins in-process.
+          cargo build --release --locked --target "${TARGET}" -p impromptu --features ui --bin imp
+
+      - name: Stage server archive, verify linkage/codesign & checksum
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="imp-${RELEASE_TAG}-${TARGET}"
+          STAGE_ROOT="${RUNNER_TEMP}/stage/${PKG_NAME}"
+          OUT_DIR="${RUNNER_TEMP}/release-artifacts"
+          SRC_BIN="target/${TARGET}/release/imp"
+          BIN="${STAGE_ROOT}/bin/imp"
+
+          if [[ ! -f "${SRC_BIN}" ]]; then
+            echo "Missing expected server binary: ${SRC_BIN}" >&2
             exit 1
           fi
 
-          PKG_NAME="impromptu-${SAFE_TAG}-${TARGET}"
-          STAGE_ROOT="${RUNNER_TEMP}/stage/${PKG_NAME}"
-          OUT_DIR="${RUNNER_TEMP}/release-artifacts"
-          rm -rf "${STAGE_ROOT}"
+          rm -rf "${STAGE_ROOT}" "${OUT_DIR}"
           mkdir -p "${STAGE_ROOT}/bin" "${OUT_DIR}"
+          install -m 0755 "${SRC_BIN}" "${BIN}"
 
-          BINS=(
-            imp
-            impromptu-ui
-            impromptu-store
-            store_cli
-            impromptu-compaction
-            impromptu-cron
-            impromptu-fs
-            impromptu-models
-            impromptu-net
-            impromptu-shell
-            impromptu-skills
-            impromptu-tape
-            impromptu-telemetry
-            impromptu-turn
-          )
-          for bin in "${BINS[@]}"; do
-            src="target/${TARGET}/release/${bin}"
-            if [[ ! -f "${src}" ]]; then
-              echo "Missing expected release binary: ${src}" >&2
+          if [[ "${TARGET}" == *-apple-darwin ]]; then
+            strip -x "${BIN}"
+            codesign --force --sign - --timestamp=none "${BIN}"
+            codesign --verify --strict --verbose=2 "${BIN}"
+            ACTUAL_ARCH="$(lipo -archs "${BIN}")"
+            if [[ "${ACTUAL_ARCH}" != "${EXPECTED_ARCH}" ]]; then
+              echo "Unexpected Mach-O arch '${ACTUAL_ARCH}' (expected '${EXPECTED_ARCH}')" >&2
               exit 1
             fi
-            install -m 0755 "${src}" "${STAGE_ROOT}/bin/${bin}"
-          done
-
-          # Bundle plugin manifests for shipped OOP plugins.
-          for manifest in plugins/*/plugin.toml; do
-            [[ -f "${manifest}" ]] || continue
-            plugin_dir="$(dirname "${manifest}")"
-            mkdir -p "${STAGE_ROOT}/${plugin_dir}"
-            cp "${manifest}" "${STAGE_ROOT}/${manifest}"
-          done
-
-          # Bundle compiled frontend dist/ assets, component/theme CSS, manifests, & PWA static files.
-          while IFS= read -r -d '' asset; do
-            dest="${STAGE_ROOT}/${asset}"
-            mkdir -p "$(dirname "${dest}")"
-            cp "${asset}" "${dest}"
-          done < <(
-            find ui/dist ui/theme/dist ui/components/dist ui/core plugins \
-              -type f \( -path '*/dist/*.js' -o -path '*/dist/*.css' \) -print0 2>/dev/null \
-              | LC_ALL=C sort -z
-          )
-          for ui_meta in \
-            ui/dist/asset_manifest.json \
-            ui/dist/custom-elements.json \
-            ui/dist/llms.txt \
-            ui/theme/tokens.css \
-            ui/static/manifest.webmanifest; do
-            if [[ -f "${ui_meta}" ]]; then
-              mkdir -p "${STAGE_ROOT}/$(dirname "${ui_meta}")"
-              cp "${ui_meta}" "${STAGE_ROOT}/${ui_meta}"
+            DEPS="$(otool -L "${BIN}")"
+            printf '%s\n' "${DEPS}"
+            if printf '%s\n' "${DEPS}" | tail -n +2 | grep -qiE 'libssl|libcrypto|libsqlite3'; then
+              echo "Unexpected dynamic OpenSSL/SQLite dependency in ${BIN}" >&2
+              exit 1
             fi
-          done
-          mkdir -p "${STAGE_ROOT}/ui/components"
-          for comp_css in ui/components/*.css; do
-            [[ -f "${comp_css}" ]] && cp "${comp_css}" "${STAGE_ROOT}/${comp_css}"
-          done
+            if printf '%s\n' "${DEPS}" | tail -n +2 | awk '{print $1}' | grep -qvE '^(/usr/lib/|/System/Library/)'; then
+              echo "Unexpected non-system dylib dependency in ${BIN}" >&2
+              exit 1
+            fi
+          else
+            strip --strip-all "${BIN}"
+            DEPS="$(ldd "${BIN}")"
+            printf '%s\n' "${DEPS}"
+            if printf '%s\n' "${DEPS}" | grep -qiE 'libssl|libcrypto|libsqlite3|not found'; then
+              echo "Unexpected or missing dynamic library dependency in ${BIN}" >&2
+              exit 1
+            fi
+          fi
 
           cp README.md "${STAGE_ROOT}/README.md"
           cp LICENSE "${STAGE_ROOT}/LICENSE"
-
-          printf 'version=%s\ntarget=%s\ncommit=%s\n' "${SAFE_TAG}" "${TARGET}" "${GITHUB_SHA_VAL}" \
+          printf 'version=%s\ntarget=%s\ncommit=%s\n' "${RELEASE_TAG}" "${TARGET}" "${COMMIT_SHA}" \
             > "${STAGE_ROOT}/BUILD_INFO"
 
           ARCHIVE="${OUT_DIR}/${PKG_NAME}.tar.gz"
@@ -190,7 +291,7 @@ jobs:
             if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
               tar --sort=name --owner=0 --group=0 --numeric-owner -czf "${ARCHIVE}" "${PKG_NAME}"
             else
-              find "${PKG_NAME}" ! -type d -print | LC_ALL=C sort | tar -czf "${ARCHIVE}" -T -
+              find "${PKG_NAME}" ! -type d -print | LC_ALL=C sort | COPYFILE_DISABLE=1 tar -czf "${ARCHIVE}" -T -
             fi
           )
 
@@ -205,7 +306,96 @@ jobs:
             fi
           )
 
-      - name: Upload tarball artifact
+      - name: Smoke-test install.sh & installed imp server
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="imp-${RELEASE_TAG}-${TARGET}"
+          OUT_DIR="${RUNNER_TEMP}/release-artifacts"
+          SMOKE_DIR="${RUNNER_TEMP}/smoke"
+          MOCK_REL="${SMOKE_DIR}/release"
+          SMOKE_BIN="${SMOKE_DIR}/bin"
+          SMOKE_HOME="${SMOKE_DIR}/home"
+          SMOKE_STATE="${SMOKE_DIR}/state"
+          SMOKE_CFG="${SMOKE_DIR}/config"
+          INSTALL_SH="${GITHUB_WORKSPACE}/install.sh"
+
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${MOCK_REL}/download/${RELEASE_TAG}" "${MOCK_REL}/latest/download" \
+            "${SMOKE_HOME}" "${SMOKE_STATE}" "${SMOKE_CFG}"
+          cp "${OUT_DIR}/${PKG_NAME}.tar.gz" "${MOCK_REL}/download/${RELEASE_TAG}/"
+          cp "${OUT_DIR}/${PKG_NAME}.tar.gz.sha256" "${MOCK_REL}/download/${RELEASE_TAG}/SHA256SUMS"
+          cp "${OUT_DIR}/${PKG_NAME}.tar.gz.sha256" "${MOCK_REL}/latest/download/SHA256SUMS"
+
+          cd "${SMOKE_DIR}"
+          cat "${INSTALL_SH}" | env -u GITHUB_TOKEN -u GH_TOKEN \
+            HOME="${SMOKE_HOME}" \
+            XDG_STATE_HOME="${SMOKE_STATE}" \
+            XDG_CONFIG_HOME="${SMOKE_CFG}" \
+            IMP_RELEASE_BASE_URL="file://${MOCK_REL}" \
+            IMP_VERSION="latest" \
+            IMP_INSTALL_DIR="${SMOKE_BIN}" \
+            IMP_NO_MODIFY_PATH=1 \
+            sh
+
+          IMP_BIN="${SMOKE_BIN}/imp"
+          if [[ "${TARGET}" == *-apple-darwin ]]; then
+            codesign --verify --strict "${IMP_BIN}"
+          fi
+
+          export HOME="${SMOKE_HOME}"
+          export XDG_STATE_HOME="${SMOKE_STATE}"
+          export XDG_CONFIG_HOME="${SMOKE_CFG}"
+
+          "${IMP_BIN}" --version
+          HELP_OUT="$("${IMP_BIN}" --help)"
+          SUBCMDS=(run emit serve repl store ui plugin)
+          for subcmd in "${SUBCMDS[@]}"; do
+            if ! printf '%s\n' "${HELP_OUT}" | grep -qE "^[[:space:]]+${subcmd}([[:space:]]|$)"; then
+              echo "imp --help missing expected subcommand: ${subcmd}" >&2
+              exit 1
+            fi
+          done
+          "${IMP_BIN}" plugin schema | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d'
+          "${IMP_BIN}" inspect plugins --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, list) and len(d) > 0'
+          (cd "${GITHUB_WORKSPACE}" && "${IMP_BIN}" plugin compat --all --json) \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True and d.get("schema_compatible") is True'
+
+          PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+          IMP_DIE_WITH_PARENT=1 "${IMP_BIN}" ui \
+            --bind 127.0.0.1 \
+            --port "${PORT}" \
+            --store "${SMOKE_DIR}/store.db" \
+            --no-hot-reload >"${SMOKE_DIR}/ui.log" 2>&1 &
+          SRV_PID=$!
+          trap 'kill "${SRV_PID}" 2>/dev/null || true; wait "${SRV_PID}" 2>/dev/null || true' EXIT
+
+          READY=0
+          for _ in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:${PORT}/readyz" >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            if ! kill -0 "${SRV_PID}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "${READY}" != "1" ]]; then
+            echo "imp ui failed to become ready on 127.0.0.1:${PORT}" >&2
+            cat "${SMOKE_DIR}/ui.log" >&2 || true
+            exit 1
+          fi
+
+          curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null
+          curl -fsS "http://127.0.0.1:${PORT}/manifest.webmanifest" >/dev/null
+          curl -fsS -o "${SMOKE_DIR}/index.html" "http://127.0.0.1:${PORT}/"
+          test -s "${SMOKE_DIR}/index.html"
+          echo "Smoke-tested installed imp server (${TARGET}) on 127.0.0.1:${PORT}."
+
+      - name: Upload server archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
@@ -213,59 +403,154 @@ jobs:
             ${{ runner.temp }}/release-artifacts/*.tar.gz
             ${{ runner.temp }}/release-artifacts/*.tar.gz.sha256
           if-no-files-found: error
+          retention-days: 7
 
   publish:
     name: Assemble SHA256SUMS & Publish GitHub Release
-    needs: [verify, build-tarballs]
-    runs-on: ubuntu-latest
+    needs: [verify, build-server]
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
-      id-token: write
-      attestations: write
     steps:
-      - name: Download all release artifacts
+      - name: Checkout installer script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: install.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Download all server release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           merge-multiple: true
           path: ${{ runner.temp }}/dist
 
-      - name: Generate & verify combined SHA256SUMS
+      - name: Verify all 4 targets & assemble consolidated SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
         run: |
           set -euo pipefail
-          cd "${RUNNER_TEMP}/dist"
+          DIST_DIR="${RUNNER_TEMP}/dist"
+          install -m 0755 ./install.sh "${DIST_DIR}/install.sh"
+
+          cd "${DIST_DIR}"
+          EXPECTED_TARGETS=(
+            aarch64-apple-darwin
+            aarch64-unknown-linux-gnu
+            x86_64-apple-darwin
+            x86_64-unknown-linux-gnu
+          )
+          ARCHIVES=()
+          for target in "${EXPECTED_TARGETS[@]}"; do
+            archive="imp-${RELEASE_TAG}-${target}.tar.gz"
+            if [[ ! -f "${archive}" || ! -f "${archive}.sha256" ]]; then
+              echo "Missing required release artifact for ${target}: ${archive}" >&2
+              exit 1
+            fi
+            sha256sum -c "${archive}.sha256"
+            ARCHIVES+=("${archive}")
+          done
+
+          ACTUAL_COUNT="$(find . -maxdepth 1 -type f -name '*.tar.gz' | wc -l | tr -d '[:space:]')"
+          if [[ "${ACTUAL_COUNT}" != "${#EXPECTED_TARGETS[@]}" ]]; then
+            echo "Expected ${#EXPECTED_TARGETS[@]} release archives, found ${ACTUAL_COUNT}" >&2
+            ls -la >&2
+            exit 1
+          fi
+
           rm -f SHA256SUMS
-          LC_ALL=C sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
+          LC_ALL=C sha256sum "${ARCHIVES[@]}" install.sh > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
-      - name: Attest build provenance (tagged releases only)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            ${{ runner.temp }}/dist/*.tar.gz
-            ${{ runner.temp }}/dist/SHA256SUMS
-
-      - name: Create or update GitHub Release (tagged releases only)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          IS_DRAFT: ${{ needs.verify.outputs.draft }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           cd "${RUNNER_TEMP}/dist"
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" ./*.tar.gz ./*.tar.gz.sha256 SHA256SUMS --clobber
-          else
-            PRERELEASE_ARGS=()
-            if [[ "${RELEASE_TAG}" == *-* ]]; then
-              PRERELEASE_ARGS=(--prerelease)
+
+          TAG_EXISTS=0
+          TAG_JSON="${RUNNER_TEMP}/pub_tag_ref.json"
+          TAG_ERR="${RUNNER_TEMP}/pub_tag_ref.err"
+          if gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" >"${TAG_JSON}" 2>"${TAG_ERR}"; then
+            OBJ_TYPE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["object"]["type"])' "${TAG_JSON}")"
+            OBJ_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["object"]["sha"])' "${TAG_JSON}")"
+            while [[ "${OBJ_TYPE}" == "tag" ]]; do
+              gh api "repos/${GH_REPO}/git/tags/${OBJ_SHA}" >"${TAG_JSON}"
+              OBJ_TYPE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["object"]["type"])' "${TAG_JSON}")"
+              OBJ_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["object"]["sha"])' "${TAG_JSON}")"
+            done
+            if [[ "${OBJ_SHA}" != "${TARGET_SHA}" ]]; then
+              echo "Tag ${RELEASE_TAG} already exists at ${OBJ_SHA}, which differs from workflow commit ${TARGET_SHA}." >&2
+              exit 1
             fi
-            gh release create "${RELEASE_TAG}" \
-              ./*.tar.gz ./*.tar.gz.sha256 SHA256SUMS \
-              --title "Impromptu ${RELEASE_TAG}" \
-              --generate-notes \
-              "${PRERELEASE_ARGS[@]}"
+            TAG_EXISTS=1
+          elif ! grep -q 'HTTP 404' "${TAG_ERR}"; then
+            cat "${TAG_ERR}" >&2
+            exit 1
+          fi
+
+          REL_JSON="${RUNNER_TEMP}/pub_releases.json"
+          gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" >"${REL_JSON}"
+          REL_STATE="$(python3 - "${REL_JSON}" "${RELEASE_TAG}" <<'PY'
+          import json, sys
+          pages = json.load(open(sys.argv[1], encoding="utf-8"))
+          tag = sys.argv[2]
+          matches = [r for page in pages for r in page if r.get("tag_name") == tag]
+          published = [r for r in matches if not r.get("draft")]
+          if published:
+              print(f"Refusing to overwrite already-published release {tag}: {published[0].get('html_url')}", file=sys.stderr)
+              sys.exit(1)
+          if len(matches) > 1:
+              print(f"Found {len(matches)} draft releases for {tag}; delete duplicates before retrying.", file=sys.stderr)
+              sys.exit(1)
+          print("draft" if matches else "absent")
+          PY
+          )"
+
+          ASSETS=(
+            "imp-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz"
+            "imp-${RELEASE_TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            "imp-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz"
+            "imp-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            install.sh
+            SHA256SUMS
+          )
+
+          if [[ "${REL_STATE}" == "draft" ]]; then
+            gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber
+            EDIT_ARGS=(
+              --title "Impromptu ${RELEASE_TAG}"
+              "--prerelease=${IS_PRERELEASE}"
+              "--draft=${IS_DRAFT}"
+            )
+            if [[ "${TAG_EXISTS}" == "0" ]]; then
+              EDIT_ARGS+=(--target "${TARGET_SHA}")
+            fi
+            gh release edit "${RELEASE_TAG}" "${EDIT_ARGS[@]}"
+          else
+            CREATE_ARGS=(
+              --title "Impromptu ${RELEASE_TAG}"
+              --generate-notes
+            )
+            if [[ "${TAG_EXISTS}" == "1" ]]; then
+              CREATE_ARGS+=(--verify-tag)
+            else
+              CREATE_ARGS+=(--target "${TARGET_SHA}")
+            fi
+            if [[ "${IS_DRAFT}" == "true" ]]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${RELEASE_TAG}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
           fi

@@ -26,7 +26,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const MAX_TOOL_OUTPUT_BYTES: usize = 50 * 1024;
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 12 * 1024;
 const MAX_TOOL_OUTPUT_LINES: usize = 2_000;
 const MAX_MEDIA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEARCH_COLLECT_BYTES: usize = 8 * 1024 * 1024;

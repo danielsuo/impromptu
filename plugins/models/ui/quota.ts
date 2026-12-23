@@ -2,6 +2,7 @@
 
 import type { DrivableSpec, JsonObject } from '@imp/core/drivable';
 import { formatNumber } from '@imp/core/format';
+import { LOADING_DELAY_MS, tierDurationMs } from '@imp/core/motion';
 import { untrack } from '@imp/core/reactive';
 import { defineBadge } from '@imp/components/badge';
 import { type ImpButton, defineButton } from '@imp/components/button';
@@ -36,6 +37,7 @@ import {
   type QuotaScopeFilter,
   type QuotaSnapshot,
   type QuotaWindowId,
+  DEFAULT_QUOTA_WINDOW,
   evaluateQuotaRisk,
   isSafeRecordKey,
   normalizeScopeFilter,
@@ -163,7 +165,7 @@ export function formatQuotaRoute(route: QuotaRouteState): string {
   params.set('view', 'quota');
   if (route.scope === 'models') params.set('tab', 'models');
   else if (route.scope === 'shared-slot') params.set('tab', 'slots');
-  if (route.window && route.window !== '24h') params.set('window', route.window);
+  if (route.window && route.window !== DEFAULT_QUOTA_WINDOW) params.set('window', route.window);
   if (route.query?.trim()) params.set('q', route.query.trim());
   if (route.pool) params.set('focus', route.pool);
   if (route.model) params.set('model', route.model);
@@ -176,7 +178,7 @@ export class ImpModelsQuotaView extends ImpElement {
     refreshing: { kind: 'boolean' },
     readOnly: { kind: 'boolean', attr: 'read-only' },
     error: { kind: 'string', default: '' },
-    window: { kind: 'string', default: '24h', values: ['5m', '1h', '6h', '24h', '7d'] },
+    window: { kind: 'string', default: DEFAULT_QUOTA_WINDOW, values: ['5m', '1h', '6h', '24h', '7d'] },
     scope: { kind: 'string', default: 'shared-slot', values: ['shared-slot', 'models'] },
   });
 
@@ -189,6 +191,8 @@ export class ImpModelsQuotaView extends ImpElement {
 
   #snapshot: QuotaSnapshot = evaluateQuotaRisk({});
   #hasData = false;
+  #loadingSince: number | null = null;
+  #revealed = false;
   #query = '';
   #provider = '';
   #visibility: ModelVisibilityFilter = 'usable';
@@ -334,7 +338,7 @@ export class ImpModelsQuotaView extends ImpElement {
   setData(input: QuotaDataInput, opts?: { readonly nowMs?: number; readonly window?: QuotaWindowId }): QuotaSnapshot {
     this.#lastInput = input;
     this.#lastNowMs = opts?.nowMs;
-    const win = opts?.window ?? this.window;
+    const win = opts?.window !== undefined ? normalizeWindowId(opts.window) : this.window;
     if (this.window !== win) this.window = win;
     const snap = evaluateQuotaRisk(input, {
       ...(opts?.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
@@ -378,6 +382,13 @@ export class ImpModelsQuotaView extends ImpElement {
       this.#drawer?.inspect(this.#snapshot, target.bucketKey, focusModelId, post);
       this.dataset['detailOpen'] = 'true';
       this.#emitDetailBreadcrumb(target, focusModelId);
+      this.dispatchEvent(
+        new CustomEvent<{ readonly bucketKey: string; readonly window: QuotaWindowId }>('imp-quota-inspect', {
+          bubbles: true,
+          composed: true,
+          detail: { bucketKey: target.bucketKey, window: this.window },
+        }),
+      );
       if (this.#drawer?.dataset['mobileDocked'] === 'true') {
         this.scrollTop = 0;
       }
@@ -433,7 +444,10 @@ export class ImpModelsQuotaView extends ImpElement {
 
   applyRoute(route: QuotaRouteState): void {
     if (route.scope !== undefined) this.scope = normalizeScopeFilter(route.scope);
-    if (route.window !== undefined && route.window !== this.window) this.#changeWindow(route.window, false);
+    if (route.window !== undefined) {
+      const nextWin = normalizeWindowId(route.window);
+      if (nextWin !== this.window) this.#changeWindow(nextWin, false);
+    }
     if (route.query !== undefined) {
       this.#query = route.query;
       if (this.#searchInput) this.#searchInput.value = route.query;
@@ -898,7 +912,7 @@ export class ImpModelsQuotaView extends ImpElement {
   #emitRoute(opts?: { readonly replace?: boolean; readonly focus?: string; readonly model?: string | null }): void {
     const params: Record<string, string> = { view: 'quota' };
     params['tab'] = this.scope === 'models' ? 'models' : 'slots';
-    if (this.window !== '24h') params['window'] = this.window;
+    if (this.window !== DEFAULT_QUOTA_WINDOW) params['window'] = this.window;
     if (this.scope === 'models' && this.#query.trim()) params['q'] = this.#query.trim();
     if (opts?.focus) params['focus'] = opts.focus;
     if (opts?.model) params['model'] = opts.model;
@@ -1085,7 +1099,7 @@ export class ImpModelsQuotaView extends ImpElement {
 
     const filterEmpty = doc.createElement('imp-state-card') as ImpStateCard;
     filterEmpty.kind = 'empty';
-    filterEmpty.icon = 'filter';
+    filterEmpty.icon = 'search';
     filterEmpty.title = 'No matching models';
     filterEmpty.description = 'No model endpoints match the current filter.';
     filterEmpty.setAttribute('data-part', 'tab-empty');
@@ -1356,14 +1370,14 @@ export class ImpModelsQuotaView extends ImpElement {
       const hasNarrowFilter = this.#query.trim().length > 0 || this.#provider.length > 0;
       if (!hasNarrowFilter && this.#visibility === 'usable') {
         this.#showFilterEmpty(
-          'filter',
+          'search',
           'No usable models',
           `All ${formatNumber(summary.total)} discovered model endpoints are currently dropped or excluded.`,
           'show-all',
           `Show all (${formatNumber(summary.total)})`,
         );
       } else {
-        this.#showFilterEmpty('filter', 'No matching models', 'No model endpoints match the current filter.', 'clear', 'Clear filters');
+        this.#showFilterEmpty('search', 'No matching models', 'No model endpoints match the current filter.', 'clear', 'Clear filters');
       }
     } else {
       this.#filterEmpty!.hidden = true;
@@ -1402,16 +1416,19 @@ export class ImpModelsQuotaView extends ImpElement {
     }
     if (this.#scopeTabs!.value !== activeScope) this.#scopeTabs!.value = activeScope;
 
-    this.#lastTopbarTabs = { value: activeScope, items: topbarTabs };
+    const hasAnyData = snap.buckets.length > 0 || snap.models.length > 0;
+    const hasActiveData = activeScope === 'models' ? snap.models.length > 0 : snap.buckets.length > 0;
+    const isInitialLoading = this.loading && (!this.#hasData || !hasActiveData);
+    const errMsg = this.error.trim();
+
+    this.#lastTopbarTabs = isInitialLoading && !hasAnyData ? null : { value: activeScope, items: topbarTabs };
     this.#hasRendered = true;
     this.#emitViewActions(inShell, busy, this.refreshing, this.#lastTopbarTabs);
 
-    const hasAnyData = snap.buckets.length > 0 || snap.models.length > 0;
-    const hasActiveData = activeScope === 'models' ? snap.models.length > 0 : snap.buckets.length > 0;
-    const errMsg = this.error.trim();
-
     // State 1: Initial loading skeleton.
-    if (this.loading && (!this.#hasData || !hasActiveData)) {
+    if (isInitialLoading) {
+      this.#loadingSince ??= performance.now();
+      delete this.#contentEl!.dataset['reveal'];
       this.dataset['state'] = 'loading';
       this.removeAttribute('data-compact-slots');
       this.#setFilterControlsHidden(true);
@@ -1426,6 +1443,7 @@ export class ImpModelsQuotaView extends ImpElement {
 
     // State 2: Blocking error when no pools or models are loaded yet.
     if (errMsg && !hasAnyData) {
+      this.#loadingSince = null;
       this.dataset['state'] = 'error';
       this.removeAttribute('data-compact-slots');
       this.#setFilterControlsHidden(true);
@@ -1444,6 +1462,7 @@ export class ImpModelsQuotaView extends ImpElement {
 
     // State 3: Calm empty state when loaded with zero pools and zero models.
     if (!hasAnyData) {
+      this.#loadingSince = null;
       this.dataset['state'] = 'empty';
       this.removeAttribute('data-compact-slots');
       this.#setFilterControlsHidden(true);
@@ -1468,6 +1487,22 @@ export class ImpModelsQuotaView extends ImpElement {
     }
     this.#stateCard!.hidden = true;
     this.#contentEl!.hidden = false;
+    if (!this.#revealed) {
+      this.#revealed = true;
+      if (
+        this.#loadingSince !== null &&
+        performance.now() - this.#loadingSince >= LOADING_DELAY_MS &&
+        tierDurationMs('normal', this.#contentEl!) > 0
+      ) {
+        const el = this.#contentEl!;
+        const sig = this.connectSignal;
+        const clear = (): void => { delete el.dataset['reveal']; };
+        el.dataset['reveal'] = 'ready';
+        el.addEventListener('transitionend', clear, sig ? { once: true, signal: sig } : { once: true });
+        el.addEventListener('transitioncancel', clear, sig ? { once: true, signal: sig } : { once: true });
+      }
+    }
+    this.#loadingSince = null;
     if (errMsg) {
       this.#inlineErrorEl!.hidden = false;
       this.#inlineErrorText!.textContent = errMsg;

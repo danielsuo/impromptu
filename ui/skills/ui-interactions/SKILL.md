@@ -84,8 +84,9 @@ refreshing ──(settled + minDisplayMs elapsed)──> cooldown (~150ms) ─�
     error) when the network request settles—never stack duplicate toasts for one
     action.
 -   **Non-lossy failure recovery**: Never discard user-entered drafts or
-    attachments on failure. Re-open or keep drafts intact with an `<imp-banner>`
-    error and an explicit fallback action (retry or download bundle).
+    attachments on failure. Re-open or keep drafts intact with an
+    `<imp-callout>` error and an explicit fallback action (retry or download
+    bundle).
 
 --------------------------------------------------------------------------------
 
@@ -100,7 +101,7 @@ refreshing ──(settled + minDisplayMs elapsed)──> cooldown (~150ms) ─�
         siblings.
     -   Menus and autocomplete popups (`<imp-menu>`, comboboxes) support
         `ArrowUp` / `ArrowDown` / `Home` / `End` / `Enter` / `Escape`.
-    -   Dialogs (`<imp-popup>`) mark background siblings `inert`, trap `Tab` /
+    -   Dialogs (`<imp-dialog>`) mark background siblings `inert`, trap `Tab` /
         `Shift+Tab`, and restore focus to the invoking trigger on close.
 -   **Coarse-pointer hint hygiene**: Suppress desktop keyboard-shortcut badges
     (`.w-shortcut-kbd`) under `@media (max-width: 768px), (pointer: coarse)` so

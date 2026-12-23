@@ -522,6 +522,11 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
         sendJson(res, 200, { ok: true, message: { id: `msg-${replies.length}` } });
         return;
       }
+      if (p === '/sw.js') {
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' });
+        res.end('');
+        return;
+      }
       if (p === '/api/auth/status') {
         sendJson(res, 200, { authenticated: true });
         return;
@@ -855,6 +860,10 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
       'document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 0',
       'chips cleared after successful send',
     );
+    const replyDeadline = Date.now() + 5000;
+    while (replies.length < 1 && Date.now() < replyDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     assert.equal(replies.length, 1);
     const sentBody = String(replies[0]!['body'] ?? '');
     assert.match(sentBody, /\[README\.md\]\(\/api\/blobs\/blob-\d+\)/);

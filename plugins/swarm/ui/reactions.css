@@ -1,8 +1,16 @@
-/* swarm reactions — Inline timestamp-adjacent chips, floating quick bar & emoji picker. */
+/* swarm reactions — Inline chips, desktop hover row action bar, quick bar & emoji picker. */
 @layer widgets {
-  @scope (.swarm-entry) to (imp-frame, imp-markdown) {
-    .imp-message-header {
-      position: relative;
+  @scope (.swarm-entry) to (imp-frame) {
+    :scope {
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }
+
+    :scope:not([data-rx-pressing]) imp-markdown {
+      -webkit-user-select: text;
+      user-select: text;
+      -webkit-touch-callout: default;
     }
 
     .imp-message-header:has(> .swarm-reactions[data-empty='false']) {
@@ -28,16 +36,13 @@
       vertical-align: middle;
     }
 
+    .swarm-reactions[data-empty='true'] {
+      display: none;
+    }
+
     .swarm-reactions-compact {
       grid-column: 2;
       margin-block-start: var(--imp-space-0h);
-    }
-
-    .swarm-reactions-compact[data-empty='true'] {
-      position: absolute;
-      inset-block-start: var(--imp-space-0h);
-      inset-inline-end: var(--imp-space-12);
-      margin-block-start: 0;
     }
 
     .swarm-rx-compact-time {
@@ -48,46 +53,27 @@
       flex: 0 0 auto;
     }
 
-    .swarm-rx-compact-time[hidden] {
-      display: none;
-    }
-
     .swarm-rx-chips {
       display: contents;
     }
 
     .swarm-rx-chip {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
       gap: var(--imp-space-0h);
       min-block-size: 1.25rem;
       max-inline-size: 100%;
-      padding-block: 0;
-      padding-inline: var(--imp-space-1);
-      border: var(--imp-border-width) solid var(--imp-border);
+      padding: 0 var(--imp-space-1);
+      border-color: var(--imp-border);
       border-radius: var(--imp-radius-full);
       background: var(--imp-surface-3);
       color: var(--imp-fg-muted);
-      font-family: var(--imp-font-sans);
       font-size: var(--imp-fs-2xs);
-      font-weight: var(--imp-fw-medium);
       line-height: 1.2;
-      cursor: pointer;
-      user-select: none;
       white-space: nowrap;
-      transition: transform var(--imp-duration-fast) var(--imp-ease-standard),
-        opacity var(--imp-duration-fast) var(--imp-ease-standard);
     }
 
     .swarm-rx-chip:hover {
       border-color: var(--imp-border-strong);
       background: var(--imp-surface-4);
-    }
-
-    .swarm-rx-chip:active,
-    .swarm-rx-trigger:active {
-      transform: scale(var(--imp-scale-press));
     }
 
     .swarm-rx-chip[aria-pressed='true'] {
@@ -103,7 +89,6 @@
     }
 
     .swarm-rx-img {
-      display: block;
       inline-size: 0.875rem;
       block-size: 0.875rem;
       object-fit: contain;
@@ -122,74 +107,122 @@
       line-height: 1;
     }
 
-    .swarm-rx-trigger {
+    /* Extensible zero-reflow hover/focus toolbar; hidden on touch/coarse devices. */
+    .swarm-row-actions {
+      position: absolute;
+      grid-column: 2 / 3;
+      grid-row: 1 / 2;
+      inset-block-start: 0;
+      inset-inline-end: 0;
       display: inline-flex;
       align-items: center;
-      justify-content: center;
-      flex: 0 0 auto;
-      inline-size: 1.25rem;
-      block-size: 1.25rem;
-      min-inline-size: 0;
-      min-block-size: 0;
-      margin-block: -0.25rem;
-      padding: 0;
-      border: var(--imp-border-width) solid transparent;
-      border-radius: var(--imp-radius-full);
-      background: transparent;
-      color: var(--imp-fg-subtle);
-      cursor: pointer;
+      gap: var(--imp-space-0h);
+      padding: var(--imp-space-0h);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-md);
+      background: var(--imp-surface-overlay);
+      box-shadow: var(--imp-shadow-1);
+      z-index: var(--imp-z-raised);
       opacity: 0;
       pointer-events: none;
-      transition: opacity var(--imp-duration-fast) var(--imp-ease-standard),
-        transform var(--imp-duration-fast) var(--imp-ease-standard);
+      transition: opacity var(--imp-duration-fast) var(--imp-ease-standard);
     }
 
-    /* Mobile (< 768px): keep empty hover-trigger strip out of flow so it never wraps or inflates unreacted headers. */
-    @media (max-width: 47.99rem) {
-      .swarm-reactions[data-empty='true']:not(.swarm-reactions-compact) {
-        position: absolute;
-        inset-block-start: 50%;
-        inset-inline-end: 0;
-        transform: translateY(-50%);
-      }
+    :scope:not([data-has-actions='true']) .swarm-row-actions {
+      grid-column: 2 / -1;
+    }
 
-      :where(.swarm-reactions[data-empty='true']:not(.swarm-reactions-compact)) > .swarm-rx-trigger {
-        background: var(--imp-surface-2);
-      }
+    :scope[data-has-actions='true'] .swarm-row-actions {
+      inset-inline-end: calc(0px - var(--imp-space-2));
+    }
+
+    :scope:is(:focus-within, [data-rx-open='true']) .swarm-row-actions {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .swarm-row-actions > :where(button, [role='button']) {
+      flex: 0 0 auto;
+      inline-size: var(--imp-control-xs);
+      block-size: var(--imp-control-xs);
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding: 0;
+      border-color: transparent;
+      border-radius: var(--imp-radius-sm);
+      background: none;
+      color: var(--imp-fg-muted);
+    }
+
+    :scope[data-rx-open='true'] .swarm-rx-trigger {
+      background: var(--imp-state-hover);
+      color: var(--imp-fg);
     }
 
     @media (hover: hover) and (pointer: fine) {
-      :scope:hover .swarm-rx-trigger,
-      :scope:focus-within .swarm-rx-trigger,
-      :scope[data-rx-open='true'] .swarm-rx-trigger {
+      :scope:hover .swarm-row-actions {
         opacity: 1;
         pointer-events: auto;
       }
 
-      .swarm-rx-trigger:hover {
-        background: var(--imp-surface-3);
-        border-color: var(--imp-border-subtle);
+      .swarm-row-actions > :where(button, [role='button']):hover {
+        background: var(--imp-state-hover);
         color: var(--imp-fg);
       }
     }
 
     @media (pointer: coarse), (hover: none) and (pointer: fine) {
-      .swarm-rx-trigger,
-      .swarm-reactions[data-empty='true'] {
+      .swarm-row-actions {
         display: none;
       }
     }
 
-    .swarm-rx-trigger:focus-visible {
-      opacity: 1;
-      pointer-events: auto;
-      outline: 2px solid var(--imp-focus-ring);
-      outline-offset: 1px;
+    /* Direct viewer @mention cues (distinct from calm accent unread/new pills; no one-sided bar). */
+    :scope[data-mentions-self] {
+      background: color-mix(in oklab, var(--imp-warn) 7%, transparent);
+      box-shadow: inset 0 0 0 var(--imp-border-width) color-mix(in oklab, var(--imp-warn) 28%, transparent);
     }
 
-    .swarm-rx-chip:focus-visible {
-      outline: 2px solid var(--imp-focus-ring);
-      outline-offset: 1px;
+    :scope[data-unread-mention] {
+      box-shadow: inset 0 0 0 var(--imp-border-width) var(--imp-warn);
+    }
+
+    :scope[data-unread-mention]::before {
+      content: '@' / '';
+      position: absolute;
+      inset-block-start: var(--imp-space-2);
+      inset-inline-start: var(--imp-space-1);
+      color: var(--imp-warn);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-semibold);
+      line-height: 1;
+      pointer-events: none;
+    }
+
+    :scope[data-has-mention] .swarm-entry-actions,
+    .swarm-mention-chip[data-mention-self] {
+      border-color: var(--imp-warn);
+    }
+
+    .swarm-mention-chip[data-mention-self] {
+      background: var(--imp-warn-soft);
+      color: var(--imp-on-warn-soft);
+      font-weight: var(--imp-fw-semibold);
+    }
+
+    @media (forced-colors: active) {
+      :scope[data-mentions-self] {
+        outline: 1px solid Highlight;
+        outline-offset: -2px;
+      }
+
+      :scope[data-unread-mention] {
+        outline: 2px solid Highlight;
+      }
+
+      .swarm-mention-chip[data-mention-self] {
+        border-color: Highlight;
+      }
     }
   }
 
@@ -210,41 +243,29 @@
       padding: var(--imp-space-1);
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-full);
-      background: var(--imp-surface-overlay);
-      color: var(--imp-fg);
       box-shadow: var(--imp-shadow-2);
       z-index: var(--imp-z-float);
       max-inline-size: calc(100dvw - var(--imp-space-4));
-      box-sizing: border-box;
       overflow: hidden;
     }
 
     .swarm-rx-quick {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
       inline-size: 2.25rem;
       block-size: 2.25rem;
       flex: 0 0 auto;
       padding: 0;
-      border: var(--imp-border-width) solid transparent;
+      border-color: transparent;
       border-radius: var(--imp-radius-full);
-      background: transparent;
-      color: var(--imp-fg);
+      background: none;
       font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", var(--imp-font-sans);
       font-size: 1.25rem;
       line-height: 1;
-      cursor: pointer;
       transition: transform var(--imp-duration-fast) var(--imp-ease-spring);
     }
 
     .swarm-rx-quick:hover {
       background: var(--imp-state-hover);
       transform: scale(1.12);
-    }
-
-    .swarm-rx-quick:active {
-      transform: scale(var(--imp-scale-press));
     }
 
     .swarm-rx-quick[aria-pressed='true'] {
@@ -260,7 +281,6 @@
     }
 
     .swarm-rx-quick:focus-visible {
-      outline: 2px solid var(--imp-focus-ring);
       outline-offset: -2px;
     }
 
@@ -284,39 +304,29 @@
       flex-direction: column;
       inline-size: min(20.5rem, calc(100dvw - var(--imp-space-4)));
       block-size: min(22.5rem, calc(100dvh - var(--imp-space-4)));
-      padding: 0;
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-lg);
-      background: var(--imp-surface-overlay);
-      color: var(--imp-fg);
-      font-family: var(--imp-font-sans);
       box-shadow: var(--imp-shadow-3);
       z-index: var(--imp-z-sheet);
-      box-sizing: border-box;
       overflow: hidden;
     }
 
     :scope[data-mode='sheet'] {
       position: fixed;
-      inset-block: auto 0;
-      inset-inline: 0;
-      margin: 0;
+      inset: auto 0 var(--imp-inset-kb, 0px);
       inline-size: 100%;
       max-inline-size: 100%;
       block-size: min(62dvh, 25rem);
-      border-inline: 0;
-      border-block-end: 0;
-      border-end-start-radius: 0;
-      border-end-end-radius: 0;
-      padding-block-end: calc(var(--imp-inset-bottom, 0px) + var(--imp-inset-kb, 0px));
+      border-width: var(--imp-border-width) 0 0;
+      border-radius: var(--imp-radius-lg) var(--imp-radius-lg) 0 0;
+      padding-block-end: var(--imp-inset-bottom, 0px);
     }
 
     .swarm-rx-handle {
       flex: 0 0 auto;
       inline-size: 2.25rem;
       block-size: 0.25rem;
-      margin-block: var(--imp-space-2) 0;
-      margin-inline: auto;
+      margin: var(--imp-space-2) auto 0;
       border-radius: var(--imp-radius-full);
       background: var(--imp-border-strong);
       opacity: 0.45;
@@ -337,8 +347,7 @@
       gap: var(--imp-space-2);
       min-inline-size: 0;
       min-block-size: 2.25rem;
-      padding-block: 0;
-      padding-inline: var(--imp-space-3);
+      padding: 0 var(--imp-space-3);
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-full);
       background: var(--imp-surface-3);
@@ -359,38 +368,36 @@
       padding: 0;
       border: 0;
       outline: 0;
-      background: transparent;
-      color: var(--imp-fg);
-      font-family: inherit;
+      background: none;
       font-size: var(--imp-fs-sm);
     }
 
-    .swarm-rx-tone-btn,
-    .swarm-rx-tone-opt,
-    .swarm-rx-tab {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
+    button {
       flex: 0 0 auto;
-      inline-size: 1.875rem;
-      block-size: 1.875rem;
       min-inline-size: 0;
       min-block-size: 0;
       padding: 0;
-      border: var(--imp-border-width) solid transparent;
-      border-radius: var(--imp-radius-full);
-      background: transparent;
+      border-color: transparent;
+      border-radius: var(--imp-radius-sm);
+      background: none;
       color: var(--imp-fg-muted);
       font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", var(--imp-font-sans);
-      font-size: 1rem;
-      cursor: pointer;
     }
 
-    .swarm-rx-tone-btn:hover,
-    .swarm-rx-tone-opt:hover,
-    .swarm-rx-tab:hover,
-    .swarm-rx-item:hover {
+    button:hover {
       background: var(--imp-state-hover);
+    }
+
+    button:focus-visible {
+      outline-offset: -2px;
+    }
+
+    .swarm-rx-tone-btn,
+    .swarm-rx-tone-opt {
+      inline-size: 1.875rem;
+      block-size: 1.875rem;
+      border-radius: var(--imp-radius-full);
+      font-size: 1rem;
     }
 
     .swarm-rx-tones {
@@ -399,12 +406,10 @@
       align-items: center;
       justify-content: flex-end;
       gap: var(--imp-space-1);
-      padding-block: 0 var(--imp-space-2);
-      padding-inline: var(--imp-space-3);
+      padding: 0 var(--imp-space-3) var(--imp-space-2);
     }
 
-    .swarm-rx-tones[hidden],
-    .swarm-rx-tabs[hidden] {
+    :scope [hidden] {
       display: none;
     }
 
@@ -420,8 +425,7 @@
       display: flex;
       align-items: center;
       gap: var(--imp-space-0h);
-      padding-inline: var(--imp-space-2);
-      padding-block-end: var(--imp-space-1);
+      padding: 0 var(--imp-space-2) var(--imp-space-1);
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
       overflow-x: auto;
       overscroll-behavior-x: contain;
@@ -432,7 +436,6 @@
       inline-size: 1.75rem;
       block-size: 1.75rem;
       font-size: 0.9375rem;
-      border-radius: var(--imp-radius-sm);
     }
 
     .swarm-rx-tab[aria-selected='true'] {
@@ -444,20 +447,17 @@
       position: relative;
       flex: 1 1 auto;
       min-block-size: 0;
-      overflow-y: auto;
-      overflow-x: hidden;
+      overflow: hidden auto;
       overscroll-behavior-y: contain;
       -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
-      padding-inline: var(--imp-space-2);
-      padding-block-end: var(--imp-space-2);
+      padding: 0 var(--imp-space-2) var(--imp-space-2);
     }
 
     .swarm-rx-cat-title {
       position: sticky;
       inset-block-start: 0;
-      padding-block: var(--imp-space-1);
-      padding-inline: var(--imp-space-1);
+      padding: var(--imp-space-1);
       background: var(--imp-surface-overlay);
       color: var(--imp-fg-muted);
       font-size: var(--imp-fs-2xs);
@@ -472,33 +472,10 @@
     }
 
     .swarm-rx-item {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
       aspect-ratio: 1;
-      min-inline-size: 0;
-      min-block-size: 0;
-      padding: 0;
-      border: var(--imp-border-width) solid transparent;
-      border-radius: var(--imp-radius-sm);
-      background: transparent;
       color: var(--imp-fg);
-      font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", var(--imp-font-sans);
       font-size: 1.25rem;
       line-height: 1;
-      cursor: pointer;
-    }
-
-    .swarm-rx-item:active {
-      transform: scale(var(--imp-scale-press));
-    }
-
-    .swarm-rx-item:focus-visible,
-    .swarm-rx-tab:focus-visible,
-    .swarm-rx-tone-btn:focus-visible,
-    .swarm-rx-tone-opt:focus-visible {
-      outline: 2px solid var(--imp-focus-ring);
-      outline-offset: -2px;
     }
 
     .swarm-rx-img {
@@ -509,10 +486,10 @@
 
     .swarm-rx-fallback {
       max-inline-size: 100%;
+      font-size: var(--imp-fs-2xs);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      font-size: var(--imp-fs-2xs);
     }
 
     .swarm-rx-empty {
@@ -528,8 +505,7 @@
       align-items: center;
       gap: var(--imp-space-2);
       min-block-size: 2rem;
-      padding-block: var(--imp-space-1);
-      padding-inline: var(--imp-space-3);
+      padding: var(--imp-space-1) var(--imp-space-3);
       border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
       color: var(--imp-fg-muted);
       font-size: var(--imp-fs-xs);
@@ -550,6 +526,95 @@
       font-size: var(--imp-fs-2xs);
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+  }
+
+  /* Shared clickable @agent / @human profile links across swarm surfaces (loaded via [ui].stylesheets). */
+  @scope (.swarm-agent-ref) {
+    :scope {
+      border-radius: var(--imp-radius-sm);
+      text-decoration: none;
+      cursor: pointer;
+    }
+
+    :where(:scope) {
+      color: inherit;
+    }
+
+    :scope.swarm-mention-chip {
+      overflow-wrap: anywhere;
+    }
+
+    :scope:focus-visible {
+      outline-offset: 1px;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope:hover {
+        text-decoration: underline;
+      }
+    }
+  }
+
+  /* Compact typed waiting_on pill layout & clear button (shares pill/tone/dot rules in provenance.css). */
+  @scope (.swarm-wait-list) {
+    :scope { display: contents; }
+  }
+
+  /* Keep compact provenance chip height while providing a >= 44px coarse-pointer hit target. */
+  @scope (.swarm-prov-pill) {
+    @media (any-pointer: coarse) {
+      :scope,
+      a { position: relative; }
+
+      :scope::before {
+        content: '';
+        position: absolute;
+        inset-block: calc((100% - var(--imp-touch-min)) / 2);
+        inset-inline: 0;
+      }
+    }
+  }
+
+  @scope (.swarm-wait-pill) {
+    :scope {
+      display: inline-flex;
+      align-items: center;
+      padding-inline-end: var(--imp-space-0h);
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+    }
+
+    .swarm-wait-clear {
+      position: relative;
+      flex: none;
+      inline-size: 1.25rem;
+      block-size: 1.25rem;
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding: 0;
+      border: 0;
+      border-radius: var(--imp-radius-full);
+      background: none;
+      color: inherit;
+    }
+
+    .swarm-wait-clear:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 1px;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .swarm-wait-clear:hover { background: var(--imp-state-hover); }
+    }
+
+    @media (any-pointer: coarse) {
+      :scope { position: relative; }
+
+      .swarm-wait-clear::after {
+        content: '';
+        position: absolute;
+        inset: -0.75rem;
+      }
     }
   }
 }

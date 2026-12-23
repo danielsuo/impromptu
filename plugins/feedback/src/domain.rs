@@ -222,17 +222,12 @@ pub struct FeedbackSubmitReq {
     #[serde(default)]
     pub scopes: Vec<String>,
     #[serde(default)]
-    pub promote: Option<bool>,
-    #[serde(default)]
     pub store_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct FeedbackSubmitResp {
     pub feedback: FeedbackItem,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub promoted_task_id: Option<String>,
-    pub task_created: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -266,65 +261,45 @@ pub struct FeedbackStatusResp {
     pub feedback: FeedbackItem,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct FeedbackPromoteReq {
-    pub id: String,
-    #[serde(default)]
-    pub priority: Option<i64>,
-    #[serde(default)]
-    pub scopes: Vec<String>,
-    #[serde(default)]
-    pub acceptance: Vec<String>,
-    #[serde(default)]
-    pub store_id: Option<String>,
+fn is_automated_source_label(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "auto_audit" | "auto-audit" | "audit" | "automated" | "cron")
+        || low.starts_with("demo-audit")
+        || low.starts_with("demo_audit")
+        || low.starts_with("impromptu-demo-audit")
+        || low.starts_with("impromptu_demo_audit")
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct FeedbackPromoteResp {
-    pub feedback_id: String,
-    pub task_id: String,
-    pub created: bool,
-    pub priority: i64,
-    pub scopes: Vec<String>,
-    pub feedback: FeedbackItem,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct FeedbackResolveReq {
-    pub id: String,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub triage_note: Option<String>,
-    #[serde(default)]
-    pub resolved_by_task: Option<String>,
-    #[serde(default)]
-    pub expected_version: Option<u64>,
-    #[serde(default)]
-    pub store_id: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct FeedbackResolveResp {
-    pub updated: Vec<FeedbackItem>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct FeedbackSyncReq {
-    pub auto_promote: Option<bool>,
-    pub auto_resolve_on_task_done: Option<bool>,
-    pub default_priority: Option<i64>,
-    pub default_scopes: Vec<String>,
-    pub store_id: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct FeedbackSyncResp {
-    pub promoted_tasks: Vec<String>,
-    pub resolved_feedback: Vec<String>,
+/// Returns `true` when `node` represents human-submitted feedback rather than an automated
+/// audit finding.
+pub fn is_human_feedback(node: &Node) -> bool {
+    if node.deleted || !node.tags.iter().any(|t| t == FEEDBACK_NODE_KIND) {
+        return false;
+    }
+    for tag in &node.tags {
+        let low = tag.trim().to_ascii_lowercase();
+        let label = low.strip_prefix("source:").unwrap_or(low.as_str());
+        if is_automated_source_label(label) {
+            return false;
+        }
+    }
+    if node.body.get("auto_audit").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    if node.body.get("source").and_then(Value::as_str).is_some_and(is_automated_source_label) {
+        return false;
+    }
+    if let Some(ctx) = node.body.get("context").and_then(Value::as_object) {
+        if ctx.get("check_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+            return false;
+        }
+        for key in ["source", "reporter"] {
+            if ctx.get(key).and_then(Value::as_str).is_some_and(is_automated_source_label) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Validates a canonical `UiBlob` sha256 ID (exact 64 lowercase/hex chars, no path separators).
@@ -358,19 +333,12 @@ pub fn build_blob_url(store_id: &str, blob_id: &str) -> Result<String, String> {
     if sid.is_empty() || sid == "default" {
         Ok(format!("/api/blobs/{bid}"))
     } else {
-        Ok(format!(
-            "/api/blobs/{bid}?store_id={}",
-            encode_query_component(sid)
-        ))
+        Ok(format!("/api/blobs/{bid}?store_id={}", encode_query_component(sid)))
     }
 }
 
 pub fn canonical_image_mime(raw: Option<&str>) -> &'static str {
-    match raw
-        .and_then(|s| opt_trimmed_str(Some(s)))
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    match raw.and_then(|s| opt_trimmed_str(Some(s))).map(str::to_ascii_lowercase).as_deref() {
         Some("image/jpeg" | "image/jpg") => "image/jpeg",
         Some("image/webp") => "image/webp",
         Some("image/gif") => "image/gif",
@@ -415,20 +383,14 @@ fn is_already_safe_image_filename(name: &str) -> bool {
     {
         return false;
     }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
+    if !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
         return false;
     }
     let Some((stem, ext)) = trimmed.rsplit_once('.') else {
         return false;
     };
     !stem.is_empty()
-        && matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "gif"
-        )
+        && matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
 }
 
 pub fn sanitize_image_filename(raw: Option<&str>, idx: usize, ext: &str) -> String {
@@ -448,13 +410,7 @@ pub fn sanitize_image_filename(raw: Option<&str>, idx: usize, ext: &str) -> Stri
                 .unwrap_or("")
                 .chars()
                 .take(32)
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
                 .collect();
             let trimmed = clean.trim_matches('_');
             if trimmed.is_empty() {
@@ -491,10 +447,7 @@ pub fn decode_image_data_url(
             ));
         }
     };
-    let b64_clean: String = b64_part
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
+    let b64_clean: String = b64_part.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     if b64_clean.len() > MAX_FEEDBACK_IMAGE_BYTES.div_ceil(3) * 4 + 16 {
         return Err("image attachment exceeds 8 MiB limit".into());
     }
@@ -511,17 +464,11 @@ pub fn decode_image_data_url(
         return Err("invalid image bytes (expected PNG, JPEG, GIF, or WebP)".into());
     };
     if sniffed != expected {
-        return Err(format!(
-            "image data URL declared {expected} but payload bytes are {sniffed}"
-        ));
+        return Err(format!("image data URL declared {expected} but payload bytes are {sniffed}"));
     }
     let canonical_mime = mime_from_ext(sniffed).to_string();
     let filename = sanitize_image_filename(raw_name, idx, sniffed);
-    Ok(DecodedImage {
-        mime_type: canonical_mime,
-        filename,
-        bytes,
-    })
+    Ok(DecodedImage { mime_type: canonical_mime, filename, bytes })
 }
 
 /// Validates and normalizes `UiBlob` attachment descriptors at the domain boundary.
@@ -530,9 +477,7 @@ pub fn sanitize_attachment_inputs(
     inputs: &[FeedbackAttachmentInput],
 ) -> Result<Vec<FeedbackAttachment>, String> {
     if inputs.len() > MAX_FEEDBACK_IMAGES {
-        return Err(format!(
-            "at most {MAX_FEEDBACK_IMAGES} attachments are allowed"
-        ));
+        return Err(format!("at most {MAX_FEEDBACK_IMAGES} attachments are allowed"));
     }
     let mut out = Vec::with_capacity(inputs.len());
     let mut seen = BTreeSet::new();
@@ -569,13 +514,7 @@ pub fn sanitize_attachment_inputs(
             ));
         }
         let url = build_blob_url(store_id, &blob_id)?;
-        out.push(FeedbackAttachment {
-            blob_id,
-            url,
-            filename,
-            mime_type,
-            size_bytes,
-        });
+        out.push(FeedbackAttachment { blob_id, url, filename, mime_type, size_bytes });
     }
     Ok(out)
 }
@@ -721,14 +660,10 @@ pub fn validate_scope_tokens(raw: &[String]) -> Result<Vec<String>, String> {
                 return Err("scope token cannot contain NUL byte".into());
             }
             if trimmed.starts_with('/') || trimmed.contains('\\') {
-                return Err(format!(
-                    "invalid scope token '{trimmed}': must be repo-relative"
-                ));
+                return Err(format!("invalid scope token '{trimmed}': must be repo-relative"));
             }
             if trimmed.split('/').any(|seg| seg == "..") {
-                return Err(format!(
-                    "invalid scope token '{trimmed}': cannot contain '..'"
-                ));
+                return Err(format!("invalid scope token '{trimmed}': cannot contain '..'"));
             }
             let mut norm = trimmed;
             while let Some(rest) = norm.strip_prefix("./") {
@@ -755,10 +690,8 @@ pub fn parse_node_attachments(store_id: &str, node: &Node) -> Vec<FeedbackAttach
     };
     let mut out = Vec::new();
     for (idx, item) in arr.iter().enumerate() {
-        let Some(blob_id) = item
-            .get("blob_id")
-            .and_then(Value::as_str)
-            .and_then(|s| validate_blob_id(s).ok())
+        let Some(blob_id) =
+            item.get("blob_id").and_then(Value::as_str).and_then(|s| validate_blob_id(s).ok())
         else {
             continue;
         };
@@ -776,13 +709,7 @@ pub fn parse_node_attachments(store_id: &str, node: &Node) -> Vec<FeedbackAttach
         let Ok(url) = build_blob_url(store_id, &blob_id) else {
             continue;
         };
-        out.push(FeedbackAttachment {
-            blob_id,
-            url,
-            filename,
-            mime_type,
-            size_bytes,
-        });
+        out.push(FeedbackAttachment { blob_id, url, filename, mime_type, size_bytes });
     }
     out
 }
@@ -796,31 +723,15 @@ pub fn feedback_node_to_item(store_id: &str, node: &Node) -> FeedbackItem {
                 .map(|l| l.chars().take(MAX_TITLE_CHARS).collect())
         })
         .unwrap_or_else(|| node.id.clone());
-    let body = node
-        .body
-        .get("body")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_default();
-    let text = node
-        .body
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            format_feedback_text(
-                &title,
-                &body,
-                node.body.get("context").unwrap_or(&Value::Null),
-            )
+    let body =
+        node.body.get("body").and_then(Value::as_str).map(str::to_string).unwrap_or_default();
+    let text =
+        node.body.get("text").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
+            format_feedback_text(&title, &body, node.body.get("context").unwrap_or(&Value::Null))
         });
     let triage_note =
         opt_trimmed_str(node.body.get("triage_note").and_then(Value::as_str)).map(str::to_string);
-    let context = node
-        .body
-        .get("context")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let context = node.body.get("context").cloned().unwrap_or_else(|| json!({}));
     let attachments = parse_node_attachments(store_id, node);
     let hook = node.body.get("hook").cloned().unwrap_or(Value::Null);
     let promoted_task_id =
@@ -829,16 +740,8 @@ pub fn feedback_node_to_item(store_id: &str, node: &Node) -> FeedbackItem {
     let resolved_by_task =
         opt_trimmed_str(node.body.get("resolved_by_task").and_then(Value::as_str))
             .map(str::to_string);
-    let created_ms = node
-        .body
-        .get("created_ms")
-        .and_then(Value::as_i64)
-        .unwrap_or(node.updated_at);
-    let updated_ms = node
-        .body
-        .get("updated_ms")
-        .and_then(Value::as_i64)
-        .unwrap_or(node.updated_at);
+    let created_ms = node.body.get("created_ms").and_then(Value::as_i64).unwrap_or(node.updated_at);
+    let updated_ms = node.body.get("updated_ms").and_then(Value::as_i64).unwrap_or(node.updated_at);
     let triaged_at_ms = node.body.get("triaged_at_ms").and_then(Value::as_i64);
     FeedbackItem {
         id: node.id.clone(),
@@ -919,9 +822,7 @@ fn validate_channel_tag(raw: &str) -> Result<(String, String), String> {
     }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_FEEDBACK_CHANNEL_LEN {
-        return Err(format!(
-            "feedback channel must be 1..={MAX_FEEDBACK_CHANNEL_LEN} bytes"
-        ));
+        return Err(format!("feedback channel must be 1..={MAX_FEEDBACK_CHANNEL_LEN} bytes"));
     }
     if trimmed.chars().any(char::is_whitespace) {
         return Err("feedback channel must not contain whitespace".into());
@@ -950,10 +851,7 @@ pub fn submit_feedback_with_attachments(
     let now_ms = epoch_now_ms();
     let text = format_feedback_text(&title, &body, &context);
 
-    let mut tags = vec![
-        FEEDBACK_NODE_KIND.to_string(),
-        FeedbackStatus::Open.tag().to_string(),
-    ];
+    let mut tags = vec![FEEDBACK_NODE_KIND.to_string(), FeedbackStatus::Open.tag().to_string()];
     if let Some((_, ref channel_tag)) = channel_pair {
         tags.push(FEEDBACK_MESSAGE_TAG.to_string());
         tags.push(channel_tag.clone());
@@ -982,10 +880,7 @@ pub fn submit_feedback_with_attachments(
     });
     if let Some(m) = fb_body.as_object_mut() {
         if let Some(arr) = fb_body_scopes(&context) {
-            m.insert(
-                "scopes".into(),
-                Value::Array(arr.into_iter().map(Value::String).collect()),
-            );
+            m.insert("scopes".into(), Value::Array(arr.into_iter().map(Value::String).collect()));
         }
         if let Some(hook_val) = input.hook {
             if !hook_val.is_null() {
@@ -996,9 +891,8 @@ pub fn submit_feedback_with_attachments(
 
     let node = if let Some((channel, _)) = channel_pair {
         let actor = canonical_caller_principal(&caller.principal)?;
-        let author = opt_trimmed_str(input.author)
-            .map(str::to_string)
-            .unwrap_or_else(|| actor.clone());
+        let author =
+            opt_trimmed_str(input.author).map(str::to_string).unwrap_or_else(|| actor.clone());
         if let Some(m) = fb_body.as_object_mut() {
             m.insert("channel".into(), Value::String(channel.clone()));
             m.insert("author".into(), Value::String(author.clone()));
@@ -1026,24 +920,14 @@ pub fn submit_feedback_with_attachments(
                 payload: event_payload,
             },
         ];
-        let res = store
-            .commit_as(&Caller::new(actor), &[], &ops)
-            .map_err(|e| e.to_string())?;
+        let res = store.commit_as(&Caller::new(actor), &[], &ops).map_err(|e| e.to_string())?;
         res.nodes
             .into_iter()
             .next()
             .ok_or_else(|| "feedback node missing after commit".to_string())?
     } else {
         store
-            .node_put(
-                caller,
-                NodePutReq {
-                    id: None,
-                    expected_version: None,
-                    tags,
-                    body: fb_body,
-                },
-            )
+            .node_put(caller, NodePutReq { id: None, expected_version: None, tags, body: fb_body })
             .map_err(|e| e.to_string())?
     };
     Ok(feedback_node_to_item(store_id, &node))
@@ -1051,11 +935,7 @@ pub fn submit_feedback_with_attachments(
 
 fn fb_body_scopes(context: &Value) -> Option<Vec<String>> {
     let arr = context.get("file_scopes").and_then(Value::as_array)?;
-    let out: Vec<String> = arr
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
+    let out: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
     if out.is_empty() {
         None
     } else {
@@ -1074,16 +954,13 @@ pub fn list_feedback_items(
         Some(s) => Some(FeedbackStatus::parse(s)?),
     };
     let query_lower = opt_trimmed_str(req.query.as_deref()).map(|s| s.to_ascii_lowercase());
-    let limit = req
-        .limit
-        .unwrap_or(DEFAULT_FEEDBACK_LIST_LIMIT)
-        .clamp(1, MAX_FEEDBACK_LIST_LIMIT);
+    let limit = req.limit.unwrap_or(DEFAULT_FEEDBACK_LIST_LIMIT).clamp(1, MAX_FEEDBACK_LIST_LIMIT);
 
     let mut counts = FeedbackCounts::default();
     let mut items = Vec::new();
     for node in load_all_feedback_nodes(store)? {
         let item = feedback_node_to_item(store_id, &node);
-        counts.record(item.status, crate::flywheel::is_human_feedback(&node));
+        counts.record(item.status, is_human_feedback(&node));
         if status_filter.is_some_and(|want| item.status != want) {
             continue;
         }
@@ -1102,19 +979,10 @@ pub fn list_feedback_items(
         }
         items.push(item);
     }
-    items.sort_by(|a, b| {
-        b.updated_ms
-            .cmp(&a.updated_ms)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    items.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)));
     let total = items.len();
     items.truncate(limit);
-    Ok(FeedbackListResp {
-        store_id: store_id.to_string(),
-        total,
-        counts,
-        items,
-    })
+    Ok(FeedbackListResp { store_id: store_id.to_string(), total, counts, items })
 }
 
 pub fn update_feedback_status_body(
@@ -1139,24 +1007,14 @@ pub fn update_feedback_status_body(
         }
     }
     if let Some(task_id) = opt_trimmed_str(resolved_by_task) {
-        body.insert(
-            "resolved_by_task".into(),
-            json!(validate_id("task_id", task_id)?),
-        );
+        body.insert("resolved_by_task".into(), json!(validate_id("task_id", task_id)?));
     }
     if let Some(task_id) = opt_trimmed_str(promoted_task_id) {
-        body.insert(
-            "promoted_task_id".into(),
-            json!(validate_id("task_id", task_id)?),
-        );
+        body.insert("promoted_task_id".into(), json!(validate_id("task_id", task_id)?));
     }
 
-    let mut tags: Vec<String> = node
-        .tags
-        .iter()
-        .filter(|t| !t.starts_with("status:"))
-        .cloned()
-        .collect();
+    let mut tags: Vec<String> =
+        node.tags.iter().filter(|t| !t.starts_with("status:")).cloned().collect();
     if !tags.iter().any(|t| t == FEEDBACK_NODE_KIND) {
         tags.push(FEEDBACK_NODE_KIND.to_string());
     }
@@ -1232,10 +1090,7 @@ pub fn set_feedback_status_typed(
             now_ms,
         )
         .map_err(FeedbackStatusError::BadRequest)?;
-        let pre = [Precondition::NodeVersion {
-            id: node.id.clone(),
-            expected: node.version,
-        }];
+        let pre = [Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
         let ops = [CommitOp::PutNode {
             id: Some(node.id.clone()),
             tags,
@@ -1288,10 +1143,7 @@ pub struct FeedbackEngine {
 
 impl FeedbackEngine {
     pub fn new(store: Store, store_id: impl Into<String>) -> Self {
-        Self {
-            store,
-            store_id: store_id.into(),
-        }
+        Self { store, store_id: store_id.into() }
     }
 
     pub fn submit(&self, caller: &Caller, req: FeedbackSubmitReq) -> Result<FeedbackItem, String> {

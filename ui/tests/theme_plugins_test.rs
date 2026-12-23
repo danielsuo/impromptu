@@ -1,5 +1,5 @@
 //! Unit, HTTP path-confinement, and headless Chrome CDP E2E tests for `[[themes]]` OOP plugins
-//! and instant runtime theme switching in UI Settings (`TODO.md #18`).
+//! and instant runtime theme switching in UI Settings.
 
 #![allow(dead_code)]
 

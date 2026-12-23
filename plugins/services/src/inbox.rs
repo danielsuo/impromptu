@@ -1,31 +1,721 @@
-//! Shared `Store` `kind = "inbox"` node creation, event emission, and race-free wait helper.
+//! Canonical typed `Store` `InboxNode` (`kind = "inbox"`), `InboxSubjectEdge`
+//! (`kind = "inbox_for"`), `AttentionReason` (`decision | review | triage | stalled`),
+//! `GraphSchemaRegistry` registration, unified human-action resolvers, and race-free wait helper.
 
 use impromptu_store::{
-    canonical_caller_principal, epoch_now_ms, next_numbered_id, validate_non_empty, Caller,
-    CommitError, CommitOp, Handle, Node, NodeQuery, Precondition, Store, StoreEvent,
+    canonical_caller_principal, epoch_now_ms, next_numbered_id, normalize_tags, validate_non_empty,
+    ActorHandleKind, Caller, CommitError, CommitOp, EdgeKind, EdgeSchema, GraphSchemaProvider,
+    GraphSchemaRegistry, Handle, Node, NodeKind, NodeQuery, NodeSchema, Precondition, Store,
+    StoreEvent, TypedEdge, TypedNode,
 };
-use serde_json::{json, Value};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::fmt;
+use std::str::FromStr;
 use std::time::Duration;
 use tokio::time::{interval, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 pub const INBOX_NODE_KIND: &str = "inbox";
+pub const EDGE_KIND_INBOX_FOR: &str = "inbox_for";
+pub const ATTENTION_TAG_PREFIX: &str = "attention:";
+
 pub const INBOX_KIND_INPUT_REQUEST: &str = "input_request";
+pub const INBOX_KIND_DECISION_REQUEST: &str = "decision_request";
 pub const INBOX_KIND_TOOL_ACCESS_REQUEST: &str = "tool_access_request";
 pub const INBOX_KIND_REVIEW_REQUEST: &str = "review_request";
 pub const INBOX_KIND_DIGEST: &str = "digest";
-pub const BLOCKED_KIND_ONE_WAY_GATE: &str = "one_way_gate";
-pub const BLOCKED_KIND_TAINTED_SURFACE: &str = "tainted_surface";
-pub const BLOCKED_KIND_ELEVATION: &str = "elevation";
+pub const INBOX_KIND_ELEVATION_REQUEST: &str = "elevation_request";
 
+pub const DECISION_REQUESTED_EVENT: &str = "decision.requested";
+pub const DECISION_RESOLVED_EVENT: &str = "decision.resolved";
 pub const REVIEW_REQUESTED_EVENT: &str = "review.requested";
 pub const REVIEW_RESPONDED_EVENT: &str = "review.responded";
-pub const TASK_REVIEWED_EVENT: &str = "task.reviewed";
 pub const DIGEST_CREATED_EVENT: &str = "digest.created";
 pub const DIGEST_ACKNOWLEDGED_EVENT: &str = "digest.acknowledged";
 
+/// Registered target node kinds that an [`InboxSubjectEdge`] (`inbox_for`) may reference.
+pub const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
+    "task",
+    "goal",
+    "message",
+    "feedback",
+    "knowledge",
+    "digest",
+    "branch",
+    "request",
+];
+
 const DEFAULT_INBOX_CATCHUP_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_INBOX_ALLOC_ATTEMPTS: usize = 8;
+const MAX_TERMINAL_MARK_ATTEMPTS: usize = 4;
+
+/// Canonical 4-bucket human `Needs You` attention classification shared across `inbox`,
+/// `decisions`, and `waiting`. Autonomous agent handoffs never carry an [`AttentionReason`]
+/// unless explicitly stalled/escalated into [`Self::Stalled`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionReason {
+    /// Human input, structured question/choice, or time-boxed access/elevation approval required.
+    Decision,
+    /// Human review/approval requested on a deliverable or standalone review item.
+    Review,
+    /// Untrusted/external intake or periodic digest awaiting human triage/acknowledgement.
+    Triage,
+    /// Autonomous execution stalled, failed, or circuit-opened and escalated to human attention.
+    Stalled,
+}
+
+impl AttentionReason {
+    pub const ALL: [Self; 4] = [Self::Decision, Self::Review, Self::Triage, Self::Stalled];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Review => "review",
+            Self::Triage => "triage",
+            Self::Stalled => "stalled",
+        }
+    }
+
+    pub const fn tag_str(self) -> &'static str {
+        match self {
+            Self::Decision => "attention:decision",
+            Self::Review => "attention:review",
+            Self::Triage => "attention:triage",
+            Self::Stalled => "attention:stalled",
+        }
+    }
+
+    pub fn to_tag(self) -> String {
+        self.tag_str().to_string()
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "decision" => Ok(Self::Decision),
+            "review" => Ok(Self::Review),
+            "triage" => Ok(Self::Triage),
+            "stalled" => Ok(Self::Stalled),
+            other => Err(format!(
+                "invalid attention_reason '{other}' (expected 'decision', 'review', 'triage', or 'stalled')"
+            )),
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Result<Self, String>> {
+        tag.strip_prefix(ATTENTION_TAG_PREFIX).map(Self::parse)
+    }
+
+    pub fn from_tags(tags: &[String]) -> Result<Option<Self>, String> {
+        let mut found: Option<Self> = None;
+        for tag in tags {
+            if let Some(parsed) = Self::from_tag(tag) {
+                let reason = parsed?;
+                if let Some(prev) = found {
+                    if prev != reason {
+                        return Err(format!(
+                            "conflicting attention:* tags ('{}' vs '{}')",
+                            prev.tag_str(),
+                            reason.tag_str()
+                        ));
+                    }
+                }
+                found = Some(reason);
+            }
+        }
+        Ok(found)
+    }
+}
+
+impl fmt::Display for AttentionReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AttentionReason {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Canonical discriminant of a Store [`InboxNode`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxItemKind {
+    InputRequest,
+    DecisionRequest,
+    ToolAccessRequest,
+    ElevationRequest,
+    ReviewRequest,
+    Digest,
+}
+
+impl InboxItemKind {
+    pub const ALL: [Self; 6] = [
+        Self::InputRequest,
+        Self::DecisionRequest,
+        Self::ToolAccessRequest,
+        Self::ElevationRequest,
+        Self::ReviewRequest,
+        Self::Digest,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InputRequest => INBOX_KIND_INPUT_REQUEST,
+            Self::DecisionRequest => INBOX_KIND_DECISION_REQUEST,
+            Self::ToolAccessRequest => INBOX_KIND_TOOL_ACCESS_REQUEST,
+            Self::ElevationRequest => INBOX_KIND_ELEVATION_REQUEST,
+            Self::ReviewRequest => INBOX_KIND_REVIEW_REQUEST,
+            Self::Digest => INBOX_KIND_DIGEST,
+        }
+    }
+
+    pub const fn default_attention_reason(self) -> AttentionReason {
+        match self {
+            Self::InputRequest
+            | Self::DecisionRequest
+            | Self::ToolAccessRequest
+            | Self::ElevationRequest => AttentionReason::Decision,
+            Self::ReviewRequest => AttentionReason::Review,
+            Self::Digest => AttentionReason::Triage,
+        }
+    }
+
+    /// Infers [`AttentionReason`] deterministically for legacy [`InboxNode`] rows lacking an
+    /// explicit `attention_reason` field or `attention:*` tag.
+    pub fn infer_attention_reason(self, blocked_kind: Option<&str>) -> AttentionReason {
+        if let Some(bk) = blocked_kind.map(str::trim).filter(|s| !s.is_empty()) {
+            match bk.to_ascii_lowercase().as_str() {
+                "stalled" | "circuit_open" | "escalation_stalled" => {
+                    return AttentionReason::Stalled;
+                }
+                "review" | "review_request" => return AttentionReason::Review,
+                "triage" | "digest" | "pulse_digest" => return AttentionReason::Triage,
+                "decision"
+                | "decision_request"
+                | "input_request"
+                | "tool_access_request"
+                | "elevation_request" => return AttentionReason::Decision,
+                _ => {}
+            }
+        }
+        self.default_attention_reason()
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "input_request" => Ok(Self::InputRequest),
+            "decision_request" | "decision" => Ok(Self::DecisionRequest),
+            "tool_access_request" => Ok(Self::ToolAccessRequest),
+            "elevation_request" => Ok(Self::ElevationRequest),
+            "review_request" => Ok(Self::ReviewRequest),
+            "digest" | "pulse_digest" => Ok(Self::Digest),
+            other => Err(format!(
+                "invalid inbox_kind '{other}' (expected input_request, decision_request, tool_access_request, elevation_request, review_request, or digest)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for InboxItemKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for InboxItemKind {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Canonical single-owner lifecycle status of a Store [`InboxNode`], mirrored 1:1 in its single
+/// `status:<status>` tag on all typed writes and resolutions.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxItemStatus {
+    Pending,
+    Responded,
+    Approved,
+    Denied,
+    Resolved,
+    Cancelled,
+    Expired,
+    Dropped,
+    Consumed,
+}
+
+impl InboxItemStatus {
+    pub const ALL_STATUS_TAGS: &'static [&'static str] = &[
+        "status:pending",
+        "status:responded",
+        "status:approved",
+        "status:denied",
+        "status:resolved",
+        "status:cancelled",
+        "status:expired",
+        "status:dropped",
+        "status:consumed",
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Responded => "responded",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Resolved => "resolved",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+            Self::Dropped => "dropped",
+            Self::Consumed => "consumed",
+        }
+    }
+
+    pub const fn status_tag(self) -> &'static str {
+        match self {
+            Self::Pending => "status:pending",
+            Self::Responded => "status:responded",
+            Self::Approved => "status:approved",
+            Self::Denied => "status:denied",
+            Self::Resolved => "status:resolved",
+            Self::Cancelled => "status:cancelled",
+            Self::Expired => "status:expired",
+            Self::Dropped => "status:dropped",
+            Self::Consumed => "status:consumed",
+        }
+    }
+
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        !self.is_pending()
+    }
+
+    pub const fn is_cancelled(self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Ok(Self::Pending),
+            "responded" => Ok(Self::Responded),
+            "approved" | "active" => Ok(Self::Approved),
+            "denied" | "rejected" => Ok(Self::Denied),
+            "resolved" | "acknowledged" | "dismissed" => Ok(Self::Resolved),
+            "cancelled" | "canceled" => Ok(Self::Cancelled),
+            "expired" => Ok(Self::Expired),
+            "dropped" => Ok(Self::Dropped),
+            "consumed" => Ok(Self::Consumed),
+            other => Err(format!("invalid inbox status '{other}'")),
+        }
+    }
+
+    pub fn from_status_tags(tags: &[String]) -> Result<Option<Self>, String> {
+        let mut found: Option<Self> = None;
+        for tag in tags {
+            if let Some(rest) = tag.strip_prefix("status:") {
+                let parsed = Self::parse(rest)?;
+                if let Some(prev) = found {
+                    if prev != parsed {
+                        return Err(format!(
+                            "conflicting inbox status:* tags ('{}' vs '{}')",
+                            prev.status_tag(),
+                            parsed.status_tag()
+                        ));
+                    }
+                }
+                found = Some(parsed);
+            }
+        }
+        Ok(found)
+    }
+}
+
+impl fmt::Display for InboxItemStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for InboxItemStatus {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Structured decision modality for [`InboxItemKind::DecisionRequest`] items.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionPromptKind {
+    Question,
+    Choice,
+    Approval,
+    Escalation,
+}
+
+impl DecisionPromptKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Choice => "choice",
+            Self::Approval => "approval",
+            Self::Escalation => "escalation",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "question" => Ok(Self::Question),
+            "choice" => Ok(Self::Choice),
+            "approval" => Ok(Self::Approval),
+            "escalation" => Ok(Self::Escalation),
+            other => Err(format!(
+                "invalid decision_kind '{other}' (expected question, choice, approval, or escalation)"
+            )),
+        }
+    }
+}
+
+/// Canonical typed Store node (`kind = "inbox"`) unifying human prompts (`get_input`), structured
+/// decisions, time-boxed AoD/elevation approvals, standalone reviews, and triage digests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InboxNode {
+    pub inbox_kind: InboxItemKind,
+    pub status: InboxItemStatus,
+    pub attention_reason: AttentionReason,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blocked_kind: String,
+    #[serde(flatten)]
+    pub payload: Map<String, Value>,
+}
+
+impl InboxNode {
+    pub fn new(inbox_kind: InboxItemKind, status: InboxItemStatus) -> Self {
+        Self {
+            inbox_kind,
+            status,
+            attention_reason: inbox_kind.default_attention_reason(),
+            blocked_kind: inbox_kind.as_str().to_string(),
+            payload: Map::new(),
+        }
+    }
+
+    pub fn pending(inbox_kind: InboxItemKind) -> Self {
+        Self::new(inbox_kind, InboxItemStatus::Pending)
+    }
+
+    pub fn with_attention_reason(mut self, reason: AttentionReason) -> Self {
+        self.attention_reason = reason;
+        self
+    }
+
+    pub fn with_blocked_kind(mut self, blocked_kind: impl AsRef<str>) -> Self {
+        self.blocked_kind =
+            normalize_blocked_kind(Some(blocked_kind.as_ref()), self.inbox_kind.as_str());
+        self
+    }
+
+    pub fn with_field(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.payload.insert(key.into(), value);
+        self
+    }
+
+    pub fn with_payload(mut self, mut payload: Map<String, Value>) -> Self {
+        for reserved in ["inbox_kind", "status", "attention_reason", "blocked_kind"] {
+            payload.remove(reserved);
+        }
+        self.payload = payload;
+        self
+    }
+
+    pub fn effective_blocked_kind(&self) -> &str {
+        let b = self.blocked_kind.trim();
+        if b.is_empty() {
+            self.inbox_kind.as_str()
+        } else {
+            b
+        }
+    }
+
+    /// Returns `true` when `node` is an inbox (or legacy standalone `digest`) record and not a
+    /// domain node that merely carries `"inbox"` as a user topic tag (e.g. a `task` tagged `inbox`).
+    pub fn is_inbox_or_digest_node(node: &Node) -> bool {
+        if node.has_tag("task") || node.has_tag("goal") || node.has_tag("knowledge") {
+            return false;
+        }
+        node.has_tag(INBOX_NODE_KIND) || node.has_tag(INBOX_KIND_DIGEST)
+    }
+
+    /// Converts a raw JSON object body (plus optional existing node tags) into a validated
+    /// canonical [`InboxNode`], inferring `attention_reason` on legacy pre-schema rows while
+    /// failing closed on malformed or conflicting `inbox_kind`, `status`, or `attention_reason`.
+    pub fn from_body_compat(
+        body: &Value,
+        tags: &[String],
+        fallback_kind: Option<InboxItemKind>,
+    ) -> Result<Self, String> {
+        let obj = body
+            .as_object()
+            .ok_or_else(|| "inbox node body must be a JSON object".to_string())?;
+
+        let raw_inbox_kind = match obj.get("inbox_kind") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+            Some(Value::String(_)) => return Err("inbox_kind must not be empty".into()),
+            Some(_) => return Err("inbox_kind must be a string".into()),
+        };
+        let raw_legacy_kind = match obj.get("kind") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+            Some(Value::String(_)) => None,
+            Some(_) => return Err("inbox kind must be a string".into()),
+        };
+
+        let inbox_kind = match (raw_inbox_kind, raw_legacy_kind) {
+            (Some(ik), Some(lk)) => {
+                let primary = InboxItemKind::parse(ik)?;
+                if primary != InboxItemKind::Digest {
+                    let legacy = InboxItemKind::parse(lk)?;
+                    if legacy != primary {
+                        return Err(format!(
+                            "conflicting inbox_kind '{}' and kind '{}'",
+                            primary.as_str(),
+                            legacy.as_str()
+                        ));
+                    }
+                }
+                primary
+            }
+            (Some(ik), None) => InboxItemKind::parse(ik)?,
+            (None, Some(lk)) => match InboxItemKind::parse(lk) {
+                Ok(k) => k,
+                Err(_) if fallback_kind == Some(InboxItemKind::Digest) => InboxItemKind::Digest,
+                Err(e) => return Err(e),
+            },
+            (None, None) => fallback_kind
+                .ok_or_else(|| "inbox node missing required 'inbox_kind'".to_string())?,
+        };
+
+        let body_status = match obj.get("status") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(s)) => Some(InboxItemStatus::parse(s)?),
+            Some(_) => return Err("inbox status must be a string".into()),
+        };
+        let tag_status = InboxItemStatus::from_status_tags(tags)?;
+        let status = match (body_status, tag_status) {
+            (Some(bs), Some(ts)) if bs != ts => {
+                return Err(format!(
+                    "conflicting inbox status '{}' vs tag '{}'",
+                    bs.as_str(),
+                    ts.status_tag()
+                ));
+            }
+            (Some(bs), _) => bs,
+            (None, Some(ts)) => ts,
+            (None, None) => InboxItemStatus::Pending,
+        };
+
+        let raw_blocked_kind = match obj.get("blocked_kind") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err("inbox blocked_kind must be a string".into()),
+        };
+        let blocked_kind = normalize_blocked_kind(raw_blocked_kind, inbox_kind.as_str());
+
+        let body_attention = match obj.get("attention_reason") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(s)) => Some(AttentionReason::parse(s)?),
+            Some(_) => return Err("inbox attention_reason must be a string".into()),
+        };
+        let tag_attention = AttentionReason::from_tags(tags)?;
+        let attention_reason = match (body_attention, tag_attention) {
+            (Some(ba), Some(ta)) if ba != ta => {
+                return Err(format!(
+                    "conflicting inbox attention_reason '{}' vs tag '{}'",
+                    ba.as_str(),
+                    ta.tag_str()
+                ));
+            }
+            (Some(ba), _) => ba,
+            (None, Some(ta)) => ta,
+            (None, None) => inbox_kind.infer_attention_reason(Some(blocked_kind.as_str())),
+        };
+
+        let mut payload = obj.clone();
+        for reserved in ["inbox_kind", "status", "attention_reason", "blocked_kind"] {
+            payload.remove(reserved);
+        }
+
+        Ok(Self {
+            inbox_kind,
+            status,
+            attention_reason,
+            blocked_kind,
+            payload,
+        })
+    }
+
+    /// Decodes a Store [`Node`] (canonical typed [`InboxNode`] or legacy pre-schema `inbox` /
+    /// `digest` row) without panics or silent error swallowing.
+    pub fn from_node_compat(node: &Node) -> Result<Self, String> {
+        if !Self::is_inbox_or_digest_node(node) {
+            return Err(format!(
+                "node '{}' has tags {:?}, expected '{INBOX_NODE_KIND}'",
+                node.id, node.tags
+            ));
+        }
+        let fallback = if node.has_tag(INBOX_KIND_DIGEST) && !node.has_tag(INBOX_NODE_KIND) {
+            Some(InboxItemKind::Digest)
+        } else {
+            Some(InboxItemKind::InputRequest)
+        };
+        Self::from_body_compat(&node.body, &node.tags, fallback)
+            .map_err(|e| format!("inbox node '{}': {e}", node.id))
+    }
+
+    /// Transitions this [`InboxNode`] to `next_status` and produces the canonical `(tags, body)`
+    /// pair preserving all non-status/non-attention tags (such as wait-target and `channel:*` tags).
+    pub fn transition_tags_and_body(
+        &mut self,
+        existing_tags: &[String],
+        next_status: InboxItemStatus,
+    ) -> Result<(Vec<String>, Value), String> {
+        self.status = next_status;
+        let tags = canonical_inbox_tags(existing_tags, self.status, self.attention_reason)?;
+        let body = self.to_body()?;
+        Ok((tags, body))
+    }
+}
+
+impl TypedNode for InboxNode {
+    const KIND: &'static str = INBOX_NODE_KIND;
+
+    fn schema() -> NodeSchema {
+        let schema_json = json!({
+            "type": "object",
+            "required": ["inbox_kind", "status", "attention_reason"],
+            "properties": {
+                "inbox_kind": {
+                    "type": "string",
+                    "enum": InboxItemKind::ALL.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+                },
+                "status": {
+                    "type": "string",
+                    "enum": InboxItemStatus::ALL_STATUS_TAGS
+                        .iter()
+                        .filter_map(|s| s.strip_prefix("status:"))
+                        .collect::<Vec<_>>(),
+                },
+                "attention_reason": {
+                    "type": "string",
+                    "enum": AttentionReason::ALL.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+                },
+                "blocked_kind": { "type": "string", "minLength": 1 },
+            },
+            "additionalProperties": true,
+        });
+        NodeSchema::new(NodeKind::new(INBOX_NODE_KIND).expect("valid inbox NodeKind"))
+            .with_required_fields(["inbox_kind", "status", "attention_reason"])
+            .with_allowed_status_tags(InboxItemStatus::ALL_STATUS_TAGS.iter().copied())
+            .with_require_status_tag(true)
+            .with_json_schema(schema_json)
+    }
+
+    fn extra_tags(&self) -> Vec<String> {
+        if self.status.is_pending() {
+            vec![
+                self.status.status_tag().to_string(),
+                self.attention_reason.to_tag(),
+            ]
+        } else {
+            vec![self.status.status_tag().to_string()]
+        }
+    }
+}
+
+/// Canonical typed directed edge (`kind = "inbox_for"`) linking an [`InboxNode`] (`inbox`) to the
+/// subject Store entity (`task`, `goal`, `message`, `feedback`, `knowledge`, `digest`, `branch`,
+/// `request`) or actor (`human:*`, `agent:*`, `role:*`) it concerns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InboxSubjectEdge;
+
+impl TypedEdge for InboxSubjectEdge {
+    const KIND: &'static str = EDGE_KIND_INBOX_FOR;
+
+    fn schema() -> EdgeSchema {
+        EdgeSchema::new(
+            EdgeKind::new(EDGE_KIND_INBOX_FOR).expect("valid inbox_for EdgeKind"),
+            [NodeKind::new(INBOX_NODE_KIND).expect("valid inbox NodeKind")],
+            INBOX_SUBJECT_NODE_KINDS
+                .iter()
+                .map(|k| NodeKind::new(*k).expect("valid inbox_for target NodeKind")),
+        )
+        .with_to_actors([
+            ActorHandleKind::Human,
+            ActorHandleKind::Agent,
+            ActorHandleKind::Role,
+        ])
+    }
+}
+
+/// [`GraphSchemaProvider`] registering [`InboxNode`] and [`InboxSubjectEdge`] in O(1) inside
+/// `ProtectedWrites` with zero additional `store.commit.before` hooks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InboxGraphSchemas;
+
+impl GraphSchemaProvider for InboxGraphSchemas {
+    fn register_graph_schemas(&self, registry: &mut GraphSchemaRegistry) -> Result<(), String> {
+        register_inbox_graph_schemas(registry)
+    }
+}
+
+/// Registers [`InboxNode`] (`inbox`) and [`InboxSubjectEdge`] (`inbox_for`) into `registry`.
+pub fn register_inbox_graph_schemas(registry: &mut GraphSchemaRegistry) -> Result<(), String> {
+    registry.register_typed_node::<InboxNode>()?;
+    registry.register_typed_edge::<InboxSubjectEdge>()?;
+    Ok(())
+}
+
+/// Computes canonical normalized tags for an inbox (or legacy standalone `digest`) node: preserves
+/// its primary kind and all non-`status:*`/non-`attention:*` tags (e.g. wait-target tags), attaches the
+/// single `status:<status>` tag, and carries `attention:<reason>` iff `status.is_pending()`.
+pub fn canonical_inbox_tags(
+    existing_tags: &[String],
+    status: InboxItemStatus,
+    attention_reason: AttentionReason,
+) -> Result<Vec<String>, String> {
+    let mut raw: Vec<String> = existing_tags
+        .iter()
+        .filter(|t| !t.starts_with("status:") && !t.starts_with(ATTENTION_TAG_PREFIX))
+        .cloned()
+        .collect();
+    if !raw.iter().any(|t| t == INBOX_NODE_KIND || t == INBOX_KIND_DIGEST) {
+        raw.push(INBOX_NODE_KIND.to_string());
+    }
+    raw.push(status.status_tag().to_string());
+    if status.is_pending() {
+        raw.push(attention_reason.to_tag());
+    }
+    normalize_tags(&raw)
+}
 
 pub fn normalize_blocked_kind(explicit: Option<&str>, inbox_kind: &str) -> String {
     if let Some(b) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
@@ -39,97 +729,256 @@ pub fn normalize_blocked_kind(explicit: Option<&str>, inbox_kind: &str) -> Strin
     }
 }
 
-pub fn create_review_request_inbox_node(
-    store: &Store,
-    actor: &str,
-    title: &str,
-    prompt: &str,
-    target_ref: Option<&str>,
-    metadata: Option<Value>,
-) -> Result<(String, u64), String> {
-    let eff_actor = if actor.trim().is_empty() { "agent" } else { actor.trim() };
-    let eff_title = validate_non_empty("title", title)?.to_string();
-    let eff_prompt =
-        if prompt.trim().is_empty() { eff_title.clone() } else { prompt.trim().to_string() };
-    let target_str = target_ref.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    create_inbox_node_and_emit(
-        store,
-        InboxCreateSpec {
-            id_prefix: "inbox_rev",
-            node_owner: eff_actor.to_string(),
-            event_kind: REVIEW_REQUESTED_EVENT.to_string(),
-            event_actor: eff_actor.to_string(),
-            handles: vec!["role:human".into(), format!("agent:{eff_actor}")],
-        },
-        move |id| {
-            let mut body = json!({
-                "kind": INBOX_KIND_REVIEW_REQUEST,
-                "inbox_kind": INBOX_KIND_REVIEW_REQUEST,
-                "blocked_kind": INBOX_KIND_REVIEW_REQUEST,
-                "request_id": id,
-                "agent": eff_actor,
-                "principal": eff_actor,
-                "title": eff_title,
-                "prompt": eff_prompt,
-                "status": "pending",
-            });
-            if let Some(t) = &target_str {
-                body["target_ref"] = json!(t);
-            }
-            if let Some(m) = &metadata {
-                if !m.is_null() {
-                    body["metadata"] = m.clone();
-                }
-            }
-            body
-        },
-    )
+/// Returns the first linked subject [`Handle`] referenced by an outgoing [`InboxSubjectEdge`]
+/// (`inbox_for`) on `inbox_id`, if any.
+pub fn inbox_subject_handle(store: &Store, inbox_id: &str) -> Result<Option<Handle>, String> {
+    let edges = store.edges_typed::<InboxSubjectEdge>(Some(inbox_id), None)?;
+    Ok(edges.into_iter().next().map(|e| e.dst))
 }
 
-pub fn create_digest_inbox_node(
+/// Request payload for opening a canonical [`InboxItemKind::DecisionRequest`] [`InboxNode`].
+#[derive(Debug, Clone)]
+pub struct DecisionInboxReq {
+    pub decision_kind: DecisionPromptKind,
+    pub question: String,
+    pub title: Option<String>,
+    pub context: Option<String>,
+    pub options: Vec<String>,
+    pub requested_by: String,
+    pub target_handles: Vec<String>,
+    pub subject: Option<Handle>,
+    pub metadata: Option<Value>,
+}
+
+/// Opens a canonical pending [`InboxItemKind::DecisionRequest`] [`InboxNode`] (`attention_reason =
+/// "decision"`), emits [`DECISION_REQUESTED_EVENT`], and links `req.subject` via
+/// [`InboxSubjectEdge`] (`inbox_for`) in one atomic commit.
+pub fn create_decision_inbox_node(
     store: &Store,
-    actor: &str,
-    title: &str,
-    summary: &str,
-    source: Option<&str>,
-    metadata: Option<Value>,
+    req: DecisionInboxReq,
 ) -> Result<(String, u64), String> {
-    let eff_actor = if actor.trim().is_empty() { "cron" } else { actor.trim() };
-    let eff_title = validate_non_empty("title", title)?.to_string();
-    let eff_summary = validate_non_empty("summary", summary)?.to_string();
-    let eff_source =
-        source.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("cron").to_string();
-    create_inbox_node_and_emit(
-        store,
-        InboxCreateSpec {
-            id_prefix: "inbox_dig",
-            node_owner: eff_actor.to_string(),
-            event_kind: DIGEST_CREATED_EVENT.to_string(),
-            event_actor: eff_actor.to_string(),
-            handles: vec!["role:human".into(), format!("agent:{eff_actor}")],
+    let question = validate_non_empty("decision question", &req.question)?.to_string();
+    let requested_by = canonical_caller_principal(validate_non_empty(
+        "decision requested_by",
+        &req.requested_by,
+    )?)?;
+    let mut clean_options: Vec<String> = Vec::with_capacity(req.options.len());
+    for opt in &req.options {
+        let trimmed = opt.trim();
+        if trimmed.is_empty() {
+            return Err("decision options must not contain empty strings".into());
+        }
+        if !clean_options.iter().any(|o| o == trimmed) {
+            clean_options.push(trimmed.to_string());
+        }
+    }
+    if req.decision_kind == DecisionPromptKind::Choice && clean_options.len() < 2 {
+        return Err("choice decision requires at least 2 distinct non-empty options".into());
+    }
+    let handles = if req.target_handles.is_empty() {
+        vec!["role:human".to_string(), requested_by.clone()]
+    } else {
+        req.target_handles
+    };
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let context = req
+        .context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let metadata = req.metadata.filter(|v| !v.is_null());
+    let subject_ref = req.subject.as_ref().map(|h| match h {
+        Handle::Node(id) => id.clone(),
+        other => other.to_string(),
+    });
+    let created_at = store.now_ms();
+    let dkind = req.decision_kind;
+
+    let spec = InboxCreateSpec {
+        id_prefix: "inbox_decision",
+        node_owner: requested_by.clone(),
+        event_kind: DECISION_REQUESTED_EVENT.to_string(),
+        event_actor: requested_by.clone(),
+        handles,
+    };
+
+    create_typed_inbox_node_and_emit(store, spec, req.subject, move |id| {
+        let mut node = InboxNode::pending(InboxItemKind::DecisionRequest)
+            .with_field("request_id", json!(id))
+            .with_field("decision_kind", json!(dkind.as_str()))
+            .with_field("prompt", json!(question))
+            .with_field("principal", json!(requested_by))
+            .with_field("requested_by", json!(requested_by))
+            .with_field("created_at", json!(created_at));
+        if !clean_options.is_empty() {
+            node.payload.insert("options".into(), json!(clean_options));
+        }
+        if let Some(ref t) = title {
+            node.payload.insert("title".into(), json!(t));
+        }
+        if let Some(ref c) = context {
+            node.payload.insert("context".into(), json!(c));
+        }
+        if let Some(ref sr) = subject_ref {
+            node.payload.insert("target_ref".into(), json!(sr));
+        }
+        if let Some(ref m) = metadata {
+            node.payload.insert("metadata".into(), m.clone());
+        }
+        node
+    })
+}
+
+/// Validates a human decision answer against a `decision_request` [`InboxNode`]'s canonical
+/// non-empty and [`DecisionPromptKind::Choice`] / `options` constraints, returning the trimmed
+/// answer string on success.
+pub fn validate_decision_answer(inbox: &InboxNode, raw_answer: &str) -> Result<String, String> {
+    let ans = raw_answer.trim();
+    if ans.is_empty() {
+        return Err("decision response requires non-empty 'answer'".to_string());
+    }
+    let dkind = inbox
+        .payload
+        .get("decision_kind")
+        .and_then(Value::as_str)
+        .map(DecisionPromptKind::parse)
+        .transpose()?;
+    let allowed_opts: Vec<&str> = inbox
+        .payload
+        .get("options")
+        .or_else(|| inbox.payload.get("choices"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if (dkind == Some(DecisionPromptKind::Choice) || !allowed_opts.is_empty())
+        && !allowed_opts.is_empty()
+        && !allowed_opts.contains(&ans)
+    {
+        return Err(format!(
+            "decision answer '{ans}' is not one of allowed options {allowed_opts:?}"
+        ));
+    }
+    Ok(ans.to_string())
+}
+
+/// Resolves or cancels a pending [`InboxItemKind::DecisionRequest`] [`InboxNode`] atomically with
+/// CAS protection, validating `choice` options, preserving creator `node.owner`, flipping
+/// `status:pending -> status:responded|cancelled`, clearing `attention:decision`, and emitting
+/// [`DECISION_RESOLVED_EVENT`].
+pub fn resolve_decision_inbox_node(
+    store: &Store,
+    caller: &Caller,
+    node_id: &str,
+    answer: Option<&str>,
+    cancelled: bool,
+) -> Result<Node, String> {
+    if !caller.is_human() {
+        return Err("only human callers may resolve decision requests".into());
+    }
+    let node = store
+        .node_get(node_id)
+        .map_err(|e| e.to_string())?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| format!("decision inbox item '{node_id}' not found"))?;
+    if !node.has_tag(INBOX_NODE_KIND) || node.has_tag("task") {
+        return Err(format!(
+            "node '{node_id}' has tags {:?}, expected '{INBOX_NODE_KIND}'",
+            node.tags
+        ));
+    }
+    let mut inbox = InboxNode::from_node_compat(&node)?;
+    if inbox.inbox_kind != InboxItemKind::DecisionRequest {
+        return Err(format!(
+            "inbox item '{node_id}' has kind '{}', expected '{INBOX_KIND_DECISION_REQUEST}'",
+            inbox.inbox_kind.as_str()
+        ));
+    }
+    if !inbox.status.is_pending() {
+        return Err(format!(
+            "decision '{node_id}' already resolved (status '{}')",
+            inbox.status.as_str()
+        ));
+    }
+
+    let resolved_at_ms = store.now_ms();
+    let requester = inbox
+        .payload
+        .get("requested_by")
+        .or_else(|| inbox.payload.get("principal"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (next_status, clean_answer) = if cancelled {
+        (InboxItemStatus::Cancelled, None)
+    } else {
+        let raw = answer
+            .ok_or_else(|| "decision response requires non-empty 'answer'".to_string())?;
+        let ans = validate_decision_answer(&inbox, raw)?;
+        (InboxItemStatus::Responded, Some(ans))
+    };
+
+    inbox.payload.insert("resolved_by".into(), json!(caller.principal));
+    inbox.payload.insert("resolved_at".into(), json!(resolved_at_ms));
+    let response_val = if cancelled {
+        json!({ "cancelled": true })
+    } else {
+        let ans = clean_answer.as_deref().unwrap_or_default();
+        inbox.payload.insert("answer".into(), json!(ans));
+        json!({ "text": ans, "value": ans })
+    };
+    inbox.payload.insert("response".into(), response_val.clone());
+
+    let (next_tags, new_body) = inbox.transition_tags_and_body(&node.tags, next_status)?;
+    let mut handles = vec![format!("node:{}", node.id)];
+    if let Some(ref req_by) = requester {
+        if let Ok(canon) = canonical_caller_principal(req_by) {
+            handles.push(canon);
+        }
+    }
+    let pre = [Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
+    let ops = [
+        CommitOp::PutNode {
+            id: Some(node.id.clone()),
+            tags: next_tags,
+            owner: node.owner.clone(),
+            body: new_body,
         },
-        move |id| {
-            let mut body = json!({
-                "kind": INBOX_KIND_DIGEST,
-                "inbox_kind": INBOX_KIND_DIGEST,
-                "blocked_kind": INBOX_KIND_DIGEST,
-                "request_id": id,
-                "agent": eff_actor,
-                "principal": eff_actor,
-                "title": eff_title,
-                "prompt": eff_summary,
-                "summary": eff_summary,
-                "source": eff_source,
-                "status": "pending",
-            });
-            if let Some(m) = &metadata {
-                if !m.is_null() {
-                    body["metadata"] = m.clone();
-                }
-            }
-            body
+        CommitOp::EmitEvent {
+            kind: DECISION_RESOLVED_EVENT.into(),
+            actor: caller.principal.clone(),
+            target: node.id.clone(),
+            payload: json!({
+                "node_id": node.id,
+                "request_id": node.id,
+                "status": next_status.as_str(),
+                "cancelled": cancelled,
+                "answer": clean_answer,
+                "response": response_val,
+                "resolved_by": caller.principal,
+                "resolved_at": resolved_at_ms,
+                "handles": handles,
+            }),
         },
-    )
+    ];
+    store.commit_as(caller, &pre, &ops).map_err(|e| e.to_string())?;
+    store
+        .node_get(&node.id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("node '{}' missing after commit", node.id))
 }
 
 pub fn resolve_review_inbox_node(
@@ -157,104 +1006,74 @@ pub fn resolve_review_inbox_node(
         .map_err(|e| e.to_string())?
         .filter(|n| !n.deleted)
         .ok_or_else(|| format!("review inbox item '{node_id}' not found"))?;
-    let is_task = node.has_tag("task");
-    if is_task {
-        let cur_status = node.body["status"].as_str().unwrap_or("").trim();
-        if !cur_status.eq_ignore_ascii_case("in_review") {
-            return Err(format!("task '{node_id}' is '{cur_status}', not 'in_review'"));
-        }
-    } else if node.has_tag(INBOX_NODE_KIND) {
-        let inbox_kind = node.body["inbox_kind"]
-            .as_str()
-            .or_else(|| node.body["kind"].as_str())
-            .unwrap_or("")
-            .trim();
-        if !inbox_kind.eq_ignore_ascii_case(INBOX_KIND_REVIEW_REQUEST) {
-            return Err(format!(
-                "inbox item '{node_id}' has kind '{inbox_kind}', expected '{INBOX_KIND_REVIEW_REQUEST}'"
-            ));
-        }
-        let cur_status = node.body["status"].as_str().unwrap_or("pending").trim();
-        if !cur_status.eq_ignore_ascii_case("pending") {
-            return Err(format!(
-                "inbox review '{node_id}' already resolved (status '{cur_status}')"
-            ));
-        }
-    } else {
+    if node.has_tag("task") {
         return Err(format!(
-            "node '{node_id}' has tags {:?}, expected 'task' or '{INBOX_NODE_KIND}'",
+            "task '{node_id}' reviews must be routed through canonical task_review"
+        ));
+    }
+    if !node.has_tag(INBOX_NODE_KIND) {
+        return Err(format!(
+            "node '{node_id}' has tags {:?}, expected '{INBOX_NODE_KIND}'",
             node.tags
+        ));
+    }
+    let mut inbox = InboxNode::from_node_compat(&node)?;
+    if inbox.inbox_kind != InboxItemKind::ReviewRequest {
+        return Err(format!(
+            "inbox item '{node_id}' has kind '{}', expected '{INBOX_KIND_REVIEW_REQUEST}'",
+            inbox.inbox_kind.as_str()
+        ));
+    }
+    if let Some(tid) = inbox
+        .payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Err(format!(
+            "inbox review '{node_id}' targets task '{tid}' and must be routed through canonical task_review"
+        ));
+    }
+    if !inbox.status.is_pending() {
+        return Err(format!(
+            "inbox review '{node_id}' already resolved (status '{}')",
+            inbox.status.as_str()
+        ));
+    }
+    if clean_verdict == "approve"
+        && node.owner.trim().eq_ignore_ascii_case(caller.principal.trim())
+    {
+        return Err(format!(
+            "self-approval forbidden on '{node_id}': '{}' is the review requester",
+            caller.principal
         ));
     }
 
     let resolved_at_ms = epoch_now_ms();
-    let mut new_body = node.body.clone();
-    let Some(obj) = new_body.as_object_mut() else {
-        return Err(format!("node '{node_id}' body is not a JSON object"));
-    };
-
-    let event_kind = if is_task {
-        let mut reviews =
-            obj.get("reviews").and_then(Value::as_array).cloned().unwrap_or_default();
-        reviews.push(json!({
-            "reviewer": caller.principal,
-            "verdict": clean_verdict,
-            "comment": clean_comment,
-            "at": resolved_at_ms,
-        }));
-        let required = obj.get("required_approvals").and_then(Value::as_u64).unwrap_or(1).max(1);
-        let mut latest_by_reviewer = std::collections::BTreeMap::<String, String>::new();
-        for rev in &reviews {
-            let Some(reviewer) = rev["reviewer"].as_str().map(str::trim).filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let Some(v) = rev["verdict"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            latest_by_reviewer.insert(reviewer.to_ascii_lowercase(), v.to_ascii_lowercase());
-        }
-        let distinct_approvals =
-            latest_by_reviewer.values().filter(|v| v.as_str() == "approve").count() as u64;
-        let outstanding_changes =
-            latest_by_reviewer.values().filter(|v| v.as_str() == "changes").count();
-        let next_status = if clean_verdict == "changes" {
-            "in_progress"
-        } else if distinct_approvals >= required && outstanding_changes == 0 {
-            "approved"
-        } else {
-            "in_review"
-        };
-        obj.insert("reviews".into(), json!(reviews));
-        obj.insert("status".into(), json!(next_status));
-        obj.insert("resolved_by".into(), json!(caller.principal));
-        obj.insert("resolved_at".into(), json!(resolved_at_ms));
-        TASK_REVIEWED_EVENT
-    } else {
-        obj.insert("status".into(), json!("resolved"));
-        obj.insert("verdict".into(), json!(clean_verdict));
-        if let Some(c) = &clean_comment {
-            obj.insert("comment".into(), json!(c));
-        }
-        obj.insert("resolved_by".into(), json!(caller.principal));
-        obj.insert("resolved_at".into(), json!(resolved_at_ms));
-        obj.insert(
-            "response".into(),
-            json!({ "verdict": clean_verdict, "comment": clean_comment }),
-        );
-        REVIEW_RESPONDED_EVENT
-    };
+    inbox.payload.insert("verdict".into(), json!(clean_verdict));
+    if let Some(c) = &clean_comment {
+        inbox.payload.insert("comment".into(), json!(c));
+    }
+    inbox.payload.insert("resolved_by".into(), json!(caller.principal));
+    inbox.payload.insert("resolved_at".into(), json!(resolved_at_ms));
+    inbox.payload.insert(
+        "response".into(),
+        json!({ "verdict": clean_verdict, "comment": clean_comment }),
+    );
+    let (next_tags, new_body) =
+        inbox.transition_tags_and_body(&node.tags, InboxItemStatus::Resolved)?;
 
     let pre = [Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
     let ops = [
         CommitOp::PutNode {
             id: Some(node.id.clone()),
-            tags: Vec::new(),
-            owner: caller.principal.clone(),
+            tags: next_tags,
+            owner: node.owner.clone(),
             body: new_body,
         },
         CommitOp::EmitEvent {
-            kind: event_kind.into(),
+            kind: REVIEW_RESPONDED_EVENT.into(),
             actor: caller.principal.clone(),
             target: node.id.clone(),
             payload: json!({
@@ -295,46 +1114,39 @@ pub fn acknowledge_digest_inbox_node(
         .map_err(|e| e.to_string())?
         .filter(|n| !n.deleted)
         .ok_or_else(|| format!("digest inbox item '{node_id}' not found"))?;
-    if node.has_tag(INBOX_NODE_KIND) {
-        let inbox_kind = node.body["inbox_kind"]
-            .as_str()
-            .or_else(|| node.body["kind"].as_str())
-            .unwrap_or("")
-            .trim();
-        if !inbox_kind.eq_ignore_ascii_case(INBOX_KIND_DIGEST) {
-            return Err(format!(
-                "inbox item '{node_id}' has kind '{inbox_kind}', expected '{INBOX_KIND_DIGEST}'"
-            ));
-        }
-    } else if !node.has_tag(INBOX_KIND_DIGEST) {
+    if !node.has_tag(INBOX_NODE_KIND) && !node.has_tag(INBOX_KIND_DIGEST) {
         return Err(format!(
             "node '{node_id}' has tags {:?}, expected '{INBOX_KIND_DIGEST}' or '{INBOX_NODE_KIND}'",
             node.tags
         ));
     }
-    let cur_status = node.body["status"].as_str().unwrap_or("pending").trim();
-    if !cur_status.eq_ignore_ascii_case("pending") {
+    let mut inbox = InboxNode::from_node_compat(&node)?;
+    if inbox.inbox_kind != InboxItemKind::Digest {
         return Err(format!(
-            "digest '{node_id}' already resolved (status '{cur_status}')"
+            "inbox item '{node_id}' has kind '{}', expected '{INBOX_KIND_DIGEST}'",
+            inbox.inbox_kind.as_str()
+        ));
+    }
+    if !inbox.status.is_pending() {
+        return Err(format!(
+            "digest '{node_id}' already resolved (status '{}')",
+            inbox.status.as_str()
         ));
     }
     let resolved_at_ms = epoch_now_ms();
-    let mut new_body = node.body.clone();
-    let Some(obj) = new_body.as_object_mut() else {
-        return Err(format!("node '{node_id}' body is not a JSON object"));
-    };
-    obj.insert("status".into(), json!("resolved"));
-    obj.insert("action".into(), json!(clean_action));
-    obj.insert("resolved_by".into(), json!(caller.principal));
-    obj.insert("resolved_at".into(), json!(resolved_at_ms));
-    obj.insert("response".into(), json!({ "action": clean_action }));
+    inbox.payload.insert("action".into(), json!(clean_action));
+    inbox.payload.insert("resolved_by".into(), json!(caller.principal));
+    inbox.payload.insert("resolved_at".into(), json!(resolved_at_ms));
+    inbox.payload.insert("response".into(), json!({ "action": clean_action }));
+    let (next_tags, new_body) =
+        inbox.transition_tags_and_body(&node.tags, InboxItemStatus::Resolved)?;
 
     let pre = [Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
     let ops = [
         CommitOp::PutNode {
             id: Some(node.id.clone()),
-            tags: Vec::new(),
-            owner: caller.principal.clone(),
+            tags: next_tags,
+            owner: node.owner.clone(),
             body: new_body,
         },
         CommitOp::EmitEvent {
@@ -371,13 +1183,14 @@ pub enum InboxWaitOutcome<T> {
     Rejected(String),
 }
 
-/// Allocates a unique `kind = "inbox"` node ID with CAS `NodeVersion { expected: 0 }` retry,
-/// persists the node, and emits the initial `StoreEvent` in a single atomic `Store::commit`.
-/// Returns `(inbox_id, commit_head_seq)`.
-pub fn create_inbox_node_and_emit(
+/// Allocates a unique canonical [`InboxNode`] ID with CAS `NodeVersion { expected: 0 }` retry,
+/// persists the typed node (with `status:*` + `attention:*` tags), optional [`InboxSubjectEdge`]
+/// (`inbox_for`), and the initial `StoreEvent` in a single atomic `Store::commit`.
+pub fn create_typed_inbox_node_and_emit(
     store: &Store,
     spec: InboxCreateSpec,
-    build_body: impl Fn(&str) -> Value,
+    subject: Option<Handle>,
+    build_node: impl Fn(&str) -> InboxNode,
 ) -> Result<(String, u64), String> {
     let node_owner = validate_non_empty("inbox node_owner", &spec.node_owner)?.to_string();
     let event_kind = validate_non_empty("inbox event_kind", &spec.event_kind)?.to_string();
@@ -401,7 +1214,8 @@ pub fn create_inbox_node_and_emit(
                 .unwrap_or(attempt as u64 + 1);
             candidate = format!("{}_{}", spec.id_prefix, suffix);
         }
-        let body = build_body(&candidate);
+        let inbox = build_node(&candidate);
+        let body = inbox.to_body()?;
 
         let mut event_payload = body.clone();
         if let Some(obj) = event_payload.as_object_mut() {
@@ -426,20 +1240,25 @@ pub fn create_inbox_node_and_emit(
         } else {
             canonical_caller_principal(&node_owner)?
         };
-        let ops = [
-            CommitOp::PutNode {
-                id: Some(candidate.clone()),
-                tags: vec![INBOX_NODE_KIND.into()],
-                owner: owner_principal.clone(),
-                body,
-            },
-            CommitOp::EmitEvent {
-                kind: event_kind.clone(),
-                actor: commit_principal.clone(),
-                target: candidate.clone(),
-                payload: event_payload,
-            },
-        ];
+        let mut ops = Vec::with_capacity(3);
+        ops.push(CommitOp::put_typed_node(
+            Some(candidate.clone()),
+            &owner_principal,
+            &inbox,
+        )?);
+        if let Some(ref subj) = subject {
+            ops.push(CommitOp::put_typed_edge::<InboxSubjectEdge>(
+                &commit_principal,
+                candidate.clone(),
+                subj.clone(),
+            )?);
+        }
+        ops.push(CommitOp::EmitEvent {
+            kind: event_kind.clone(),
+            actor: commit_principal.clone(),
+            target: candidate.clone(),
+            payload: event_payload,
+        });
         match store.commit_as(&Caller::new(&commit_principal), &pre, &ops) {
             Ok(res) => return Ok((candidate, res.head_seq)),
             Err(CommitError::PreconditionFailed(_)) if attempt + 1 < MAX_INBOX_ALLOC_ATTEMPTS => {
@@ -451,6 +1270,22 @@ pub fn create_inbox_node_and_emit(
     Err(format!(
         "exhausted {MAX_INBOX_ALLOC_ATTEMPTS} attempts allocating unique inbox node id"
     ))
+}
+
+/// Value-builder convenience over [`create_typed_inbox_node_and_emit`]: validates and normalizes
+/// the built JSON object into a canonical [`InboxNode`] before committing.
+pub fn create_inbox_node_and_emit(
+    store: &Store,
+    spec: InboxCreateSpec,
+    build_body: impl Fn(&str) -> Value,
+) -> Result<(String, u64), String> {
+    let probe = build_body("__probe_inbox_id");
+    InboxNode::from_body_compat(&probe, &[], None)?;
+    create_typed_inbox_node_and_emit(store, spec, None, move |id| {
+        let raw = build_body(id);
+        InboxNode::from_body_compat(&raw, &[], None)
+            .expect("inbox body validated on probe id must parse identically")
+    })
 }
 
 pub fn event_targets_inbox(ev: &StoreEvent, inbox_id: &str) -> bool {
@@ -478,35 +1313,53 @@ async fn read_inbox_snapshot(
     .map_err(|e| format!("inbox watch task failed: {e}"))?
 }
 
-fn best_effort_mark_terminal(store: &Store, caller: &Caller, inbox_id: &str, status: &str) {
-    let Ok(Some(node)) = store.node_get(inbox_id) else {
-        return;
-    };
-    if node.deleted || node.body["status"].as_str() != Some("pending") {
-        return;
-    }
-    let mut next_body = node.body.clone();
-    next_body["status"] = json!(status);
-    let _ = store.commit_as(
-        caller,
-        &[Precondition::NodeVersion {
-            id: inbox_id.to_string(),
-            expected: node.version,
-        }],
-        &[CommitOp::PutNode {
+fn best_effort_mark_terminal(
+    store: &Store,
+    caller: &Caller,
+    inbox_id: &str,
+    status: InboxItemStatus,
+) {
+    for _ in 0..MAX_TERMINAL_MARK_ATTEMPTS {
+        let Ok(Some(node)) = store.node_get(inbox_id) else {
+            return;
+        };
+        if node.deleted {
+            return;
+        }
+        let Ok(mut inbox) = InboxNode::from_node_compat(&node) else {
+            return;
+        };
+        if !inbox.status.is_pending() {
+            return;
+        }
+        let Ok((next_tags, next_body)) = inbox.transition_tags_and_body(&node.tags, status) else {
+            return;
+        };
+        let ops = [CommitOp::PutNode {
             id: Some(inbox_id.to_string()),
-            tags: node.tags,
-            owner: caller.principal.clone(),
+            tags: next_tags,
+            owner: node.owner.clone(),
             body: next_body,
-        }],
-    );
+        }];
+        match store.commit_as(
+            caller,
+            &[Precondition::NodeVersion {
+                id: inbox_id.to_string(),
+                expected: node.version,
+            }],
+            &ops,
+        ) {
+            Err(CommitError::PreconditionFailed(_)) => continue,
+            _ => return,
+        }
+    }
 }
 
 async fn best_effort_mark_terminal_async(
     store: &Store,
     caller: &Caller,
     inbox_id: &str,
-    status: &'static str,
+    status: InboxItemStatus,
 ) {
     let store = store.clone();
     let caller = caller.clone();
@@ -529,9 +1382,9 @@ impl Drop for InboxPendingGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             let status = if Instant::now() >= self.deadline {
-                "expired"
+                InboxItemStatus::Expired
             } else {
-                "cancelled"
+                InboxItemStatus::Cancelled
             };
             let store = self.store.clone();
             let caller = self.caller.clone();
@@ -620,13 +1473,20 @@ pub(crate) async fn wait_for_inbox_resolution_until<T>(
         if let Some(tok) = cancel {
             if tok.is_cancelled() {
                 guard.active = false;
-                best_effort_mark_terminal_async(store, caller, inbox_id, "cancelled").await;
+                best_effort_mark_terminal_async(
+                    store,
+                    caller,
+                    inbox_id,
+                    InboxItemStatus::Cancelled,
+                )
+                .await;
                 return Err("cancelled".into());
             }
         }
         if Instant::now() >= deadline {
             guard.active = false;
-            best_effort_mark_terminal_async(store, caller, inbox_id, "expired").await;
+            best_effort_mark_terminal_async(store, caller, inbox_id, InboxItemStatus::Expired)
+                .await;
             return Err("deadline exceeded".into());
         }
 
@@ -647,7 +1507,13 @@ pub(crate) async fn wait_for_inbox_resolution_until<T>(
                 }
             } => {
                 guard.active = false;
-                best_effort_mark_terminal_async(store, caller, inbox_id, "cancelled").await;
+                best_effort_mark_terminal_async(
+                    store,
+                    caller,
+                    inbox_id,
+                    InboxItemStatus::Cancelled,
+                )
+                .await;
                 return Err("cancelled".into());
             }
             _ = &mut sleep_fut => {
@@ -657,7 +1523,13 @@ pub(crate) async fn wait_for_inbox_resolution_until<T>(
                     InboxWaitOutcome::Resolved(v) => return Ok(v),
                     InboxWaitOutcome::Rejected(err) => return Err(err),
                     InboxWaitOutcome::Pending => {
-                        best_effort_mark_terminal_async(store, caller, inbox_id, "expired").await;
+                        best_effort_mark_terminal_async(
+                            store,
+                            caller,
+                            inbox_id,
+                            InboxItemStatus::Expired,
+                        )
+                        .await;
                         return Err("deadline exceeded".into());
                     }
                 }

@@ -38,7 +38,10 @@ import {
 } from '../core/dist/drivable.js';
 import {
   FOCUS_LAYERS,
+  getResponderChain,
+  pushFocusScope,
   resetFocusState,
+  setAnchorOwner,
 } from '../core/dist/focus.js';
 import {
   HYDRA_COALESCE_MS,
@@ -157,6 +160,114 @@ describe('M1b static boundary & legacy sdk/doors compat', () => {
     assert.equal('OneWay' in coreDoors, false);
     assert.equal('confirmOneWay' in coreDoors, false);
     assert.equal(existsSync(resolve(UI_DIR, 'sdk', 'doors.ts')), false);
+  });
+
+  it('setAnchorOwner mints collision-free IDs and keeps portaled overlays non-inert inside modal drawers (task-135)', () => {
+    resetFocusState();
+    const nodes: HTMLElement[] = [];
+    const doc = {
+      body: null as unknown as HTMLElement,
+      documentElement: null as unknown as HTMLElement,
+      activeElement: null as HTMLElement | null,
+      defaultView: null,
+      getElementById: (id: string) => nodes.find((n) => n.isConnected && n.id === id) ?? null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    } as unknown as Document;
+    const mk = (parent: HTMLElement | null, id = ''): HTMLElement => {
+      const attrs = new Map<string, string>();
+      const children: HTMLElement[] = [];
+      const el = {
+        tagName: 'DIV',
+        nodeType: 1,
+        isConnected: true,
+        id,
+        inert: false,
+        hidden: false,
+        tabIndex: 0,
+        parentElement: parent,
+        children,
+        ownerDocument: doc,
+        getAttribute: (k: string) => (k === 'id' ? el.id || null : attrs.get(k) ?? null),
+        setAttribute: (k: string, v: string) => { if (k === 'id') el.id = v; else attrs.set(k, v); },
+        removeAttribute: (k: string) => { if (k === 'id') el.id = ''; else attrs.delete(k); },
+        hasAttribute: (k: string) => (k === 'id' ? Boolean(el.id) : attrs.has(k)),
+        contains: (other: Node | null): boolean => {
+          for (let c = other as HTMLElement | null; c; c = c.parentElement) if (c === (el as unknown as HTMLElement)) return true;
+          return false;
+        },
+        querySelectorAll: () => [],
+        closest: () => null,
+        getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+        scrollIntoView: () => {},
+        focus: () => { (doc as { activeElement: HTMLElement | null }).activeElement = el as unknown as HTMLElement; },
+        blur: () => {},
+      };
+      const typed = el as unknown as HTMLElement;
+      if (parent) (parent.children as unknown as HTMLElement[]).push(typed);
+      nodes.push(typed);
+      return typed;
+    };
+    const html = mk(null);
+    const body = mk(html);
+    (doc as { documentElement: HTMLElement; body: HTMLElement }).documentElement = html;
+    (doc as { documentElement: HTMLElement; body: HTMLElement }).body = body;
+
+    const shell = mk(body);
+    const probe = mk(shell);
+    const menu = mk(body);
+    setAnchorOwner(menu, probe);
+    const cur = Number(probe.id.replace('imp-anc-', ''));
+    assert.ok(Number.isInteger(cur) && cur >= 1, `unexpected generated anchor id: ${probe.id}`);
+    const taken1 = mk(shell, `imp-anc-${cur + 1}`);
+    const taken2 = mk(shell, `imp-anc-${cur + 2}`);
+    const outsideDup = mk(shell, 'shared-anc');
+    const drawer = mk(body);
+    const btnA = mk(drawer);
+    const btnB = mk(drawer);
+    const btnDup = mk(drawer, 'shared-anc');
+
+    // Skips pre-existing IDs and never collides across consecutive calls.
+    setAnchorOwner(menu, btnA);
+    assert.ok(btnA.id && btnA.id !== taken1.id && btnA.id !== taken2.id);
+    assert.equal(menu.getAttribute('data-anchor-owner'), btnA.id);
+    setAnchorOwner(menu, btnB);
+    assert.notEqual(btnB.id, btnA.id);
+    assert.equal(doc.getElementById(btnB.id), btnB);
+
+    // Even when an earlier DOM sibling shares the same ID, direct ownership keeps the menu inside the modal drawer.
+    const drwAc = new AbortController();
+    const menuAc = new AbortController();
+    try {
+      pushFocusScope(drawer, { layer: 'drawer', trap: true, modal: true, signal: drwAc.signal });
+      assert.equal(shell.inert, true);
+      assert.equal(menu.inert, true);
+
+      setAnchorOwner(menu, btnDup);
+      assert.equal(doc.getElementById('shared-anc'), outsideDup);
+      assert.deepEqual(getResponderChain(menu).slice(0, 3), [menu, btnDup, drawer]);
+      pushFocusScope(menu, { layer: 'popover', trap: false, modal: false, signal: menuAc.signal });
+      assert.equal(menu.inert, false, 'portaled menu anchored inside modal drawer stays interactive');
+      assert.equal(shell.inert, true);
+
+      // Re-anchoring while open re-syncs inertness immediately; manual attribute override/clear still works.
+      setAnchorOwner(menu, outsideDup);
+      assert.equal(menu.inert, true);
+      setAnchorOwner(menu, btnA);
+      assert.equal(menu.inert, false);
+      menu.setAttribute('data-anchor-owner', taken1.id);
+      assert.equal(getResponderChain(menu)[1], taken1);
+      setAnchorOwner(menu, null);
+      assert.equal(menu.getAttribute('data-anchor-owner'), null);
+      assert.equal(getResponderChain(menu)[1], body);
+      assert.equal(menu.inert, true);
+    } finally {
+      menuAc.abort();
+      drwAc.abort();
+      resetFocusState();
+    }
   });
 });
 

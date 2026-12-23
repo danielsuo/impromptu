@@ -3,7 +3,9 @@
 //! and closed-task scratch directories.
 
 use crate::config::{sanitize_slug, FlywheelConfig, WorkspaceMode};
-use crate::landing_gate::{extract_cl_token, has_tag, is_done_status};
+use crate::landing_gate::{
+    extract_submitted_token, has_tag, is_done_status, is_task_or_legacy_goal,
+};
 use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::backend::epoch_now_ms;
@@ -30,7 +32,10 @@ const TAG_STANDING: &str = "standing";
 const TAG_USER_CREATED: &str = "user_created";
 const TAG_OFFLINE: &str = "offline";
 const TAG_RETIRED: &str = "retired";
+const TAG_PAGED_OUT: &str = "paged_out";
 const TAG_PREFIX_EPHEMERAL_FOR: &str = "ephemeral_for:";
+// Mirrors `impromptu_swarm::PoolBinding::GoalShepherd` without adding a `swarm` crate dep.
+const POOL_BINDING_GOAL_SHEPHERD: &str = "goal_shepherd";
 const EDGE_WORKING_ON: &str = "working_on";
 const CMD_TIMEOUT_SECS: u64 = 30;
 const NODE_QUERY_CAP: usize = 500;
@@ -110,8 +115,9 @@ impl WorkspaceCleaner {
             return Ok(Output::default());
         };
         if task_node.deleted
-            || !has_tag(&task_node.tags, "task")
+            || !is_task_or_legacy_goal(&task_node.tags)
             || !is_done_status(&task_node.tags, &task_node.body)
+            || !self.config.is_task_in_scope(&task_node.tags, &task_node.body)
         {
             return Ok(Output::default());
         }
@@ -126,13 +132,27 @@ impl WorkspaceCleaner {
         } else {
             Vec::new()
         };
-        let active_tasks = read_nodes_state(
+        let mut active_tasks = read_nodes_state(
             sf,
             &format!(
                 "nodes?tag=task&exclude_tag=status:done,status:resolved&limit={NODE_QUERY_CAP}"
             ),
         )
         .await?;
+        let mut seen_active: BTreeSet<String> =
+            active_tasks.iter().map(|n| n.id.clone()).collect();
+        for g in read_nodes_state(
+            sf,
+            &format!(
+                "nodes?tag=goal&exclude_tag=status:done,status:resolved&limit={NODE_QUERY_CAP}"
+            ),
+        )
+        .await?
+        {
+            if seen_active.insert(g.id.clone()) {
+                active_tasks.push(g);
+            }
+        }
         let working_edges = read_edges_state(sf, "edges?kind=working_on").await?;
 
         let (report, store_commits) = execute_cleanup(
@@ -249,7 +269,7 @@ pub async fn run_store_cleanup(
     };
     let active_tasks = store
         .node_query(NodeQuery {
-            tags: vec!["task".to_string()],
+            any_tags: vec!["task".to_string(), "goal".to_string()],
             exclude_tags: vec!["status:done".to_string(), "status:resolved".to_string()],
             limit: Some(NODE_QUERY_CAP),
             ..NodeQuery::default()
@@ -260,14 +280,31 @@ pub async fn run_store_cleanup(
             Some(n) if !n.deleted => vec![n],
             _ => Vec::new(),
         },
-        None => store
-            .node_query(NodeQuery {
-                tags: vec!["task".to_string()],
-                any_tags: vec!["status:done".to_string(), "status:resolved".to_string()],
-                limit: Some(NODE_QUERY_CAP),
-                ..NodeQuery::default()
-            })
-            .map_err(|e| format!("query done tasks: {e}"))?,
+        None => {
+            let mut merged = store
+                .node_query(NodeQuery {
+                    any_tags: vec!["task".to_string(), "goal".to_string()],
+                    tags: vec!["status:done".to_string()],
+                    limit: Some(NODE_QUERY_CAP),
+                    ..NodeQuery::default()
+                })
+                .map_err(|e| format!("query done tasks: {e}"))?;
+            let mut seen_done: BTreeSet<String> = merged.iter().map(|n| n.id.clone()).collect();
+            for n in store
+                .node_query(NodeQuery {
+                    any_tags: vec!["task".to_string(), "goal".to_string()],
+                    tags: vec!["status:resolved".to_string()],
+                    limit: Some(NODE_QUERY_CAP),
+                    ..NodeQuery::default()
+                })
+                .map_err(|e| format!("query resolved tasks: {e}"))?
+            {
+                if seen_done.insert(n.id.clone()) {
+                    merged.push(n);
+                }
+            }
+            merged
+        }
     };
     let working_edges = store
         .edge_list_kind(None, None, Some(EDGE_WORKING_ON))
@@ -506,6 +543,25 @@ fn actor_has_active_task(
                 .get("dispatched_worker")
                 .and_then(Value::as_str)
                 .is_some_and(|w| actor_matches_name(actor_id, w))
+            || task
+                .body
+                .get("dispatched_workers")
+                .and_then(Value::as_array)
+                .is_some_and(|ws| {
+                    ws.iter().filter_map(Value::as_str).any(|w| actor_matches_name(actor_id, w))
+                })
+            || task
+                .body
+                .get("dispatched_reviewer")
+                .and_then(Value::as_str)
+                .is_some_and(|r| actor_matches_name(actor_id, r))
+            || task
+                .body
+                .get("dispatched_reviewers")
+                .and_then(Value::as_array)
+                .is_some_and(|rs| {
+                    rs.iter().filter_map(Value::as_str).any(|r| actor_matches_name(actor_id, r))
+                })
         {
             return Some(tid.to_string());
         }
@@ -545,6 +601,27 @@ fn reap_workers(
                 == Some(true);
         if already_retired {
             continue;
+        }
+        let is_paged_out = has_tag(&actor.tags, TAG_PAGED_OUT)
+            || actor.body.get("meta").and_then(|m| m.get(TAG_PAGED_OUT)).and_then(Value::as_bool)
+                == Some(true);
+        let is_goal_shepherd = actor
+            .body
+            .get("meta")
+            .and_then(|m| m.get("pool_binding"))
+            .and_then(Value::as_str)
+            == Some(POOL_BINDING_GOAL_SHEPHERD);
+        if is_goal_shepherd {
+            // Task-scoped `pm-task-<id>` (and legacy `pm-<id>`) shepherds are retired by
+            // `TaskDispatcher` once their scope reaches a terminal status; preserve
+            // active/paged-out shepherds here.
+            if is_paged_out || !has_tag(&actor.tags, TAG_OFFLINE) {
+                report.preserved_workers.push(PreservedEntry {
+                    target: actor.id.clone(),
+                    reason: POOL_BINDING_GOAL_SHEPHERD.to_string(),
+                });
+                continue;
+            }
         }
         if let Some(busy_tid) =
             bound.iter().find(|tid| active_task_ids.contains(tid.as_str())).cloned().or_else(|| {
@@ -692,11 +769,30 @@ async fn cleanup_workspaces(
 
     let mut candidates: Vec<WorkspaceCandidate> = Vec::new();
     let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut active_ws_paths: Vec<PathBuf> = Vec::new();
+    let mut active_ws_names: BTreeSet<String> = BTreeSet::new();
     let mut held_task_ids: BTreeSet<&str> = BTreeSet::new();
 
     for (&tid, &task) in task_by_id {
         if task_has_hold_pending(task) {
             held_task_ids.insert(tid);
+        }
+        if active_task_ids.contains(tid) || task_has_hold_pending(task) {
+            if let Some(ws_id) = task
+                .body
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                active_ws_names.insert(ws_id.to_string());
+            }
+            if let Some(path) = task_workspace_path(task, &canon_root) {
+                if let Ok(cp) = fs::canonicalize(&path) {
+                    active_ws_paths.push(cp);
+                }
+                active_ws_paths.push(path);
+            }
         }
         if let Some(ft) = filter_task {
             if tid != ft {
@@ -720,7 +816,7 @@ async fn cleanup_workspaces(
             if seen_paths.insert(path.clone()) {
                 candidates.push(WorkspaceCandidate {
                     task_id: tid.to_string(),
-                    submitted_cl: extract_cl_token(&task.body, "submitted_cl"),
+                    submitted_cl: extract_submitted_token(&task.body),
                     path,
                 });
             }
@@ -739,8 +835,21 @@ async fn cleanup_workspaces(
                     continue;
                 }
                 let name = ent.file_name().to_string_lossy().into_owned();
-                if active_task_ids.contains(name.as_str()) || held_task_ids.contains(name.as_str())
+                if active_task_ids.contains(name.as_str())
+                    || held_task_ids.contains(name.as_str())
+                    || active_ws_names.contains(&name)
                 {
+                    continue;
+                }
+                let canon_p = fs::canonicalize(&p).ok();
+                if active_ws_paths.iter().any(|ap| {
+                    ap == &p
+                        || ap.starts_with(&p)
+                        || p.starts_with(ap)
+                        || canon_p
+                            .as_ref()
+                            .is_some_and(|cp| ap == cp || ap.starts_with(cp) || cp.starts_with(ap))
+                }) {
                     continue;
                 }
                 let Ok(meta) = fs::symlink_metadata(&p) else {
@@ -1138,6 +1247,9 @@ fn prune_agent_state_dirs(
                 == Some(true);
         if is_protected_standing_actor(actor)
             || actor_pid_alive(actor)
+            || bound_tasks_for_actor(actor)
+                .iter()
+                .any(|tid| active_task_ids.contains(tid.as_str()))
             || actor_has_active_task(&actor.id, task_by_id, active_task_ids, snap.working_edges)
                 .is_some()
             || (!is_retired && !reaped_bare.contains(&bare))
@@ -1160,7 +1272,15 @@ fn prune_agent_state_dirs(
         if fname.is_empty() || fname.starts_with('.') {
             continue;
         }
-        if is_standing_dir_name(&fname) || protected_names.contains(&fname) {
+        if is_standing_dir_name(&fname)
+            || protected_names.contains(&fname)
+            || actor_has_active_task(&fname, task_by_id, active_task_ids, snap.working_edges)
+                .is_some()
+            || fname
+                .strip_prefix("worker-")
+                .or_else(|| fname.strip_prefix("reviewer-"))
+                .is_some_and(|tid| active_task_ids.contains(tid))
+        {
             continue;
         }
         let just_reaped = reaped_bare.contains(&fname);

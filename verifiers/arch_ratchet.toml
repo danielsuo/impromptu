@@ -1,0 +1,20 @@
+# Monotonic OSS architecture health ratchet baseline (G1-G11).
+# Checked by `imp inspect arch --check` and `verifiers/doctor.sh`.
+# Values may only decrease toward target as cleanup waves land; never raise a baseline to bypass a gate.
+schema_version = 1
+
+[metrics]
+l2_sibling_dep_edges = 6
+missing_manifests_or_unbundled = 0
+empty_plugin_groups = 2
+undeclared_or_colliding_tools = 12
+edge_alias_and_unowned_seams = 18
+cross_plugin_state_or_config_peeks = 9
+missing_config_x_sections = 19
+undeclared_orm_tables = 21
+ui_manifest_drift = 10
+dead_or_unmounted_surfaces = 2
+prod_rs_files_over_2500_loc = 19
+ui_plugin_dep_count = 11
+ui_domain_api_loc = 24772
+arch_doc_drift = 0

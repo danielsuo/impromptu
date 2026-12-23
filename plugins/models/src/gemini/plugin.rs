@@ -3,8 +3,8 @@
 use super::contract::{
     GeminiDiscoveredEventPayload, GeminiGroupConfig, GeminiUsageEventPayload, EVENT_CATALOG_DELTA,
     EVENT_GEMINI_DISCOVERED, EVENT_GEMINI_USAGE, EVENT_MODELS_REFRESH, META_CATALOG_DELTA,
-    MODEL_NAME_GEMINI, MODEL_PREFIX_COLON, MODEL_PREFIX_SLASH, SCHEME_GEMINI,
-    TOOL_GEMINI_DISCOVER, TOOL_GEMINI_DISCOVER_DESC,
+    MODEL_NAME_GEMINI, MODEL_PREFIX_COLON, MODEL_PREFIX_SLASH, SCHEME_GEMINI, TOOL_GEMINI_DISCOVER,
+    TOOL_GEMINI_DISCOVER_DESC,
 };
 use super::{
     discover_gemini_models, load_gemini_base_config_from_root, load_gemini_config_from_path,
@@ -15,26 +15,18 @@ use crate::catalog::{
     apply_catalog_delta, emit_quota_updated, QUOTA_EVENT_TARGET, QUOTA_REFRESH_FAILED_EVENT,
     QUOTA_REFRESH_STARTED_EVENT,
 };
-use crate::quota::{
-    QuotaBucketMeta, QuotaPoolKind, QuotaRegime, DEFAULT_QUOTA_STALE_AFTER_MS,
-};
-use impromptu_core::lock_or_recover;
+use crate::catalog_rpc::{CatalogBucketEntry, CatalogDelta, CatalogHealthEvent, CatalogModelEntry};
+use crate::quota::{QuotaBucketMeta, QuotaPoolKind, QuotaRegime, DEFAULT_QUOTA_STALE_AFTER_MS};
 use impromptu_core::config::{opt_trimmed, resolve_config_path};
-use impromptu_core::redact::redact_secrets;
-use crate::catalog_rpc::{
-    CatalogBucketEntry, CatalogDelta, CatalogModelEntry, CatalogUsageEvent,
-};
+use impromptu_core::lock_or_recover;
 use impromptu_core::plugin::{ModelDecl, PluginPeerSlot, ToolDecl};
-use impromptu_turn::plugin::{
-    ModelCompleteParams,
-    ModelCompleteResult,
-    ModelErrorKind,
-    ModelRpcError,
-    ToolCallResult,
-};
+use impromptu_core::redact::redact_secrets;
 use impromptu_core::rpc::{RpcChunkSink, RpcError, RpcErrorCode};
-use impromptu_turn::{ModelReply, StreamChunk};
 use impromptu_store::{Caller, Store};
+use impromptu_turn::plugin::{
+    ModelCompleteParams, ModelCompleteResult, ModelErrorKind, ModelRpcError, ToolCallResult,
+};
+use impromptu_turn::{ModelReply, StreamChunk};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -69,8 +61,7 @@ impl GeminiRuntime {
     }
 
     pub fn from_config(cfg: GeminiConfig) -> Self {
-        let config_err =
-            validate_gemini_config(&cfg).err().map(|e| redact_secrets(&e.to_string()));
+        let config_err = validate_gemini_config(&cfg).err().map(|e| redact_secrets(&e.to_string()));
         Self { cfg, config_err, ..Default::default() }
     }
 
@@ -158,12 +149,9 @@ pub fn is_gemini_model_spec(model_spec: &str) -> bool {
     if trimmed.eq_ignore_ascii_case(MODEL_NAME_GEMINI) {
         return true;
     }
-    trimmed
-        .get(..MODEL_PREFIX_COLON.len())
-        .is_some_and(|p| {
-            p.eq_ignore_ascii_case(MODEL_PREFIX_COLON)
-                || p.eq_ignore_ascii_case(MODEL_PREFIX_SLASH)
-        })
+    trimmed.get(..MODEL_PREFIX_COLON.len()).is_some_and(|p| {
+        p.eq_ignore_ascii_case(MODEL_PREFIX_COLON) || p.eq_ignore_ascii_case(MODEL_PREFIX_SLASH)
+    })
 }
 
 pub fn resolve_gemini_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -231,7 +219,7 @@ pub fn usage_to_catalog_delta(ev: &GeminiUsageEvent) -> CatalogDelta {
     CatalogDelta {
         provider: MODEL_NAME_GEMINI.into(),
         discovered_at_ms: ev.ts_ms,
-        usage_events: vec![CatalogUsageEvent {
+        health_events: vec![CatalogHealthEvent {
             model_id: ev.model_id.clone(),
             bare_model: ev.bare_model.clone(),
             provider: MODEL_NAME_GEMINI.into(),
@@ -240,9 +228,6 @@ pub fn usage_to_catalog_delta(ev: &GeminiUsageEvent) -> CatalogDelta {
             ts_ms: ev.ts_ms,
             http_status: ev.http_status,
             is_429: ev.is_429,
-            tokens_in: ev.usage.tokens_in as i64,
-            tokens_cached: ev.usage.tokens_cached as i64,
-            tokens_out: ev.usage.tokens_out as i64,
             error: ev.error.clone(),
             cooldown_until,
             quota: quota_entry,
@@ -372,7 +357,13 @@ pub async fn complete_gemini_rpc(
             let _ = fwd.await;
             return Err(RpcError::new(RpcErrorCode::Cancelled, "cancelled"));
         }
-        res = base_model.complete_model(target_model, &req.messages, &req.tool_specs, &mut on_chunk) => res,
+        res = base_model.complete_model_with_effort(
+            target_model,
+            &req.messages,
+            &req.tool_specs,
+            req.effort,
+            &mut on_chunk,
+        ) => res,
     };
     drop(chunk_tx);
     let _ = fwd.await;
@@ -403,10 +394,9 @@ pub async fn complete_gemini_rpc(
                     if let Ok(dv) = serde_json::to_value(&delta) {
                         slot.emit(EVENT_CATALOG_DELTA, dv).await;
                     }
-                    if let Ok(uv) = serde_json::to_value(GeminiUsageEventPayload {
-                        event: ev,
-                        turn: false,
-                    }) {
+                    if let Ok(uv) =
+                        serde_json::to_value(GeminiUsageEventPayload { event: ev, turn: false })
+                    {
                         slot.emit(EVENT_GEMINI_USAGE, uv).await;
                     }
                 }
@@ -504,10 +494,8 @@ pub fn is_gemini_refresh_trigger(kind: &str, payload: &Value) -> bool {
     if eff_kind != EVENT_MODELS_REFRESH {
         return false;
     }
-    let target = payload["target"]
-        .as_str()
-        .or_else(|| payload["payload"]["target"].as_str())
-        .unwrap_or("*");
+    let target =
+        payload["target"].as_str().or_else(|| payload["payload"]["target"].as_str()).unwrap_or("*");
     let specific = target
         .strip_prefix(MODEL_PREFIX_SLASH)
         .or_else(|| target.strip_prefix(MODEL_PREFIX_COLON))

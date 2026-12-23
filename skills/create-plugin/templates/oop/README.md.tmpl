@@ -1,0 +1,27 @@
+# {{TITLE}} (`{{NAME}}`)
+
+{{DESCRIPTION}}
+
+Out-of-process Impromptu plugin speaking NDJSON JSON-RPC 2.0 (`core::rpc` v1,
+`handshake = true`) over stdin/stdout. It handles `plugin/hello`, `tools/list`,
+`tools/call`, `event/handle`, `event/observe`, `config/reload`, `rpc/methods`,
+and `plugin/shutdown`.
+
+## Layout
+
+-   `plugin.toml` — manifest (`rpc_version = 1`, `handshake = true`, explicit
+    `[capabilities]` and tool `door`).
+{{OOP_LAYOUT_BULLETS}}-   `verifiers/verify.sh` — self-contained verifier (manifest/boundary, build
+    and lint, behavioral tests, and live `imp plugin {check,compat}`).
+{{OPTIONAL_LAYOUT_BULLETS}}
+## Build, Validate & Register
+
+```bash
+./verifiers/verify.sh
+imp plugin test . {{TOOL_NAME}} '{"name":"world"}'
+imp plugin add .
+```
+
+Keep `[[tools]]` descriptions, `door`, and `parameters` in `plugin.toml`
+identical to the live `tools/list` response (or run
+`imp plugin sync-manifest .` after changing tool schemas).

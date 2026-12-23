@@ -1,0 +1,52 @@
+use {{CRATE_NAME}}::{PLUGIN_NAME, START_HOOK_NAME, {{PASCAL}}, {{PASCAL}}Config};
+use impromptu_core::{CancellationToken, Context, Event, EventQueue};
+use serde_json::json;
+
+#[tokio::test]
+async fn {{SNAKE}}_installs_and_dispatches_app_start() {
+    let mut ctx = Context::new();
+    let plugin = {{PASCAL}}::default();
+    ctx.install(&plugin).expect("install default plugin");
+
+    assert!(ctx.installed_plugins().iter().any(|name| name == PLUGIN_NAME));
+    assert_eq!(
+        ctx.extensions.get::<{{PASCAL}}Config>().as_deref(),
+        Some(&{{PASCAL}}Config::default())
+    );
+    assert!(ctx.funcs.iter().any(|f| f.name == START_HOOK_NAME));
+
+    let queue = EventQueue::default();
+    let stop = CancellationToken::new();
+    ctx.dispatch_event(Event::new("app.start", json!({})), 1, &queue, &stop)
+        .await
+        .expect("dispatch app.start");
+}
+
+#[test]
+fn {{SNAKE}}_rejects_invalid_config_and_rolls_back() {
+    assert!({{PASCAL}}Config::from_json_value(&json!({ "unknown": true })).is_err());
+    assert!({{PASCAL}}Config::from_json_value(&json!({ "label": "   " })).is_err());
+
+    let mut ctx = Context::new();
+    let bad = {{PASCAL}} {
+        config: {{PASCAL}}Config {
+            enabled: true,
+            label: String::new(),
+        },
+    };
+    assert!(ctx.install(&bad).is_err());
+    assert!(ctx.installed_plugins().is_empty());
+    assert!(ctx.extensions.get::<{{PASCAL}}Config>().is_none());
+}
+
+#[test]
+fn {{SNAKE}}_disabled_config_skips_hook() {
+    let mut ctx = Context::new();
+    let plugin = {{PASCAL}}::new({{PASCAL}}Config {
+        enabled: false,
+        label: PLUGIN_NAME.to_string(),
+    })
+    .expect("valid disabled config");
+    ctx.install(&plugin).expect("install disabled plugin");
+    assert!(ctx.funcs.iter().all(|f| f.name != START_HOOK_NAME));
+}

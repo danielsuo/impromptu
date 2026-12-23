@@ -12,18 +12,18 @@ discovery, turn-matched instruction injector, and Store ORM helpers.
     blocking callbacks on `app.start` (`timeout_ms = 20000`, injecting
     `AGENTS.md` sections + seeding `SkillsState`), `turn.start`
     (`timeout_ms = 10000`, reading `skills.config`, `skills.bundled`,
-    `skills.paths`, `skills.selection`, `skills.decisions`, and returning
+    `skills.paths`, `skills.selection`, and returning
     `StatePatch { append_system, append_messages, plugin_state_patch }`),
     `turn.done` (`timeout_ms = 10000`), `tool.call` (`timeout_ms = 5000`,
     enforcing restrictive `deny_tools`, `deny_arg_patterns`, `allowed_tools`,
     and `require_verifiers_for` rules), and `tool.done` (`timeout_ms = 5000`,
     recording completed `verifiers`). Wired automatically by `imp` via
     `ExecPlugins` unless disabled under `[plugins.skills]`.
--   `SharedDecisions` / `read_shared_decisions` / `src/guards.rs`: Queries
-    `Store` `kind = "decision"` nodes (`skills.decisions`) and matches them
-    (plus `SKILL.md` `roles`, `paths` globs, `tasks`, `tags`) against the
-    turn's role, referenced paths, task ID, and user prompt as turn-scoped
-    `<skill_hint>` tail deltas without busting `messages[0]` or `tools[]`.
+-   `SharedDecisions` / `src/guards.rs`: Matches
+    `plugin_state["skills.decisions"]` (plus `SKILL.md` `roles`, `paths` globs,
+    `tasks`, `tags`) against the turn's role, referenced paths, task ID, and
+    user prompt as turn-scoped `<skill_hint>` tail deltas without busting
+    `messages[0]` or `tools[]`.
 -   `Skills` / `SkillsConfigState` / `src/isolation.rs`: Configuration & catalog
     builder (`paths`, `fallback_paths`, `workspace`, `enforce_allowed_tools`,
     `skip_agents_md`, `no_global_skills`) plus `IMP_SKILLS_ISOLATED` /
@@ -84,7 +84,7 @@ discovery, turn-matched instruction injector, and Store ORM helpers.
     `SKILL.md` bodies are read on demand via `read_file` rather than injected
     into `messages[0]`.
 -   **Store Persistence (`src/store.rs`, `src/store_migration.rs`,
-    `src/store_paths.rs`, `src/store_decisions.rs`, feature `store`, on by
+    `src/store_paths.rs`, feature `store`, on by
     default)**:
     Optional `impromptu_store` dependency gated behind `#[cfg(feature =
     "store")]` (`default = ["store"]`). Pure `Skills` discovery, prompt
@@ -93,7 +93,7 @@ discovery, turn-matched instruction injector, and Store ORM helpers.
     dependency. When `store` is enabled, provides typed `store::Skill`,
     `RoleSkill`, `AgentSkill`, and `SkillPath` (`store_table!`, `"skills"` /
     `"role_skills"` / `"agent_skills"` / `"skill_paths"` tables), idempotent
-    config seeding, legacy `"skills"` node migration plus optional
+    config seeding, legacy `skills:*` node migration plus optional
     caller-supplied `migrate_legacy_agent_skills` callback (zero hardcoded
     `"agents"` table reads), dynamic add/toggle/remove helpers,
     `sync_plugin_skills` (syncing active plugin `skill_paths` / inline

@@ -3,8 +3,11 @@
 
 use crate::backend::{
     is_actor_principal, is_agent_principal, is_human_principal, is_store_principal, normalize_tag,
-    normalize_tags, validate_edge_kind, CommitError, CommitOp, Node, NodeTagEntry, Precondition,
-    SqlVal, OMITTED_ACTOR, STORE_PRINCIPAL,
+    normalize_tags, validate_edge_kind, validate_put_edge_kind, CommitError, CommitOp, Handle,
+    Node, NodeTagEntry, Precondition, SqlVal, OMITTED_ACTOR, STORE_PRINCIPAL,
+};
+use crate::orm::{
+    EdgeSchema, GraphSchemaHandle, GraphSchemaRegistry, NodeSchema, TypedEdge, TypedNode,
 };
 use impromptu_core::{state_get_typed, Context, Func, Output, Plugin, StateFn};
 use serde::{Deserialize, Serialize};
@@ -145,6 +148,63 @@ pub struct ProtectedWrites {
     pub mutable_tag_prefixes: Vec<String>,
     pub store_mutable_tag_prefixes: Vec<String>,
     pub self_target_event_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "schema_handle_is_inactive")]
+    schema_registry: GraphSchemaHandle,
+}
+
+fn schema_handle_is_inactive(handle: &GraphSchemaHandle) -> bool {
+    handle.snapshot().is_inactive()
+}
+
+/// Returns `true` when `node` carries `visibility:<marker>` in `node.tags`,
+/// `node.body["visibility"]`, or `node.body["tags"]`.
+pub fn node_has_visibility_marker(node: &Node, marker: &str) -> bool {
+    let tagged = format!("visibility:{marker}");
+    if node.has_tag(&tagged) {
+        return true;
+    }
+    if node
+        .body
+        .get("visibility")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(marker))
+    {
+        return true;
+    }
+    node.body
+        .get("tags")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|t| t.trim().eq_ignore_ascii_case(&tagged))
+        })
+}
+
+/// Denies mutations/probes targeting an existing active visibility-restricted node:
+/// - `visibility:owner_only` requires `human:*` or `store`.
+/// - `visibility:private` / `visibility:self` requires `store` or `node.owner == caller`.
+pub fn check_node_visibility_write(caller: &str, node: &Node) -> Result<(), CommitError> {
+    let caller = caller.trim();
+    let is_store = is_store_principal(caller);
+    let is_human = is_human_principal(caller);
+    let is_privileged = is_store || is_human;
+    if node_has_visibility_marker(node, "owner_only") && !is_privileged {
+        return Err(deny(format!(
+            "caller '{caller}' cannot modify owner-only node '{}'",
+            node.id
+        )));
+    }
+    if (node_has_visibility_marker(node, "private") || node_has_visibility_marker(node, "self"))
+        && !is_store
+        && node.owner != caller
+    {
+        return Err(deny(format!(
+            "caller '{caller}' cannot modify private node '{}'",
+            node.id
+        )));
+    }
+    Ok(())
 }
 
 impl From<ProtectedWritesRules> for ProtectedWrites {
@@ -161,6 +221,7 @@ impl From<ProtectedWritesRules> for ProtectedWrites {
             mutable_tag_prefixes: r.mutable_tag_prefixes,
             store_mutable_tag_prefixes: r.store_mutable_tag_prefixes,
             self_target_event_prefixes: r.self_target_event_prefixes,
+            schema_registry: GraphSchemaHandle::default(),
         }
     }
 }
@@ -218,6 +279,49 @@ impl ProtectedWrites {
     pub fn with_rules(mut self, rules: ProtectedWritesRules) -> Self {
         self.extend_rules(rules);
         self
+    }
+
+    pub fn with_schema_registry(self, registry: GraphSchemaRegistry) -> Self {
+        self.schema_registry.replace(registry);
+        self
+    }
+
+    pub fn schema_registry(&self) -> GraphSchemaRegistry {
+        (*self.schema_registry.snapshot()).clone()
+    }
+
+    pub fn register_node_schema(&self, schema: NodeSchema) -> Result<(), String> {
+        self.schema_registry.try_mutate(|reg| reg.register_node(schema))
+    }
+
+    pub fn register_edge_schema(&self, schema: EdgeSchema) -> Result<(), String> {
+        self.schema_registry.try_mutate(|reg| reg.register_edge(schema))
+    }
+
+    pub fn register_typed_node<T: TypedNode>(&self) -> Result<(), String> {
+        self.schema_registry.try_mutate(GraphSchemaRegistry::register_typed_node::<T>)
+    }
+
+    pub fn register_typed_edge<E: TypedEdge>(&self) -> Result<(), String> {
+        self.schema_registry.try_mutate(GraphSchemaRegistry::register_typed_edge::<E>)
+    }
+
+    pub fn set_enforce_registered_schemas(&self, enforce: bool) {
+        self.schema_registry.mutate(|reg| reg.enforce_registered_schemas = enforce);
+    }
+
+    pub fn set_require_non_empty_edge_kinds(&self, require: bool) {
+        self.schema_registry.mutate(|reg| reg.require_non_empty_edge_kinds = require);
+    }
+
+    pub(crate) fn schema_handle(&self) -> GraphSchemaHandle {
+        self.schema_registry.share()
+    }
+
+    pub(crate) fn shared_clone(&self) -> Self {
+        let mut out = self.clone();
+        out.schema_registry = self.schema_registry.share();
+        out
     }
 
     pub fn is_delegable_tag(&self, tag: &str) -> bool {
@@ -347,9 +451,30 @@ impl ProtectedWrites {
         let is_human = is_human_principal(caller);
         let is_privileged = is_store || is_human;
 
+        // Snapshot the immutable graph schema registry once per commit (O(1) Arc clone, zero
+        // lock held across awaits, zero extra `store.commit.before` hooks).
+        let schema_reg = self.schema_registry.snapshot();
+        let schema_active = !schema_reg.is_inactive();
+
         // Track nodes created/updated earlier in the same atomic commit so intra-batch
-        // AddTags/RemoveTags/DeleteNode see consistent ownership and tags.
+        // AddTags/RemoveTags/DeleteNode/PutEdge see consistent ownership and final tags/body.
         let mut staged_nodes: BTreeMap<String, Option<Node>> = BTreeMap::new();
+        let mut initial_node_tags: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+        let mut pending_put_edges: BTreeMap<(String, Handle, String), &EdgeSchema> =
+            BTreeMap::new();
+
+        // Check Precondition::NodeVersion probes before ops (including create-only expected: 0 CAS)
+        // so unauthorized callers cannot probe existence or version on visibility-restricted nodes.
+        for p in preconditions {
+            if let Precondition::NodeVersion { id, .. } = p {
+                let nid = id.trim();
+                if !nid.is_empty() {
+                    if let Some(cur) = lookup_active_node(nid, &staged_nodes, state).await? {
+                        check_node_visibility_write(caller, &cur)?;
+                    }
+                }
+            }
+        }
 
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
@@ -428,6 +553,9 @@ impl ProtectedWrites {
                                 )?;
                             }
                             if let Some(nid) = clean_id {
+                                if schema_active {
+                                    initial_node_tags.entry(nid.to_string()).or_insert(None);
+                                }
                                 staged_nodes.insert(
                                     nid.to_string(),
                                     Some(Node {
@@ -440,6 +568,14 @@ impl ProtectedWrites {
                                         deleted: false,
                                     }),
                                 );
+                            } else if schema_active {
+                                validate_node_with_builtin_state(
+                                    &schema_reg,
+                                    None,
+                                    None,
+                                    &norm_tags,
+                                    body,
+                                )?;
                             }
                         }
                         Some(cur) => {
@@ -464,6 +600,7 @@ impl ProtectedWrites {
                                     "caller '{caller}' cannot spoof owner '{eff_owner}' on node '{nid}'"
                                 )));
                             }
+                            check_node_visibility_write(caller, cur)?;
                             if self.is_protected_node(Some(nid), &cur.tags) && !is_privileged {
                                 return Err(deny(format!(
                                     "caller '{caller}' cannot modify protected node '{nid}'"
@@ -516,6 +653,11 @@ impl ProtectedWrites {
                                 }
                                 norm_tags
                             };
+                            if schema_active {
+                                initial_node_tags
+                                    .entry(nid.to_string())
+                                    .or_insert_with(|| Some(cur.tags.clone()));
+                            }
                             staged_nodes.insert(
                                 nid.to_string(),
                                 Some(Node {
@@ -565,6 +707,9 @@ impl ProtectedWrites {
                                 let mut body = serde_json::json!({});
                                 crate::backend::apply_json_merge_patch(&mut body, patch)
                                     .map_err(CommitError::Validation)?;
+                                if schema_active {
+                                    initial_node_tags.entry(nid.to_string()).or_insert(None);
+                                }
                                 staged_nodes.insert(
                                     nid.to_string(),
                                     Some(Node {
@@ -580,10 +725,16 @@ impl ProtectedWrites {
                             }
                         }
                         Some(mut cur) => {
+                            check_node_visibility_write(caller, &cur)?;
                             if self.is_protected_node(Some(nid), &cur.tags) && !is_privileged {
                                 return Err(deny(format!(
                                     "caller '{caller}' cannot modify protected node '{nid}'"
                                 )));
+                            }
+                            if schema_active {
+                                initial_node_tags
+                                    .entry(nid.to_string())
+                                    .or_insert_with(|| Some(cur.tags.clone()));
                             }
                             crate::backend::apply_json_merge_patch(&mut cur.body, patch)
                                 .map_err(CommitError::Validation)?;
@@ -610,6 +761,7 @@ impl ProtectedWrites {
                         )));
                     }
                     if let Some(cur) = lookup_active_node(nid, &staged_nodes, state).await? {
+                        check_node_visibility_write(caller, &cur)?;
                         if self.is_protected_node(Some(nid), &cur.tags) && !is_privileged {
                             return Err(deny(format!(
                                 "caller '{caller}' cannot delete protected node '{nid}'"
@@ -661,6 +813,17 @@ impl ProtectedWrites {
                                 }
                             }
                         }
+                        if schema_active {
+                            // Preserve pre-batch tags across `[DeleteNode, PutNode]` on the same
+                            // id so a batch cannot smuggle a registered `NodeKind` swap across
+                            // surviving incident edges; standalone `DeleteNode` still passes since
+                            // `staged_nodes[nid]` becomes `None`.
+                            initial_node_tags
+                                .entry(nid.to_string())
+                                .or_insert_with(|| Some(cur.tags.clone()));
+                        }
+                    } else if schema_active {
+                        initial_node_tags.entry(nid.to_string()).or_insert(None);
                     }
                     staged_nodes.insert(nid.to_string(), None);
                 }
@@ -681,6 +844,9 @@ impl ProtectedWrites {
                         )));
                     }
                     let existing = lookup_active_node(nid, &staged_nodes, state).await?;
+                    if let Some(ref cur) = existing {
+                        check_node_visibility_write(caller, cur)?;
+                    }
                     let cur_tags = existing.as_ref().map_or(&[][..], |n| n.tags.as_slice());
                     if self.is_protected_node(Some(nid), cur_tags) && !is_privileged {
                         return Err(deny(format!(
@@ -699,6 +865,11 @@ impl ProtectedWrites {
                         }
                     }
                     if let Some(mut cur) = existing {
+                        if schema_active {
+                            initial_node_tags
+                                .entry(nid.to_string())
+                                .or_insert_with(|| Some(cur.tags.clone()));
+                        }
                         let mut merged: BTreeSet<String> = cur.tags.into_iter().collect();
                         merged.extend(norm_tags);
                         cur.tags = merged.into_iter().collect();
@@ -720,6 +891,9 @@ impl ProtectedWrites {
                         )));
                     }
                     let existing = lookup_active_node(nid, &staged_nodes, state).await?;
+                    if let Some(ref cur) = existing {
+                        check_node_visibility_write(caller, cur)?;
+                    }
                     let cur_tags = existing.as_ref().map_or(&[][..], |n| n.tags.as_slice());
                     if self.is_protected_node(Some(nid), cur_tags) && !is_privileged {
                         return Err(deny(format!(
@@ -751,16 +925,53 @@ impl ProtectedWrites {
                         }
                     }
                     if let Some(mut cur) = existing {
+                        if schema_active {
+                            initial_node_tags
+                                .entry(nid.to_string())
+                                .or_insert_with(|| Some(cur.tags.clone()));
+                        }
                         cur.tags.retain(|t| !norm_tags.contains(t));
                         cur.version += 1;
                         staged_nodes.insert(nid.to_string(), Some(cur));
                     }
                 }
                 CommitOp::PutEdge {
-                    actor, src, kind, ..
+                    actor,
+                    src,
+                    dst,
+                    kind,
+                } => {
+                    check_op_actor(caller, actor, is_store)?;
+                    let k =
+                        validate_put_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+                    let src_trimmed = src.trim();
+                    if !is_store
+                        && (is_actor_principal(src_trimmed) || self.is_actor_subject_edge(&k))
+                        && src_trimmed != caller
+                    {
+                        return Err(deny(format!(
+                            "actor-subject edge '{k}' requires src == caller '{caller}', got '{src_trimmed}'",
+                        )));
+                    }
+                    if schema_active {
+                        if let Some(edge_schema) = schema_reg
+                            .validate_put_edge_schema(kind.as_deref(), &k)
+                            .map_err(CommitError::Validation)?
+                        {
+                            if edge_schema.constrains_source() || edge_schema.constrains_target() {
+                                pending_put_edges.insert(
+                                    (src_trimmed.to_string(), dst.clone(), k),
+                                    edge_schema,
+                                );
+                            }
+                        }
+                    }
                 }
-                | CommitOp::DeleteEdge {
-                    actor, src, kind, ..
+                CommitOp::DeleteEdge {
+                    actor,
+                    src,
+                    dst,
+                    kind,
                 } => {
                     check_op_actor(caller, actor, is_store)?;
                     let k = validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
@@ -772,6 +983,9 @@ impl ProtectedWrites {
                         return Err(deny(format!(
                             "actor-subject edge '{k}' requires src == caller '{caller}', got '{src_trimmed}'",
                         )));
+                    }
+                    if !pending_put_edges.is_empty() {
+                        pending_put_edges.remove(&(src_trimmed.to_string(), dst.clone(), k));
                     }
                 }
                 CommitOp::EmitEvent { actor, target, .. } => {
@@ -816,6 +1030,53 @@ impl ProtectedWrites {
                 }
             }
         }
+        if schema_active {
+            for (nid, final_state) in &staged_nodes {
+                if let Some(node) = final_state {
+                    let prev = initial_node_tags.get(nid).and_then(Option::as_deref);
+                    validate_node_with_builtin_state(
+                        &schema_reg,
+                        Some(nid.as_str()),
+                        prev,
+                        &node.tags,
+                        &node.body,
+                    )?;
+                }
+            }
+            for ((src, dst, _kind), edge_schema) in pending_put_edges {
+                let src_node = if !edge_schema.from_kinds.is_empty()
+                    && !edge_schema.source_actor_allowed(&src)
+                {
+                    lookup_active_node(&src, &staged_nodes, state).await?
+                } else {
+                    None
+                };
+                let dst_node = if !edge_schema.to_kinds.is_empty()
+                    && !edge_schema.target_actor_allowed(&dst)
+                {
+                    match &dst {
+                        Handle::Node(id) => {
+                            lookup_active_node(id.trim(), &staged_nodes, state).await?
+                        }
+                        Handle::Human(_) | Handle::Agent(_) => {
+                            let dst_id = dst.as_str();
+                            lookup_active_node(&dst_id, &staged_nodes, state).await?
+                        }
+                        Handle::Role(_) => None,
+                    }
+                } else {
+                    None
+                };
+                edge_schema
+                    .validate_endpoints(
+                        &src,
+                        src_node.as_ref().map(|n| n.tags.as_slice()),
+                        &dst,
+                        dst_node.as_ref().map(|n| n.tags.as_slice()),
+                    )
+                    .map_err(CommitError::Validation)?;
+            }
+        }
         Ok(())
     }
 
@@ -853,12 +1114,12 @@ impl Plugin for ProtectedWrites {
     }
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
-        let policy = self.clone();
+        let policy = self.shared_clone();
         let func = Func::on(
             PROTECTED_WRITES_PLUGIN,
             ["store.commit.before"],
             move |inp, state| {
-                let policy = policy.clone();
+                let policy = policy.shared_clone();
                 async move {
                     let caller = inp
                         .event
@@ -957,6 +1218,32 @@ pub fn is_authorized_self_target_caller(caller: &str, target_suffix: &str) -> bo
         return false;
     };
     !agent_id.is_empty() && !agent_id.contains(':') && target_suffix.trim() == agent_id
+}
+
+/// Validates a node against `schema_reg`, exempting Store's own built-in `state:<scope>:<key>` KV
+/// rows (`tags == ["state"]`) from `enforce_registered_schemas` unless a plugin explicitly
+/// registered a `"state"` [`NodeSchema`].
+fn validate_node_with_builtin_state(
+    schema_reg: &GraphSchemaRegistry,
+    node_id: Option<&str>,
+    prev_tags: Option<&[String]>,
+    next_tags: &[String],
+    body: &serde_json::Value,
+) -> Result<(), CommitError> {
+    if schema_reg.node_schema("state").is_none()
+        && next_tags.len() == 1
+        && next_tags[0] == "state"
+        && prev_tags.is_none_or(|pt| pt.len() == 1 && pt[0] == "state")
+        && node_id.is_some_and(|nid| {
+            parse_actor_state_node_id(nid).is_some()
+                || nid.strip_prefix("state:store:").is_some_and(|k| !k.is_empty())
+        })
+    {
+        return Ok(());
+    }
+    schema_reg
+        .validate_node(node_id, prev_tags, next_tags, body)
+        .map_err(CommitError::Validation)
 }
 
 /// Parses `"state:human:<id>:<key>"` or `"state:agent:<id>:<key>"` into `("<actor>", "<key>")`.

@@ -91,6 +91,140 @@ pub enum StreamChunk {
 
 pub type ChunkSink<'a> = &'a mut (dyn FnMut(StreamChunk) + Send);
 
+/// Provider-neutral reasoning/thinking effort level ordered monotonically (`Low < Medium < High`)
+/// so child spawns can only narrow (`min(requested, parent_ceiling)`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            other => {
+                Err(format!("invalid reasoning effort '{other}'; expected low, medium, or high"))
+            }
+        }
+    }
+}
+
+/// Semantic token-purpose classification for telemetry attribution (`UsageEvent.token_job`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenJob {
+    Scouting,
+    Coding,
+    Review,
+    Verify,
+    Triage,
+    Memory,
+    Interactive,
+    #[default]
+    Other,
+}
+
+impl TokenJob {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scouting => "scouting",
+            Self::Coding => "coding",
+            Self::Review => "review",
+            Self::Verify => "verify",
+            Self::Triage => "triage",
+            Self::Memory => "memory",
+            Self::Interactive => "interactive",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "scouting" => Ok(Self::Scouting),
+            "coding" => Ok(Self::Coding),
+            "review" => Ok(Self::Review),
+            "verify" => Ok(Self::Verify),
+            "triage" => Ok(Self::Triage),
+            "memory" => Ok(Self::Memory),
+            "interactive" => Ok(Self::Interactive),
+            "other" => Ok(Self::Other),
+            other => Err(format!(
+                "invalid token_job '{other}'; expected scouting, coding, review, verify, triage, memory, interactive, or other"
+            )),
+        }
+    }
+
+    /// Deterministic fallback when no explicit `token_job` was configured.
+    pub fn infer_from_role(role: Option<&str>) -> Self {
+        let Some(r) = role.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Other;
+        };
+        let low = r.to_ascii_lowercase();
+        if low.contains("scout") || low.contains("explor") || low.contains("research") {
+            Self::Scouting
+        } else if low.contains("review") || low.contains("audit") {
+            Self::Review
+        } else if low.contains("verify") || low.contains("test") {
+            Self::Verify
+        } else if low.contains("triage") || low.contains("lead") || low.contains("coord") {
+            Self::Triage
+        } else if low.contains("memory")
+            || low.contains("dream")
+            || low.contains("compact")
+            || low.contains("knowledge")
+        {
+            Self::Memory
+        } else if low.contains("chat") || low.contains("interactiv") || low == "cos" {
+            Self::Interactive
+        } else if low.contains("worker")
+            || low.contains("code")
+            || low.contains("coder")
+            || low.contains("dev")
+        {
+            Self::Coding
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Infer `TokenJob` from `role`, falling back to `agent_id` when `role` is absent or `Other`.
+    pub fn infer_from_role_or_agent(role: Option<&str>, agent_id: Option<&str>) -> Self {
+        let by_role = Self::infer_from_role(role);
+        if by_role != Self::Other {
+            return by_role;
+        }
+        Self::infer_from_role(agent_id)
+    }
+}
+
 #[async_trait]
 pub trait Model: Send + Sync {
     async fn complete(
@@ -116,6 +250,20 @@ pub trait Model: Send + Sync {
             () = cancel.cancelled() => Err("cancelled".into()),
             res = self.complete(messages, tools, on_chunk) => res,
         }
+    }
+
+    /// Effort-aware variant of [`Model::complete_cancellable`]; defaults to forwarding to
+    /// `complete_cancellable`.
+    async fn complete_with_effort(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        effort: Option<ReasoningEffort>,
+        cancel: CancellationToken,
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
+        let _ = effort;
+        self.complete_cancellable(messages, tools, cancel, on_chunk).await
     }
 
     /// Optional canonical identifier of the currently active model served by this handle.

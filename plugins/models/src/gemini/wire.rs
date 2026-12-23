@@ -456,11 +456,23 @@ fn merge_gemini_usage(meta: &mut Map<String, Value>, val: &Value) {
     if !um.is_object() {
         return;
     }
+    let prompt_toks = ["promptTokenCount", "prompt_token_count"]
+        .iter()
+        .find_map(|k| um.get(*k).and_then(Value::as_u64));
+    let tool_use_toks = ["toolUsePromptTokenCount", "tool_use_prompt_token_count"]
+        .iter()
+        .find_map(|k| um.get(*k).and_then(Value::as_u64));
+    if let Some(tu) = tool_use_toks {
+        meta.insert("tokens_tool_use".into(), json!(tu));
+    }
+    if prompt_toks.is_some() || tool_use_toks.is_some() {
+        let total_in = prompt_toks.unwrap_or(0).saturating_add(tool_use_toks.unwrap_or(0));
+        meta.insert("tokens_in".into(), json!(total_in));
+    }
     for (dst, keys) in [
-        ("tokens_in", &["promptTokenCount", "prompt_token_count"][..]),
         (
             "tokens_out",
-            &["candidatesTokenCount", "candidates_token_count"],
+            &["candidatesTokenCount", "candidates_token_count"][..],
         ),
         (
             "tokens_thought",

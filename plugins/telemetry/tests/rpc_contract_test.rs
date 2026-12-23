@@ -4,16 +4,23 @@ use impromptu_core::plugin::{CmdField, EmitMsg, HostContext, PluginManifest, Shu
 use impromptu_core::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry};
 use impromptu_turn::schema_for;
 use impromptu_telemetry::contract::{
-    declared_callbacks, methods, parse_null_default, telemetry_host_methods,
-    telemetry_plugin_methods, usage_table_decl, EventHandleResult, EventParams, HelloParams,
-    HelloReply, TelemetryIoStdoutPayload, TelemetryJsonlEvent, TelemetryPluginConfig,
-    CALLBACK_EVENTS, CONSUMED_EVENTS, EMITTED_EVENTS, EVENT_APP_SHUTDOWN, EVENT_IO_STDOUT,
-    EVENT_TURN_START, HOST_CAPABILITIES, METHOD_EVENT_EMIT, METHOD_EVENT_HANDLE,
-    METHOD_EVENT_OBSERVE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_STORE_TABLE_GET,
-    METHOD_STORE_TABLE_PUT, PLUGIN_NAME, READ_TABLES, RPC_METHODS_METHOD, RPC_VERSION,
-    TABLE_USAGE, WRITE_TABLES,
+    declared_callbacks, declared_tables, methods, parse_null_default, telemetry_host_methods,
+    telemetry_plugin_methods, EventHandleResult, EventParams, HelloParams, HelloReply,
+    IngestQuotaParams, IngestQuotaResult, IngestUsageParams, IngestUsageResult,
+    TelemetryIoStdoutPayload, TelemetryJsonlEvent, TelemetryPluginConfig, CALLBACK_EVENTS,
+    CONSUMED_EVENTS, EMITTED_EVENTS, EVENT_APP_SHUTDOWN, EVENT_IO_STDOUT, EVENT_TURN_START,
+    HOST_CAPABILITIES, METHOD_EVENT_EMIT, METHOD_EVENT_HANDLE, METHOD_EVENT_OBSERVE,
+    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_STORE_TABLE_DELETE,
+    METHOD_STORE_TABLE_GET, METHOD_STORE_TABLE_PUT, METHOD_STORE_TABLE_QUERY,
+    METHOD_TELEMETRY_INGEST_QUOTA, METHOD_TELEMETRY_INGEST_USAGE, PLUGIN_NAME, READ_TABLES,
+    RPC_METHODS_METHOD, RPC_VERSION, WRITE_TABLES,
 };
-use impromptu_telemetry::plugin_builder;
+use impromptu_telemetry::{
+    plugin_builder, query_quota_profiles, query_quota_snapshots, query_usage_events, CallOutcome,
+    ContextTier, ModelTargetRef, ObservationProvenance, QuotaConstraint, QuotaPoolKind,
+    QuotaProfile, QuotaSnapshot, SharingScope, SourceKind, TokenUsage, UsageEvent,
+};
+use impromptu_store::open_store_path;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -172,7 +179,9 @@ async fn telemetry_contract_catalog_config_bounds_and_plugin_toml_parity() {
     assert_eq!(all.len(), plugin_side.len() + host_side.len());
     assert!(host_side.iter().any(|m| m.method == METHOD_EVENT_EMIT));
     assert!(host_side.iter().any(|m| m.method == METHOD_STORE_TABLE_GET));
+    assert!(host_side.iter().any(|m| m.method == METHOD_STORE_TABLE_QUERY));
     assert!(host_side.iter().any(|m| m.method == METHOD_STORE_TABLE_PUT));
+    assert!(host_side.iter().any(|m| m.method == METHOD_STORE_TABLE_DELETE));
 
     let by_name_contract = specs_by_name(plugin_side);
     let by_name_builder = specs_by_name(
@@ -244,57 +253,68 @@ async fn telemetry_contract_catalog_config_bounds_and_plugin_toml_parity() {
     let toml_val: toml::Value = toml::from_str(&toml_str).unwrap();
     let tables = toml_val["tables"].as_array().unwrap();
     let mut read_names = Vec::new();
-    let mut usage_toml = None;
+    let mut write_toml_by_name = BTreeMap::new();
     for t in tables {
         let name = t["name"].as_str().unwrap();
         if t.get("access").and_then(toml::Value::as_str) == Some("read") {
             read_names.push(name);
-        } else if name == TABLE_USAGE {
-            usage_toml = Some(t);
+        } else {
+            write_toml_by_name.insert(name.to_string(), t);
         }
     }
     assert_eq!(read_names, READ_TABLES);
-    let usage_toml = usage_toml.expect("plugin.toml [[tables]] entry for usage");
-    let usage_decl = usage_table_decl();
-    assert_eq!(usage_toml["primary_key"].as_str(), Some(usage_decl.primary_key.as_str()));
-    assert_eq!(usage_toml["versioned"].as_bool(), Some(usage_decl.versioned));
+    let decls = declared_tables();
+    assert_eq!(write_toml_by_name.len(), decls.len());
+    for decl in decls {
+        let tbl_toml = write_toml_by_name
+            .get(&decl.name)
+            .unwrap_or_else(|| panic!("missing plugin.toml [[tables]] entry for '{}'", decl.name));
+        assert_eq!(tbl_toml["primary_key"].as_str(), Some(decl.primary_key.as_str()));
+        assert_eq!(tbl_toml["versioned"].as_bool(), Some(decl.versioned));
 
-    let toml_cols: Vec<(&str, &str, bool)> = usage_toml["columns"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| {
-            (
-                c["name"].as_str().unwrap(),
-                c["type"].as_str().unwrap(),
-                c.get("nullable").and_then(toml::Value::as_bool).unwrap_or(false),
-            )
-        })
-        .collect();
-    let decl_cols: Vec<(&str, &str, bool)> = usage_decl
-        .columns
-        .iter()
-        .map(|c| (c.name.as_str(), c.ty.as_str(), c.nullable))
-        .collect();
-    assert_eq!(toml_cols, decl_cols);
+        let toml_cols: Vec<(&str, &str, bool)> = tbl_toml["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["name"].as_str().unwrap(),
+                    c["type"].as_str().unwrap(),
+                    c.get("nullable").and_then(toml::Value::as_bool).unwrap_or(false),
+                )
+            })
+            .collect();
+        let decl_cols: Vec<(&str, &str, bool)> = decl
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.ty.as_str(), c.nullable))
+            .collect();
+        assert_eq!(toml_cols, decl_cols, "column mismatch on '{}'", decl.name);
 
-    let toml_idx: Vec<(&str, Vec<&str>)> = usage_toml["indexes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|idx| {
-            (
-                idx["name"].as_str().unwrap(),
-                idx["columns"].as_array().unwrap().iter().filter_map(toml::Value::as_str).collect(),
-            )
-        })
-        .collect();
-    let decl_idx: Vec<(&str, Vec<&str>)> = usage_decl
-        .indexes
-        .iter()
-        .map(|idx| (idx.name.as_str(), idx.columns.iter().map(String::as_str).collect()))
-        .collect();
-    assert_eq!(toml_idx, decl_idx);
+        let toml_idx: Vec<(&str, Vec<&str>, bool)> = tbl_toml["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|idx| {
+                (
+                    idx["name"].as_str().unwrap(),
+                    idx["columns"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(toml::Value::as_str)
+                        .collect(),
+                    idx.get("unique").and_then(toml::Value::as_bool).unwrap_or(false),
+                )
+            })
+            .collect();
+        let decl_idx: Vec<(&str, Vec<&str>, bool)> = decl
+            .indexes
+            .iter()
+            .map(|idx| (idx.name.as_str(), idx.columns.iter().map(String::as_str).collect(), idx.unique))
+            .collect();
+        assert_eq!(toml_idx, decl_idx, "index mismatch on '{}'", decl.name);
+    }
 }
 
 #[tokio::test]
@@ -330,7 +350,7 @@ async fn telemetry_live_binary_ndjson_hello_rpc_methods_bounds_null_default_and_
     assert_eq!(hello_null.name.as_deref(), Some(PLUGIN_NAME));
     assert_eq!(hello_null.rpc_version, RPC_VERSION);
     assert_eq!(hello_null.events, declared_callbacks());
-    assert_eq!(hello_null.tables, vec![usage_table_decl()]);
+    assert_eq!(hello_null.tables, declared_tables());
     assert_eq!(
         hello_null.config_schema,
         Some(schema_for::<TelemetryPluginConfig>())
@@ -458,6 +478,109 @@ async fn telemetry_live_binary_ndjson_hello_rpc_methods_bounds_null_default_and_
     let io_payload: TelemetryIoStdoutPayload = serde_json::from_value(frames[0].1.clone()).unwrap();
     assert!(io_payload.text.contains("[tel-live] hello telemetry"), "{io_payload:?}");
     assert!(io_payload.newline);
+
+    // 5b. Typed `telemetry.ingest_usage` + `telemetry.ingest_quota` RPC roundtrips persist into `telemetry.db`.
+    let ingest_usage_val = peer
+        .call(
+            METHOD_TELEMETRY_INGEST_USAGE,
+            serde_json::to_value(IngestUsageParams {
+                events: vec![UsageEvent {
+                    event_id: String::new(),
+                    dedup_key: Some("req-rpc-1".into()),
+                    ts_ms: 1_760_000_000_000,
+                    provenance: ObservationProvenance {
+                        source_kind: SourceKind::LiveTurn,
+                        source_id: "live".into(),
+                        precedence: 3,
+                        host: "ws-a".into(),
+                        agent_id: "worker1".into(),
+                        session_id: Some("sess-rpc".into()),
+                        turn_seq: Some(1),
+                        attempt_seq: 0,
+                        ..Default::default()
+                    },
+                    target: ModelTargetRef {
+                        provider: "openai".into(),
+                        endpoint: "openai-main".into(),
+                        bucket_key: "openai:gpt".into(),
+                        model: "gpt-5".into(),
+                        context_tier: ContextTier::Standard,
+                        ..Default::default()
+                    },
+                    tokens: Some(TokenUsage::from_openai(Some(100), Some(40), Some(50), Some(10))),
+                    cost: None,
+                    outcome: CallOutcome {
+                        http_attempts: 1,
+                        completed_turns: 1,
+                        ..Default::default()
+                    },
+                }],
+            })
+            .unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect("telemetry.ingest_usage RPC");
+    let ingest_usage_res: IngestUsageResult = serde_json::from_value(ingest_usage_val).unwrap();
+    assert_eq!(ingest_usage_res, IngestUsageResult { inserted: 1, upgraded: 0, deduped: 0 });
+
+    let ingest_quota_val = peer
+        .call(
+            METHOD_TELEMETRY_INGEST_QUOTA,
+            serde_json::to_value(IngestQuotaParams {
+                profiles: vec![QuotaProfile {
+                    bucket_key: "openai:gpt".into(),
+                    display_name: "OpenAI GPT".into(),
+                    pool_kind: QuotaPoolKind::Model,
+                    sharing_scope: SharingScope::Isolated,
+                    stale_after_ms: 900_000,
+                    updated_ms: 1_760_000_000_000,
+                    constraints: vec![QuotaConstraint::RollingBudget {
+                        id: "5h".into(),
+                        window_ms: 5 * 3_600_000,
+                        unit: "pct".into(),
+                        remaining_fraction: Some(0.85),
+                        remaining_units: None,
+                        limit_units: None,
+                        reset_at_ms: Some(1_760_018_000_000),
+                        burn_pct_per_hr: None,
+                        eta_to_exhaust_ms: None,
+                        scopes_sharing_cap: vec![],
+                    }],
+                    ..Default::default()
+                }],
+                snapshots: vec![QuotaSnapshot {
+                    id: String::new(),
+                    bucket_key: "openai:gpt".into(),
+                    constraint_id: "5h".into(),
+                    ts_ms: 1_760_000_000_000,
+                    remaining_fraction: Some(0.85),
+                    ..Default::default()
+                }],
+            })
+            .unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect("telemetry.ingest_quota RPC");
+    let ingest_quota_res: IngestQuotaResult = serde_json::from_value(ingest_quota_val).unwrap();
+    assert_eq!(
+        ingest_quota_res,
+        IngestQuotaResult {
+            profiles_upserted: 1,
+            snapshots_upserted: 1,
+        }
+    );
+
+    let local_store = open_store_path(dir.path().join("store.db")).unwrap();
+    let stored_ev = query_usage_events(&local_store, 0, None, Some("openai:gpt"), 10).unwrap();
+    assert_eq!(stored_ev.len(), 1);
+    assert_eq!(stored_ev[0].tokens.as_ref().unwrap().input_uncached, Some(60));
+    assert_eq!(stored_ev[0].tokens.as_ref().unwrap().output_visible, Some(40));
+    assert_eq!(query_quota_profiles(&local_store).unwrap().len(), 1);
+    assert_eq!(query_quota_snapshots(&local_store, Some("openai:gpt"), 0, 10).unwrap().len(), 1);
 
     // 6. Clean `plugin/shutdown` + `peer.close()` exits with status 0.
     peer.notify(

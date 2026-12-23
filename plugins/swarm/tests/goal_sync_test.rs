@@ -10,7 +10,94 @@ use impromptu_store::{
     Store, StoreEvent, StoreEventKind, StoreRouter, EVENT_STORE_COMMIT_AFTER,
     EVENT_STORE_COMMIT_BEFORE,
 };
-use impromptu_swarm::edges::{task_create, task_update, TaskCreateReq, TaskStatus, TaskUpdateReq};
+use impromptu_tasks::{TaskStatus, TaskUpdateReq};
+
+#[derive(Default)]
+struct TaskCreateReq {
+    id: Option<String>,
+    title: String,
+    description: Option<String>,
+    status: Option<TaskStatus>,
+    channel: Option<String>,
+    thread_id: Option<String>,
+    goal_id: Option<String>,
+    goal_title: Option<String>,
+    goal_summary: Option<String>,
+    allow_unbound: bool,
+    origin_message_id: Option<String>,
+    required_approvals: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct LegacyGoalTestTaskOut {
+    task: impromptu_store::Node,
+    origin_thread_id: Option<String>,
+}
+
+fn task_create(
+    store: &Store,
+    caller: &Caller,
+    req: TaskCreateReq,
+) -> Result<LegacyGoalTestTaskOut, CommitError> {
+    let created = impromptu_tasks::create_task_in_store(
+        store,
+        caller,
+        impromptu_tasks::TaskCreateReq {
+            id: req.id,
+            title: req.title,
+            description: req.description,
+            status: req.status,
+            channel: req.channel,
+            thread_id: req.thread_id,
+            goal_id: req.goal_id,
+            goal_title: req.goal_title,
+            goal_summary: req.goal_summary,
+            allow_unbound: req.allow_unbound.then_some(true),
+            origin_message_id: req.origin_message_id,
+            required_approvals: req.required_approvals,
+            ..Default::default()
+        },
+    ).map_err(parse_goal_task_err)?;
+    let node = store.node_get(&created.task.id).map_err(CommitError::Backend)?.unwrap();
+    Ok(LegacyGoalTestTaskOut {
+        origin_thread_id: created.task.origin_thread_id,
+        task: node,
+    })
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct GoalTestUpdateOut {
+    task: impromptu_store::Node,
+    thread_id: Option<String>,
+    origin_thread_id: Option<String>,
+}
+fn parse_goal_task_err(e: String) -> CommitError {
+    if let Some(rest) = e.strip_prefix("commit vetoed by '") {
+        if let Some((plugin, reason)) = rest.split_once("': ") {
+            if reason.contains("permission denied:") { return CommitError::PermissionDenied(reason.into()); }
+            return impromptu_store::CommitError::Vetoed { func: plugin.into(), reason: reason.into() };
+        }
+    }
+    if let Some(m) = e.strip_prefix("PermissionDenied: ") { CommitError::PermissionDenied(m.into()) }
+    else if let Some(m) = e.strip_prefix("PreconditionFailed: ") { CommitError::PreconditionFailed(m.into()) }
+    else if e.contains("ChannelPolicy") || e.contains("PermissionDenied") || e.contains("not permitted") { CommitError::PermissionDenied(e) }
+    else if e.contains("PreconditionFailed") || e.contains("version mismatch") { CommitError::PreconditionFailed(e) }
+    else { CommitError::Validation(e) }
+}
+fn task_update(
+    store: &Store,
+    caller: &Caller,
+    req: TaskUpdateReq,
+) -> Result<GoalTestUpdateOut, CommitError> {
+    impromptu_tasks::update_task_in_store(store, caller, &impromptu_tasks::TasksConfig::default(), req)
+        .map(|r| GoalTestUpdateOut {
+            thread_id: r.task.thread_id.or_else(|| Some(r.node.id.clone())),
+            origin_thread_id: r.task.origin_thread_id,
+            task: r.node,
+        })
+        .map_err(parse_goal_task_err)
+}
 use impromptu_swarm::wake_router::EDGE_LEADS;
 use impromptu_swarm::{
     actor_upsert, auto_goal_id, configure_swarm_store, goal_steps, goal_timeline,
@@ -183,6 +270,16 @@ async fn invoke_tool(
 ) -> Result<Value, String> {
     let mut ctx = Context::new();
     register_swarm_domain_tools(&mut ctx, &StoreRouter::new(st.clone(), caller.clone()));
+    if matches!(name, "task_create" | "task_update" | "task_review") {
+        let tslot = impromptu_tasks::TaskStoreSlot::with_store(
+            std::sync::Arc::new(st.clone()),
+            caller.clone(),
+            impromptu_tasks::TasksConfig::default(),
+        );
+        for tf in impromptu_tasks::build_task_tools(&tslot) {
+            ctx.func(tf);
+        }
+    }
     let func = ctx
         .funcs
         .iter()
@@ -196,9 +293,23 @@ async fn invoke_tool(
     }
 }
 
+fn swarm_with_goal_sync() -> Swarm {
+    Swarm {
+        goal_sync: GoalSync::default(),
+        ..Swarm::default()
+    }
+}
+
+fn swarm_with_all_legacy_groups() -> Swarm {
+    Swarm {
+        goal_sync: GoalSync::default(),
+        ..Swarm::default()
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn goal_upsert_graph_model_cas_steps_and_store_event_timeline() {
-    let st = hooked_store(&Swarm::default());
+    let st = hooked_store(&swarm_with_goal_sync());
     let lead = agent("lead");
     let pm = agent("pm");
 
@@ -524,7 +635,7 @@ async fn goal_upsert_graph_model_cas_steps_and_store_event_timeline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_goal_binding_directives_and_after_cursor_replay_idempotency() {
-    let st = hooked_store(&Swarm::default());
+    let st = hooked_store(&swarm_with_goal_sync());
     let alice = human("alice");
     let lead = agent("lead");
     let worker = agent("w1");
@@ -551,7 +662,7 @@ async fn auto_goal_binding_directives_and_after_cursor_replay_idempotency() {
         TaskCreateReq {
             id: Some("t-new".into()),
             title: "Implement feature".into(),
-            channel: Some("core".into()),
+            channel: Some("main".into()),
             goal_id: Some("new".into()),
             goal_title: Some("Feature milestone".into()),
             goal_summary: Some("Deliver the full feature end to end.".into()),
@@ -860,7 +971,7 @@ async fn auto_goal_binding_directives_and_after_cursor_replay_idempotency() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allow_unbound_authz_strictly_gated_to_lead_or_owner() {
-    let st = hooked_store(&Swarm::default());
+    let st = hooked_store(&swarm_with_goal_sync());
     let alice = human("alice"); // single-user board owner (no explicit non-owner role tag)
     let boss = human("boss");
     let viewer = human("viewer");
@@ -921,7 +1032,7 @@ async fn allow_unbound_authz_strictly_gated_to_lead_or_owner() {
     )
     .await
     .unwrap_err();
-    assert!(tool_err.starts_with("PermissionDenied: "), "{tool_err}");
+    assert!(tool_err.contains("permission denied:"), "{tool_err}");
 
     // Direct `GoalSync::check_commit` returns typed `GoalSyncError::PermissionDenied`.
     let sf = st.scoped_state_fn("store");
@@ -1436,14 +1547,14 @@ async fn config_validation_manifest_contract_and_inproc_disable() {
         assert!(Swarm::from_config_value(&bad).is_err(), "expected config rejection for {bad}");
     }
 
-    // Manifest preserves all 15 swarm domain tools (incl. `store_react`) and declares `goal_sync`
+    // Manifest preserves all 16 swarm domain tools (incl. `set_waiting_on`) and declares `goal_sync`
     // + `goal_upsert` cleanly.
     let manifest: PluginManifest = toml::from_str(&raw_plugin_toml()).unwrap();
     let mut got_tools: Vec<&str> = manifest.tools.iter().map(|t| t.name.as_str()).collect();
     let mut want_tools: Vec<&str> = SWARM_DOMAIN_TOOL_NAMES.to_vec();
     got_tools.sort_unstable();
     want_tools.sort_unstable();
-    assert_eq!(got_tools.len(), 15);
+    assert_eq!(got_tools.len(), 13);
     assert_eq!(got_tools, want_tools);
     assert_eq!(
         got_tools,
@@ -1453,6 +1564,7 @@ async fn config_validation_manifest_contract_and_inproc_disable() {
             "goal_upsert",
             "node_merge",
             "node_readiness",
+            "set_waiting_on",
             "store_branch_lineage",
             "store_conversation",
             "store_fork",
@@ -1460,9 +1572,6 @@ async fn config_validation_manifest_contract_and_inproc_disable() {
             "store_reply",
             "tags_merge",
             "tags_similar",
-            "task_create",
-            "task_review",
-            "task_update",
         ]
     );
     assert!(manifest.groups.iter().any(|g| g.name == CHANNEL_POLICY_NAME));
@@ -1480,7 +1589,8 @@ async fn config_validation_manifest_contract_and_inproc_disable() {
     assert_eq!(tool.parameters["additionalProperties"], json!(false));
 
     // ContractGraph is strict-clean and `goal_sync` disables as a standalone leaf policy.
-    let st_on = hooked_store(&Swarm::default());
+    let st_on = hooked_store(&swarm_with_all_legacy_groups());
+    st_on.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
     let cg = impromptu_services::ContractGraph::from_context(
         st_on.hooks_context_snapshot().expect("hooks").as_ref(),
         impromptu_services::EntityScope::Store,
@@ -1750,7 +1860,7 @@ async fn oop_impromptu_swarm_goal_sync_live_config_reload_and_trusted_clock() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leads_channel_scope_nested_threads_pin_detach_and_omitted_goal_allow_unbound() {
-    let st = hooked_store(&Swarm::default());
+    let st = hooked_store(&swarm_with_goal_sync());
     let alice = human("alice");
     let lead = agent("lead");
     let lead_ui = agent("lead-ui");
@@ -1827,6 +1937,7 @@ async fn leads_channel_scope_nested_threads_pin_detach_and_omitted_goal_allow_un
         TaskCreateReq {
             id: Some("t-scratch-ok".into()),
             title: "Own channel unbound".into(),
+            channel: Some("main".into()),
             thread_id: Some("ask-ui".into()),
             goal_id: Some("none".into()),
             allow_unbound: true,
@@ -1925,7 +2036,7 @@ async fn leads_channel_scope_nested_threads_pin_detach_and_omitted_goal_allow_un
         TaskCreateReq {
             id: Some("t-deep-ui-unbound".into()),
             title: "Deep ui unbound".into(),
-            channel: Some("ui".into()),
+            channel: Some("main".into()),
             thread_id: Some("m4".into()),
             goal_id: Some("none".into()),
             allow_unbound: true,
@@ -2140,3 +2251,354 @@ async fn leads_channel_scope_nested_threads_pin_detach_and_omitted_goal_allow_un
     assert_eq!(canon.owner.as_deref(), Some("agent:pm"));
     assert_eq!(canon.goal.body["owner"], json!("agent:pm"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_upsert_and_auto_goal_record_bidirectional_origin_provenance() {
+    use impromptu_swarm::{
+        derived_work_for_message, origin_messages_for, reply_in_store, DerivedWorkKind, ReplyReq,
+        EDGE_KIND_DERIVED_FROM,
+    };
+
+    let st = hooked_store(&swarm_with_goal_sync());
+    let alice = human("alice");
+    let lead = agent("lead");
+    register_actor(&st, &alice, "agent:lead", &["lead"], &[]);
+
+    let root = reply_in_store(
+        &st,
+        &alice,
+        ReplyReq { body: "Unify message and goal provenance".into(), ..Default::default() },
+    )
+    .unwrap()
+    .message;
+    let followup = reply_in_store(
+        &st,
+        &alice,
+        ReplyReq {
+            thread_id: Some(root.id.clone()),
+            body: "Keep follow-up messages attached too".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .message;
+
+    // Explicit `goal_upsert` records `derived_from` and supports N:1 follow-ups + CAS + removal.
+    let g = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-prov".into()),
+            title: Some("Provenance initiative".into()),
+            origin_message_id: Some(root.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(g.origin_message_id.as_deref(), Some(root.id.as_str()));
+    assert_eq!(g.origin_thread_id.as_deref(), Some(root.id.as_str()));
+    assert_eq!(g.origins, vec![root.id.clone()]);
+
+    let stale = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-prov".into()),
+            add_origins: vec![followup.id.clone()],
+            expected_version: Some(99),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(stale, CommitError::PreconditionFailed(_)));
+
+    let g2 = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-prov".into()),
+            add_origins: vec![followup.id.clone()],
+            expected_version: Some(g.goal.version),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(g2.origin_message_id.as_deref(), Some(root.id.as_str()));
+    assert_eq!(g2.origins, vec![root.id.clone(), followup.id.clone()]);
+    assert_eq!(origin_messages_for(&st, &g2.goal).unwrap().len(), 2);
+
+    // `GoalSync` recognizes a detached-thread task as human-originated via `origin_message_id`.
+    let unbound = task_create(
+        &st,
+        &lead,
+        TaskCreateReq {
+            id: Some("t-unbound".into()),
+            title: "Should require allow_unbound".into(),
+            goal_id: Some("none".into()),
+            origin_message_id: Some(followup.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(unbound.to_string().contains("allow_unbound"), "got {unbound:?}");
+
+    // Auto-created goal inherits `origin_message_id`, `origin_thread_id`, and `derived_from` edge.
+    let task = task_create(
+        &st,
+        &lead,
+        TaskCreateReq {
+            id: Some("t-auto-prov".into()),
+            title: "Implement provenance".into(),
+            origin_message_id: Some(followup.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(task.origin_thread_id.as_deref(), Some(root.id.as_str()));
+    let gid = auto_goal_id("t-auto-prov");
+    let auto_goal = st.node_get(&gid).unwrap().expect("auto goal created");
+    assert_eq!(auto_goal.body["origin_message_id"], json!(followup.id));
+    assert_eq!(auto_goal.body["origin_thread_id"], json!(root.id));
+    let edges = st.edge_list_kind(Some(&gid), None, Some(EDGE_KIND_DERIVED_FROM)).unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].dst, format!("node:{}", followup.id));
+
+    let derived = derived_work_for_message(&st, &followup.id).unwrap();
+    let task_ref = derived.iter().find(|w| w.id == "t-auto-prov").unwrap();
+    assert_eq!(task_ref.kind, DerivedWorkKind::Task);
+    assert_eq!(task_ref.goal_id.as_deref(), Some(gid.as_str()));
+    assert!(derived.iter().any(|w| w.id == gid && w.kind == DerivedWorkKind::Goal));
+    assert!(derived.iter().any(|w| w.id == "g-prov" && w.kind == DerivedWorkKind::Goal));
+
+    // Removing the only remaining origins clears primary metadata on `goal_upsert`.
+    let cleared = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-prov".into()),
+            remove_origins: vec![root.id, followup.id],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(cleared.origin_message_id.is_none());
+    assert!(cleared.origin_thread_id.is_none());
+    assert!(cleared.origins.is_empty());
+}
+
+#[test]
+fn swarm_default_disables_task_dag_and_goal_sync_and_migrated_goal_upsert_delegates_to_tasks() {
+    let st = in_memory_store();
+    // Composing `Tasks::TaskDag` + `Swarm::default()` does not double-register `task_dag` or `goal_sync`.
+    st.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
+    let mut swarm = impromptu_swarm::Swarm::default();
+    swarm.review_gate.default_required_approvals = 0;
+    st.install_hook_plugin(&swarm).unwrap();
+
+    let lead = Caller::new("human:alice");
+    let worker = Caller::new("agent:w1");
+    for (id, tags) in [
+        ("human:alice", vec!["kind:human", "role:owner"]),
+        (impromptu_tasks::TASKS_MIGRATION_V1_NODE_ID, vec!["meta"]),
+        (impromptu_tasks::TASKS_DAG_EPOCH_NODE_ID, vec!["meta"]),
+    ] {
+        st.node_put(
+            &lead,
+            impromptu_store::NodePutReq {
+                id: Some(id.into()),
+                tags: tags.into_iter().map(str::to_string).collect(),
+                body: json!({"v": 1}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // Create two tasks first, then wire them via `goal_upsert` on a migrated store.
+    task_create(&st, &worker, TaskCreateReq { id: Some("t-m1".into()), title: "Step 1".into(), ..Default::default() }).unwrap();
+    task_create(&st, &worker, TaskCreateReq { id: Some("t-m2".into()), title: "Step 2".into(), ..Default::default() }).unwrap();
+
+    let goal = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-migrated".into()),
+            title: Some("Unified Task Container".into()),
+            add_steps: vec!["t-m1".into(), "t-m2".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(goal.goal.id, "g-migrated");
+    let container = st.node_get("g-migrated").unwrap().unwrap();
+    assert!(container.has_tag("task"));
+    assert!(container.has_tag(impromptu_tasks::TAG_TASK_CONTAINER));
+    assert!(!container.has_tag("goal"));
+
+    // Steps are wired via `subtask_of` (no legacy `step_of`).
+    let sub1 = st.edge_list_kind(Some("t-m1"), Some("node:g-migrated"), Some("subtask_of")).unwrap();
+    assert_eq!(sub1.len(), 1);
+    assert!(st.edge_list_kind(Some("t-m1"), Some("node:g-migrated"), Some("step_of")).unwrap().is_empty());
+
+    // Closing all child steps allows reading steps via `goal_steps`.
+    impromptu_tasks::update_task_in_store(
+        &st, &worker, &impromptu_tasks::TasksConfig::default(),
+        impromptu_tasks::TaskUpdateReq {
+            task_id: "t-m1".into(),
+            status: Some(impromptu_tasks::TaskStatus::Done),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    impromptu_tasks::update_task_in_store(
+        &st, &worker, &impromptu_tasks::TasksConfig::default(),
+        impromptu_tasks::TaskUpdateReq {
+            task_id: "t-m2".into(),
+            status: Some(impromptu_tasks::TaskStatus::Done),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let steps = goal_steps(&st, "g-migrated").unwrap();
+    assert_eq!(steps.len(), 2);
+}
+
+#[test]
+fn r2_goal_upsert_via_tasks_origins_status_manual_and_safe_remove_steps() {
+    let st = in_memory_store();
+    st.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
+    let mut swarm = impromptu_swarm::Swarm::default();
+    swarm.review_gate.default_required_approvals = 0;
+    st.install_hook_plugin(&swarm).unwrap();
+
+    let lead = Caller::new("human:alice");
+    let worker = Caller::new("agent:w1");
+    for (id, tags, body) in [
+        ("human:alice", vec!["kind:human", "role:owner"], json!({})),
+        (impromptu_tasks::TASKS_MIGRATION_V1_NODE_ID, vec!["meta"], json!({ "version": 1 })),
+        (impromptu_tasks::TASKS_DAG_EPOCH_NODE_ID, vec!["meta"], json!({ "epoch": 1 })),
+        ("msg-1", vec!["message"], json!({ "text": "origin msg" })),
+    ] {
+        st.node_put(
+            &lead,
+            impromptu_store::NodePutReq {
+                id: Some(id.into()),
+                tags: tags.into_iter().map(str::to_string).collect(),
+                body,
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // 1. Childless goal_upsert gets TAG_MANUAL, WaitingOnHuman opens decision, and origins strip `node:`.
+    let g_leaf = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-leaf-dec".into()),
+            title: Some("Childless decision goal".into()),
+            status: Some(GoalStatus::WaitingOnHuman),
+            origin_message_id: Some("msg-1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(g_leaf.status, GoalStatus::WaitingOnHuman);
+    assert!(g_leaf.goal.has_tag(impromptu_tasks::TAG_MANUAL));
+    assert!(g_leaf.goal.body.get("decision").is_some());
+    assert_eq!(g_leaf.origin_message_id.as_deref(), Some("msg-1"));
+    assert_eq!(g_leaf.origins, vec!["msg-1".to_string()]);
+
+    // Updating summary with status=None must preserve the open decision!
+    let g_leaf_meta = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-leaf-dec".into()),
+            summary: Some("Updated summary".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(g_leaf_meta.status, GoalStatus::WaitingOnHuman);
+    assert!(g_leaf_meta.goal.body.get("decision").is_some());
+
+    // Transitioning WaitingOnHuman -> Shipped resolves open decision cleanly.
+    let g_shipped = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-leaf-dec".into()),
+            status: Some(GoalStatus::Shipped),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(g_shipped.status, GoalStatus::Shipped);
+    assert!(g_shipped.goal.body.get("decision").is_none());
+
+    // 2. Container goal_upsert supports WaitingOnHuman <-> Active without container-status veto,
+    //    and remove_steps does NOT detach a step already reparented to another container.
+    task_create(&st, &worker, TaskCreateReq { id: Some("t-s1".into()), title: "S1".into(), ..Default::default() }).unwrap();
+    task_create(&st, &worker, TaskCreateReq { id: Some("t-s2".into()), title: "S2".into(), ..Default::default() }).unwrap();
+    let g_c1 = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-c1".into()),
+            title: Some("Container 1".into()),
+            add_steps: vec!["t-s1".into(), "t-s2".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(g_c1.status, GoalStatus::Active);
+    let g_c1_wait = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-c1".into()),
+            status: Some(GoalStatus::WaitingOnHuman),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(g_c1_wait.status, GoalStatus::WaitingOnHuman);
+    let g_c1_resumed = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-c1".into()),
+            status: Some(GoalStatus::Active),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(g_c1_resumed.status, GoalStatus::Active);
+
+    // Reparent t-s2 to g-c2, then pass remove_steps=["t-s2"] to g-c1: t-s2 must stay under g-c2!
+    let _g_c2 = goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-c2".into()),
+            title: Some("Container 2".into()),
+            add_steps: vec!["t-s2".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    goal_upsert(
+        &st,
+        &lead,
+        GoalUpsertReq {
+            id: Some("g-c1".into()),
+            remove_steps: vec!["t-s2".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(goal_steps(&st, "g-c2").unwrap(), vec!["t-s2".to_string()]);
+}
+

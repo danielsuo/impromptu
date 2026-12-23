@@ -1,6 +1,7 @@
 //! Query AST parsing, facet matching, and model/slot/regime metadata index for usage views.
 
-use crate::usage_store::UsageRecord;
+use crate::events::UsageEvent;
+use crate::rollups_store::UsageRollupRow;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -14,6 +15,13 @@ pub enum UsageGroupBy {
     Slot,
     Endpoint,
     TokenType,
+    TokenJob,
+    Provider,
+    Role,
+    Host,
+    ContextTier,
+    ServiceTier,
+    RollupGroup,
 }
 
 impl UsageGroupBy {
@@ -29,8 +37,15 @@ impl UsageGroupBy {
             "slot" => Ok(Self::Slot),
             "endpoint" | "surface" => Ok(Self::Endpoint),
             "token_type" | "tokens" => Ok(Self::TokenType),
+            "token_job" | "job" => Ok(Self::TokenJob),
+            "provider" => Ok(Self::Provider),
+            "role" => Ok(Self::Role),
+            "host" => Ok(Self::Host),
+            "context_tier" => Ok(Self::ContextTier),
+            "service_tier" => Ok(Self::ServiceTier),
+            "rollup_group" => Ok(Self::RollupGroup),
             other => Err(format!(
-                "invalid group_by '{other}'; expected agent, source, model, bucket, slot, endpoint, or token_type"
+                "invalid group_by '{other}'; expected agent, source, model, bucket, slot, endpoint, token_type, token_job, provider, role, host, context_tier, service_tier, or rollup_group"
             )),
         }
     }
@@ -44,6 +59,13 @@ impl UsageGroupBy {
             Self::Slot => "slot",
             Self::Endpoint => "endpoint",
             Self::TokenType => "token_type",
+            Self::TokenJob => "token_job",
+            Self::Provider => "provider",
+            Self::Role => "role",
+            Self::Host => "host",
+            Self::ContextTier => "context_tier",
+            Self::ServiceTier => "service_tier",
+            Self::RollupGroup => "rollup_group",
         }
     }
 }
@@ -68,7 +90,9 @@ pub fn has_guardrail_signals(v: Option<&Value>) -> bool {
 pub fn classify_regime(model: Option<&Value>, bucket: Option<&Value>) -> &'static str {
     let m_meta = model.and_then(|v| v.get("meta"));
     let gb = model
-        .and_then(|v| v.get("guardrail_bounds").or_else(|| m_meta.and_then(|mm| mm.get("guardrail_bounds"))))
+        .and_then(|v| {
+            v.get("guardrail_bounds").or_else(|| m_meta.and_then(|mm| mm.get("guardrail_bounds")))
+        })
         .or_else(|| bucket.and_then(|b| b.get("guardrail_bounds")));
     if has_guardrail_signals(gb) {
         return "shared_guardrail";
@@ -78,12 +102,16 @@ pub fn classify_regime(model: Option<&Value>, bucket: Option<&Value>) -> &'stati
         .and_then(Value::as_f64)
         .filter(|c| c.is_finite() && *c > 0.0);
     let win_str = bucket.and_then(|b| b.get("window")).and_then(Value::as_str).unwrap_or("");
-    let cap_unit = bucket.and_then(|b| b.get("capacity_unit")).and_then(Value::as_str).unwrap_or("");
+    let cap_unit =
+        bucket.and_then(|b| b.get("capacity_unit")).and_then(Value::as_str).unwrap_or("");
     let win_lc = win_str.to_ascii_lowercase();
     let unit_lc = cap_unit.to_ascii_lowercase();
-    let is_per_sec_or_min = ["1m", "rpm", "qps", "tps", "tpm", "sec"].iter().any(|k| win_lc == *k || win_lc.contains(k))
+    let is_per_sec_or_min = ["1m", "rpm", "qps", "tps", "tpm", "sec"]
+        .iter()
+        .any(|k| win_lc == *k || win_lc.contains(k))
         || ["/min", "/s", "/sec", "rpm", "qps", "tps", "tpm"].iter().any(|k| unit_lc.contains(k));
-    let b_no_limit = bucket.and_then(|b| b.get("no_limit")).and_then(Value::as_bool).unwrap_or(false);
+    let b_no_limit =
+        bucket.and_then(|b| b.get("no_limit")).and_then(Value::as_bool).unwrap_or(false);
     let m_no_limit = model
         .and_then(|m| m.get("no_limit").or_else(|| m_meta.and_then(|mm| mm.get("no_limit"))))
         .and_then(Value::as_bool)
@@ -95,10 +123,16 @@ pub fn classify_regime(model: Option<&Value>, bucket: Option<&Value>) -> &'stati
                 || b.get("reset_time_ms").is_some_and(|x| !x.is_null())
                 || b.get("burn_pct_per_hr").is_some_and(|x| !x.is_null())
                 || b.get("eta_exhaust_ms").is_some_and(|x| !x.is_null())
-        }) || model.is_some_and(|m| m.get("quota_pct").or_else(|| m_meta.and_then(|mm| mm.get("quota_pct"))).is_some_and(|x| !x.is_null()))
-            || (cap.is_some() && !win_lc.is_empty() && !is_per_sec_or_min));
+        }) || model.is_some_and(|m| {
+            m.get("quota_pct")
+                .or_else(|| m_meta.and_then(|mm| mm.get("quota_pct")))
+                .is_some_and(|x| !x.is_null())
+        }) || (cap.is_some() && !win_lc.is_empty() && !is_per_sec_or_min));
     let agg_429 = model
-        .and_then(|m| m.get("aggregate_capacity_429_pct").or_else(|| m_meta.and_then(|mm| mm.get("aggregate_capacity_429_pct"))))
+        .and_then(|m| {
+            m.get("aggregate_capacity_429_pct")
+                .or_else(|| m_meta.and_then(|mm| mm.get("aggregate_capacity_429_pct")))
+        })
         .and_then(Value::as_f64);
     if is_per_sec_or_min && (cap.is_some() || agg_429.is_some()) {
         return "rate_ceiling";
@@ -130,9 +164,16 @@ impl ModelMetaLookup {
         let mut out = Self::default();
         let mut bucket_map: HashMap<String, &Value> = HashMap::new();
         for b in quota_buckets {
-            if let Some(bk) = b.get("bucket_key").or_else(|| b.get("bucketKey")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(bk) = b
+                .get("bucket_key")
+                .or_else(|| b.get("bucketKey"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 bucket_map.insert(bk.to_string(), b);
-                out.bucket_regimes.insert(bk.to_string(), classify_regime(None, Some(b)).to_string());
+                out.bucket_regimes
+                    .insert(bk.to_string(), classify_regime(None, Some(b)).to_string());
             }
         }
         let mut guardrail_slots: HashSet<String> = HashSet::new();
@@ -140,7 +181,9 @@ impl ModelMetaLookup {
             let slot = m
                 .get("slot_family")
                 .and_then(Value::as_str)
-                .or_else(|| m.get("meta").and_then(|meta| meta.get("slot_family")).and_then(Value::as_str))
+                .or_else(|| {
+                    m.get("meta").and_then(|meta| meta.get("slot_family")).and_then(Value::as_str)
+                })
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let gb = m
@@ -156,7 +199,9 @@ impl ModelMetaLookup {
             let slot = m
                 .get("slot_family")
                 .and_then(Value::as_str)
-                .or_else(|| m.get("meta").and_then(|meta| meta.get("slot_family")).and_then(Value::as_str))
+                .or_else(|| {
+                    m.get("meta").and_then(|meta| meta.get("slot_family")).and_then(Value::as_str)
+                })
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
@@ -169,7 +214,9 @@ impl ModelMetaLookup {
             };
             let mut keys: Vec<String> = Vec::new();
             for k in ["id", "slug", "display_name"] {
-                if let Some(v) = m.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(v) =
+                    m.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                {
                     keys.push(v.to_string());
                     if let Some((_, bare)) = v.split_once(':') {
                         keys.push(bare.to_string());
@@ -183,7 +230,9 @@ impl ModelMetaLookup {
             .into_iter()
             .flatten()
             {
-                for a in arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                for a in
+                    arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                {
                     keys.push(a.to_string());
                 }
             }
@@ -225,14 +274,8 @@ impl ModelMetaLookup {
 }
 
 pub fn split_csv_terms(raw: Option<&str>) -> Vec<String> {
-    raw.map(|s| {
-        s.split(',')
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-            .collect()
-    })
-    .unwrap_or_default()
+    raw.map(|s| s.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 pub fn model_filter_matches(candidate: &str, filter: &str) -> bool {
@@ -249,8 +292,8 @@ pub fn model_filter_matches(candidate: &str, filter: &str) -> bool {
     false
 }
 
-pub fn record_bucket<'a>(r: &'a UsageRecord, model: &str, lookup: &'a ModelMetaLookup) -> &'a str {
-    let b = r.bucket_key.trim();
+pub fn record_bucket<'a>(r: &'a UsageEvent, model: &str, lookup: &'a ModelMetaLookup) -> &'a str {
+    let b = r.target.bucket_key.trim();
     if !b.is_empty() {
         return b;
     }
@@ -261,50 +304,60 @@ pub fn record_slot<'a>(model: &str, lookup: &'a ModelMetaLookup) -> &'a str {
     lookup.slot_for(model).unwrap_or("unassigned")
 }
 
-pub fn canonical_usage_source(r: &UsageRecord) -> String {
-    let raw = r.source.trim().to_ascii_lowercase().replace('-', "_");
-    match raw.as_str() {
-        "gemini_cli" => "gemini_cli".into(),
-        "claude_code" => "claude_code".into(),
+pub fn canonical_usage_source(r: &UsageEvent) -> String {
+    let raw_src = r
+        .provenance
+        .harness
+        .as_deref()
+        .unwrap_or(&r.provenance.source_id)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    match raw_src.as_str() {
+        "gemini_cli" | "gemini" => "gemini_cli".into(),
+        "claude_code" | "claude" => "claude_code".into(),
         "codex" | "codex_cli" => "codex".into(),
-        "usage_store" | "discover_models" => "usage_store".into(),
+        "usage_store" | "discover_models" | "provider_sync" => "usage_store".into(),
         "live"
         | "backfill_trace"
+        | "backfill_telemetry"
+        | "backfill_traj"
         | "impromptu"
         | "impromptu_trajectories"
         | "impromptu_telemetry"
         | "impromptu_store" => "impromptu".into(),
-        "collector_1m" => {
-            let ag = r.agent_id.trim().to_ascii_lowercase().replace('-', "_");
-            if ag == "gemini_cli" {
-                "gemini_cli".into()
-            } else if ag == "claude_code" {
-                "claude_code".into()
-            } else if ag == "codex_cli" || ag == "codex" {
-                "codex".into()
-            } else {
-                "collector_1m".into()
-            }
-        }
         "" | "unknown" => "unknown".into(),
-        _ => raw,
+        _ => raw_src,
     }
 }
 
-pub fn record_endpoint(r: &UsageRecord) -> &str {
-    let ep = r.endpoint.trim();
-    if ep.is_empty() { "unknown" } else { ep }
+pub fn record_endpoint(r: &UsageEvent) -> &str {
+    let ep = r.target.endpoint.trim();
+    if ep.is_empty() {
+        "unknown"
+    } else {
+        ep
+    }
+}
+
+pub fn record_token_job(r: &UsageEvent) -> &'static str {
+    r.effective_token_job().as_str()
 }
 
 pub fn record_group_key(
-    r: &UsageRecord,
+    r: &UsageEvent,
     model: &str,
     lookup: &ModelMetaLookup,
     group_by: UsageGroupBy,
 ) -> String {
     match group_by {
         UsageGroupBy::Agent => {
-            if r.agent_id.is_empty() { "unknown".into() } else { r.agent_id.clone() }
+            let ag = r.provenance.agent_id.trim();
+            if ag.is_empty() {
+                "unknown".into()
+            } else {
+                ag.to_string()
+            }
         }
         UsageGroupBy::Source => canonical_usage_source(r),
         UsageGroupBy::Model => model.to_string(),
@@ -312,14 +365,139 @@ pub fn record_group_key(
         UsageGroupBy::Slot => record_slot(model, lookup).to_string(),
         UsageGroupBy::Endpoint => record_endpoint(r).to_string(),
         UsageGroupBy::TokenType => "token_type".into(),
+        UsageGroupBy::TokenJob => record_token_job(r).to_string(),
+        UsageGroupBy::Provider => {
+            let p = r.target.provider.trim();
+            if p.is_empty() { "unknown".into() } else { p.to_string() }
+        }
+        UsageGroupBy::Role => r
+            .provenance
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unassigned")
+            .to_string(),
+        UsageGroupBy::Host => {
+            let h = r.provenance.host.trim();
+            if h.is_empty() { "unknown".into() } else { h.to_string() }
+        }
+        UsageGroupBy::ContextTier => r.target.context_tier.as_str().to_string(),
+        UsageGroupBy::ServiceTier => r
+            .target
+            .service_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("standard")
+            .to_string(),
+        UsageGroupBy::RollupGroup => r
+            .target
+            .rollup_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unassigned")
+            .to_string(),
+    }
+}
+
+pub fn resolved_rollup_model<'a>(
+    row: &'a UsageRollupRow,
+    agent_models: &'a HashMap<String, String>,
+) -> &'a str {
+    let m = row.model.trim();
+    if !m.is_empty() && m != "unknown" {
+        return m;
+    }
+    agent_models
+        .get(row.agent_id.trim())
+        .map(String::as_str)
+        .unwrap_or("unknown")
+}
+
+pub fn row_bucket<'a>(
+    row: &'a UsageRollupRow,
+    model: &str,
+    lookup: &'a ModelMetaLookup,
+) -> &'a str {
+    let b = row.bucket_key.trim();
+    if !b.is_empty() {
+        return b;
+    }
+    lookup.bucket_for(model).unwrap_or("unassigned")
+}
+
+pub fn row_endpoint(row: &UsageRollupRow) -> &str {
+    let ep = row.endpoint.trim();
+    if ep.is_empty() { "unknown" } else { ep }
+}
+
+pub fn row_token_job(row: &UsageRollupRow) -> &str {
+    if let Some(j) = row.token_job.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return j;
+    }
+    impromptu_turn::TokenJob::infer_from_role_or_agent(
+        row.role.as_deref(),
+        Some(row.agent_id.as_str()),
+    )
+    .as_str()
+}
+
+pub fn row_group_key(
+    row: &UsageRollupRow,
+    model: &str,
+    lookup: &ModelMetaLookup,
+    group_by: UsageGroupBy,
+) -> String {
+    match group_by {
+        UsageGroupBy::Agent => {
+            let ag = row.agent_id.trim();
+            if ag.is_empty() { "unknown".into() } else { ag.to_string() }
+        }
+        UsageGroupBy::Source => row.source_id.clone(),
+        UsageGroupBy::Model => model.to_string(),
+        UsageGroupBy::Bucket => row_bucket(row, model, lookup).to_string(),
+        UsageGroupBy::Slot => record_slot(model, lookup).to_string(),
+        UsageGroupBy::Endpoint => row_endpoint(row).to_string(),
+        UsageGroupBy::TokenType => "token_type".into(),
+        UsageGroupBy::TokenJob => row_token_job(row).to_string(),
+        UsageGroupBy::Provider => {
+            let p = row.provider.trim();
+            if p.is_empty() { "unknown".into() } else { p.to_string() }
+        }
+        UsageGroupBy::Role => row
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unassigned")
+            .to_string(),
+        UsageGroupBy::Host => {
+            let h = row.host.trim();
+            if h.is_empty() { "unknown".into() } else { h.to_string() }
+        }
+        UsageGroupBy::ContextTier => row.context_tier.clone(),
+        UsageGroupBy::ServiceTier => row
+            .service_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("standard")
+            .to_string(),
+        UsageGroupBy::RollupGroup => row
+            .rollup_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unassigned")
+            .to_string(),
     }
 }
 
 pub fn eq_or_bucket_match(candidate: &str, filter: &str) -> bool {
     wildcard_or_eq(candidate, filter)
-        || candidate
-            .rsplit_once(':')
-            .is_some_and(|(_, bare)| wildcard_or_eq(bare, filter))
+        || candidate.rsplit_once(':').is_some_and(|(_, bare)| wildcard_or_eq(bare, filter))
 }
 
 pub fn wildcard_or_eq(candidate: &str, pattern: &str) -> bool {
@@ -406,7 +584,11 @@ fn tokenize_q(raw: &str) -> Vec<QTok> {
                 }
                 let mut val = String::new();
                 let mut quoted = false;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'(' && bytes[i] != b')' {
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'('
+                    && bytes[i] != b')'
+                {
                     if bytes[i] == b'"' || bytes[i] == b'\'' {
                         let quote = bytes[i];
                         quoted = true;
@@ -581,20 +763,45 @@ fn match_facet_val(candidate: &str, want: &str, op: QOp, is_model: bool, is_buck
     }
 }
 
-pub fn eval_q_ast(ast: &QAst, r: &UsageRecord, model: &str, lookup: &ModelMetaLookup) -> bool {
-    let ag = if r.agent_id.is_empty() { "unknown" } else { r.agent_id.as_str() };
-    let src = canonical_usage_source(r);
-    let ep = record_endpoint(r);
-    let bk = record_bucket(r, model, lookup);
-    let slot = record_slot(model, lookup);
+struct FacetView<'a> {
+    ag: &'a str,
+    src: &'a str,
+    model: &'a str,
+    ep: &'a str,
+    bk: &'a str,
+    slot: &'a str,
+    prov: &'a str,
+    job: &'a str,
+    role: &'a str,
+    host: &'a str,
+    context_tier: &'a str,
+    service_tier: &'a str,
+    rollup_group: &'a str,
+    task_id: &'a str,
+    session_id: &'a str,
+}
+
+fn eval_q_ast_view(ast: &QAst, v: &FacetView<'_>, lookup: &ModelMetaLookup) -> bool {
     match ast {
-        QAst::And(xs) => xs.iter().all(|c| eval_q_ast(c, r, model, lookup)),
-        QAst::Or(xs) => xs.iter().any(|c| eval_q_ast(c, r, model, lookup)),
-        QAst::Not(c) => !eval_q_ast(c, r, model, lookup),
+        QAst::And(xs) => xs.iter().all(|c| eval_q_ast_view(c, v, lookup)),
+        QAst::Or(xs) => xs.iter().any(|c| eval_q_ast_view(c, v, lookup)),
+        QAst::Not(c) => !eval_q_ast_view(c, v, lookup),
         QAst::Term(tok) => {
             let vals: Vec<&str> = tok.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
             vals.iter().any(|w| {
-                let fields = [ag, src.as_str(), model, ep, bk, slot, r.provider.as_str()];
+                let fields = [
+                    v.ag,
+                    v.src,
+                    v.model,
+                    v.ep,
+                    v.bk,
+                    v.slot,
+                    v.prov,
+                    v.job,
+                    v.role,
+                    v.host,
+                    v.rollup_group,
+                ];
                 if w.contains('*') {
                     fields.iter().any(|f| wildcard_or_eq(f, w))
                 } else {
@@ -604,29 +811,62 @@ pub fn eval_q_ast(ast: &QAst, r: &UsageRecord, model: &str, lookup: &ModelMetaLo
             })
         }
         QAst::Facet { key, op, value } => {
-            let vals: Vec<&str> = value.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            let vals: Vec<&str> =
+                value.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
             if vals.is_empty() {
                 return true;
             }
             let pos = match key.as_str() {
-                "agent" => vals.iter().any(|w| match_facet_val(ag, w, *op, false, false)),
-                "source" | "src" => vals
-                    .iter()
-                    .any(|w| match_facet_val(&src, w, *op, false, false)),
-                "model" => vals.iter().any(|w| match_facet_val(model, w, *op, true, false)),
-                "endpoint" | "surface" => vals.iter().any(|w| match_facet_val(ep, w, *op, false, false)),
-                "bucket" | "pool" => vals.iter().any(|w| match_facet_val(bk, w, *op, false, true)),
-                "slot" => vals.iter().any(|w| match_facet_val(slot, w, *op, false, false)),
-                "provider" => vals.iter().any(|w| match_facet_val(&r.provider, w, *op, false, false)),
+                "agent" => vals.iter().any(|w| match_facet_val(v.ag, w, *op, false, false)),
+                "source" | "src" => {
+                    vals.iter().any(|w| match_facet_val(v.src, w, *op, false, false))
+                }
+                "model" => vals.iter().any(|w| match_facet_val(v.model, w, *op, true, false)),
+                "endpoint" | "surface" => {
+                    vals.iter().any(|w| match_facet_val(v.ep, w, *op, false, false))
+                }
+                "bucket" | "pool" => vals.iter().any(|w| match_facet_val(v.bk, w, *op, false, true)),
+                "slot" => vals.iter().any(|w| match_facet_val(v.slot, w, *op, false, false)),
+                "provider" => vals.iter().any(|w| match_facet_val(v.prov, w, *op, false, false)),
+                "token_job" | "job" => {
+                    vals.iter().any(|w| match_facet_val(v.job, w, *op, false, false))
+                }
+                "role" => vals.iter().any(|w| match_facet_val(v.role, w, *op, false, false)),
+                "host" => vals.iter().any(|w| match_facet_val(v.host, w, *op, false, false)),
+                "context_tier" => {
+                    vals.iter().any(|w| match_facet_val(v.context_tier, w, *op, false, false))
+                }
+                "service_tier" => {
+                    vals.iter().any(|w| match_facet_val(v.service_tier, w, *op, false, false))
+                }
+                "rollup_group" => {
+                    vals.iter().any(|w| match_facet_val(v.rollup_group, w, *op, false, false))
+                }
+                "task_id" => vals.iter().any(|w| match_facet_val(v.task_id, w, *op, false, false)),
+                "session_id" => {
+                    vals.iter().any(|w| match_facet_val(v.session_id, w, *op, false, false))
+                }
                 "regime" => {
-                    let reg = lookup.regime_for(model, bk);
+                    let reg = lookup.regime_for(v.model, v.bk);
                     vals.iter().any(|w| match_facet_val(reg, w, *op, false, false))
                 }
                 _ => {
                     let lc = value.to_ascii_lowercase();
-                    [ag, src.as_str(), model, ep, bk, slot, r.provider.as_str()]
-                        .iter()
-                        .any(|f| f.to_ascii_lowercase().contains(&lc))
+                    [
+                        v.ag,
+                        v.src,
+                        v.model,
+                        v.ep,
+                        v.bk,
+                        v.slot,
+                        v.prov,
+                        v.job,
+                        v.role,
+                        v.host,
+                        v.rollup_group,
+                    ]
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains(&lc))
                 }
             };
             match op {
@@ -635,6 +875,79 @@ pub fn eval_q_ast(ast: &QAst, r: &UsageRecord, model: &str, lookup: &ModelMetaLo
             }
         }
     }
+}
+
+pub fn query_mentions_event_only_field(ast: &QAst) -> bool {
+    match ast {
+        QAst::And(xs) | QAst::Or(xs) => xs.iter().any(query_mentions_event_only_field),
+        QAst::Not(c) => query_mentions_event_only_field(c),
+        QAst::Term(_) => false,
+        QAst::Facet { key, .. } => matches!(key.as_str(), "task_id" | "session_id"),
+    }
+}
+
+pub fn eval_q_ast(ast: &QAst, r: &UsageEvent, model: &str, lookup: &ModelMetaLookup) -> bool {
+    let ag = if r.provenance.agent_id.trim().is_empty() {
+        "unknown"
+    } else {
+        r.provenance.agent_id.trim()
+    };
+    let src = canonical_usage_source(r);
+    let ep = record_endpoint(r);
+    let bk = record_bucket(r, model, lookup);
+    let slot = record_slot(model, lookup);
+    let view = FacetView {
+        ag,
+        src: &src,
+        model,
+        ep,
+        bk,
+        slot,
+        prov: r.target.provider.as_str(),
+        job: record_token_job(r),
+        role: r.provenance.role.as_deref().unwrap_or(""),
+        host: r.provenance.host.as_str(),
+        context_tier: r.target.context_tier.as_str(),
+        service_tier: r.target.service_tier.as_deref().unwrap_or(""),
+        rollup_group: r.target.rollup_group.as_deref().unwrap_or(""),
+        task_id: r.provenance.task_id.as_deref().unwrap_or(""),
+        session_id: r.provenance.session_id.as_deref().unwrap_or(""),
+    };
+    eval_q_ast_view(ast, &view, lookup)
+}
+
+pub fn eval_q_ast_rollup(
+    ast: &QAst,
+    row: &UsageRollupRow,
+    model: &str,
+    lookup: &ModelMetaLookup,
+) -> bool {
+    let ag = if row.agent_id.trim().is_empty() {
+        "unknown"
+    } else {
+        row.agent_id.trim()
+    };
+    let ep = row_endpoint(row);
+    let bk = row_bucket(row, model, lookup);
+    let slot = record_slot(model, lookup);
+    let view = FacetView {
+        ag,
+        src: row.source_id.as_str(),
+        model,
+        ep,
+        bk,
+        slot,
+        prov: row.provider.as_str(),
+        job: row_token_job(row),
+        role: row.role.as_deref().unwrap_or(""),
+        host: row.host.as_str(),
+        context_tier: row.context_tier.as_str(),
+        service_tier: row.service_tier.as_deref().unwrap_or(""),
+        rollup_group: row.rollup_group.as_deref().unwrap_or(""),
+        task_id: "",
+        session_id: "",
+    };
+    eval_q_ast_view(ast, &view, lookup)
 }
 
 pub fn collect_guardrail_sets(
@@ -652,7 +965,9 @@ pub fn collect_guardrail_sets(
         let slot = m
             .get("slot_family")
             .and_then(Value::as_str)
-            .or_else(|| m.get("meta").and_then(|meta| meta.get("slot_family")).and_then(Value::as_str))
+            .or_else(|| {
+                m.get("meta").and_then(|meta| meta.get("slot_family")).and_then(Value::as_str)
+            })
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let has_gb = has_guardrail_signals(m.get("guardrail_bounds"))

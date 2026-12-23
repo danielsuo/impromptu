@@ -1,8 +1,10 @@
-// workbench.shell — Canonical Workbench shell (`/`, `todo/WORKBENCH.md` §§1–3.4, §6).
+// workbench.shell — Canonical Workbench shell (`/`, `specs/workbench.md` §§1–3.4, §6).
+import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/client';
 import { type CommandSpec, type Dispatcher, createDispatcher, mintClientOpId } from '@imp/core/dispatch';
 import { type ConfirmSeal, createConfirmSeal } from '@imp/core/doors';
 import { type DrivableRegistry, createDrivableRegistry } from '@imp/core/drivable';
-import { getTopFocusLayer, hasOpenOverlay } from '@imp/core/focus';
+import { getTopFocusLayer, hasOpenOverlay, isEditableElement } from '@imp/core/focus';
+import { type IdbStorage, createIdbStorage, createLeaderLock, onCrossTabPurge } from '@imp/core/idb';
 import {
   type KeyBinding,
   type KeyEngine,
@@ -15,9 +17,11 @@ import {
 } from '@imp/core/key';
 import { type ViewportTier, resolveViewportTier } from '@imp/core/layout';
 import type { EdgeItem, JsonObject, UiState } from '@imp/core/mount';
+import { type PlatformAdapter, createPlatformAdapter, getPlatformAdapter } from '@imp/core/platform';
 import { type ReadonlySignal, type Signal, batch, computed, effect, signal, untrack } from '@imp/core/reactive';
 import {
   type JsonValue,
+  type OutboxActionExecutor,
   type StateController,
   type StateStorage,
   type SyncDeltaOp,
@@ -27,6 +31,7 @@ import {
   type TransportReadResult,
   createState,
 } from '@imp/core/state';
+import { type SwHandle, registerServiceWorker } from '@imp/core/sw';
 import { type StoreTransport, createStoreTransport } from '@imp/core/transports/store';
 import { type MountedWidget, createWidgetRegistry } from '@imp/core/widgets';
 import {
@@ -42,13 +47,16 @@ import {
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpButton, defineButton } from '@imp/components/button';
 import { type ImpConfirmGate, defineConfirmGate } from '@imp/components/confirm_gate';
+import type { FeedScrollState } from '@imp/components/feed';
 import type { FrameHostBridge } from '@imp/components/frame';
-import { defineIcon } from '@imp/components/icon';
+import { type ImpIcon, defineIcon } from '@imp/components/icon';
 import { type ImpMarkdown, defineMarkdown } from '@imp/components/markdown';
 import { isInHorizontalScroller } from '@imp/components/nav_stack';
+import { findPageSearch, installComposerFocusRestoreGuard, registerPageSearchHost, shouldSuppressAutoFocus } from '@imp/components/omnibox';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
 import { type ImpPane, definePane } from '@imp/components/pane';
 import { type ImpScroll, defineScroll } from '@imp/components/scroll';
+import { KB_INSET_THRESHOLD_PX } from '@imp/components/scroll_helpers';
 import { type ImpShell, defineShell } from '@imp/components/shell';
 import { type ImpSplit, defineSplit } from '@imp/components/split';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card';
@@ -73,23 +81,36 @@ import {
   type DraftStore,
   MAX_ATTACHMENT_BYTES,
   type MentionCandidate,
-  type MessageOutbox,
   type MountedWorkbenchOmnibox,
   type OmniboxAttachment,
   type OmniboxAttachmentSource,
-  type OutboxPersistence,
+  PAGE_SEARCH_OMNIBOX_ID,
   type SlashAliasSpec,
   type WorkbenchAttachmentSourceContribution,
   type WorkbenchOmniboxTarget,
+  type WorkbenchPageSearchMeta,
+  type WorkbenchPageSearchRequest,
+  createBlobUploadExecutor,
   createBrowserDraftPersistence,
-  createBrowserOutboxPersistence,
   createDraftStore,
-  createMessageOutbox,
+  createReplySendExecutor,
+  createWorkbenchPageSearch,
+  draftBlobPinRef,
+  enqueueReplySend,
+  extractMentions,
   formatThreadShortId,
+  isRetryableUploadError,
   mergeAttachmentSources,
   mountWorkbenchOmnibox,
   normalizeMentionCandidates,
   parseAttachmentSourceDescriptor,
+  prepareStagedAttachmentsForSend,
+  projectReplyOutbox,
+  releaseDraftAttachmentPins,
+  removeStagedDraftAttachment,
+  resolveAgentMentionPrefill,
+  stageDraftAttachment,
+  targetKey as omniboxTargetKey,
 } from './omnibox';
 import {
   type MountedWorkbenchSettings,
@@ -101,9 +122,43 @@ import {
   type ShortcutOverrides,
   type WorkbenchSettingsApi,
   applyLiveSnapshotEffects,
+  createHttpDeviceAuthApi,
   findSettingField,
+  hasConfiguredFeedbackDestination,
   mountWorkbenchSettings,
+  resolveFeedbackEnabled,
 } from './settings';
+import {
+  AUTH_SESSION_CAPABILITY,
+  SHELL_WARM_CAPABILITY,
+  SWITCHER_CAPABILITY,
+  type IosShellWarmer,
+  type NativePlatformBridge,
+  attachNativePlatformBridge,
+  classifyNativeLinkClick,
+  classifyWarmAssetUrl,
+  createIosShellWarmer,
+  createSingleFlightRefresh,
+} from './ios_shell_warm';
+import {
+  ACTION_BLOB_UPLOAD,
+  ACTION_REPLY_SEND,
+  OFFLINE_CACHE_SYMBOL,
+  type OfflineCache,
+  computePrincipalHash,
+  createOfflineCache,
+  createWorkbenchIdbStateStorage,
+  isFirstInstanceDb,
+  normalizeInstanceId,
+  parseRetryAfterMs,
+  performInstanceSignOut,
+  readBootSession,
+  redactSettingsForCache,
+  registerInstanceDb,
+  snapPageKey,
+  wbStorageKey,
+  writeBootSession,
+} from './offline_cache';
 import {
   type BreadcrumbAction,
   type BreadcrumbPopupKind,
@@ -116,7 +171,7 @@ import {
   mountWorkbenchTopbar,
 } from './topbar';
 
-export type WorkbenchViewId = 'chat' | 'quota' | 'agents' | 'settings';
+export type WorkbenchViewId = 'chat' | 'tasks' | 'flywheel' | 'quota' | 'agents' | 'settings';
 
 const TRACE_PROGRESS_KINDS = new Set<string>([
   'turn.start',
@@ -167,7 +222,10 @@ export interface WorkbenchDetailBreadcrumbSegment {
   readonly label: string;
   readonly title?: string;
   readonly meta?: string;
+  readonly badge?: number;
+  readonly mentionBadge?: number;
   readonly patch?: Partial<WorkbenchParams>;
+  readonly action?: BreadcrumbAction;
 }
 
 /** CustomEvent detail dispatched via `imp-workbench-breadcrumb` to resolve human-readable leaf titles. */
@@ -215,6 +273,7 @@ export const WORKBENCH_MARK_READ_EVENT = 'imp-workbench-mark-read' as const;
 export interface WorkbenchViewUnreadEventDetail {
   readonly view: WorkbenchViewId;
   readonly count: number | null;
+  readonly mentions?: number | null;
   readonly signal?: AbortSignal;
 }
 
@@ -229,39 +288,49 @@ export interface WorkbenchParams {
   readonly view: WorkbenchViewId;
   readonly channel: string;
   readonly thread: string;
+  readonly task: string;
   readonly tab: string;
   readonly scope: string;
+  readonly executor: string;
+  readonly source: string;
   readonly window: string;
   readonly focus: string;
   readonly agent: string;
+  readonly human: string;
   readonly pool: string;
   readonly model: string;
   readonly section: string;
   readonly status: string;
   readonly q: string;
+  readonly filter: string;
   readonly modified: string;
 }
 
-export const WORKBENCH_VIEW_IDS: readonly WorkbenchViewId[] = Object.freeze(['chat', 'quota', 'agents', 'settings']);
+export const WORKBENCH_VIEW_IDS: readonly WorkbenchViewId[] = Object.freeze(['chat', 'tasks', 'flywheel', 'agents', 'quota', 'settings']);
 
 export const DEFAULT_WORKBENCH_PARAMS: WorkbenchParams = Object.freeze({
   view: 'chat',
   channel: '',
   thread: '',
+  task: '',
   tab: '',
   scope: '',
-  window: '24h',
+  executor: '',
+  source: '',
+  window: '',
   focus: '',
   agent: '',
+  human: '',
   pool: '',
   model: '',
   section: '',
   status: 'all',
   q: '',
+  filter: '',
   modified: '',
 });
 
-/** Strict 2-shortcut built-in keymap (`todo/WORKBENCH.md` §2.5 & §6.2 #2). */
+/** Strict 2-shortcut built-in keymap (`specs/workbench.md` §2.5 & §6.2 #2). */
 export const DEFAULT_FOCUS_OMNI_CHORD = 'Mod+Shift+p';
 export const DEFAULT_OPEN_FEEDBACK_CHORD = 'Mod+Shift+f';
 export const BUILTIN_DEFAULT_CHORDS: readonly string[] = Object.freeze([
@@ -318,13 +387,15 @@ export interface WorkbenchPluginLayoutDecl {
 export interface WorkbenchPluginEntry {
   readonly name: string;
   readonly entryUrl: string;
+  readonly bootUrl?: string;
   readonly styleUrls?: readonly string[];
   readonly styleBundleUrl?: string;
+  readonly assetUrls?: readonly string[];
   readonly omnibox?: WorkbenchPluginOmniboxConfig;
   readonly layouts?: readonly WorkbenchPluginLayoutDecl[];
 }
 
-function parseWorkbenchPluginManifest(json: unknown): WorkbenchPluginManifest {
+function parseWorkbenchPluginManifest(json: unknown, client: ImpClient = getDefaultImpClient()): WorkbenchPluginManifest {
   if (!isRecord(json)) return { enabled: [], disabled: [] };
   const strArr = (v: unknown): readonly string[] | undefined =>
     Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : undefined;
@@ -337,9 +408,16 @@ function parseWorkbenchPluginManifest(json: unknown): WorkbenchPluginManifest {
           ? p['styleUrls'].filter((u): u is string => typeof u === 'string')
           : [];
         const styleBundleUrl =
-          typeof p['styleBundleUrl'] === 'string' && p['styleBundleUrl'].startsWith('/plugin-assets/')
+          typeof p['styleBundleUrl'] === 'string' && client.isPluginAssetUrl(p['styleBundleUrl'])
             ? p['styleBundleUrl']
             : undefined;
+        const bootUrl =
+          typeof p['bootUrl'] === 'string' && client.isPluginAssetUrl(p['bootUrl'])
+            ? p['bootUrl']
+            : undefined;
+        const assetUrls = Array.isArray(p['assetUrls'])
+          ? p['assetUrls'].filter((u): u is string => typeof u === 'string' && u.length > 0)
+          : undefined;
         const rawOmni = isRecord(p['omnibox']) ? p['omnibox'] : null;
         const nodeTags = rawOmni ? strArr(rawOmni['nodeTags']) : undefined;
         const excludeTags = rawOmni ? strArr(rawOmni['excludeTags']) : undefined;
@@ -376,8 +454,10 @@ function parseWorkbenchPluginManifest(json: unknown): WorkbenchPluginManifest {
         return [{
           name,
           entryUrl,
+          ...(bootUrl ? { bootUrl } : {}),
           styleUrls,
           ...(styleBundleUrl ? { styleBundleUrl } : {}),
+          ...(assetUrls ? { assetUrls } : {}),
           ...(omnibox ? { omnibox } : {}),
           ...(layouts?.length ? { layouts } : {}),
         }];
@@ -399,24 +479,72 @@ function parseWorkbenchPluginManifest(json: unknown): WorkbenchPluginManifest {
         }),
       )
     : undefined;
+  const uiVersion = typeof json['ui_version'] === 'string' && json['ui_version'].trim()
+    ? json['ui_version'].trim()
+    : undefined;
+  const assetManifestHash = typeof json['asset_manifest_hash'] === 'string' && json['asset_manifest_hash'].trim()
+    ? json['asset_manifest_hash'].trim()
+    : undefined;
+  const shellUrl = typeof json['shell_url'] === 'string' && json['shell_url'].trim()
+    ? json['shell_url'].trim()
+    : undefined;
+  const uiAssets = strArr(json['ui_assets']);
+  const authRequired = typeof json['auth_required'] === 'boolean' ? json['auth_required'] : undefined;
   return {
     enabled,
     disabled,
     ...(attachmentSources !== undefined ? { attachmentSources } : {}),
     ...(userName ? { userName } : {}),
+    ...(uiVersion ? { uiVersion } : {}),
+    ...(assetManifestHash ? { assetManifestHash } : {}),
+    ...(shellUrl ? { shellUrl } : {}),
+    ...(uiAssets ? { uiAssets } : {}),
+    ...(authRequired !== undefined ? { authRequired } : {}),
   };
 }
 
-function readInlinePluginManifest(doc: Document): WorkbenchPluginManifest | null {
+function serializePluginManifestForCache(mf: WorkbenchPluginManifest): JsonValue {
+  return {
+    enabled: mf.enabled.map((e) => ({
+      name: e.name,
+      entryUrl: e.entryUrl,
+      ...(e.bootUrl ? { bootUrl: e.bootUrl } : {}),
+      ...(e.styleUrls ? { styleUrls: [...e.styleUrls] } : {}),
+      ...(e.styleBundleUrl ? { styleBundleUrl: e.styleBundleUrl } : {}),
+      ...(e.assetUrls ? { assetUrls: [...e.assetUrls] } : {}),
+      ...(e.omnibox ? { omnibox: e.omnibox } : {}),
+      ...(e.layouts ? { layouts: e.layouts } : {}),
+    })),
+    disabled: [...mf.disabled],
+    ...(mf.attachmentSources !== undefined ? { attachmentSources: mf.attachmentSources } : {}),
+    ...(mf.userName ? { user_name: mf.userName } : {}),
+    ...(mf.uiVersion ? { ui_version: mf.uiVersion } : {}),
+    ...(mf.assetManifestHash ? { asset_manifest_hash: mf.assetManifestHash } : {}),
+    ...(mf.shellUrl ? { shell_url: mf.shellUrl } : {}),
+    ...(mf.uiAssets ? { ui_assets: [...mf.uiAssets] } : {}),
+    ...(mf.authRequired !== undefined ? { auth_required: mf.authRequired } : {}),
+  } as unknown as JsonValue;
+}
+
+function readInlinePluginManifest(doc: Document, client: ImpClient): WorkbenchPluginManifest | null {
   const el = doc.getElementById('imp-mvp-plugins');
-  if (!el || el.tagName !== 'SCRIPT') return null;
-  const raw = el.textContent?.trim() ?? '';
-  if (!raw) return null;
-  try {
-    return parseWorkbenchPluginManifest(JSON.parse(raw) as unknown);
-  } catch {
-    return null;
+  if (el && el.tagName === 'SCRIPT') {
+    const raw = el.textContent?.trim() ?? '';
+    if (raw) {
+      try {
+        return parseWorkbenchPluginManifest(JSON.parse(raw) as unknown, client);
+      } catch {
+        /* fall through to static-shell boot payload */
+      }
+    }
   }
+  const win = doc.defaultView as (Window & { __impBootPlugins?: unknown }) | null;
+  if (win && win.__impBootPlugins !== undefined) {
+    const boot = win.__impBootPlugins;
+    try { delete win.__impBootPlugins; } catch { /* ignore */ }
+    if (isRecord(boot)) return parseWorkbenchPluginManifest(boot, client);
+  }
+  return null;
 }
 
 export interface WorkbenchPluginManifest {
@@ -424,6 +552,12 @@ export interface WorkbenchPluginManifest {
   readonly disabled: readonly string[];
   readonly attachmentSources?: readonly OmniboxAttachmentSource[];
   readonly userName?: string;
+  readonly uiVersion?: string;
+  readonly assetManifestHash?: string;
+  readonly shellUrl?: string;
+  readonly uiAssets?: readonly string[];
+  readonly authRequired?: boolean;
+  readonly ok?: boolean;
 }
 
 export interface FeedMessageItem {
@@ -620,11 +754,12 @@ export interface WorkbenchUrlDriver {
 }
 
 export interface MountWorkbenchOptions {
+  readonly client?: ImpClient;
   readonly backend?: Partial<WorkbenchBackend>;
   readonly url?: WorkbenchUrlDriver;
   readonly draftPersistence?: DraftPersistence;
-  readonly outboxPersistence?: OutboxPersistence;
   readonly platform?: KeyPlatform;
+  readonly platformAdapter?: PlatformAdapter;
   readonly annotatorCssUrl?: string;
   readonly uiVersion?: string;
   readonly connectEvents?: boolean;
@@ -647,6 +782,8 @@ export interface WorkbenchInspectSnapshot {
 }
 
 export interface WorkbenchHandle {
+  readonly client: ImpClient;
+  readonly platformAdapter: PlatformAdapter;
   readonly shell: ImpShell;
   readonly params: ReadonlySignal<WorkbenchParams>;
   readonly view: ReadonlySignal<WorkbenchViewId>;
@@ -661,7 +798,6 @@ export interface WorkbenchHandle {
   readonly bottombar: MountedWorkbenchBottombar;
   readonly omnibox: MountedWorkbenchOmnibox;
   readonly drafts: DraftStore;
-  readonly outbox: MessageOutbox;
   readonly feedback: WorkbenchFeedbackController;
   readonly settingsSnapshot: Signal<SettingsSnapshot | null>;
   readonly disabledPlugins: ReadonlySignal<readonly string[]>;
@@ -680,7 +816,9 @@ export interface WorkbenchHandle {
   activeBindings(layer?: 'builtin' | 'user' | 'all'): readonly string[];
   applyShortcutOverrides(overrides: ShortcutOverrides): void;
   setOnline(online: boolean): void;
+  readonly offlineCache: OfflineCache | null;
   hydrateSettings(): Promise<SettingsSnapshot | null>;
+  signOut(opts?: { readonly disconnect?: boolean; readonly navigate?: boolean }): Promise<void>;
   inspect(): WorkbenchInspectSnapshot;
   destroy(): void;
 }
@@ -701,15 +839,17 @@ function toAttachmentSourceError(status: number, obj: Record<string, unknown>, f
 }
 
 function isNetworkError(err: unknown): boolean {
-  return err instanceof TypeError || (err instanceof DOMException && err.name === 'NetworkError');
+  return err instanceof TypeError
+    || (err instanceof DOMException && err.name === 'NetworkError')
+    || (isRecord(err) && err['code'] === 'network_error');
 }
 
 export function isWorkbenchViewId(raw: string): raw is WorkbenchViewId {
-  return raw === 'chat' || raw === 'quota' || raw === 'agents' || raw === 'settings';
+  return raw === 'chat' || raw === 'tasks' || raw === 'flywheel' || raw === 'quota' || raw === 'agents' || raw === 'settings';
 }
 
 function formatAgentCrumbLabel(raw: string): string {
-  const clean = raw.trim().replace(/^@+/, '').replace(/^agent:/i, '').trim().replace(/^@+/, '');
+  const clean = raw.trim().replace(/^@+/, '').replace(/^(?:agent|human):/i, '').trim().replace(/^@+/, '');
   return clean ? `@${clean}` : raw.trim();
 }
 
@@ -729,6 +869,7 @@ export function parseWorkbenchViewAction(raw: unknown): BreadcrumbAction | null 
   const hasPopup: BreadcrumbPopupKind | undefined =
     rawPopup === 'dialog' || rawPopup === 'menu' || rawPopup === 'listbox' ? rawPopup : undefined;
   const expanded = typeof raw['expanded'] === 'boolean' ? raw['expanded'] : undefined;
+  const pressed = typeof raw['pressed'] === 'boolean' ? raw['pressed'] : undefined;
   const str = (k: string): string | undefined => {
     const v = raw[k];
     return typeof v === 'string' && v.trim() ? v.trim() : undefined;
@@ -742,6 +883,25 @@ export function parseWorkbenchViewAction(raw: unknown): BreadcrumbAction | null 
   const indicatorCount = typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0
     ? Math.floor(rawCount)
     : undefined;
+  const rawIndMentions = raw['indicatorMentions'];
+  const parsedIndMentions = typeof rawIndMentions === 'number' && Number.isFinite(rawIndMentions) && rawIndMentions >= 1
+    ? Math.floor(rawIndMentions)
+    : undefined;
+  const clampedIndMentions = parsedIndMentions !== undefined && indicatorCount !== undefined
+    ? Math.min(parsedIndMentions, indicatorCount)
+    : parsedIndMentions;
+  const indicatorMentions = clampedIndMentions && clampedIndMentions >= 1 ? clampedIndMentions : undefined;
+  const rawBadge = raw['badgeCount'];
+  const badgeCount = typeof rawBadge === 'number' && Number.isFinite(rawBadge) && rawBadge >= 1
+    ? Math.floor(rawBadge)
+    : undefined;
+  const rawMentionBadge = raw['mentionBadgeCount'];
+  const mentionBadgeCount = badgeCount !== undefined
+    && typeof rawMentionBadge === 'number'
+    && Number.isFinite(rawMentionBadge)
+    && rawMentionBadge >= 1
+    ? Math.min(badgeCount, Math.floor(rawMentionBadge))
+    : undefined;
   const onTriggerChange = typeof raw['onTriggerChange'] === 'function'
     ? (raw['onTriggerChange'] as (trigger: HTMLButtonElement | null) => void)
     : undefined;
@@ -749,11 +909,15 @@ export function parseWorkbenchViewAction(raw: unknown): BreadcrumbAction | null 
     onActivate: raw['onActivate'] as (trigger: HTMLButtonElement) => void,
     ...(hasPopup !== undefined ? { hasPopup } : {}),
     ...(expanded !== undefined ? { expanded } : {}),
+    ...(pressed !== undefined ? { pressed } : {}),
     ...(controls !== undefined ? { controls } : {}),
     ...(ariaLabel !== undefined ? { ariaLabel } : {}),
     ...(title !== undefined ? { title } : {}),
     ...(indicator !== undefined ? { indicator } : {}),
     ...(indicatorCount !== undefined ? { indicatorCount } : {}),
+    ...(indicatorMentions !== undefined ? { indicatorMentions } : {}),
+    ...(badgeCount !== undefined ? { badgeCount } : {}),
+    ...(mentionBadgeCount !== undefined ? { mentionBadgeCount } : {}),
     ...(focusKey !== undefined ? { focusKey } : {}),
     ...(onTriggerChange !== undefined ? { onTriggerChange } : {}),
   });
@@ -765,11 +929,15 @@ function sameViewAction(a: BreadcrumbAction | undefined, b: BreadcrumbAction): b
     && a.onActivate === b.onActivate
     && a.hasPopup === b.hasPopup
     && a.expanded === b.expanded
+    && a.pressed === b.pressed
     && a.controls === b.controls
     && a.ariaLabel === b.ariaLabel
     && a.title === b.title
     && a.indicator === b.indicator
     && a.indicatorCount === b.indicatorCount
+    && a.indicatorMentions === b.indicatorMentions
+    && a.badgeCount === b.badgeCount
+    && a.mentionBadgeCount === b.mentionBadgeCount
     && a.focusKey === b.focusKey
     && a.onTriggerChange === b.onTriggerChange,
   );
@@ -915,6 +1083,86 @@ function sameViewToolbar(a: WorkbenchViewToolbar | undefined, b: WorkbenchViewTo
   return true;
 }
 
+const PAGE_SEARCH_META: Readonly<Record<WorkbenchViewId, WorkbenchPageSearchMeta>> = Object.freeze({
+  chat: Object.freeze({ view: 'chat', label: 'Chat', placeholder: 'Search messages on this page\u2026', icon: 'message-circle' }),
+  tasks: Object.freeze({ view: 'tasks', label: 'Tasks', placeholder: 'Search tasks on this page\u2026', icon: 'check-square' }),
+  flywheel: Object.freeze({ view: 'flywheel', label: 'Flywheel', placeholder: 'Search Flywheel\u2026', icon: 'pinwheel' }),
+  agents: Object.freeze({ view: 'agents', label: 'Agents', placeholder: 'Search agents on this page\u2026', icon: 'bot' }),
+  quota: Object.freeze({ view: 'quota', label: 'Quota', placeholder: 'Search quota on this page\u2026', icon: 'gauge' }),
+  settings: Object.freeze({ view: 'settings', label: 'Settings', placeholder: 'Search settings, keys, values\u2026', icon: 'settings' }),
+});
+
+/** Action id shared by the mobile topbar and desktop/drawer pane-header thread search triggers. */
+export const THREAD_PAGE_SEARCH_ACTION_ID = 'search-thread' as const;
+
+const THREAD_PAGE_SEARCH_META: WorkbenchPageSearchMeta = Object.freeze({
+  view: 'thread',
+  label: 'Thread',
+  placeholder: 'Search this thread\u2026',
+  icon: 'message-circle',
+});
+
+const THREAD_SEARCH_VIEW_ACTIONS: readonly TopbarViewAction[] = Object.freeze([
+  Object.freeze({
+    id: THREAD_PAGE_SEARCH_ACTION_ID,
+    icon: 'search',
+    action: THREAD_PAGE_SEARCH_ACTION_ID,
+    ariaLabel: 'Search thread',
+    title: 'Search thread',
+    pressed: false,
+    expanded: false,
+    onActivate: () => {},
+  }),
+]);
+
+const THREAD_SEARCH_VIEW_ACTIONS_ACTIVE: readonly TopbarViewAction[] = Object.freeze([
+  Object.freeze({ ...THREAD_SEARCH_VIEW_ACTIONS[0]!, indicator: true }),
+]);
+
+/** Resolves whether Chat's topbar search targets the mobile full-screen thread pane or the channel feed. */
+export function resolveChatPageSearchScope(opts: {
+  readonly thread: string;
+  readonly viewportWidth: number;
+  readonly threadHidden?: boolean;
+}): 'thread' | 'feed' {
+  return opts.thread.length > 0 && opts.viewportWidth < MOBILE_BREAKPOINT_PX && !opts.threadHidden
+    ? 'thread'
+    : 'feed';
+}
+
+/** Routes topbar `icon: 'search'` actions to the page-scoped omnibox while leaving `icon: 'filter'` and other actions untouched. */
+export function bindPageSearchViewActions(
+  actions: readonly TopbarViewAction[],
+  opts: {
+    readonly open: boolean;
+    readonly activeActionId: string | null;
+    readonly resolveControlled: (id: string) => Element | null;
+    readonly onToggle: (req: WorkbenchPageSearchRequest) => void;
+  },
+): readonly TopbarViewAction[] {
+  if (actions.length === 0 || !actions.some((a) => a.icon === 'search')) return actions;
+  return Object.freeze(actions.map((act) => {
+    if (act.icon !== 'search') return act;
+    const isOpen = opts.open && opts.activeActionId === act.id;
+    const { controls, ...rest } = act;
+    return Object.freeze({
+      ...rest,
+      hasPopup: 'dialog' as const,
+      active: isOpen,
+      ...(typeof act.pressed === 'boolean' ? { pressed: isOpen } : {}),
+      expanded: isOpen,
+      ...(isOpen ? { controls: PAGE_SEARCH_OMNIBOX_ID } : {}),
+      onActivate: (trigger: HTMLButtonElement) => {
+        const controlled = controls ? opts.resolveControlled(controls) : null;
+        const filterBox = controlled && controlled.tagName === 'IMP-FILTER-BOX'
+          ? (controlled as NonNullable<WorkbenchPageSearchRequest['filterBox']>)
+          : null;
+        opts.onToggle({ trigger, actionId: act.id, filterBox });
+      },
+    });
+  }));
+}
+
 /** Pure breadcrumb resolver for `#pane-topbar` across list and detail routes. */
 export function buildWorkbenchBreadcrumbs(
   p: WorkbenchParams,
@@ -950,22 +1198,61 @@ export function buildWorkbenchBreadcrumbs(
   };
 
   const mapTail = (segs: readonly WorkbenchDetailBreadcrumbSegment[]): readonly BreadcrumbSegment[] =>
-    segs.map((seg, idx) => ({
-      label: seg.label,
-      ...(seg.title ? { title: seg.title } : {}),
-      ...(seg.meta ? { meta: seg.meta } : {}),
-      ...(idx < segs.length - 1 && seg.patch
-        ? { onActivate: () => actions.onPatchParams(seg.patch!) }
-        : {}),
-    }));
+    segs.map((seg, idx) => {
+      const badge = typeof seg.badge === 'number' && Number.isFinite(seg.badge) && seg.badge >= 1 ? Math.floor(seg.badge) : undefined;
+      const rawM = typeof seg.mentionBadge === 'number' && Number.isFinite(seg.mentionBadge) && seg.mentionBadge >= 1
+        ? Math.floor(seg.mentionBadge)
+        : undefined;
+      const mentionBadge = rawM !== undefined ? (badge !== undefined ? Math.min(badge, rawM) : rawM) : undefined;
+      const isLast = idx === segs.length - 1;
+      return {
+        label: seg.label,
+        ...(seg.title ? { title: seg.title } : {}),
+        ...(seg.meta ? { meta: seg.meta } : {}),
+        ...(badge !== undefined ? { badge } : {}),
+        ...(mentionBadge !== undefined ? { mentionBadge } : {}),
+        ...(!isLast && seg.patch
+          ? { onActivate: () => actions.onPatchParams(seg.patch!) }
+          : {}),
+        ...(isLast && seg.action ? { action: seg.action } : {}),
+      };
+    });
 
   if (p.view === 'agents') {
+    if (p.human) {
+      const raw = p.human;
+      const clean = raw.replace(/^@+/, '').replace(/^human:/i, '').trim().replace(/^@+/, '') || raw;
+      const ov = matchOverride('agents', [`human:${clean}`]);
+      const tail = ov ?? [{ label: formatAgentCrumbLabel(raw) }];
+      return [{ label: 'Profile', title: 'previous view', onActivate: () => actions.onPopDetail('agents') }, ...mapTail(tail)];
+    }
     const raw = p.agent || p.focus;
     if (!raw) return [makeRoot('Agents')];
     const clean = raw.replace(/^@+/, '').replace(/^agent:/i, '').trim().replace(/^@+/, '') || raw;
     const ov = matchOverride('agents', [raw, clean, `@${clean}`]);
     const tail = ov ?? [{ label: formatAgentCrumbLabel(raw) }];
     return [makeRoot('Agents', () => actions.onPopDetail('agents')), ...mapTail(tail)];
+  }
+
+  if (p.view === 'tasks') {
+    const rawFocus = p.focus;
+    const rawTask = p.task;
+    if (!rawFocus && !rawTask) return [makeRoot('Tasks')];
+    const keys = [rawTask, rawFocus].filter(Boolean);
+    const ov = matchOverride('tasks', keys);
+    const fallback: readonly WorkbenchDetailBreadcrumbSegment[] =
+      rawFocus && rawTask && rawFocus !== rawTask
+        ? [{ label: rawFocus, patch: { focus: rawFocus, task: '' } }, { label: rawTask }]
+        : [{ label: rawTask || rawFocus }];
+    return [makeRoot('Tasks', () => actions.onPopDetail('tasks')), ...mapTail(ov ?? fallback)];
+  }
+
+  if (p.view === 'flywheel') {
+    const rawFocus = p.focus || p.scope;
+    if (!rawFocus) return [makeRoot('Flywheel')];
+    const ov = matchOverride('flywheel', [rawFocus]);
+    const tail = ov ?? [{ label: rawFocus }];
+    return [makeRoot('Flywheel', () => actions.onPopDetail('flywheel')), ...mapTail(tail)];
   }
 
   if (p.view === 'quota') {
@@ -983,10 +1270,11 @@ export function buildWorkbenchBreadcrumbs(
   if (p.view === 'chat') {
     if (!p.thread) {
       const ov = matchOverride('chat', [`channel:${p.channel || 'main'}`]);
-      if (!ov) return [makeRoot('Chat')];
+      const tail = ov ?? (p.channel ? [{ label: p.channel }] : null);
+      if (!tail) return [makeRoot('Chat')];
       return [
         makeRoot('Chat', () => actions.onPatchParams({ channel: '', thread: '' })),
-        ...mapTail(ov),
+        ...mapTail(tail),
       ];
     }
     const ov = matchOverride('chat', [p.thread]);
@@ -1022,16 +1310,21 @@ export function parseWorkbenchParams(
     view,
     channel,
     thread: (search.get('thread') ?? DEFAULT_WORKBENCH_PARAMS.thread).trim(),
+    task: (search.get('task') ?? DEFAULT_WORKBENCH_PARAMS.task).trim(),
     tab: rawTab || (isGuardrailsAlias ? 'guardrails' : DEFAULT_WORKBENCH_PARAMS.tab),
     scope: (search.get('scope') ?? DEFAULT_WORKBENCH_PARAMS.scope).trim(),
+    executor: (search.get('executor') ?? DEFAULT_WORKBENCH_PARAMS.executor).trim(),
+    source: (search.get('source') ?? DEFAULT_WORKBENCH_PARAMS.source).trim(),
     window: (search.get('window') ?? DEFAULT_WORKBENCH_PARAMS.window).trim() || DEFAULT_WORKBENCH_PARAMS.window,
     focus: (search.get('focus') ?? DEFAULT_WORKBENCH_PARAMS.focus).trim(),
     agent: (search.get('agent') ?? DEFAULT_WORKBENCH_PARAMS.agent).trim(),
+    human: (search.get('human') ?? DEFAULT_WORKBENCH_PARAMS.human).trim(),
     pool: (search.get('pool') ?? DEFAULT_WORKBENCH_PARAMS.pool).trim(),
     model: (search.get('model') ?? DEFAULT_WORKBENCH_PARAMS.model).trim(),
     section: (search.get('section') ?? DEFAULT_WORKBENCH_PARAMS.section).trim(),
     status: (search.get('status') ?? DEFAULT_WORKBENCH_PARAMS.status).trim() || DEFAULT_WORKBENCH_PARAMS.status,
     q: search.get('q') ?? DEFAULT_WORKBENCH_PARAMS.q,
+    filter: (search.get('filter') ?? DEFAULT_WORKBENCH_PARAMS.filter).trim(),
     modified: (search.get('modified') ?? DEFAULT_WORKBENCH_PARAMS.modified).trim(),
   });
 }
@@ -1087,10 +1380,14 @@ export function createBrowserUrlDriver(win: Window): WorkbenchUrlDriver {
 
 export interface AuthRequiredHandlerOptions {
   readonly signal: AbortSignal;
+  readonly client?: ImpClient;
   readonly fetchFn?: typeof fetch;
   readonly reload?: (() => void) | null;
   readonly resumeAuth: () => void;
+  /** Optional single-flight cookie refresh (rejects on offline/transport error; `false` = confirmed expiry). */
+  readonly refreshSession?: () => Promise<boolean>;
   readonly onReconnecting?: () => void;
+  readonly onAuthExpired?: () => void | Promise<void>;
 }
 
 /**
@@ -1106,13 +1403,12 @@ export function createAuthRequiredHandler(opts: AuthRequiredHandlerOptions): () 
   return () => {
     opts.onReconnecting?.();
     if (opts.signal.aborted || probeInflight || reloaded) return;
-    const fx = opts.fetchFn ?? globalThis.fetch;
-    if (typeof fx !== 'function') return;
+    const cl = opts.client ?? (opts.fetchFn ? createImpClient({ fetch: opts.fetchFn }) : (typeof globalThis.fetch === 'function' ? getDefaultImpClient() : null));
+    if (!cl) return;
     probeInflight = true;
     void (async () => {
       try {
-        const r = await fx('/api/auth/status', {
-          credentials: 'same-origin',
+        const r = await cl.fetch('/api/auth/status', {
           cache: 'no-store',
           signal: opts.signal,
         });
@@ -1126,10 +1422,23 @@ export function createAuthRequiredHandler(opts: AuthRequiredHandlerOptions): () 
             authenticated = d['authenticated'] === true;
           }
         }
+        if (unauthenticated && opts.refreshSession && (r.status !== 401 || !opts.client)) {
+          // Propagate rejections to the outer catch so offline/transport errors never trigger expiry/wipe.
+          const refreshed = await opts.refreshSession();
+          if (opts.signal.aborted) return;
+          if (refreshed) {
+            opts.resumeAuth();
+            return;
+          }
+        }
         if (unauthenticated) {
-          if (opts.reload && !reloaded) {
+          if (!reloaded) {
             reloaded = true;
-            try { opts.reload(); } catch { /* ignore non-navigable harnesses */ }
+            try { await opts.onAuthExpired?.(); } catch { /* ignore cleanup failure */ }
+            if (opts.signal.aborted) return;
+            if (opts.reload) {
+              try { opts.reload(); } catch { /* ignore non-navigable harnesses */ }
+            }
           }
         } else if (authenticated && !resumeUsed) {
           resumeUsed = true;
@@ -1171,6 +1480,9 @@ export interface HotReloadControllerOptions {
   readonly storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
   readonly fetchVersion?: () => Promise<HotReloadVersionInfo | null>;
   readonly now?: () => number;
+  readonly storageKey?: string;
+  readonly isOffline?: () => boolean;
+  readonly onServerBuild?: (serverBuildId: string) => void;
 }
 
 export interface HotReloadController {
@@ -1275,59 +1587,1766 @@ export function createWorkbenchLocalStateStorage(
   };
 }
 
+/** Persisted `state.local('persisted', ...)` key storing scoped per-view filter params. */
+export const WORKBENCH_VIEW_FILTERS_KEY = 'workbench.view_filters.v1' as const;
+
+export type WorkbenchFilterParamKey =
+  | 'tab'
+  | 'scope'
+  | 'executor'
+  | 'source'
+  | 'window'
+  | 'status'
+  | 'q'
+  | 'filter'
+  | 'modified';
+
 /**
- * Swaps same-origin `<link rel="stylesheet">` tags in `doc.head` in-place with a cache-busting
- * `?v=<cssBuildId>` query parameter, removing the superseded `<link>` after load (or 500ms fallback)
- * so CSS/theme-only hot-reload updates paint with zero FOUC and zero input interruption.
+ * Filter URL params remembered independently per Workbench view (`chat` is further bucketed per
+ * channel). `quota` intentionally remembers only `window` so bare Quota navigation continues to
+ * honor the default-Slots landing contract instead of forcing the Models tab via stale `tab`/`q`.
  */
-export function swapStylesheetsInPlace(doc: Document, cssBuildId: string): number {
-  const token = cssBuildId.trim();
-  if (!token || !doc.head) return 0;
+export const WORKBENCH_VIEW_FILTER_KEYS: Readonly<Record<WorkbenchViewId, readonly WorkbenchFilterParamKey[]>> =
+  Object.freeze({
+    chat: Object.freeze(['q', 'filter'] as const),
+    tasks: Object.freeze(['tab', 'scope', 'status', 'q'] as const),
+    agents: Object.freeze(['status', 'q'] as const),
+    flywheel: Object.freeze(['window', 'executor', 'source'] as const),
+    quota: Object.freeze(['window'] as const),
+    settings: Object.freeze(['q', 'modified'] as const),
+  });
+
+const WORKBENCH_TRANSIENT_PARAM_KEYS = Object.freeze([
+  'task', 'tab', 'scope', 'executor', 'source', 'window', 'focus',
+  'agent', 'human', 'pool', 'model', 'section', 'status', 'q', 'filter', 'modified',
+] as const);
+
+const WORKBENCH_OPTIONAL_WIDGET_PARAM_KEYS = Object.freeze([
+  'task', 'tab', 'scope', 'executor', 'source', 'window', 'focus',
+  'pool', 'model', 'section', 'status', 'q', 'filter', 'modified',
+] as const);
+
+const VIEW_WIDGET_OWNERS: Readonly<Record<string, WorkbenchViewId>> = Object.freeze({
+  'swarm.feed': 'chat',
+  'swarm.thread': 'chat',
+  'tasks.board': 'tasks',
+  'tasks.detail': 'tasks',
+  'flywheel.dashboard': 'flywheel',
+  'models.quota': 'quota',
+  'swarm.agents': 'agents',
+});
+
+// Kept-alive view widgets that do not mirror `ctx.params` into a shared cross-view route bus keep
+// their own remembered filter keys while hidden to avoid spurious background reloads or resets.
+const KEEP_INACTIVE_FILTER_WIDGETS = new Set(['tasks.board', 'flywheel.dashboard', 'models.quota']);
+// Matches `swarm.agents`'s strict `paramsSchema.properties.status.enum` so a malformed deep link
+// cannot persist and trigger `E_INVALID_PARAMS` on future Agents visits.
+const VALID_AGENT_STATUS_FILTERS = new Set(['attention', 'working', 'idle', 'offline']);
+const EMPTY_VIEW_FILTER_PATCH: WorkbenchViewFilterPatch = Object.freeze({});
+
+const MAX_VIEW_FILTER_SCOPES = 8;
+const MAX_VIEW_FILTER_BUCKETS = 64;
+const MAX_VIEW_FILTER_CHANNEL_LEN = 64;
+const MAX_VIEW_FILTER_SCOPE_PART_LEN = 127;
+const MAX_VIEW_FILTER_SCOPE_KEY_LEN = 256;
+const MAX_VIEW_FILTER_STORE_UID_LEN = 128;
+
+export type WorkbenchViewFilterPatch = Readonly<Partial<Record<WorkbenchFilterParamKey, string>>>;
+
+export interface WorkbenchParamsTransition {
+  readonly next: WorkbenchParams;
+  readonly explicitFilter: boolean;
+  readonly restored: boolean;
+  readonly bucketChanged: boolean;
+}
+
+export interface WorkbenchViewFilterStoreOptions {
+  readonly state: Pick<StateController, 'local'>;
+  readonly instanceId?: string;
+  readonly getPrincipal?: () => string;
+}
+
+export interface WorkbenchViewFilterStore {
+  get(view: WorkbenchViewId, channel?: string): WorkbenchViewFilterPatch;
+  record(params: WorkbenchParams): void;
+  resolveInitial(initialParams: WorkbenchParams, initialSearch: URLSearchParams): void;
+  resolveTransition(
+    prev: WorkbenchParams,
+    patch: Partial<WorkbenchParams>,
+    opts?: { readonly resetDetail?: boolean },
+  ): WorkbenchParamsTransition;
+  commit(next: WorkbenchParams, transition: Pick<WorkbenchParamsTransition, 'explicitFilter' | 'restored' | 'bucketChanged'>): void;
+  hydrate(current: WorkbenchParams): WorkbenchParams | null;
+  syncPrincipal(current: WorkbenchParams): WorkbenchParams | null;
+  bindStoreUid(storeUid: string, current: WorkbenchParams): WorkbenchParams | null;
+  clearScope(current?: WorkbenchParams): WorkbenchParams | null;
+  clearAll(opts?: { readonly persist?: boolean }): void;
+  projectWidgetParams(params: WorkbenchParams, widgetKind?: string, viewerUserName?: string): JsonObject;
+}
+
+function sameWorkbenchParams(a: WorkbenchParams, b: WorkbenchParams): boolean {
+  return (Object.keys(DEFAULT_WORKBENCH_PARAMS) as Array<keyof WorkbenchParams>).every((k) => a[k] === b[k]);
+}
+
+function normalizeWorkbenchChannel(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed.toLowerCase() === 'main' ? '' : trimmed;
+}
+
+function viewFilterBucketKey(view: WorkbenchViewId, channel = ''): string {
+  if (view !== 'chat') return view;
+  const ch = normalizeWorkbenchChannel(channel).toLowerCase();
+  return ch ? `chat:${ch}` : 'chat';
+}
+
+function parseViewFilterBucket(bucket: string): WorkbenchViewId | null {
+  if (!bucket || LOCAL_STORAGE_PROTO_KEYS.has(bucket)) return null;
+  if (isWorkbenchViewId(bucket)) return bucket;
+  if (!bucket.startsWith('chat:')) return null;
+  const ch = bucket.slice('chat:'.length);
+  if (!ch || ch.length > MAX_VIEW_FILTER_CHANNEL_LEN || ch !== ch.trim().toLowerCase() || ch === 'main') {
+    return null;
+  }
+  return 'chat';
+}
+
+function maxFilterValueLen(view: WorkbenchViewId, key: WorkbenchFilterParamKey): number {
+  if (key === 'q') return view === 'agents' ? 256 : 512;
+  if (key === 'filter') return 64;
+  return 128;
+}
+
+function normalizePersistedFilterValue(
+  view: WorkbenchViewId,
+  key: WorkbenchFilterParamKey,
+  raw: unknown,
+): string | null {
+  if (typeof raw !== 'string') return null;
+  if (key === 'q') {
+    if (!raw.trim() || raw.length > maxFilterValueLen(view, key)) return null;
+    return raw;
+  }
+  const val = raw.trim();
+  if (!val || val.length > maxFilterValueLen(view, key)) return null;
+  if (val === DEFAULT_WORKBENCH_PARAMS[key]) return null;
+  if ((key === 'status' || key === 'executor' || key === 'source') && val.toLowerCase() === 'all') return null;
+  if (view === 'agents' && key === 'status' && !VALID_AGENT_STATUS_FILTERS.has(val)) return null;
+  if (key === 'modified' && val !== '1' && val !== 'true') return null;
+  return val;
+}
+
+function extractViewFilterPatch(
+  view: WorkbenchViewId,
+  source: Readonly<Record<string, unknown>>,
+): WorkbenchViewFilterPatch {
+  const out: Partial<Record<WorkbenchFilterParamKey, string>> = {};
+  for (const key of WORKBENCH_VIEW_FILTER_KEYS[view]) {
+    if (!Object.hasOwn(source, key)) continue;
+    const norm = normalizePersistedFilterValue(view, key, source[key]);
+    if (norm !== null) out[key] = norm;
+  }
+  return Object.freeze(out);
+}
+
+function hasFilterEntries(patch: WorkbenchViewFilterPatch): boolean {
+  return Object.keys(patch).length > 0;
+}
+
+function sameFilterPatch(a: WorkbenchViewFilterPatch | undefined, b: WorkbenchViewFilterPatch | undefined): boolean {
+  const ak = a ? (Object.keys(a) as WorkbenchFilterParamKey[]) : [];
+  const bk = b ? (Object.keys(b) as WorkbenchFilterParamKey[]) : [];
+  if (ak.length !== bk.length) return false;
+  return ak.every((k) => a?.[k] === b?.[k]);
+}
+
+function hasExplicitPatchFilter(view: WorkbenchViewId, patch: Partial<WorkbenchParams>): boolean {
+  return WORKBENCH_VIEW_FILTER_KEYS[view].some((k) => patch[k] !== undefined);
+}
+
+function hasExplicitSearchFilter(view: WorkbenchViewId, search: URLSearchParams): boolean {
+  return WORKBENCH_VIEW_FILTER_KEYS[view].some((k) => search.has(k));
+}
+
+function extractExplicitSearchFilterPatch(
+  view: WorkbenchViewId,
+  search: URLSearchParams,
+): Partial<WorkbenchParams> | undefined {
+  const out: Partial<Record<WorkbenchFilterParamKey, string>> = {};
+  let any = false;
+  for (const key of WORKBENCH_VIEW_FILTER_KEYS[view]) {
+    if (!search.has(key)) continue;
+    out[key] = search.get(key) ?? '';
+    any = true;
+  }
+  return any ? out : undefined;
+}
+
+/** Returns `params` with the active view's remembered filter keys reset to defaults. */
+export function stripWorkbenchViewFilters(params: WorkbenchParams): WorkbenchParams {
+  return applyFilterPatchToParams(params, EMPTY_VIEW_FILTER_PATCH);
+}
+
+function applyFilterPatchToParams(params: WorkbenchParams, patch: WorkbenchViewFilterPatch): WorkbenchParams {
+  const next: Record<string, string> = { ...params };
+  let changed = false;
+  for (const key of WORKBENCH_VIEW_FILTER_KEYS[params.view]) {
+    const val = patch[key] ?? DEFAULT_WORKBENCH_PARAMS[key];
+    if (params[key] !== val) {
+      next[key] = val;
+      changed = true;
+    }
+  }
+  return changed ? Object.freeze(next as unknown as WorkbenchParams) : params;
+}
+
+interface ViewFilterScopeRecord {
+  storeUid: string;
+  readonly buckets: Map<string, WorkbenchViewFilterPatch>;
+}
+
+function parsePersistedViewFilters(raw: unknown): Map<string, ViewFilterScopeRecord> {
+  const scopes = new Map<string, ViewFilterScopeRecord>();
+  if (!isRecord(raw) || raw['v'] !== 1 || !isRecord(raw['s'])) return scopes;
+  const rawScopes = raw['s'];
+  for (const scopeKey of Object.keys(rawScopes)) {
+    if (!scopeKey || scopeKey.length > MAX_VIEW_FILTER_SCOPE_KEY_LEN || LOCAL_STORAGE_PROTO_KEYS.has(scopeKey)) {
+      continue;
+    }
+    const entry = rawScopes[scopeKey];
+    if (!isRecord(entry) || !isRecord(entry['b'])) continue;
+    const rawUid = typeof entry['u'] === 'string' ? entry['u'].trim() : '';
+    const storeUid = rawUid.length <= MAX_VIEW_FILTER_STORE_UID_LEN ? rawUid : '';
+    const buckets = new Map<string, WorkbenchViewFilterPatch>();
+    const rawBuckets = entry['b'];
+    for (const bk of Object.keys(rawBuckets)) {
+      const view = parseViewFilterBucket(bk);
+      if (!view) continue;
+      const rawPatch = rawBuckets[bk];
+      if (!isRecord(rawPatch)) continue;
+      const patch = extractViewFilterPatch(view, rawPatch);
+      if (!hasFilterEntries(patch)) continue;
+      buckets.set(bk, patch);
+      if (buckets.size >= MAX_VIEW_FILTER_BUCKETS) break;
+    }
+    if (buckets.size === 0) continue;
+    scopes.set(scopeKey, { storeUid, buckets });
+    if (scopes.size >= MAX_VIEW_FILTER_SCOPES) break;
+  }
+  return scopes;
+}
+
+function serializePersistedViewFilters(scopes: ReadonlyMap<string, ViewFilterScopeRecord>): JsonValue {
+  const s: Record<string, JsonValue> = {};
+  let count = 0;
+  for (const [scopeKey, rec] of scopes) {
+    if (rec.buckets.size === 0) continue;
+    const b: Record<string, JsonValue> = {};
+    for (const [bk, patch] of rec.buckets) {
+      if (!hasFilterEntries(patch)) continue;
+      const clean: Record<string, string> = {};
+      for (const [k, v] of Object.entries(patch)) {
+        if (typeof v === 'string') clean[k] = v;
+      }
+      b[bk] = clean;
+    }
+    if (Object.keys(b).length === 0) continue;
+    s[scopeKey] = rec.storeUid ? { u: rec.storeUid, b } : { b };
+    count += 1;
+  }
+  return count === 0 ? null : { v: 1, s };
+}
+
+function evictOldestBucket(buckets: Map<string, WorkbenchViewFilterPatch>): void {
+  while (buckets.size > MAX_VIEW_FILTER_BUCKETS) {
+    let victim: string | undefined;
+    for (const k of buckets.keys()) {
+      if (k.startsWith('chat:')) {
+        victim = k;
+        break;
+      }
+      if (victim === undefined) victim = k;
+    }
+    if (victim === undefined) break;
+    buckets.delete(victim);
+  }
+}
+
+/**
+ * Shared per-view (and per-Chat-channel) filter persistence and route-transition controller backed
+ * by `state.local('persisted', WORKBENCH_VIEW_FILTERS_KEY, null)`. Writes are deferred until
+ * `hydrate()` runs after `state.ready` so an initial deep link never overwrites sibling views.
+ */
+export function createWorkbenchViewFilterStore(
+  opts: WorkbenchViewFilterStoreOptions,
+): WorkbenchViewFilterStore {
+  const persisted = opts.state.local<JsonValue>('persisted', WORKBENCH_VIEW_FILTERS_KEY, null);
+  const instancePart = encodeURIComponent((opts.instanceId ?? '').trim() || 'default')
+    .slice(0, MAX_VIEW_FILTER_SCOPE_PART_LEN);
+  const computeScopeKey = (): string => {
+    const principal = (opts.getPrincipal?.() ?? '').trim().toLowerCase() || 'anon';
+    return `${instancePart}:${encodeURIComponent(principal).slice(0, MAX_VIEW_FILTER_SCOPE_PART_LEN)}`;
+  };
+
+  const anonScopeKey = `${instancePart}:anon`;
+  let hydrated = false;
+  let purgedBeforeHydrate = false;
+  let clearedScopeBeforeHydrate = false;
+  let activeScopeKey = computeScopeKey();
+  let activeStoreUid = '';
+  let autoRestoredBucket: string | null = null;
+  let lastPersisted: JsonValue = null;
+  let scopes = new Map<string, ViewFilterScopeRecord>();
+  const pendingTouched = new Map<string, WorkbenchViewFilterPatch>();
+  const touched = new Set<string>();
+
+  const syncExternal = (): void => {
+    if (!hydrated) return;
+    const cur = persisted.peek();
+    if (cur === lastPersisted) return;
+    lastPersisted = cur;
+    scopes = parsePersistedViewFilters(cur);
+  };
+
+  const flush = (): void => {
+    if (!hydrated) return;
+    const next = serializePersistedViewFilters(scopes);
+    if (next === null && persisted.peek() === null) {
+      lastPersisted = null;
+      return;
+    }
+    persisted.value = next;
+    lastPersisted = persisted.peek();
+  };
+
+  const putBucket = (scopeKey: string, bk: string, patch: WorkbenchViewFilterPatch): boolean => {
+    if (parseViewFilterBucket(bk) === null) return false;
+    const existing = scopes.get(scopeKey);
+    const prevPatch = existing?.buckets.get(bk);
+    const nonEmpty = hasFilterEntries(patch);
+    if (!nonEmpty) {
+      if (!existing || prevPatch === undefined) return false;
+      existing.buckets.delete(bk);
+      if (existing.buckets.size === 0) scopes.delete(scopeKey);
+      return true;
+    }
+    const unchanged = sameFilterPatch(prevPatch, patch) && (!activeStoreUid || existing?.storeUid === activeStoreUid);
+    if (unchanged) return false;
+    let rec = existing;
+    if (!rec) {
+      rec = { storeUid: activeStoreUid, buckets: new Map() };
+    } else if (activeStoreUid && !rec.storeUid) {
+      rec.storeUid = activeStoreUid;
+    }
+    // Refresh insertion order for bounded LRU eviction.
+    rec.buckets.delete(bk);
+    rec.buckets.set(bk, patch);
+    evictOldestBucket(rec.buckets);
+    scopes.delete(scopeKey);
+    scopes.set(scopeKey, rec);
+    while (scopes.size > MAX_VIEW_FILTER_SCOPES) {
+      const oldest = scopes.keys().next().value;
+      if (oldest === undefined) break;
+      scopes.delete(oldest);
+    }
+    return true;
+  };
+
+  const get = (view: WorkbenchViewId, channel = ''): WorkbenchViewFilterPatch => {
+    const bk = viewFilterBucketKey(view, channel);
+    if (!hydrated) return pendingTouched.get(bk) ?? EMPTY_VIEW_FILTER_PATCH;
+    syncExternal();
+    return scopes.get(activeScopeKey)?.buckets.get(bk) ?? EMPTY_VIEW_FILTER_PATCH;
+  };
+
+  const record = (p: WorkbenchParams): void => {
+    const bk = viewFilterBucketKey(p.view, p.channel);
+    touched.add(bk);
+    if (autoRestoredBucket === bk) autoRestoredBucket = null;
+    const patch = extractViewFilterPatch(p.view, p as unknown as Readonly<Record<string, unknown>>);
+    if (!hydrated) {
+      pendingTouched.set(bk, patch);
+      return;
+    }
+    syncExternal();
+    if (putBucket(activeScopeKey, bk, patch)) flush();
+  };
+
+  const restoreInto = (current: WorkbenchParams, replaceAutoRestored: boolean): WorkbenchParams | null => {
+    const bk = viewFilterBucketKey(current.view, current.channel);
+    if (touched.has(bk)) return null;
+    const saved = get(current.view, current.channel);
+    const hasSaved = hasFilterEntries(saved);
+    if (!replaceAutoRestored) {
+      if (!hasSaved) return null;
+      const curPatch = extractViewFilterPatch(current.view, current as unknown as Readonly<Record<string, unknown>>);
+      if (hasFilterEntries(curPatch)) return null;
+    }
+    const next = applyFilterPatchToParams(current, saved);
+    autoRestoredBucket = hasSaved ? bk : (autoRestoredBucket === bk ? null : autoRestoredBucket);
+    return sameWorkbenchParams(current, next) ? null : next;
+  };
+
+  const dropStaleScopeForUid = (scopeKey: string, uid: string, keepTouched: boolean): boolean => {
+    const rec = scopes.get(scopeKey);
+    if (!rec || !rec.storeUid || rec.storeUid === uid) return false;
+    if (!keepTouched) {
+      scopes.delete(scopeKey);
+      return true;
+    }
+    for (const bk of [...rec.buckets.keys()]) {
+      if (!touched.has(bk)) rec.buckets.delete(bk);
+    }
+    if (rec.buckets.size === 0) scopes.delete(scopeKey);
+    else rec.storeUid = uid;
+    return true;
+  };
+
+  return {
+    get,
+    record,
+    resolveInitial(initialParams, initialSearch) {
+      if (hasExplicitSearchFilter(initialParams.view, initialSearch)) {
+        record(initialParams);
+      }
+    },
+    resolveTransition(prev, patch, trOpts) {
+      const nextView: WorkbenchViewId =
+        patch.view !== undefined && isWorkbenchViewId(patch.view) ? patch.view : prev.view;
+      const nextChannel = patch.channel !== undefined ? normalizeWorkbenchChannel(patch.channel) : prev.channel;
+      const viewChanged = nextView !== prev.view;
+      const bucketChanged = viewFilterBucketKey(prev.view, prev.channel) !== viewFilterBucketKey(nextView, nextChannel);
+      const resetDetail = trOpts?.resetDetail === true;
+      const explicitFilter = hasExplicitPatchFilter(nextView, patch);
+      const filterKeys = WORKBENCH_VIEW_FILTER_KEYS[nextView];
+
+      const base: Record<string, string> = { ...prev, view: nextView, channel: nextChannel };
+      let restored = false;
+
+      if (viewChanged || resetDetail) {
+        if (!viewChanged && resetDetail && nextView === 'chat') base['thread'] = '';
+        for (const key of WORKBENCH_TRANSIENT_PARAM_KEYS) {
+          if (!viewChanged && !bucketChanged && (filterKeys as readonly string[]).includes(key)) continue;
+          base[key] = DEFAULT_WORKBENCH_PARAMS[key];
+        }
+      } else if (bucketChanged) {
+        for (const key of filterKeys) base[key] = DEFAULT_WORKBENCH_PARAMS[key];
+      }
+
+      if (bucketChanged && !explicitFilter) {
+        const saved = get(nextView, nextChannel);
+        if (hasFilterEntries(saved)) {
+          for (const key of filterKeys) {
+            const val = saved[key];
+            if (val !== undefined) base[key] = val;
+          }
+          restored = true;
+        }
+      }
+
+      const b = base as unknown as WorkbenchParams;
+      const next: WorkbenchParams = Object.freeze({
+        view: nextView,
+        channel: nextChannel,
+        thread: patch.thread !== undefined ? patch.thread.trim() : b.thread,
+        task: patch.task !== undefined ? patch.task.trim() : b.task,
+        tab: patch.tab !== undefined ? (patch.tab.trim() || DEFAULT_WORKBENCH_PARAMS.tab) : b.tab,
+        scope: patch.scope !== undefined ? patch.scope.trim() : b.scope,
+        executor: patch.executor !== undefined ? patch.executor.trim() : b.executor,
+        source: patch.source !== undefined ? patch.source.trim() : b.source,
+        window: patch.window !== undefined ? (patch.window.trim() || DEFAULT_WORKBENCH_PARAMS.window) : b.window,
+        focus: patch.focus !== undefined ? patch.focus.trim() : b.focus,
+        agent: patch.agent !== undefined ? patch.agent.trim() : b.agent,
+        human: patch.human !== undefined ? patch.human.trim() : b.human,
+        pool: patch.pool !== undefined ? patch.pool.trim() : b.pool,
+        model: patch.model !== undefined ? patch.model.trim() : b.model,
+        section: patch.section !== undefined ? patch.section.trim() : b.section,
+        status: patch.status !== undefined ? (patch.status.trim() || DEFAULT_WORKBENCH_PARAMS.status) : b.status,
+        q: patch.q !== undefined ? patch.q : b.q,
+        filter: patch.filter !== undefined ? patch.filter.trim() : b.filter,
+        modified: patch.modified !== undefined ? patch.modified.trim() : b.modified,
+      });
+      return { next, explicitFilter, restored, bucketChanged };
+    },
+    commit(next, tr) {
+      const bk = viewFilterBucketKey(next.view, next.channel);
+      if (tr.explicitFilter) {
+        record(next);
+      } else if (tr.bucketChanged) {
+        autoRestoredBucket = tr.restored && !touched.has(bk) ? bk : null;
+      }
+    },
+    hydrate(current) {
+      if (hydrated) return null;
+      hydrated = true;
+      activeScopeKey = computeScopeKey();
+      let dirty = false;
+      lastPersisted = persisted.peek();
+      if (!purgedBeforeHydrate) {
+        scopes = parsePersistedViewFilters(lastPersisted);
+        if (clearedScopeBeforeHydrate && scopes.delete(activeScopeKey)) {
+          dirty = true;
+        }
+        if (activeStoreUid) {
+          if (dropStaleScopeForUid(activeScopeKey, activeStoreUid, false)) {
+            dirty = true;
+          } else {
+            const rec = scopes.get(activeScopeKey);
+            if (rec && !rec.storeUid) {
+              rec.storeUid = activeStoreUid;
+              dirty = true;
+            }
+          }
+        }
+      }
+      purgedBeforeHydrate = false;
+      clearedScopeBeforeHydrate = false;
+      for (const [bk, patch] of pendingTouched) {
+        if (putBucket(activeScopeKey, bk, patch)) dirty = true;
+      }
+      pendingTouched.clear();
+      if (dirty) flush();
+      return restoreInto(current, false);
+    },
+    syncPrincipal(current) {
+      const nextScope = computeScopeKey();
+      if (!hydrated) {
+        activeScopeKey = nextScope;
+        return null;
+      }
+      if (nextScope === activeScopeKey) return null;
+      syncExternal();
+      const prevWasAnon = activeScopeKey === anonScopeKey;
+      const bk = viewFilterBucketKey(current.view, current.channel);
+      const wasTouched = touched.has(bk);
+      const wasAutoRestored = autoRestoredBucket === bk;
+      let dirty = false;
+      if (prevWasAnon) {
+        for (const tbk of touched) {
+          if (putBucket(anonScopeKey, tbk, EMPTY_VIEW_FILTER_PATCH)) dirty = true;
+        }
+      }
+      activeScopeKey = nextScope;
+      touched.clear();
+      autoRestoredBucket = null;
+      if (activeStoreUid && dropStaleScopeForUid(activeScopeKey, activeStoreUid, false)) {
+        dirty = true;
+      }
+      if (wasTouched) {
+        // Carry only an explicit current-session filter when late settings resolve `anon` -> user.
+        if (prevWasAnon) {
+          touched.add(bk);
+          const patch = extractViewFilterPatch(current.view, current as unknown as Readonly<Record<string, unknown>>);
+          if (putBucket(activeScopeKey, bk, patch)) dirty = true;
+        }
+        if (dirty) flush();
+        return null;
+      }
+      if (dirty) flush();
+      return restoreInto(current, wasAutoRestored);
+    },
+    bindStoreUid(rawUid, current) {
+      const uid = rawUid.trim();
+      if (!uid || uid.length > MAX_VIEW_FILTER_STORE_UID_LEN) return null;
+      const prevUid = activeStoreUid;
+      activeStoreUid = uid;
+      if (!hydrated) return null;
+      syncExternal();
+      const midSessionRotation = Boolean(prevUid && prevUid !== uid);
+      if (midSessionRotation) {
+        const hadScope = scopes.delete(activeScopeKey);
+        touched.clear();
+        autoRestoredBucket = null;
+        if (hadScope) flush();
+        const stripped = stripWorkbenchViewFilters(current);
+        return sameWorkbenchParams(current, stripped) ? null : stripped;
+      }
+      if (dropStaleScopeForUid(activeScopeKey, uid, true)) {
+        flush();
+        const bk = viewFilterBucketKey(current.view, current.channel);
+        if (autoRestoredBucket === bk && !touched.has(bk)) {
+          autoRestoredBucket = null;
+          const stripped = stripWorkbenchViewFilters(current);
+          return sameWorkbenchParams(current, stripped) ? null : stripped;
+        }
+        return null;
+      }
+      const rec = scopes.get(activeScopeKey);
+      if (rec && !rec.storeUid) {
+        rec.storeUid = uid;
+        flush();
+      }
+      return null;
+    },
+    clearScope(current) {
+      pendingTouched.clear();
+      touched.clear();
+      autoRestoredBucket = null;
+      if (!hydrated) clearedScopeBeforeHydrate = true;
+      else {
+        syncExternal();
+        if (scopes.delete(activeScopeKey)) flush();
+      }
+      if (!current) return null;
+      const stripped = stripWorkbenchViewFilters(current);
+      return sameWorkbenchParams(current, stripped) ? null : stripped;
+    },
+    clearAll(clearOpts) {
+      scopes.clear();
+      pendingTouched.clear();
+      touched.clear();
+      autoRestoredBucket = null;
+      if (!hydrated) purgedBeforeHydrate = true;
+      if (clearOpts?.persist !== false && (!hydrated || persisted.peek() !== null)) {
+        persisted.value = null;
+      }
+      lastPersisted = persisted.peek();
+    },
+    projectWidgetParams(p, widgetKind, viewerUserName) {
+      const out: Record<string, string> = {
+        view: p.view,
+        channel: p.channel,
+        thread: p.thread,
+        agent: p.agent,
+        human: p.human,
+      };
+      const owner = widgetKind ? VIEW_WIDGET_OWNERS[widgetKind] : undefined;
+      if (owner === undefined || owner === p.view) {
+        for (const key of WORKBENCH_OPTIONAL_WIDGET_PARAM_KEYS) {
+          const val = p[key];
+          if (val) out[key] = val;
+        }
+      } else if (widgetKind && KEEP_INACTIVE_FILTER_WIDGETS.has(widgetKind)) {
+        const saved = get(owner, p.channel);
+        for (const key of WORKBENCH_VIEW_FILTER_KEYS[owner]) {
+          const val = saved[key];
+          if (val) out[key] = val;
+        }
+      }
+      if (viewerUserName) out['selfId'] = viewerUserName;
+      return out;
+    },
+  };
+}
+
+const STYLESHEET_LOAD_TIMEOUT_MS = 8_000;
+const STYLESHEET_BOOT_WAIT_MS = 2_500;
+const STYLESHEET_BOOT_HOLD_MS = 1_500;
+const STYLESHEET_RETRY_DELAYS_MS: readonly number[] = Object.freeze([250, 750, 2_000, 5_000, 10_000]);
+const UI_ASSET_PATH_RE = /^(.*\/assets\/)([0-9a-f]{16})(\/.*)$/;
+const UI_STYLESHEET_PATH_RE = /^.*\/assets\/[0-9a-f]{16}\/ui\/.+\.css$/;
+const PLUGIN_ASSET_PATH_RE = /^(.*\/plugin-assets\/)([A-Za-z0-9._-]+)\/([0-9a-f]{16})(\/.*)$/;
+const TRANSIENT_CSS_ATTRS: ReadonlySet<string> = new Set([
+  'data-imp-css-swapping',
+  'data-imp-css-pending',
+  'data-imp-css-state',
+]);
+
+interface PendingStylesheetSwap {
+  readonly targetKey: string;
+  readonly promise: Promise<boolean>;
+  readonly cancel: () => void;
+}
+
+interface PluginStyleSpec {
+  readonly href: string;
+  readonly path: string;
+  readonly relKey: string;
+  readonly bundle: boolean;
+}
+
+const pendingStylesheetSwaps = new WeakMap<HTMLLinkElement, PendingStylesheetSwap>();
+const pendingLinkLoads = new WeakMap<HTMLLinkElement, Promise<boolean>>();
+
+export interface SwapStylesheetsOptions {
+  /** Fresh server `asset_manifest_hash` used to rewrite `/assets/<sha16>/...` stylesheet URLs. */
+  readonly assetManifestHash?: string;
+  /** Fresh enabled plugin entries used to rewrite `/plugin-assets/<name>/<sha16>/...` URLs. */
+  readonly plugins?: readonly WorkbenchPluginEntry[];
+  /** Optional validator for plugin stylesheet URLs (defaults to same-origin check). */
+  readonly isPluginAssetUrl?: (url: string) => boolean;
+  /** Max wait before discarding a pending replacement stylesheet and keeping the active one. */
+  readonly timeoutMs?: number;
+  /** Cancels pending replacement links while preserving active stylesheets intact. */
+  readonly signal?: AbortSignal;
+  /** Invoked once all initiated swaps finish (or are cancelled). */
+  readonly onSettled?: (result: { readonly swapped: number; readonly applied: number; readonly failed: number }) => void;
+}
+
+export interface StylesheetRecoveryOptions {
+  readonly doc: Document;
+  readonly isPluginAssetUrl: (url: string) => boolean;
+  readonly fetchManifest?: () => Promise<WorkbenchPluginManifest>;
+  readonly onServerBuild?: (uiVersion: string, manifest: WorkbenchPluginManifest) => HotReloadOutcome | void;
+  readonly isOffline?: () => boolean;
+  /** When false (e.g. native cold-offline static shell), refuses cross-version manifest CSS. */
+  readonly allowCrossVersionManifest?: boolean;
+  readonly expectedUiVersion?: string;
+  readonly expectedManifestHash?: string;
+  readonly onError?: (message: string) => void;
+  readonly onCriticalReady?: () => void;
+  readonly signal?: AbortSignal;
+  readonly bootWaitMs?: number;
+  readonly loadTimeoutMs?: number;
+  readonly retryDelaysMs?: readonly number[];
+}
+
+export interface StylesheetRecoveryController {
+  setManifest(manifest: WorkbenchPluginManifest): void;
+  ensurePluginStyles(entry: WorkbenchPluginEntry): Promise<boolean>;
+  hasUnloadedCriticalStyles(): boolean;
+  hasUnloadedStyles(): boolean;
+  recover(opts?: { readonly resetBackoff?: boolean; readonly refreshManifest?: boolean }): Promise<boolean>;
+  swapForCssBuild(cssBuildId: string): Promise<boolean>;
+  handleLinkError(target: EventTarget | null): void;
+  dispose(): void;
+}
+
+function isStylesheetLinkEl(value: unknown): value is HTMLLinkElement {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as { readonly tagName?: unknown; readonly rel?: unknown; readonly dataset?: unknown };
+  if (typeof candidate.tagName === 'string' && candidate.tagName.toUpperCase() !== 'LINK') return false;
+  return typeof candidate.rel === 'string'
+    && candidate.rel.toLowerCase() === 'stylesheet'
+    && typeof candidate.dataset === 'object'
+    && candidate.dataset !== null;
+}
+
+type StylesheetState = 'missing' | 'unreadable' | 'empty' | 'ok';
+
+function requiresNonEmptySheet(link: HTMLLinkElement, origin: string): boolean {
+  if (link.dataset['impUiBundle'] === '1' || link.dataset['impPluginBundle'] === '1') return true;
+  const rawHref = typeof link.getAttribute === 'function' ? (link.getAttribute('href')?.trim() ?? '') : '';
+  return Boolean(rawHref && UI_STYLESHEET_PATH_RE.test(stylesheetPathname(rawHref, origin)));
+}
+
+/**
+ * Classifies a `<link rel="stylesheet">`'s attached `CSSStyleSheet`.
+ * Chromium attaches a non-null `CSSStyleSheet` even to failed same-origin stylesheet fetches:
+ * network resets throw `SecurityError` on `cssRules`, while 404s, empty bodies, and truncated
+ * (plain or gzip) responses expose `cssRules.length === 0`. Valid same-origin sheets (including
+ * those served with `Content-Security-Policy: default-src 'none'; sandbox`) expose readable rules.
+ */
+function inspectStylesheet(link: HTMLLinkElement, origin = '', allowEmptyNonBundle = false): StylesheetState {
+  if (link.disabled || !link.sheet) return 'missing';
+  const effOrigin = origin || link.ownerDocument?.defaultView?.location?.origin || '';
+  const rawHref = typeof link.getAttribute === 'function' ? (link.getAttribute('href')?.trim() ?? '') : '';
+  if (effOrigin && rawHref && !parseSameOriginUrl(rawHref, effOrigin)) return 'ok';
+  let rules: CSSRuleList | undefined;
+  try {
+    rules = link.sheet.cssRules;
+  } catch {
+    return 'unreadable';
+  }
+  if (rules && rules.length === 0) {
+    if (requiresNonEmptySheet(link, effOrigin)) return 'empty';
+    if (allowEmptyNonBundle || link.dataset['impCssState'] === 'loaded') return 'ok';
+    return 'empty';
+  }
+  return 'ok';
+}
+
+/**
+ * Returns true when a `<link rel="stylesheet">` has a usable parsed `CSSStyleSheet`.
+ * Same-origin sheets whose `cssRules` throw (e.g. Chromium `SecurityError` after a reset) or are
+ * empty (404/truncated/empty response) are treated as unloaded rather than stranding the UI.
+ */
+export function isStylesheetLinkLoaded(link: HTMLLinkElement): boolean {
+  if (link.disabled || link.dataset['impCssState'] === 'error') return false;
+  return inspectStylesheet(link) === 'ok';
+}
+
+function parseSameOriginUrl(rawHref: string, origin: string): URL | null {
+  const trimmed = rawHref.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed, origin || 'http://localhost');
+    if (origin && u.origin !== origin) return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
+
+function formatSameOriginHref(rawHref: string, u: URL): string {
+  return rawHref.startsWith('http://') || rawHref.startsWith('https://')
+    ? u.href
+    : `${u.pathname}${u.search}${u.hash}`;
+}
+
+function stylesheetPathname(rawHref: string, origin: string): string {
+  const parsed = parseSameOriginUrl(rawHref, origin);
+  return parsed ? parsed.pathname : (rawHref.trim().split(/[?#]/, 1)[0] ?? '');
+}
+
+function withQueryParam(rawHref: string, origin: string, key: string, value: string): string | null {
+  const u = parseSameOriginUrl(rawHref, origin);
+  if (!u) return null;
+  u.searchParams.set(key, value);
+  return formatSameOriginHref(rawHref.trim(), u);
+}
+
+function listActiveStylesheetLinks(doc: Document): HTMLLinkElement[] {
+  if (!doc.head || typeof doc.head.querySelectorAll !== 'function') return [];
+  return Array.from(doc.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')).filter(
+    (el) => isStylesheetLinkEl(el)
+      && !el.disabled
+      && !el.dataset['impLazy']
+      && el.dataset['impCssPending'] !== '1',
+  );
+}
+
+function isManagedUiStylesheet(link: HTMLLinkElement, origin: string): boolean {
+  if (link.dataset['impPluginCss'] || link.dataset['impLazy'] || link.dataset['impCssPending'] === '1' || link.disabled) {
+    return false;
+  }
+  const rawHref = link.getAttribute('href')?.trim() ?? '';
+  const u = parseSameOriginUrl(rawHref, origin);
+  if (!u) return false;
+  return link.dataset['impUiBundle'] === '1' || UI_STYLESHEET_PATH_RE.test(u.pathname);
+}
+
+function isManagedPluginStylesheet(link: HTMLLinkElement, origin: string): boolean {
+  if (!link.dataset['impPluginCss'] || link.dataset['impLazy'] || link.dataset['impCssPending'] === '1' || link.disabled) {
+    return false;
+  }
+  const rawHref = link.getAttribute('href')?.trim() ?? '';
+  return parseSameOriginUrl(rawHref, origin) !== null;
+}
+
+function pluginStyleRelKey(pathname: string): string {
+  const m = PLUGIN_ASSET_PATH_RE.exec(pathname);
+  return m?.[4] ?? pathname;
+}
+
+function resolvePluginStyleSpecs(
+  entry: WorkbenchPluginEntry,
+  origin: string,
+  isAllowed: (url: string) => boolean,
+): PluginStyleSpec[] {
+  const bundleUrl = entry.styleBundleUrl && isAllowed(entry.styleBundleUrl) ? entry.styleBundleUrl : '';
+  const urls = bundleUrl
+    ? [bundleUrl]
+    : (entry.styleUrls ?? []).filter((u) => isAllowed(u));
+  const out: PluginStyleSpec[] = [];
+  for (const href of urls) {
+    const u = parseSameOriginUrl(href, origin);
+    if (!u) continue;
+    out.push({
+      href,
+      path: u.pathname,
+      relKey: pluginStyleRelKey(u.pathname),
+      bundle: Boolean(bundleUrl && href === bundleUrl),
+    });
+  }
+  return out;
+}
+
+function copyImpLinkAttrs(from: HTMLLinkElement, to: HTMLLinkElement): void {
+  if (!from.attributes) return;
+  for (const attr of Array.from(from.attributes)) {
+    if (attr.name.startsWith('data-imp-') && !TRANSIENT_CSS_ATTRS.has(attr.name)) {
+      to.setAttribute(attr.name, attr.value);
+    }
+  }
+}
+
+function createPluginStyleLink(
+  doc: Document,
+  pluginName: string,
+  href: string,
+  isBundle: boolean,
+): HTMLLinkElement {
+  const link = doc.createElement('link');
+  link.rel = 'stylesheet';
+  link.setAttribute('href', href);
+  link.dataset['impPluginCss'] = pluginName;
+  if (isBundle) link.dataset['impPluginBundle'] = '1';
+  link.dataset['impCssState'] = 'loading';
+  return link;
+}
+
+function insertLinkAfter(doc: Document, anchor: HTMLLinkElement, link: HTMLLinkElement): void {
+  if (typeof anchor.after === 'function') anchor.after(link);
+  else doc.head.append(link);
+}
+
+function insertPluginStyleLink(doc: Document, pluginName: string, link: HTMLLinkElement): void {
+  if (pluginName === 'workbench') {
+    const firstOther = listActiveStylesheetLinks(doc).find(
+      (el) => Boolean(el.dataset['impPluginCss']) && el.dataset['impPluginCss'] !== 'workbench',
+    );
+    if (firstOther && typeof firstOther.before === 'function') {
+      firstOther.before(link);
+      return;
+    }
+  }
+  doc.head.append(link);
+}
+
+function hasFailedResourceTiming(doc: Document, link: HTMLLinkElement, origin: string): boolean {
+  const perf = doc.defaultView?.performance;
+  if (!perf || typeof perf.getEntriesByName !== 'function') return false;
+  const rawHref = link.getAttribute('href')?.trim() ?? '';
+  const u = parseSameOriginUrl(rawHref, origin);
+  if (!u) return false;
+  try {
+    const entries = perf.getEntriesByName(u.href, 'resource');
+    const last = entries[entries.length - 1] as (PerformanceResourceTiming & { readonly responseStatus?: number }) | undefined;
+    return Boolean(
+      last && typeof last.responseStatus === 'number'
+      && (last.responseStatus >= 400 || last.responseStatus === 0),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isLinkDefinitelyFailed(doc: Document, link: HTMLLinkElement, origin: string): boolean {
+  if (isStylesheetLinkLoaded(link)) return false;
+  if (link.dataset['impCssState'] === 'error') return true;
+  if (inspectStylesheet(link, origin) !== 'missing') return true;
+  if (link.dataset['impCssState'] === 'loading') return false;
+  if (doc.readyState === 'complete') return true;
+  return hasFailedResourceTiming(doc, link, origin);
+}
+
+function observeStylesheetLink(
+  doc: Document,
+  link: HTMLLinkElement,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  onLoaded?: () => void,
+): Promise<boolean> {
+  if (isStylesheetLinkLoaded(link)) return Promise.resolve(true);
+  const existing = pendingLinkLoads.get(link);
+  if (existing) return existing;
   const origin = doc.defaultView?.location?.origin || '';
-  const links = Array.from(doc.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'));
-  let swapped = 0;
+  if (isLinkDefinitelyFailed(doc, link, origin) || signal?.aborted) {
+    if (!signal?.aborted) link.dataset['impCssState'] = 'error';
+    return Promise.resolve(false);
+  }
+  const win = doc.defaultView;
+  if (!win) return Promise.resolve(false);
+  const watchWindowLoad = link.dataset['impCssState'] !== 'loading'
+    && doc.readyState !== 'complete'
+    && typeof win.addEventListener === 'function';
+  const promise = new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean, aborted = false): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      link.removeEventListener('load', onLoad);
+      link.removeEventListener('error', onError);
+      if (watchWindowLoad && typeof win.removeEventListener === 'function') {
+        win.removeEventListener('load', onWinLoad);
+      }
+      signal?.removeEventListener('abort', onAbort);
+      if (pendingLinkLoads.get(link) === promise) pendingLinkLoads.delete(link);
+      if (!aborted) {
+        link.dataset['impCssState'] = ok ? 'loaded' : 'error';
+        if (ok) onLoaded?.();
+      }
+      resolve(ok);
+    };
+    const onLoad = (): void => finish(inspectStylesheet(link, origin, true) === 'ok');
+    const onError = (): void => finish(false);
+    const onWinLoad = (): void => finish(isStylesheetLinkLoaded(link));
+    const onAbort = (): void => finish(false, true);
+    const timer = setTimeout(() => finish(isStylesheetLinkLoaded(link)), Math.max(1, timeoutMs));
+    link.addEventListener('load', onLoad, { once: true });
+    link.addEventListener('error', onError, { once: true });
+    if (watchWindowLoad) win.addEventListener('load', onWinLoad, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  pendingLinkLoads.set(link, promise);
+  return promise;
+}
+
+/**
+ * Atomic make-before-break replacement for one or more `<link rel="stylesheet">` nodes.
+ * `oldLinks` remain mounted until every link in `newLinks` fires `load` with a valid sheet;
+ * on any `error`, timeout, abort, or superseding swap, `newLinks` are removed and `oldLinks` stay.
+ */
+function swapStylesheetGroup(opts: {
+  readonly doc: Document;
+  readonly oldLinks: readonly HTMLLinkElement[];
+  readonly newLinks: readonly HTMLLinkElement[];
+  readonly targetKey: string;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly onDone?: (outcome: 'applied' | 'failed' | 'cancelled') => void;
+}): Promise<boolean> {
+  const { doc, oldLinks, newLinks, targetKey, timeoutMs, signal, onDone } = opts;
+  if (newLinks.length === 0 || oldLinks.length === 0 || signal?.aborted) {
+    onDone?.('cancelled');
+    return Promise.resolve(false);
+  }
+  const prior = new Set<PendingStylesheetSwap>();
+  for (const oldLink of oldLinks) {
+    const p = pendingStylesheetSwaps.get(oldLink);
+    if (p) prior.add(p);
+  }
+  for (const p of prior) p.cancel();
+
+  for (const oldLink of oldLinks) oldLink.dataset['impCssSwapping'] = '1';
+  let cancelFn: () => void = () => {};
+  let entryRef: PendingStylesheetSwap | null = null;
+  const promise = new Promise<boolean>((resolve) => {
+    let settled = false;
+    const loaded = new Set<HTMLLinkElement>();
+    const handlers: Array<{ readonly link: HTMLLinkElement; readonly onLoad: () => void; readonly onError: () => void }> = [];
+    const finish = (outcome: 'applied' | 'failed' | 'cancelled'): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const h of handlers) {
+        h.link.removeEventListener('load', h.onLoad);
+        h.link.removeEventListener('error', h.onError);
+      }
+      signal?.removeEventListener('abort', onAbort);
+      for (const oldLink of oldLinks) {
+        if (entryRef && pendingStylesheetSwaps.get(oldLink) === entryRef) {
+          pendingStylesheetSwaps.delete(oldLink);
+        }
+      }
+      if (outcome === 'applied') {
+        for (const nl of newLinks) {
+          delete nl.dataset['impCssPending'];
+          nl.dataset['impCssState'] = 'loaded';
+        }
+        for (const oldLink of oldLinks) oldLink.remove();
+      } else {
+        for (const nl of newLinks) nl.remove();
+        for (const oldLink of oldLinks) delete oldLink.dataset['impCssSwapping'];
+      }
+      onDone?.(outcome);
+      resolve(outcome === 'applied');
+    };
+    const onAbort = (): void => finish('cancelled');
+    cancelFn = () => finish('cancelled');
+    const timer = setTimeout(() => {
+      finish(newLinks.every((nl) => isStylesheetLinkLoaded(nl)) ? 'applied' : 'failed');
+    }, Math.max(1, timeoutMs));
+    const swapOrigin = doc.defaultView?.location?.origin || '';
+    for (const nl of newLinks) {
+      nl.dataset['impCssPending'] = '1';
+      nl.dataset['impCssState'] = 'loading';
+      const onLoad = (): void => {
+        if (inspectStylesheet(nl, swapOrigin, true) !== 'ok') {
+          finish('failed');
+          return;
+        }
+        loaded.add(nl);
+        if (loaded.size === newLinks.length) finish('applied');
+      };
+      const onError = (): void => finish('failed');
+      handlers.push({ link: nl, onLoad, onError });
+      nl.addEventListener('load', onLoad, { once: true });
+      nl.addEventListener('error', onError, { once: true });
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    let anchor = oldLinks[oldLinks.length - 1]!;
+    for (const nl of newLinks) {
+      insertLinkAfter(doc, anchor, nl);
+      anchor = nl;
+    }
+  });
+  entryRef = { targetKey, promise, cancel: cancelFn };
+  for (const oldLink of oldLinks) {
+    if (oldLink.dataset['impCssSwapping'] === '1') pendingStylesheetSwaps.set(oldLink, entryRef);
+  }
+  return promise;
+}
+
+function hasLoadedPluginStylesheet(doc: Document, pluginName: string): boolean {
+  return listActiveStylesheetLinks(doc).some(
+    (el) => el.dataset['impPluginCss'] === pluginName && isStylesheetLinkLoaded(el),
+  );
+}
+
+/**
+ * Atomically swaps same-origin `<link rel="stylesheet">` tags in `doc.head` in-place
+ * (make-before-break). When `opts.assetManifestHash` / `opts.plugins` are provided, rewrites
+ * rotated immutable `<sha16>` paths (including plugin bundle <-> unbundled transitions) and skips
+ * already-loaded unchanged immutable sheets; otherwise appends `?v=<cssBuildId>`. Superseded links
+ * are removed strictly after replacements load with a valid sheet — never on error or timeout.
+ */
+export function swapStylesheetsInPlace(
+  doc: Document,
+  cssBuildId: string,
+  opts?: SwapStylesheetsOptions,
+): number {
+  const token = cssBuildId.trim();
+  if (!token || !doc.head || opts?.signal?.aborted) {
+    opts?.onSettled?.({ swapped: 0, applied: 0, failed: 0 });
+    return 0;
+  }
+  const origin = doc.defaultView?.location?.origin || '';
+  const timeoutMs = opts?.timeoutMs ?? STYLESHEET_LOAD_TIMEOUT_MS;
+  const rawHash = opts?.assetManifestHash?.trim().toLowerCase() ?? '';
+  const nextManifestHash = HEX16_RE.test(rawHash) ? rawHash : '';
+  const isAllowedPluginUrl = opts?.isPluginAssetUrl ?? ((u: string) => parseSameOriginUrl(u, origin) !== null);
+  const pluginMap = new Map<string, WorkbenchPluginEntry>();
+  for (const entry of opts?.plugins ?? []) pluginMap.set(entry.name, entry);
+
+  const links = listActiveStylesheetLinks(doc).filter(
+    (el) => el.dataset['impCssSwapping'] !== '1' || pendingStylesheetSwaps.has(el),
+  );
+  const groups: Array<{ readonly oldLinks: HTMLLinkElement[]; readonly newLinks: HTMLLinkElement[]; readonly targetKey: string }> = [];
+  const handledPlugins = new Set<string>();
+
   for (const oldLink of links) {
-    if (oldLink.dataset['impCssSwapping'] === '1') continue;
+    const pluginName = oldLink.dataset['impPluginCss'];
+    if (pluginName && pluginMap.has(pluginName)) {
+      if (handledPlugins.has(pluginName)) continue;
+      handledPlugins.add(pluginName);
+      const oldGroup = links.filter((el) => el.dataset['impPluginCss'] === pluginName);
+      const specs = resolvePluginStyleSpecs(pluginMap.get(pluginName)!, origin, isAllowedPluginUrl);
+      if (specs.length === 0) continue;
+      const oldPaths = oldGroup.map((el) => stylesheetPathname(el.getAttribute('href') ?? '', origin));
+      const sameShape = oldGroup.length === specs.length && specs.every((s, i) => oldPaths[i] === s.path);
+      const allImmutable = specs.every((s) => PLUGIN_ASSET_PATH_RE.test(s.path));
+      if (sameShape && allImmutable && oldGroup.every((el) => isStylesheetLinkLoaded(el))) {
+        for (const el of oldGroup) pendingStylesheetSwaps.get(el)?.cancel();
+        continue;
+      }
+      const newLinks: HTMLLinkElement[] = [];
+      const keyParts: string[] = [];
+      for (const spec of specs) {
+        const unchangedPath = oldPaths.includes(spec.path);
+        const href = unchangedPath
+          ? (withQueryParam(spec.href, origin, 'v', token) ?? spec.href)
+          : spec.href;
+        newLinks.push(createPluginStyleLink(doc, pluginName, href, spec.bundle));
+        keyParts.push(href);
+      }
+      groups.push({ oldLinks: oldGroup, newLinks, targetKey: keyParts.join('\n') });
+      continue;
+    }
+
     const rawHref = oldLink.getAttribute('href')?.trim();
     if (!rawHref) continue;
-    let nextHref: string;
-    try {
-      const base = origin || 'http://localhost';
-      const u = new URL(rawHref, base);
-      if (origin && u.origin !== origin) continue;
+    const u = parseSameOriginUrl(rawHref, origin);
+    if (!u) continue;
+    const uiMatch = nextManifestHash ? UI_ASSET_PATH_RE.exec(u.pathname) : null;
+    if (uiMatch) {
+      if (uiMatch[2] === nextManifestHash && isStylesheetLinkLoaded(oldLink)) {
+        pendingStylesheetSwaps.get(oldLink)?.cancel();
+        continue;
+      }
+      if (uiMatch[2] !== nextManifestHash) {
+        u.pathname = `${uiMatch[1]}${nextManifestHash}${uiMatch[3]}`;
+        u.searchParams.delete('v');
+        u.searchParams.delete('_imp_css_r');
+      } else {
+        u.searchParams.set('v', token);
+      }
+    } else {
       u.searchParams.set('v', token);
-      nextHref = rawHref.startsWith('http://') || rawHref.startsWith('https://')
-        ? u.href
-        : `${u.pathname}${u.search}${u.hash}`;
-    } catch {
+    }
+    const nextHref = formatSameOriginHref(rawHref, u);
+    if (nextHref === rawHref && isStylesheetLinkLoaded(oldLink)) {
+      pendingStylesheetSwaps.get(oldLink)?.cancel();
       continue;
     }
     const nextLink = doc.createElement('link');
     nextLink.rel = 'stylesheet';
-    nextLink.href = nextHref;
-    for (const attr of Array.from(oldLink.attributes)) {
-      if (attr.name.startsWith('data-imp-') && attr.name !== 'data-imp-css-swapping') {
-        nextLink.setAttribute(attr.name, attr.value);
-      }
-    }
-    oldLink.dataset['impCssSwapping'] = '1';
-    let removed = false;
-    const cleanup = (): void => {
-      if (removed) return;
-      removed = true;
-      oldLink.remove();
-    };
-    nextLink.addEventListener('load', cleanup, { once: true });
-    nextLink.addEventListener('error', cleanup, { once: true });
-    setTimeout(cleanup, 500);
-    oldLink.after(nextLink);
-    swapped += 1;
+    nextLink.setAttribute('href', nextHref);
+    copyImpLinkAttrs(oldLink, nextLink);
+    groups.push({ oldLinks: [oldLink], newLinks: [nextLink], targetKey: nextHref });
+  }
+
+  const swapped = groups.length;
+  if (swapped === 0) {
+    opts?.onSettled?.({ swapped: 0, applied: 0, failed: 0 });
+    return 0;
+  }
+  let remaining = swapped;
+  let applied = 0;
+  let failed = 0;
+  for (const g of groups) {
+    void swapStylesheetGroup({
+      doc,
+      oldLinks: g.oldLinks,
+      newLinks: g.newLinks,
+      targetKey: g.targetKey,
+      timeoutMs,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+      onDone: (outcome) => {
+        if (outcome === 'applied') applied += 1;
+        else if (outcome === 'failed') failed += 1;
+        remaining -= 1;
+        if (remaining === 0) opts?.onSettled?.({ swapped, applied, failed });
+      },
+    });
   }
   return swapped;
 }
 
+/**
+ * Ensures `workbench`, shell UI, and enabled plugin stylesheets are loaded and deterministically
+ * recovered across interrupted restarts, UI overlay hash rotations, static-shell boots, and
+ * CSS-only hot-reloads. Performs zero DOM mutations or network calls when all sheets are healthy.
+ */
+export function createStylesheetRecoveryController(
+  opts: StylesheetRecoveryOptions,
+): StylesheetRecoveryController {
+  const { doc, isPluginAssetUrl } = opts;
+  const bootWaitMs = opts.bootWaitMs ?? STYLESHEET_BOOT_WAIT_MS;
+  const loadTimeoutMs = opts.loadTimeoutMs ?? STYLESHEET_LOAD_TIMEOUT_MS;
+  const retryDelays = opts.retryDelaysMs ?? STYLESHEET_RETRY_DELAYS_MS;
+  const allowCrossVersion = opts.allowCrossVersionManifest !== false;
+  const expectedVer = opts.expectedUiVersion?.trim() ?? '';
+  const expectedHash = opts.expectedManifestHash?.trim().toLowerCase() ?? '';
+  const isOffline = (): boolean => opts.isOffline?.() === true;
+  const getOrigin = (): string => doc.defaultView?.location?.origin || '';
+
+  const knownPlugins = new Map<string, WorkbenchPluginEntry>();
+  const disabledPluginNames = new Set<string>();
+  let knownManifestHash = HEX16_RE.test(expectedHash) ? expectedHash : '';
+  const triedExactPaths = new Set<string>();
+  const reportedErrors = new Set<string>();
+  let retrySeq = 0;
+  let backoffIdx = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let recoverInflight: Promise<boolean> | null = null;
+  let pendingRerun = false;
+  let pendingRefresh = false;
+  let pendingCssSwapToken: string | null = null;
+  let swapGen = 0;
+  let disposed = Boolean(opts.signal?.aborted);
+  const localAc = new AbortController();
+
+  const clearRetryTimer = (): void => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    clearRetryTimer();
+    localAc.abort();
+  };
+  if (opts.signal) {
+    if (opts.signal.aborted) localAc.abort();
+    else opts.signal.addEventListener('abort', dispose, { once: true });
+  }
+
+  const reportErrorOnce = (path: string): void => {
+    if (!path || reportedErrors.has(path)) return;
+    reportedErrors.add(path);
+    opts.onError?.(`stylesheet failed to load: ${path}`);
+  };
+
+  const isManifestCompatible = (mf: WorkbenchPluginManifest): boolean => {
+    if (allowCrossVersion) return true;
+    if (expectedVer && mf.uiVersion && mf.uiVersion !== expectedVer) return false;
+    const mh = mf.assetManifestHash?.trim().toLowerCase() ?? '';
+    if (expectedHash && mh && mh !== expectedHash) return false;
+    return true;
+  };
+
+  const isPluginEntryLoaded = (
+    entry: WorkbenchPluginEntry,
+    active: readonly HTMLLinkElement[],
+    origin: string,
+  ): boolean => {
+    const specs = resolvePluginStyleSpecs(entry, origin, isPluginAssetUrl);
+    if (specs.length === 0) return true;
+    const own = active.filter((el) => el.dataset['impPluginCss'] === entry.name);
+    if (own.some((el) => el.dataset['impPluginBundle'] === '1' && isStylesheetLinkLoaded(el))) {
+      return true;
+    }
+    return specs.every((spec) =>
+      own.some((el) => {
+        if (!isStylesheetLinkLoaded(el)) return false;
+        const p = stylesheetPathname(el.getAttribute('href') ?? '', origin);
+        return p === spec.path || (!spec.bundle && pluginStyleRelKey(p) === spec.relKey);
+      }),
+    );
+  };
+
+  const hasUnloadedCriticalStyles = (): boolean => {
+    const origin = getOrigin();
+    const active = listActiveStylesheetLinks(doc);
+    for (const el of active) {
+      if ((isManagedUiStylesheet(el, origin) || el.dataset['impPluginCss'] === 'workbench')
+        && !isStylesheetLinkLoaded(el)) {
+        return true;
+      }
+    }
+    const wb = knownPlugins.get('workbench');
+    return wb ? !isPluginEntryLoaded(wb, active, origin) : false;
+  };
+
+  const isTrackedPluginLink = (link: HTMLLinkElement, origin: string): boolean =>
+    isManagedPluginStylesheet(link, origin) && !disabledPluginNames.has(link.dataset['impPluginCss'] ?? '');
+
+  const hasUnloadedDomStyles = (): boolean => {
+    const origin = getOrigin();
+    const active = listActiveStylesheetLinks(doc);
+    for (const el of active) {
+      if ((isManagedUiStylesheet(el, origin) || isTrackedPluginLink(el, origin))
+        && !isStylesheetLinkLoaded(el)) {
+        return true;
+      }
+    }
+    for (const entry of knownPlugins.values()) {
+      if (!isPluginEntryLoaded(entry, active, origin)) return true;
+    }
+    return false;
+  };
+
+  const hasFailedManagedLink = (): boolean => {
+    const origin = getOrigin();
+    return listActiveStylesheetLinks(doc).some(
+      (el) => (isManagedUiStylesheet(el, origin) || isTrackedPluginLink(el, origin))
+        && isLinkDefinitelyFailed(doc, el, origin),
+    );
+  };
+
+  const hasUnloadedStyles = (): boolean => pendingCssSwapToken !== null || hasUnloadedDomStyles();
+
+  const notifyIfCriticalReady = (): void => {
+    if (!disposed && !hasUnloadedCriticalStyles()) opts.onCriticalReady?.();
+  };
+
+  const setManifest = (mf: WorkbenchPluginManifest): void => {
+    if (mf.ok === false || !isManifestCompatible(mf)) return;
+    const mh = mf.assetManifestHash?.trim().toLowerCase() ?? '';
+    if (HEX16_RE.test(mh)) knownManifestHash = mh;
+    if (mf.enabled.length > 0 || mf.disabled.length > 0) {
+      disabledPluginNames.clear();
+      for (const name of mf.disabled) disabledPluginNames.add(name);
+    }
+    if (mf.enabled.length > 0) {
+      knownPlugins.clear();
+      for (const entry of mf.enabled) knownPlugins.set(entry.name, entry);
+    }
+    notifyIfCriticalReady();
+  };
+
+  const pickRetryHref = (baseHref: string, path: string, forceBust: boolean, origin: string): string => {
+    const offline = isOffline();
+    if (!offline && (forceBust || triedExactPaths.has(path))) {
+      retrySeq += 1;
+      return withQueryParam(baseHref, origin, '_imp_css_r', String(retrySeq)) ?? baseHref;
+    }
+    triedExactPaths.add(path);
+    return baseHref;
+  };
+
+  const replaceUnloadedLinks = async (
+    oldLinks: readonly HTMLLinkElement[],
+    targetHref: string,
+    targetPath: string,
+    buildLink: (href: string) => HTMLLinkElement,
+    waitBudgetMs: number,
+  ): Promise<boolean> => {
+    if (disposed || !doc.head || !doc.defaultView) return false;
+    const origin = getOrigin();
+    const existingSwap = oldLinks
+      .map((el) => pendingStylesheetSwaps.get(el))
+      .find((s): s is PendingStylesheetSwap => Boolean(s && stylesheetPathname(s.targetKey, origin) === targetPath));
+    const swapPromise = existingSwap
+      ? existingSwap.promise
+      : (() => {
+          const forceBust = oldLinks.some(
+            (el) => inspectStylesheet(el, origin) === 'empty' && !hasFailedResourceTiming(doc, el, origin),
+          );
+          const href = pickRetryHref(targetHref, targetPath, forceBust, origin);
+          return swapStylesheetGroup({
+            doc,
+            oldLinks,
+            newLinks: [buildLink(href)],
+            targetKey: href,
+            timeoutMs: loadTimeoutMs,
+            signal: localAc.signal,
+            onDone: (outcome) => {
+              if (outcome === 'applied') {
+                triedExactPaths.delete(targetPath);
+                reportedErrors.delete(targetPath);
+                notifyIfCriticalReady();
+              } else if (outcome === 'failed') {
+                for (const el of oldLinks) {
+                  if (!isStylesheetLinkLoaded(el)) el.dataset['impCssState'] = 'error';
+                }
+                reportErrorOnce(targetPath);
+              }
+            },
+          });
+        })();
+    if (waitBudgetMs < loadTimeoutMs) {
+      return boundedWait(swapPromise, waitBudgetMs, false);
+    }
+    return swapPromise;
+  };
+
+  const ensureSingleLink = async (
+    existing: HTMLLinkElement | undefined,
+    targetHref: string,
+    targetPath: string,
+    buildLink: (href: string) => HTMLLinkElement,
+    insertNew: (link: HTMLLinkElement) => void,
+    waitBudgetMs: number,
+  ): Promise<boolean> => {
+    if (disposed || !doc.head) return false;
+    if (!existing) {
+      const link = buildLink(targetHref);
+      insertNew(link);
+      if (!doc.defaultView) return true;
+      const loadP = observeStylesheetLink(doc, link, loadTimeoutMs, localAc.signal, notifyIfCriticalReady).then((ok) => {
+        if (!ok && !disposed) reportErrorOnce(targetPath);
+        return ok;
+      });
+      return waitBudgetMs < loadTimeoutMs ? boundedWait(loadP, waitBudgetMs, false) : loadP;
+    }
+    if (isStylesheetLinkLoaded(existing)) return true;
+    if (!doc.defaultView) return true;
+    const origin = getOrigin();
+    const inFlightSwap = pendingStylesheetSwaps.get(existing);
+    if (inFlightSwap && stylesheetPathname(inFlightSwap.targetKey, origin) === targetPath) {
+      return waitBudgetMs < loadTimeoutMs ? boundedWait(inFlightSwap.promise, waitBudgetMs, false) : inFlightSwap.promise;
+    }
+    const existingPath = stylesheetPathname(existing.getAttribute('href') ?? '', origin);
+    if (!isLinkDefinitelyFailed(doc, existing, origin) && existingPath === targetPath) {
+      const obsTimeout = existing.dataset['impCssState'] === 'loading' ? loadTimeoutMs : bootWaitMs;
+      const obsP = observeStylesheetLink(doc, existing, obsTimeout, localAc.signal, notifyIfCriticalReady);
+      const settled = waitBudgetMs < obsTimeout ? await boundedWait(obsP, waitBudgetMs, false) : await obsP;
+      if (settled || disposed) return settled;
+      if (existing.dataset['impCssState'] === 'loading') return false;
+    } else if (!isStylesheetLinkLoaded(existing)) {
+      existing.dataset['impCssState'] = 'error';
+    }
+    reportErrorOnce(existingPath || targetPath);
+    return replaceUnloadedLinks([existing], targetHref, targetPath, buildLink, waitBudgetMs);
+  };
+
+  const ensurePluginStylesOnce = async (
+    entry: WorkbenchPluginEntry,
+    waitBudgetMs: number,
+  ): Promise<boolean> => {
+    if (disposed || !doc.head) return false;
+    const origin = getOrigin();
+    const specs = resolvePluginStyleSpecs(entry, origin, isPluginAssetUrl);
+    if (specs.length === 0) return true;
+    const own = listActiveStylesheetLinks(doc).filter((el) => el.dataset['impPluginCss'] === entry.name);
+    const loadedBundle = own.find((el) => el.dataset['impPluginBundle'] === '1' && isStylesheetLinkLoaded(el));
+    if (loadedBundle) {
+      for (const el of own) {
+        if (el !== loadedBundle && isLinkDefinitelyFailed(doc, el, origin)) el.remove();
+      }
+      return true;
+    }
+    const results = await Promise.all(
+      specs.map(async (spec) => {
+        const match = spec.bundle
+          ? (own.find((el) => el.dataset['impPluginBundle'] === '1')
+            ?? own.find((el) => stylesheetPathname(el.getAttribute('href') ?? '', origin) === spec.path))
+          : (own.find((el) => stylesheetPathname(el.getAttribute('href') ?? '', origin) === spec.path)
+            ?? own.find((el) => el.dataset['impPluginBundle'] !== '1'
+              && pluginStyleRelKey(stylesheetPathname(el.getAttribute('href') ?? '', origin)) === spec.relKey));
+        const ok = await ensureSingleLink(
+          match,
+          spec.href,
+          spec.path,
+          (href) => createPluginStyleLink(doc, entry.name, href, spec.bundle),
+          (link) => insertPluginStyleLink(doc, entry.name, link),
+          waitBudgetMs,
+        );
+        return ok;
+      }),
+    );
+    const allOk = results.every(Boolean);
+    if (allOk && !disposed) {
+      // Prune any leftover failed sibling links (e.g. a failed bundle superseded by unbundled sheets).
+      for (const el of listActiveStylesheetLinks(doc)) {
+        if (el.dataset['impPluginCss'] === entry.name && isLinkDefinitelyFailed(doc, el, origin)) {
+          el.remove();
+        }
+      }
+      notifyIfCriticalReady();
+    }
+    return allOk;
+  };
+
+  const repairManagedUiLink = (link: HTMLLinkElement): Promise<boolean> => {
+    const origin = getOrigin();
+    const rawHref = link.getAttribute('href')?.trim() ?? '';
+    const u = parseSameOriginUrl(rawHref, origin);
+    if (!u) return Promise.resolve(true);
+    const m = knownManifestHash ? UI_ASSET_PATH_RE.exec(u.pathname) : null;
+    if (m && m[2] !== knownManifestHash) {
+      u.pathname = `${m[1]}${knownManifestHash}${m[3]}`;
+    }
+    u.searchParams.delete('v');
+    u.searchParams.delete('_imp_css_r');
+    const targetHref = formatSameOriginHref(rawHref, u);
+    return ensureSingleLink(
+      link,
+      targetHref,
+      u.pathname,
+      (href) => {
+        const next = doc.createElement('link');
+        next.rel = 'stylesheet';
+        next.setAttribute('href', href);
+        copyImpLinkAttrs(link, next);
+        next.dataset['impCssState'] = 'loading';
+        return next;
+      },
+      (next) => doc.head.append(next),
+      loadTimeoutMs,
+    );
+  };
+
+  const scheduleRetry = (): void => {
+    if (disposed || isOffline() || retryTimer !== null || backoffIdx >= retryDelays.length) return;
+    const delay = retryDelays[backoffIdx]!;
+    backoffIdx += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!disposed && hasUnloadedStyles()) {
+        void recover({ refreshManifest: true });
+      }
+    }, Math.max(0, delay));
+  };
+
+  const runCssSwapOnce = async (cssBuildId: string): Promise<'ok' | 'retry' | 'reloading' | 'superseded' | 'deferred'> => {
+    const token = cssBuildId.trim();
+    if (!token || disposed) return 'ok';
+    const gen = ++swapGen;
+    let swapOpts: SwapStylesheetsOptions = {
+      isPluginAssetUrl,
+      timeoutMs: loadTimeoutMs,
+      signal: localAc.signal,
+    };
+    if (opts.fetchManifest) {
+      if (isOffline()) {
+        pendingCssSwapToken = token;
+        return 'retry';
+      }
+      let mf: WorkbenchPluginManifest | null = null;
+      try {
+        mf = await opts.fetchManifest();
+      } catch {
+        mf = null;
+      }
+      if (disposed || gen !== swapGen) return 'superseded';
+      if (!mf || mf.ok === false || (mf.enabled.length === 0 && !mf.assetManifestHash)) {
+        pendingCssSwapToken = token;
+        return 'retry';
+      }
+      if (!isManifestCompatible(mf)) {
+        pendingCssSwapToken = null;
+        return 'deferred';
+      }
+      if (mf.uiVersion) {
+        const outcome = opts.onServerBuild?.(mf.uiVersion, mf);
+        if (disposed || gen !== swapGen || outcome === 'css_swapped') return 'superseded';
+        if (outcome === 'reloading') {
+          pendingCssSwapToken = null;
+          return 'reloading';
+        }
+        if (outcome === 'deferred' || outcome === 'loop_guarded') {
+          // A newer non-CSS build is awaiting reload: keep already-loaded CSS intact and only
+          // use the fresh manifest to repair stylesheets that failed to load.
+          setManifest(mf);
+          pendingCssSwapToken = null;
+          return 'deferred';
+        }
+      }
+      setManifest(mf);
+      swapOpts = {
+        ...swapOpts,
+        ...(mf.assetManifestHash ? { assetManifestHash: mf.assetManifestHash } : {}),
+        ...(mf.enabled.length > 0 ? { plugins: mf.enabled } : {}),
+      };
+    }
+    const res = await new Promise<{ readonly swapped: number; readonly applied: number; readonly failed: number }>((resolve) => {
+      swapStylesheetsInPlace(doc, token, { ...swapOpts, onSettled: resolve });
+    });
+    if (disposed || gen !== swapGen) return 'superseded';
+    if (res.failed > 0) {
+      pendingCssSwapToken = token;
+      return 'retry';
+    }
+    if (pendingCssSwapToken === token) pendingCssSwapToken = null;
+    notifyIfCriticalReady();
+    return 'ok';
+  };
+
+  const recover = (req?: { readonly resetBackoff?: boolean; readonly refreshManifest?: boolean }): Promise<boolean> => {
+    if (disposed) return Promise.resolve(false);
+    if (req?.resetBackoff) {
+      backoffIdx = 0;
+      clearRetryTimer();
+    }
+    if (recoverInflight) {
+      pendingRerun = true;
+      if (req?.refreshManifest) pendingRefresh = true;
+      return recoverInflight;
+    }
+    if (!hasUnloadedStyles()) {
+      backoffIdx = 0;
+      clearRetryTimer();
+      return Promise.resolve(true);
+    }
+    clearRetryTimer();
+    let wantRefresh = Boolean(req?.refreshManifest);
+    const run = (async (): Promise<boolean> => {
+      try {
+        while (!disposed) {
+          pendingRerun = false;
+          const doRefresh = wantRefresh;
+          wantRefresh = false;
+
+          if (pendingCssSwapToken !== null && !isOffline()) {
+            const swapStatus = await runCssSwapOnce(pendingCssSwapToken);
+            if (disposed || swapStatus === 'reloading') return false;
+          }
+
+          if (hasUnloadedDomStyles()) {
+            if (doRefresh && opts.fetchManifest && !isOffline() && hasFailedManagedLink()) {
+              let mf: WorkbenchPluginManifest | null = null;
+              try {
+                mf = await opts.fetchManifest();
+              } catch {
+                mf = null;
+              }
+              if (disposed) return false;
+              if (mf && mf.ok !== false && isManifestCompatible(mf) && (mf.enabled.length > 0 || mf.assetManifestHash)) {
+                setManifest(mf);
+                if (mf.uiVersion) {
+                  const outcome = opts.onServerBuild?.(mf.uiVersion, mf);
+                  if (disposed || outcome === 'reloading') return false;
+                }
+              }
+            }
+
+            const origin = getOrigin();
+            const active = listActiveStylesheetLinks(doc);
+            const tasks: Promise<boolean>[] = [];
+            for (const el of active) {
+              if (isManagedUiStylesheet(el, origin) && !isStylesheetLinkLoaded(el)) {
+                tasks.push(repairManagedUiLink(el));
+              }
+            }
+            const orderedEntries = [
+              ...Array.from(knownPlugins.values()).filter((e) => e.name === 'workbench'),
+              ...Array.from(knownPlugins.values()).filter((e) => e.name !== 'workbench'),
+            ];
+            for (const entry of orderedEntries) {
+              if (!isPluginEntryLoaded(entry, active, origin)
+                || active.some((el) => el.dataset['impPluginCss'] === entry.name && !isStylesheetLinkLoaded(el))) {
+                tasks.push(ensurePluginStylesOnce(entry, loadTimeoutMs));
+              }
+            }
+            for (const el of active) {
+              const pname = el.dataset['impPluginCss'];
+              if (pname && !knownPlugins.has(pname) && isTrackedPluginLink(el, origin) && !isStylesheetLinkLoaded(el)) {
+                const rawHref = el.getAttribute('href')?.trim() ?? '';
+                const u = parseSameOriginUrl(rawHref, origin);
+                if (!u) continue;
+                u.searchParams.delete('v');
+                u.searchParams.delete('_imp_css_r');
+                const targetHref = formatSameOriginHref(rawHref, u);
+                const isBundle = el.dataset['impPluginBundle'] === '1';
+                tasks.push(ensureSingleLink(
+                  el,
+                  targetHref,
+                  u.pathname,
+                  (href) => createPluginStyleLink(doc, pname, href, isBundle),
+                  (next) => insertPluginStyleLink(doc, pname, next),
+                  loadTimeoutMs,
+                ));
+              }
+            }
+            if (tasks.length > 0) await Promise.all(tasks);
+          }
+
+          notifyIfCriticalReady();
+          if (!hasUnloadedStyles()) {
+            backoffIdx = 0;
+            clearRetryTimer();
+            return true;
+          }
+          if (pendingRerun && !disposed) {
+            wantRefresh = pendingRefresh;
+            pendingRefresh = false;
+            continue;
+          }
+          scheduleRetry();
+          return false;
+        }
+        return false;
+      } finally {
+        recoverInflight = null;
+        pendingRerun = false;
+        pendingRefresh = false;
+      }
+    })();
+    recoverInflight = run;
+    return run;
+  };
+
+  const swapForCssBuild = async (cssBuildId: string): Promise<boolean> => {
+    if (disposed) return false;
+    backoffIdx = 0;
+    clearRetryTimer();
+    const status = await runCssSwapOnce(cssBuildId);
+    if (disposed || status === 'reloading' || status === 'superseded') return false;
+    if (hasUnloadedDomStyles()) {
+      return recover({ refreshManifest: status === 'retry' });
+    }
+    if (status === 'retry') {
+      scheduleRetry();
+      return false;
+    }
+    return status === 'ok';
+  };
+
+  const ensurePluginStyles = async (entry: WorkbenchPluginEntry): Promise<boolean> => {
+    if (!knownPlugins.has(entry.name)) knownPlugins.set(entry.name, entry);
+    return ensurePluginStylesOnce(entry, bootWaitMs);
+  };
+
+  const handleLinkError = (target: EventTarget | null): void => {
+    if (disposed || !isStylesheetLinkEl(target)) return;
+    const origin = getOrigin();
+    if (!isManagedUiStylesheet(target, origin) && !isTrackedPluginLink(target, origin)) return;
+    target.dataset['impCssState'] = 'error';
+    reportErrorOnce(stylesheetPathname(target.getAttribute('href') ?? '', origin));
+    if (!recoverInflight) void recover();
+  };
+
+  return {
+    setManifest,
+    ensurePluginStyles,
+    hasUnloadedCriticalStyles,
+    hasUnloadedStyles,
+    recover,
+    swapForCssBuild,
+    handleLinkError,
+    dispose,
+  };
+}
+
 const boundedWait = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
-  Promise.race([p.catch(() => fallback), new Promise<T>((r) => setTimeout(() => r(fallback), ms))]);
+  new Promise<T>((resolve) => {
+    let settled = false;
+    const done = (v: T): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(v);
+    };
+    const timer = setTimeout(() => done(fallback), ms);
+    p.then(done, () => done(fallback));
+  });
 
 const sendSwClearCaches = (sw: ServiceWorker | null | undefined, ms = 120): Promise<void> =>
   new Promise((resolve) => {
@@ -1362,12 +3381,29 @@ export async function clearSwCachesAndReload(opts: {
   readonly serviceWorker?: ServiceWorkerContainer | null;
   readonly caches?: CacheStorage | null;
   readonly reload: () => void;
+  readonly offline?: boolean;
+  readonly onOffline?: () => Promise<void> | void;
+  readonly stagedVersion?: string | null;
+  readonly activateVersion?: (version: string) => Promise<unknown>;
+  readonly preserveV2?: boolean;
+  readonly instanceId?: string;
 }): Promise<void> {
+  if (opts.offline) {
+    if (opts.onOffline) await opts.onOffline();
+    else opts.reload();
+    return;
+  }
   const swc = opts.serviceWorker;
   const cs = opts.caches;
+  const staged = opts.stagedVersion?.trim() || '';
+  const clearV2 = !staged && !opts.preserveV2;
+  const v2Prefix = opts.instanceId ? `imp-sw-v2:${opts.instanceId}:` : null;
   const tasks: Promise<unknown>[] = [];
+  if (staged && opts.activateVersion) {
+    tasks.push(boundedWait(opts.activateVersion(staged).catch(() => undefined), 300, undefined));
+  }
   if (swc) {
-    tasks.push(sendSwClearCaches(swc.controller, 120));
+    if (clearV2) tasks.push(sendSwClearCaches(swc.controller, 120));
     if (typeof swc.getRegistrations === 'function') {
       tasks.push(
         boundedWait(swc.getRegistrations(), 250, [] as readonly ServiceWorkerRegistration[]).then(
@@ -1376,7 +3412,7 @@ export async function clearSwCachesAndReload(opts: {
               Promise.all(
                 regs.map((r) => {
                   const updates: Promise<unknown>[] = [r.update().catch(() => undefined)];
-                  if (r.active && r.active !== swc.controller) {
+                  if (clearV2 && r.active && r.active !== swc.controller) {
                     updates.push(sendSwClearCaches(r.active, 100));
                   }
                   return Promise.all(updates);
@@ -1395,7 +3431,7 @@ export async function clearSwCachesAndReload(opts: {
         boundedWait(
           Promise.all(
             keys
-              .filter((k) => k.startsWith(HOT_RELOAD_SW_CACHE_PREFIX))
+              .filter((k) => k.startsWith(HOT_RELOAD_SW_CACHE_PREFIX) || (clearV2 && v2Prefix !== null && k.startsWith(v2Prefix)))
               .map((k) => cs.delete(k).catch(() => false)),
           ),
           250,
@@ -1512,9 +3548,10 @@ export function createHotReloadController(opts: HotReloadControllerOptions): Hot
   let serverPendingBuildId: string | null = null;
   const attemptedInMem = new Set<string>();
   const nowFn = opts.now ?? (() => Date.now());
+  const autoReloadKey = opts.storageKey?.trim() || AUTO_RELOAD_STORAGE_KEY;
 
-  if (latched && readStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY) === currentBuildId) {
-    removeStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY);
+  if (latched && readStorageKey(opts.storage, autoReloadKey) === currentBuildId) {
+    removeStorageKey(opts.storage, autoReloadKey);
   }
 
   const handleServerBuild = (
@@ -1529,8 +3566,8 @@ export function createHotReloadController(opts: HotReloadControllerOptions): Hot
       return 'noop';
     }
     if (serverBuildId === currentBuildId) {
-      if (readStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY) === currentBuildId) {
-        removeStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY);
+      if (readStorageKey(opts.storage, autoReloadKey) === currentBuildId) {
+        removeStorageKey(opts.storage, autoReloadKey);
       }
       if (serverPendingBuildId !== null && opts.updateAvailable.peek() === serverPendingBuildId) {
         opts.updateAvailable.value = null;
@@ -1538,13 +3575,14 @@ export function createHotReloadController(opts: HotReloadControllerOptions): Hot
       serverPendingBuildId = null;
       return 'noop';
     }
+    opts.onServerBuild?.(serverBuildId);
     const cssOnly = info?.cssOnly ?? isCssOnlyBuildChange(currentBuildId, serverBuildId);
     if (cssOnly && opts.updateAvailable.peek() === null) {
       opts.swapStylesheets(info?.cssBuildId?.trim() || serverBuildId);
       currentBuildId = serverBuildId;
       return 'css_swapped';
     }
-    const lastAuto = readStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY);
+    const lastAuto = readStorageKey(opts.storage, autoReloadKey);
     if (lastAuto === serverBuildId || attemptedInMem.has(serverBuildId)) {
       serverPendingBuildId = serverBuildId;
       opts.updateAvailable.value = serverBuildId;
@@ -1557,7 +3595,7 @@ export function createHotReloadController(opts: HotReloadControllerOptions): Hot
       return 'deferred';
     }
     attemptedInMem.add(serverBuildId);
-    writeStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY, serverBuildId);
+    writeStorageKey(opts.storage, autoReloadKey, serverBuildId);
     reloading = true;
     opts.flushDraft();
     void opts.performReload();
@@ -1567,9 +3605,13 @@ export function createHotReloadController(opts: HotReloadControllerOptions): Hot
   const manualReload = async (): Promise<void> => {
     if (reloading) return;
     reloading = true;
-    removeStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY);
+    removeStorageKey(opts.storage, autoReloadKey);
     opts.flushDraft();
-    await opts.performReload();
+    try {
+      await opts.performReload();
+    } finally {
+      if (opts.isOffline?.()) reloading = false;
+    }
   };
 
   const checkVersionOnResume = async (force = false): Promise<HotReloadOutcome> => {
@@ -1629,19 +3671,50 @@ export function createMemoryUrlDriver(initialSearch = ''): WorkbenchUrlDriver {
   };
 }
 
-function createPassiveSyncTransport(): SyncTransport {
+function createPassiveSyncTransport(
+  isOffline: () => boolean,
+  bindStatus: (emit: ((state: 'live' | 'offline') => void) | null) => void,
+): SyncTransport {
   return {
-    connect: () => {},
-    read: async () => ({ kind: 'nodes', items: [], totalExact: 0, hasMore: false, nextCursor: null, asOfSeq: 0 }),
+    connect(cursor, onEvent, sig) {
+      const emit = (next: 'live' | 'offline'): void => {
+        if (!sig.aborted) onEvent({ kind: 'status', state: next });
+      };
+      bindStatus(emit);
+      sig.addEventListener('abort', () => bindStatus(null), { once: true });
+      if (isOffline()) {
+        onEvent({ kind: 'status', state: 'offline' });
+      } else {
+        onEvent({
+          kind: 'hello',
+          storeId: cursor.storeId,
+          headSeq: cursor.sinceSeq,
+          schemaVersion: cursor.schemaVersion ?? 1,
+        });
+      }
+    },
+    read: async (_sid, q) => {
+      if (q.kind === 'table') return { kind: 'table', items: [], totalExact: 0, hasMore: false, nextCursor: null, asOfSeq: 0 };
+      if (q.kind === 'node') return { kind: 'node', node: null, asOfSeq: 0 };
+      if (q.kind === 'edges') return { kind: 'edges', edges: [], asOfSeq: 0 };
+      if (q.kind === 'tag_counts') return { kind: 'tag_counts', counts: {}, asOfSeq: 0 };
+      return { kind: 'nodes', items: [], totalExact: 0, hasMore: false, nextCursor: null, asOfSeq: 0 };
+    },
     commit: async () => ({ ok: true, headSeq: 0 }),
-    probeOp: async () => ({ status: 'unknown' }),
+    probeOp: async () => ({ status: 'not_found' }),
   };
 }
 
-function resolveAnnotatorCssUrl(doc: Document, explicit?: string): string {
+function resolveUiAssetBase(doc: Document, fallbackBase = ''): string {
+  const href = doc.querySelector('link[data-imp-ui-bundle]')?.getAttribute('href')?.trim() ?? '';
+  const m = /^(.*)\/assets\/[0-9a-f]{16}\//.exec(href);
+  return (m ? (m[1] ?? '') : fallbackBase).replace(/\/+$/, '');
+}
+
+function resolveAnnotatorCssUrl(doc: Document, explicit?: string, assetBase = ''): string {
   if (explicit !== undefined) return explicit;
   const hash = doc.querySelector('meta[name="imp-asset-manifest"]')?.getAttribute('content')?.trim() ?? '';
-  return /^[0-9a-f]{16}$/.test(hash) ? `/assets/${hash}/ui/components/canvas_annotator.css` : '';
+  return HEX16_RE.test(hash) ? `${assetBase}/assets/${hash}/ui/components/canvas_annotator.css` : '';
 }
 
 const GENERIC_HUMAN_AUTHORS: ReadonlySet<string> = new Set([
@@ -1695,8 +3768,8 @@ function parseAgentMention(n: unknown): MentionCandidate | null {
   const tags = Array.isArray(n['tags']) ? n['tags'].filter((t): t is string => typeof t === 'string') : [];
   if ((typeof n['id'] === 'string' && n['id'].startsWith('human:')) || tags.includes('human')) return null;
   const rawId =
-    (typeof body['name'] === 'string' && body['name'])
-    || (typeof n['id'] === 'string' ? n['id'] : '');
+    (typeof n['id'] === 'string' && n['id'])
+    || (typeof body['name'] === 'string' ? body['name'] : '');
   const id = rawId.trim().replace(/^(?:@+|agent:|human:)+/i, '').trim();
   if (!id) return null;
   const roleTag = tags.find((t) => t.startsWith('role:'))?.slice(5) ?? '';
@@ -1815,14 +3888,18 @@ export interface ShellUnreadNodeInput {
 /** Shell-level unread message tracker used before a Chat widget publishes `imp-workbench-view-unread` (e.g. cold boot off-Chat or fallback feed). */
 export interface ShellUnreadTracker {
   readonly count: number;
+  readonly mentionCount: number;
   noteOutbound(clientOpId?: string, messageId?: string): number;
   observe(node: ShellUnreadNodeInput, ctx: {
     readonly activeChannel: string;
+    readonly activeThread?: string;
     readonly viewerUserName?: string;
     readonly isReadingAtBottom: boolean;
     readonly alreadyExisted?: boolean;
+    readonly isChannelVisible?: (channel: string) => boolean;
   }): number;
   remove(id: string): number;
+  clearChannel(channel: string, activeThread?: string): number;
   clear(): number;
   reset(): number;
 }
@@ -1835,8 +3912,7 @@ function isOwnUnreadAuthor(rawAuthor: string, viewerUserName?: string): boolean 
   return resolved.author.toLowerCase() === resolveViewerAuthorFallback(viewerUserName).toLowerCase();
 }
 
-function matchesUnreadChannel(tags: readonly string[], body: Readonly<Record<string, unknown>>, activeChannel: string): boolean {
-  const want = activeChannel.trim().toLowerCase() || 'main';
+function resolveShellUnreadChannel(tags: readonly string[], body: Readonly<Record<string, unknown>>): string {
   let tagCh = '';
   for (const t of tags) {
     if (!t.toLowerCase().startsWith('channel:')) continue;
@@ -1846,23 +3922,75 @@ function matchesUnreadChannel(tags: readonly string[], body: Readonly<Record<str
   }
   const bodyCh = typeof body['channel'] === 'string' ? body['channel'].trim().toLowerCase() : '';
   const ch = tagCh.startsWith('imp::') ? tagCh : (bodyCh.startsWith('imp::') ? bodyCh : (tagCh || bodyCh));
-  return want === 'main' ? !ch.startsWith('imp::') : ch === want;
+  return ch || 'main';
+}
+
+function resolveShellUnreadReplyRoot(id: string, body: Readonly<Record<string, unknown>>): string {
+  for (const k of ['reply_to', 'replyTo', 'parent_id', 'parentId', 'thread_id', 'threadId'] as const) {
+    const v = body[k];
+    if (typeof v !== 'string') continue;
+    const ref = v.trim().replace(/^node:/, '');
+    if (ref && ref !== id) return ref;
+  }
+  return '';
+}
+
+function isShellSelfMentionTarget(raw: string, selfLower: string): boolean {
+  const s = raw.trim().replace(/^@+/, '').trim();
+  if (!selfLower || !s || /^(?:agent|role|system|store|node):/i.test(s)) return false;
+  if (/^human:/i.test(s)) {
+    const h = (s.slice(6).trim().replace(/^@+/, '').split('@')[0] ?? '').toLowerCase().replace(/[^a-z0-9._-]/g, '');
+    return Boolean(h) && (h === selfLower || GENERIC_HUMAN_AUTHORS.has(h));
+  }
+  return !/[@:]/.test(s) && s.toLowerCase() === selfLower;
+}
+
+function isShellDirectMention(
+  tags: readonly string[],
+  body: Readonly<Record<string, unknown>>,
+  rawAuthor: string,
+  text: string,
+  viewerUserName?: string,
+): boolean {
+  if (/^(?:system|store)(?::|$)/i.test(rawAuthor.trim())) return false;
+  if (body['audit'] === true || body['kind'] === 'audit') return false;
+  if (tags.some((t) => t === 'audit' || t === 'system' || t === 'lifecycle')) return false;
+  const selfLower = resolveViewerAuthorFallback(viewerUserName).toLowerCase();
+  if (Array.isArray(body['to'])) {
+    for (const t of body['to']) {
+      if (typeof t === 'string' && isShellSelfMentionTarget(t, selfLower)) return true;
+    }
+  }
+  if (!text.includes('@')) return false;
+  const lower = text.toLowerCase();
+  const prose = lower.includes('<html-inline') || lower.includes('<html-widget')
+    ? text.replace(/<(html-inline|html-widget)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi, ' ')
+    : text;
+  return extractMentions(prose).some((m) => isShellSelfMentionTarget(m, selfLower));
 }
 
 /** Creates a deduplicating, bounded unread message tracker for live SSE arrivals outside a mounted Chat widget. */
 export function createShellUnreadTracker(): ShellUnreadTracker {
   const unread = new Set<string>();
+  const unreadMentions = new Set<string>();
+  const unreadMeta = new Map<string, { readonly ch: string; readonly replyRoot: string }>();
   const seen = new Set<string>();
   const ownIds = new Set<string>();
   const ownOps = new Set<string>();
+  const dropUnread = (id: string): void => {
+    unread.delete(id);
+    unreadMentions.delete(id);
+    unreadMeta.delete(id);
+  };
   return {
     get count() { return unread.size; },
+    get mentionCount() { return unreadMentions.size; },
     noteOutbound(clientOpId, messageId) {
       if (clientOpId) addBoundedId(ownOps, clientOpId);
       if (messageId) {
         addBoundedId(ownIds, messageId);
         addBoundedId(seen, messageId);
-        unread.delete(messageId);
+        dropUnread(messageId);
       }
       return unread.size;
     },
@@ -1871,7 +3999,7 @@ export function createShellUnreadTracker(): ShellUnreadTracker {
       if (!id) return unread.size;
       const isMsg = node.tags.includes('message') || node.tags.includes('post');
       if (node.deleted || !isMsg) {
-        unread.delete(id);
+        dropUnread(id);
         return unread.size;
       }
       if (seen.has(id) || ownIds.has(id) || ctx.alreadyExisted) {
@@ -1908,21 +4036,50 @@ export function createShellUnreadTracker(): ShellUnreadTracker {
         'user';
       addBoundedId(seen, id);
       if (isOwnUnreadAuthor(rawAuthor, ctx.viewerUserName)) return unread.size;
-      if (!matchesUnreadChannel(node.tags, body, ctx.activeChannel)) return unread.size;
-      if (ctx.isReadingAtBottom) return unread.size;
+      const ch = resolveShellUnreadChannel(node.tags, body);
+      if (ctx.isChannelVisible && !ctx.isChannelVisible(ch)) return unread.size;
+      const want = ctx.activeChannel.trim().toLowerCase() || 'main';
+      const replyRoot = resolveShellUnreadReplyRoot(id, body);
+      const readingThis = ctx.isReadingAtBottom
+        && (replyRoot ? (ctx.activeThread ?? '').trim() === replyRoot : ch === want);
+      if (readingThis) return unread.size;
+      const prevOldest = unread.values().next().value;
+      const prevSize = unread.size;
       addBoundedId(unread, id);
+      if (prevOldest !== undefined && unread.size === prevSize && !unread.has(prevOldest)) {
+        unreadMentions.delete(prevOldest);
+        unreadMeta.delete(prevOldest);
+      }
+      unreadMeta.set(id, { ch, replyRoot });
+      if (isShellDirectMention(node.tags, body, rawAuthor, text, ctx.viewerUserName)) {
+        unreadMentions.add(id);
+      }
       return unread.size;
     },
     remove(id) {
-      if (id) unread.delete(id);
+      if (id) dropUnread(id);
+      return unread.size;
+    },
+    clearChannel(channel, activeThread) {
+      const want = channel.trim().toLowerCase() || 'main';
+      const wantThread = (activeThread ?? '').trim();
+      for (const [id, meta] of unreadMeta) {
+        if (meta.replyRoot ? (wantThread && meta.replyRoot === wantThread) : meta.ch === want) {
+          dropUnread(id);
+        }
+      }
       return unread.size;
     },
     clear() {
       unread.clear();
+      unreadMentions.clear();
+      unreadMeta.clear();
       return 0;
     },
     reset() {
       unread.clear();
+      unreadMentions.clear();
+      unreadMeta.clear();
       seen.clear();
       return 0;
     },
@@ -1930,13 +4087,17 @@ export function createShellUnreadTracker(): ShellUnreadTracker {
 }
 
 export function createHttpWorkbenchBackend(
-  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+  clientOrFetch?: ImpClient | typeof fetch,
 ): WorkbenchBackend {
+  const client: ImpClient = typeof clientOrFetch === 'function'
+    ? createImpClient({ fetch: clientOrFetch })
+    : (clientOrFetch ?? getDefaultImpClient());
+  const fetchImpl = client.fetch.bind(client);
   const settings: WorkbenchSettingsApi = {
+    ...createHttpDeviceAuthApi(client),
     async getSettings(): Promise<SettingsSnapshot> {
       const res = await fetchImpl('/api/settings', {
         method: 'GET',
-        credentials: 'same-origin',
         headers: { accept: 'application/json' },
       });
       const json: unknown = await res.json().catch(() => ({}));
@@ -1949,7 +4110,6 @@ export function createHttpWorkbenchBackend(
     async getRawSettings(): Promise<RawSettingsResponse> {
       const res = await fetchImpl('/api/settings/raw', {
         method: 'GET',
-        credentials: 'same-origin',
         headers: { accept: 'application/json' },
       });
       const json: unknown = await res.json().catch(() => ({}));
@@ -1962,7 +4122,6 @@ export function createHttpWorkbenchBackend(
     async patchSettings(baseHash: string, ops: readonly SettingsPatchOp[]): Promise<SettingsPatchOutcome> {
       const res = await fetchImpl('/api/settings', {
         method: 'PATCH',
-        credentials: 'same-origin',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify({ clientOpId: mintClientOpId(), baseHash, ops }),
       });
@@ -2003,7 +4162,6 @@ export function createHttpWorkbenchBackend(
       try {
         const res = await fetchImpl('/api/restart', {
           method: 'POST',
-          credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
           body: '{}',
         });
@@ -2025,7 +4183,7 @@ export function createHttpWorkbenchBackend(
       const payload: Record<string, unknown> = {
         body: fullBody,
         to: [...input.mentions],
-        idempotency_key: input.clientOpId,
+        client_op_id: input.clientOpId,
       };
       if (input.target.kind === 'thread') {
         payload['thread_id'] = input.target.threadId;
@@ -2033,7 +4191,6 @@ export function createHttpWorkbenchBackend(
       try {
         const res = await fetchImpl('/api/reply', {
           method: 'POST',
-          credentials: 'same-origin',
           headers: {
             'content-type': 'application/json',
             'idempotency-key': input.clientOpId,
@@ -2042,14 +4199,40 @@ export function createHttpWorkbenchBackend(
         });
         const json: unknown = await res.json().catch(() => ({}));
         const obj = isRecord(json) ? json : {};
+        const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+        if (res.status === 202) {
+          return {
+            ok: false,
+            retryable: true,
+            status: 202,
+            message: 'Reply pending',
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          };
+        }
         if (res.ok) {
           const msgObj = isRecord(obj['message']) ? obj['message'] : {};
+          const evObj = isRecord(obj['event']) ? obj['event'] : {};
           const messageId = typeof msgObj['id'] === 'string' ? msgObj['id'] : input.clientOpId;
-          return { ok: true, messageId };
+          const rawSeq = typeof obj['seq'] === 'number' ? obj['seq'] : evObj['seq'];
+          const seq = typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) ? rawSeq : undefined;
+          return {
+            ok: true,
+            messageId,
+            ...(seq !== undefined ? { seq } : {}),
+            ...(typeof obj['deduped'] === 'boolean' ? { deduped: obj['deduped'] } : {}),
+          };
         }
         const message = typeof obj['error'] === 'string' ? obj['error'] : `HTTP ${res.status}`;
+        const code = typeof obj['code'] === 'string' ? obj['code'] : undefined;
         const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
-        return { ok: false, retryable, status: res.status, message };
+        return {
+          ok: false,
+          retryable,
+          status: res.status,
+          message,
+          ...(code ? { code } : {}),
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        };
       } catch (err) {
         return {
           ok: false,
@@ -2066,7 +4249,6 @@ export function createHttpWorkbenchBackend(
       const qs = new URLSearchParams({ filename: file.name || 'attachment' });
       const res = await fetchImpl(`/api/blobs?${qs.toString()}`, {
         method: 'POST',
-        credentials: 'same-origin',
         headers: { 'content-type': file.type || 'application/octet-stream' },
         body: file,
       });
@@ -2074,7 +4256,11 @@ export function createHttpWorkbenchBackend(
       const obj = isRecord(json) ? json : {};
       if (!res.ok || typeof obj['id'] !== 'string') {
         const msg = typeof obj['error'] === 'string' ? obj['error'] : `Upload failed (${res.status})`;
-        throw new Error(msg);
+        const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+        throw Object.assign(new Error(msg), {
+          status: res.status,
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        });
       }
       return Object.freeze({
         blobId: obj['id'],
@@ -2086,7 +4272,6 @@ export function createHttpWorkbenchBackend(
     async fetchAttachmentSources(): Promise<readonly OmniboxAttachmentSource[]> {
       const res = await fetchImpl('/api/attachments/sources', {
         method: 'GET',
-        credentials: 'same-origin',
         headers: { accept: 'application/json' },
       });
       const json: unknown = await res.json().catch(() => ({}));
@@ -2110,7 +4295,6 @@ export function createHttpWorkbenchBackend(
       const url = qs.size > 0 ? `${base}?${qs.toString()}` : base;
       const res = await fetchImpl(url, {
         method: 'GET',
-        credentials: 'same-origin',
         headers: { accept: 'application/json' },
         ...(query.signal ? { signal: query.signal } : {}),
       });
@@ -2156,7 +4340,6 @@ export function createHttpWorkbenchBackend(
       const url = `/api/attachments/sources/${encodeURIComponent(source.plugin)}/${encodeURIComponent(source.id)}/attach`;
       const res = await fetchImpl(url, {
         method: 'POST',
-        credentials: 'same-origin',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify({ item_id: itemId }),
         ...(sig ? { signal: sig } : {}),
@@ -2186,7 +4369,6 @@ export function createHttpWorkbenchBackend(
       const url = `/api/attachments/sources/${encodeURIComponent(source.plugin)}/${encodeURIComponent(source.id)}/upload?${qs.toString()}`;
       const res = await fetchImpl(url, {
         method: 'POST',
-        credentials: 'same-origin',
         headers: {
           'content-type': file.type || 'application/octet-stream',
           accept: 'application/json',
@@ -2211,7 +4393,6 @@ export function createHttpWorkbenchBackend(
       try {
         const res = await fetchImpl('/api/feedback', {
           method: 'POST',
-          credentials: 'same-origin',
           headers: {
             'content-type': 'application/json',
             'idempotency-key': req.clientOpId,
@@ -2220,22 +4401,50 @@ export function createHttpWorkbenchBackend(
             title: req.title,
             body: req.body,
             images: req.images,
+            client_op_id: req.clientOpId,
             ...(req.context !== null ? { context: req.context } : {}),
           }),
         });
         const json: unknown = await res.json().catch(() => ({}));
         const obj = isRecord(json) ? json : {};
+        const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+        if (res.status === 202) {
+          return {
+            ok: false,
+            retryable: true,
+            status: 202,
+            message: 'Feedback pending',
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          };
+        }
         if (res.ok) {
           const id = typeof obj['id'] === 'string' ? obj['id'] : 'saved';
           const taskId = typeof obj['task_id'] === 'string' ? obj['task_id'] : undefined;
-          return { ok: true, id, ...(taskId ? { taskId } : {}) };
+          const seq = typeof obj['seq'] === 'number' && Number.isSafeInteger(obj['seq']) ? obj['seq'] : undefined;
+          return {
+            ok: true,
+            id,
+            ...(taskId ? { taskId } : {}),
+            ...(seq !== undefined ? { seq } : {}),
+            ...(typeof obj['deduped'] === 'boolean' ? { deduped: obj['deduped'] } : {}),
+          };
         }
         const message = typeof obj['error'] === 'string' ? obj['error'] : `Feedback failed (${res.status})`;
-        return { ok: false, retryable: res.status >= 502 && res.status <= 504, message };
+        const code = typeof obj['code'] === 'string' ? obj['code'] : undefined;
+        const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
+        return {
+          ok: false,
+          retryable,
+          status: res.status,
+          message,
+          ...(code ? { code } : {}),
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        };
       } catch (err) {
         return {
           ok: false,
           retryable: isNetworkError(err),
+          status: 0,
           message: err instanceof Error ? err.message : String(err),
         };
       }
@@ -2246,7 +4455,6 @@ export function createHttpWorkbenchBackend(
       if (includeMessages) reads.push({ Nodes: { tags: ['message'], limit: 500 } });
       const res = await fetchImpl('/api/read', {
         method: 'POST',
-        credentials: 'same-origin',
         cache: 'no-store',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify({ Snapshot: { reads } }),
@@ -2292,14 +4500,13 @@ export function createHttpWorkbenchBackend(
       const sp = new URLSearchParams();
       if (req.threadRootId) sp.set('thread_root_id', req.threadRootId);
       else sp.set('channel', req.channel?.trim() || 'main');
-      sp.set('limit', String(Math.max(1, Math.min(100, Math.trunc(req.limit ?? 50)))));
+      sp.set('limit', String(Math.max(1, Math.min(100, Math.trunc(req.limit ?? 75)))));
       if (req.cursor) {
         sp.set('before_ts', String(req.cursor.beforeTs));
         sp.set('before_id', req.cursor.beforeId);
       }
       const res = await fetchImpl(`/api/feed?${sp.toString()}`, {
         method: 'GET',
-        credentials: 'same-origin',
         cache: 'no-store',
         headers: { accept: 'application/json' },
         ...(req.signal ? { signal: req.signal } : {}),
@@ -2342,20 +4549,20 @@ export function createHttpWorkbenchBackend(
       try {
         const res = await fetchImpl('/api/mvp/plugins', {
           method: 'GET',
-          credentials: 'same-origin',
           headers: { accept: 'application/json' },
         });
-        if (!res.ok) return { enabled: [], disabled: [] };
-        return parseWorkbenchPluginManifest(await res.json().catch(() => ({})));
+        if (!res.ok) return { enabled: [], disabled: [], ok: false };
+        const json: unknown = await res.json().catch(() => null);
+        if (!isRecord(json)) return { enabled: [], disabled: [], ok: false };
+        return { ...parseWorkbenchPluginManifest(json, client), ok: true };
       } catch {
-        return { enabled: [], disabled: [] };
+        return { enabled: [], disabled: [], ok: false };
       }
     },
     async refreshModels(): Promise<ModelsRefreshEnqueueResult> {
       try {
         const res = await fetchImpl('/api/models/refresh', {
           method: 'POST',
-          credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ force: true }),
         });
@@ -2375,8 +4582,8 @@ export function createHttpWorkbenchBackend(
       }
     },
     subscribeEvents(handlers, sig): void {
-      if (typeof EventSource !== 'function' || sig.aborted) return;
-      const es = new EventSource('/api/events');
+      if (sig.aborted) return;
+      const es = client.openSse('/api/events', { signal: sig });
       es.onopen = () => handlers.onOpen();
       es.onerror = () => handlers.onError();
       const handleFrame = (ev: Event): void => {
@@ -2413,24 +4620,22 @@ export function createHttpWorkbenchBackend(
         }
         handlers.onEvent({ kind: 'resync', ...(seq !== undefined ? { seq } : {}) });
       });
-      sig.addEventListener('abort', () => es.close(), { once: true });
     },
   };
 }
 
 function readInsetKbPx(doc: Document, win: Window | null, el: HTMLElement): number {
-  const inline = el.style.getPropertyValue('--imp-inset-kb') || doc.documentElement.style.getPropertyValue('--imp-inset-kb');
-  if (inline.trim()) {
-    const v = Number.parseFloat(inline);
-    if (Number.isFinite(v) && v > 0) return v;
-  }
+  const elInline = Number.parseFloat(el.style.getPropertyValue('--imp-inset-kb'));
+  const rootInline = Number.parseFloat(doc.documentElement.style.getPropertyValue('--imp-inset-kb'));
+  const inlineMax = Math.max(Number.isFinite(elInline) ? elInline : 0, Number.isFinite(rootInline) ? rootInline : 0);
+  if (inlineMax > 0) return inlineMax;
   if (win) {
     const computedVal = win.getComputedStyle(el).getPropertyValue('--imp-inset-kb').trim();
     const parsed = Number.parseFloat(computedVal);
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
     const vv = win.visualViewport;
-    if (vv && win.innerWidth < MOBILE_BREAKPOINT_PX) {
-      const delta = Math.round(win.innerHeight - vv.height - vv.offsetTop);
+    if (vv && win.innerWidth < MOBILE_BREAKPOINT_PX && Math.abs((vv.scale || 1) - 1) < 0.05) {
+      const delta = Math.round(win.innerHeight - vv.height);
       if (delta >= VK_HEIGHT_THRESHOLD_PX) return delta;
     }
   }
@@ -2439,7 +4644,32 @@ function readInsetKbPx(doc: Document, win: Window | null, el: HTMLElement): numb
 
 const CORE_SLASH_ALIASES: readonly SlashAliasSpec[] = [
   { slash: 'chat', title: '/chat', commandId: 'workbench.view.chat', description: 'Switch to Omni-Chat', icon: 'message-circle', requiresPlugin: 'swarm' },
+  {
+    slash: 'tasks',
+    title: '/tasks',
+    commandId: 'workbench.view.tasks',
+    description: 'Open Tasks view',
+    icon: 'check-square',
+    requiresPlugin: 'tasks',
+    parseArgs: (raw: string) => {
+      const focus = raw.trim();
+      return focus ? { focus } : {};
+    },
+  },
   { slash: 'back', title: '/back', commandId: 'workbench.nav.back', description: 'Navigate back or close thread', icon: 'arrow-left' },
+  {
+    slash: 'flywheel',
+    title: '/flywheel',
+    commandId: 'workbench.view.flywheel',
+    description: 'Open Flywheel pipeline dashboard',
+    icon: 'pinwheel',
+    requiresPlugin: 'flywheel',
+    parseArgs: (raw: string) => {
+      const arg = raw.trim().toLowerCase();
+      if (arg === '6h' || arg === '24h' || arg === '4d' || arg === '7d') return { window: arg };
+      return arg ? { scope: arg } : {};
+    },
+  },
   {
     slash: 'quota',
     title: '/quota',
@@ -2578,9 +4808,35 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const doc = root.ownerDocument;
   const win = doc.defaultView;
   const ac = new AbortController();
+  installComposerFocusRestoreGuard();
   root.dataset['impShell'] = 'mvp';
 
-  const httpBackend = createHttpWorkbenchBackend();
+  const platformAdapter = options.platformAdapter
+    ?? (win && win !== globalThis.window
+      ? createPlatformAdapter({ window: win, document: doc })
+      : getPlatformAdapter());
+  const isNativeHost = platformAdapter.kind !== 'web';
+  const hasNativeAuth = isNativeHost && platformAdapter.capabilities.has(AUTH_SESSION_CAPABILITY);
+  const hasShellWarm = platformAdapter.capabilities.has(SHELL_WARM_CAPABILITY);
+  const hasSwitcher = platformAdapter.capabilities.has(SWITCHER_CAPABILITY);
+  let signedOut = false;
+  const nativeRefreshSession = hasNativeAuth
+    ? createSingleFlightRefresh(() => (signedOut ? Promise.resolve(false) : platformAdapter.auth.refreshSession()))
+    : undefined;
+  const metaBasePath = (doc.querySelector('meta[name="imp-base-path"]')?.getAttribute('content') ?? '')
+    .trim()
+    .replace(/\/+$/, '');
+  const metaInstanceId = doc.querySelector('meta[name="imp-instance-id"]')?.getAttribute('content')?.trim() ?? '';
+  const client = options.client ?? (nativeRefreshSession || metaBasePath
+    ? createImpClient({
+        ...(metaBasePath ? { baseUrl: metaBasePath } : {}),
+        ...(metaInstanceId ? { instanceId: metaInstanceId } : {}),
+        auth: nativeRefreshSession
+          ? { kind: 'cookie', refreshSession: nativeRefreshSession }
+          : { kind: 'cookie' },
+      })
+    : getDefaultImpClient());
+  const httpBackend = createHttpWorkbenchBackend(client);
   const backend: WorkbenchBackend = {
     ...httpBackend,
     ...options.backend,
@@ -2597,14 +4853,21 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const params = signal<WorkbenchParams>(parseWorkbenchParams(initialSearch));
   const view = computed<WorkbenchViewId>(() => params.value.view);
   const thread = computed<string>(() => params.value.thread);
+  interface FeedScrollHost extends HTMLElement {
+    saveScroll?: () => FeedScrollState | null;
+    restoreScroll?: (state?: FeedScrollState | null) => boolean;
+  }
   interface NavStackEntry {
     readonly params: WorkbenchParams;
-    readonly scrollTop: number;
+    readonly scrollTop: number | null;
+    readonly feedState: FeedScrollState | null;
   }
   const navStack = signal<readonly NavStackEntry[]>([]);
   const hasDetailRoute = (p: WorkbenchParams): boolean =>
     (p.view === 'chat' && p.thread.length > 0)
-    || (p.view === 'agents' && (p.agent.length > 0 || p.focus.length > 0))
+    || (p.view === 'tasks' && (p.task.length > 0 || p.focus.length > 0))
+    || (p.view === 'flywheel' && (p.focus.length > 0 || p.scope.length > 0))
+    || (p.view === 'agents' && (p.agent.length > 0 || p.human.length > 0 || p.focus.length > 0))
     || (p.view === 'quota' && (p.focus.length > 0 || p.pool.length > 0 || p.model.length > 0))
     || (p.view === 'settings' && p.section.length > 0);
   const canGoBack = computed<boolean>(
@@ -2614,9 +4877,16 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const unreadMention = signal<boolean>(false);
   const shellUnread = createShellUnreadTracker();
   const shellUnreadCount = signal<number>(0);
+  const shellUnreadMentionCount = signal<number>(0);
   const pluginChatUnread = signal<number | null>(null);
+  const pluginChatMentions = signal<number | null>(null);
   const chatUnreadCount = computed<number>(() => (
     disabledPlugins.value.includes('swarm') ? 0 : (pluginChatUnread.value ?? shellUnreadCount.value)
+  ));
+  const chatUnreadMentionCount = computed<number>(() => (
+    disabledPlugins.value.includes('swarm')
+      ? 0
+      : (pluginChatUnread.value !== null ? (pluginChatMentions.value ?? 0) : shellUnreadMentionCount.value)
   ));
   let fallbackFeedScroll: HTMLElement | null = null;
   let fallbackFeedAtBottom = true;
@@ -2628,10 +4898,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   };
   const syncShellUnread = (next: number): void => {
     if (shellUnreadCount.peek() !== next) shellUnreadCount.value = next;
+    const nextMentions = shellUnread.mentionCount;
+    if (shellUnreadMentionCount.peek() !== nextMentions) shellUnreadMentionCount.value = nextMentions;
   };
   const clearShellUnreadIfReading = (targetView: WorkbenchViewId): void => {
     if (targetView === 'chat' && isFallbackFeedAtBottom()) {
-      syncShellUnread(shellUnread.clear());
+      const p = params.peek();
+      syncShellUnread(shellUnread.clearChannel(p.channel, p.thread));
     }
   };
   const feedbackEnabled = signal<boolean>(true);
@@ -2643,18 +4916,82 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const clean = (raw ?? '').trim().replace(/^@+/, '').replace(/^(?:human|agent):/i, '').trim();
     return clean;
   };
+  const safeLocalStorage = (() => { try { return win?.localStorage ?? null; } catch { return null; } })();
+  const safeSessionStorage = (() => { try { return win?.sessionStorage ?? null; } catch { return null; } })();
+  const instanceId = normalizeInstanceId(metaInstanceId || client.instanceId);
+  const basePath = metaBasePath;
+  const isHotReload = doc.querySelector('meta[name="imp-hot-reload"]')?.getAttribute('content')?.trim() === '1';
+  const isStaticShell = doc.querySelector('meta[name="imp-static-shell"]')?.getAttribute('content')?.trim() === '1';
+  const rawSchemaMeta = Number(doc.querySelector('meta[name="imp-schema-version"]')?.getAttribute('content') ?? '');
+  const initialSchemaMeta = !isStaticShell && Number.isSafeInteger(rawSchemaMeta) && rawSchemaMeta > 0
+    ? rawSchemaMeta
+    : undefined;
+  const bootSession = readBootSession(safeLocalStorage, instanceId);
+  const inlinePluginManifest =
+    options.loadPlugins !== false && !options.backend?.fetchPluginManifest
+      ? readInlinePluginManifest(doc, client)
+      : null;
   const userNameMetaEl = doc.querySelector('meta[name="imp-user-name"]');
   const viewerFromHeader = userNameMetaEl?.getAttribute('data-source') === 'header';
-  const initialUserNameMeta = sanitizeViewerUserName(userNameMetaEl?.getAttribute('content'));
+  const initialUserNameMeta = sanitizeViewerUserName(userNameMetaEl?.getAttribute('content'))
+    || sanitizeViewerUserName(inlinePluginManifest?.userName)
+    || (isStaticShell ? sanitizeViewerUserName(bootSession?.userName) : '');
   const viewerUserName = signal<string>(initialUserNameMeta);
+  let authRequired = inlinePluginManifest?.authRequired ?? bootSession?.authRequired ?? false;
+  const storeId = 'default';
+  const principalHash = isStaticShell && !userNameMetaEl && !inlinePluginManifest?.userName && bootSession?.principalHash
+    ? bootSession.principalHash
+    : computePrincipalHash(initialUserNameMeta, authRequired);
+  let knownSchemaVersion = initialSchemaMeta ?? bootSession?.schemaVersion ?? 1;
+  let knownBootUrl = bootSession?.bootUrl ?? '';
+  let swHandle: SwHandle | null = null;
+  let stagedSwVersion: string | null = null;
+  let triggerSwPrecache: ((forceFetch?: boolean) => Promise<void>) | null = null;
+  let iosWarmer: IosShellWarmer<WorkbenchPluginManifest> | null = null;
+  let nativeBridge: NativePlatformBridge | null = null;
+  let stopQueuedCountEffect: (() => void) | null = null;
+  let lastReloadTriggered = false;
+  let offlineCache: OfflineCache | null = null;
+  let idbStorage: IdbStorage | null = null;
+  let destroySelf: (() => void) | null = null;
+  const renderSignedOutScreen = (): void => {
+    root.replaceChildren();
+    const box = doc.createElement('main');
+    box.dataset['impSignedOut'] = '1';
+    const p = doc.createElement('p');
+    p.textContent = 'Signed out. Connect to sign in again.';
+    const btn = doc.createElement('button');
+    btn.type = 'button';
+    btn.textContent = 'Sign in';
+    btn.addEventListener('click', () => {
+      if (win && !options.url) {
+        try { win.location.replace(`${basePath}/`); } catch { /* ignore */ }
+      }
+    });
+    box.append(p, btn);
+    root.appendChild(box);
+  };
   const initialDisabledMeta = (doc.querySelector('meta[name="imp-disabled-plugins"]')?.getAttribute('content') ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
   const disabledPlugins = signal<readonly string[]>(Object.freeze(initialDisabledMeta));
+  const FEEDBACK_DESTINATION_STORAGE_KEY = 'imp.wb.feedback_destination.v1';
+  const readCachedFeedbackDestination = (): boolean => {
+    try { return win?.localStorage?.getItem(FEEDBACK_DESTINATION_STORAGE_KEY) === '1'; } catch { return false; }
+  };
   let feedbackPluginEnabled = !initialDisabledMeta.includes('feedback');
-  if (!feedbackPluginEnabled) feedbackEnabled.value = false;
-  const syncPhase = signal<'live' | 'reconnecting' | 'offline'>('live');
+  if (!feedbackPluginEnabled) feedbackEnabled.value = readCachedFeedbackDestination();
+  const syncPhase = signal<'live' | 'reconnecting' | 'offline'>(
+    win?.navigator && win.navigator.onLine === false ? 'offline' : 'live',
+  );
+  let sseLive = false;
+  let forcedOffline = false;
+  const isClientOffline = (): boolean => {
+    if (forcedOffline || syncPhase.peek() === 'offline') return true;
+    if (sseLive) return false;
+    return win?.navigator ? win.navigator.onLine === false : false;
+  };
   const lastSeq = signal<number>(0);
   const viewportWidth = signal<number>(win?.innerWidth ?? 1440);
   const viewportMode = signal<ViewportTier>(resolveViewportTier(win?.innerWidth ?? 1440));
@@ -2664,11 +5001,57 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const hasExplicitLoadedBuildId = Boolean(options.uiVersion || initialBuildMeta || initialManifestMeta);
   const loadedUiBuildId = options.uiVersion ?? (initialBuildMeta || initialManifestMeta || 'mvp');
   let uiVersion = loadedUiBuildId;
+  const initialManifestHash = HEX16_RE.test(initialManifestMeta) ? initialManifestMeta : '';
+  let latestAssetManifestHash = initialManifestHash;
+  let latestManifestBuildId = loadedUiBuildId;
+  const fetchServerVersion = async (
+    timeoutMs = 0,
+  ): Promise<(HotReloadVersionInfo & { readonly assetManifestHash?: string }) | null> => {
+    if (ac.signal.aborted || (!options.client && typeof globalThis.fetch !== 'function')) return null;
+    const reqAc = timeoutMs > 0 ? new AbortController() : null;
+    const onAbort = (): void => reqAc?.abort();
+    const timer = reqAc ? setTimeout(onAbort, timeoutMs) : undefined;
+    if (reqAc) ac.signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const r = await client.fetch('/api/version', {
+        cache: 'no-store',
+        signal: reqAc ? reqAc.signal : ac.signal,
+      });
+      if (!r.ok) return null;
+      const d: unknown = await r.json().catch(() => null);
+      if (!isRecord(d)) return null;
+      const manifestHashRaw =
+        typeof d['asset_manifest_hash'] === 'string' ? d['asset_manifest_hash'].trim().toLowerCase() : '';
+      const manifestHash = HEX16_RE.test(manifestHashRaw) ? manifestHashRaw : '';
+      const id =
+        (typeof d['ui_build_id'] === 'string' && d['ui_build_id'].trim()) ||
+        manifestHash ||
+        '';
+      if (!id) return null;
+      uiVersion = id;
+      if (manifestHash) {
+        latestAssetManifestHash = manifestHash;
+        latestManifestBuildId = id;
+      }
+      const cssId = typeof d['css_build_id'] === 'string' ? d['css_build_id'].trim() : '';
+      return {
+        uiBuildId: id,
+        ...(cssId ? { cssBuildId: cssId } : {}),
+        ...(manifestHash ? { assetManifestHash: manifestHash } : {}),
+      };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (reqAc) ac.signal.removeEventListener('abort', onAbort);
+    }
+  };
   const updateAvailableBuildId = signal<string | null>(null);
   let feedbackOpenPeek: () => boolean = () => false;
   let omniboxHostEl: HTMLElement | null = null;
 
   const isUserBusyForReload = (): boolean => {
+    // On native iOS, stage newer ui_versions in the background and light the refresh pip
+    // instead of force-reloading mid-drain or mid-edit (specs/mobile-native.md §3.3).
+    if (hasShellWarm && !isHotReload) return true;
     if (feedbackOpenPeek()) return true;
     const openModal = doc.querySelector(
       'dialog[open], imp-dialog[open], imp-confirm-gate[open], imp-drawer[open], [role="dialog"]:not([hidden])',
@@ -2685,6 +5068,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     return false;
   };
 
+  let stylesheetRecovery: StylesheetRecoveryController | null = null;
+  let releaseCssBootHold: () => void = () => {};
+  let manifestLoadedForCss = Boolean(inlinePluginManifest) || options.loadPlugins === false;
+  const triggerStylesheetRecovery = (refreshManifest = true): void => {
+    if (win && stylesheetRecovery?.hasUnloadedStyles()) {
+      void stylesheetRecovery.recover({ resetBackoff: true, refreshManifest });
+    }
+  };
+
   const hotReload = createHotReloadController({
     loadedBuildId: loadedUiBuildId,
     hasExplicitLoadedId: hasExplicitLoadedBuildId,
@@ -2693,48 +5085,75 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       omniboxRef?.flushActiveDraft();
     },
     swapStylesheets: (cssBuildId) => {
-      swapStylesheetsInPlace(doc, cssBuildId);
+      if (stylesheetRecovery) {
+        void stylesheetRecovery.swapForCssBuild(cssBuildId);
+      } else {
+        swapStylesheetsInPlace(doc, cssBuildId, { signal: ac.signal });
+      }
     },
     performReload: async () => {
+      lastReloadTriggered = false;
+      const doReload = (): void => {
+        lastReloadTriggered = true;
+        if (win && !options.url) {
+          try {
+            if (hasShellWarm) win.location.replace(`${basePath}/`);
+            else win.location.reload();
+          } catch {
+            /* ignore non-navigable harnesses */
+          }
+        }
+      };
+      let offlineNow = isClientOffline();
+      let newerUnstaged = false;
+      if (!offlineNow && ((swHandle?.supported && !stagedSwVersion) || hasShellWarm) && !isHotReload) {
+        try {
+          const r = await client.fetch('/api/version', { cache: 'no-store', signal: ac.signal });
+          if (r.ok) {
+            const d: unknown = await r.json().catch(() => null);
+            const srv = isRecord(d) && typeof d['ui_build_id'] === 'string' ? d['ui_build_id'].trim() : '';
+            if (srv && srv !== hotReload.loadedBuildId()) newerUnstaged = true;
+          } else {
+            offlineNow = true;
+          }
+        } catch {
+          offlineNow = true;
+        }
+      }
       await clearSwCachesAndReload({
         serviceWorker: win?.navigator?.serviceWorker ?? null,
         caches: win?.caches ?? null,
-        reload: () => {
-          if (win && !options.url) {
-            try {
-              win.location.reload();
-            } catch {
-              /* ignore non-navigable harnesses */
+        offline: offlineNow,
+        onOffline: async () => {
+          try {
+            const r = await client.fetch('/api/version', { cache: 'no-store', signal: ac.signal });
+            if (r.ok) {
+              syncPhase.value = 'live';
+              doReload();
             }
+          } catch {
+            /* stay on cached offline shell without clearing SW caches */
           }
         },
+        stagedVersion: stagedSwVersion,
+        ...(swHandle ? { activateVersion: (v: string) => swHandle!.activate(v) } : {}),
+        preserveV2: !isHotReload && !newerUnstaged && Boolean(swHandle?.supported),
+        instanceId,
+        reload: doReload,
       });
     },
+    storageKey: wbStorageKey(instanceId, 'lastAutoReloadBuildId'),
+    isOffline: isClientOffline,
+    onServerBuild: (ver) => {
+      if (triggerSwPrecache) void triggerSwPrecache(true);
+      iosWarmer?.schedule({ reason: 'version_change', forceFetch: true, hintUiVersion: ver });
+    },
     updateAvailable: updateAvailableBuildId,
-    storage: (() => {
-      try {
-        return win?.sessionStorage ?? null;
-      } catch {
-        return null;
-      }
-    })(),
+    storage: safeSessionStorage,
     fetchVersion: async () => {
-      if (ac.signal.aborted || typeof globalThis.fetch !== 'function') return null;
-      const r = await globalThis.fetch('/api/version', {
-        credentials: 'same-origin',
-        cache: 'no-store',
-        signal: ac.signal,
-      });
-      if (!r.ok) return null;
-      const d: unknown = await r.json().catch(() => null);
-      if (!isRecord(d)) return null;
-      const id =
-        (typeof d['ui_build_id'] === 'string' && d['ui_build_id'].trim()) ||
-        (typeof d['asset_manifest_hash'] === 'string' && d['asset_manifest_hash'].trim()) ||
-        '';
-      if (!id) return null;
-      const cssId = typeof d['css_build_id'] === 'string' ? d['css_build_id'].trim() : '';
-      return cssId ? { uiBuildId: id, cssBuildId: cssId } : { uiBuildId: id };
+      const info = await fetchServerVersion();
+      if (!info) return null;
+      return info.cssBuildId ? { uiBuildId: info.uiBuildId, cssBuildId: info.cssBuildId } : { uiBuildId: info.uiBuildId };
     },
   });
 
@@ -2745,6 +5164,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       (initialBuildMeta.length > 0 && ver === initialBuildMeta) ||
       (initialManifestMeta.length > 0 && ver === initialManifestMeta),
     onUpdateReady: (ver) => {
+      stagedSwVersion = ver;
       updateAvailableBuildId.value = ver;
     },
     signal: ac.signal,
@@ -2895,9 +5315,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const viewer = viewerUserName.peek();
       syncShellUnread(shellUnread.observe(node, {
         activeChannel: p.channel,
+        ...(p.thread ? { activeThread: p.thread } : {}),
         ...(viewer ? { viewerUserName: viewer } : {}),
         isReadingAtBottom: p.view === 'chat' && isFallbackFeedAtBottom(),
         ...(liveOpts.alreadyExisted !== undefined ? { alreadyExisted: liveOpts.alreadyExisted } : {}),
+        isChannelVisible: (ch) => {
+          if (!ch.startsWith('imp::')) return true;
+          const chNode = state.node(`channel:${ch}`).peek();
+          if (!chNode || chNode.deleted || !isRecord(chNode.body)) return false;
+          const b = chNode.body;
+          return b['enabled'] === true && b['show_in_chat'] !== false && b['visible'] !== false;
+        },
       }));
     }
     if (node.tags.includes('message')) {
@@ -2965,14 +5393,46 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   }));
 
   const settingsVersion = signal<number>(0);
+  const quotaVersion = signal<number>(0);
+  const catalogVersion = signal<number>(0);
   const themeSig = signal<ResolvedTheme>(getResolvedTheme());
   const stopThemeSub = onThemeChange((next) => {
     themeSig.value = next;
   });
 
   const liveSync = options.connectEvents !== false && options.backend === undefined;
+  const canFetchManifestForCss =
+    options.loadPlugins !== false && (liveSync || typeof options.backend?.fetchPluginManifest === 'function');
+  const cssRecovery = createStylesheetRecoveryController({
+    doc,
+    isPluginAssetUrl: (u) => client.isPluginAssetUrl(u),
+    ...(canFetchManifestForCss ? { fetchManifest: () => backend.fetchPluginManifest() } : {}),
+    onServerBuild: (ver, mf) => {
+      uiVersion = ver;
+      const mh = mf.assetManifestHash?.trim().toLowerCase() ?? '';
+      if (HEX16_RE.test(mh)) {
+        latestAssetManifestHash = mh;
+        latestManifestBuildId = ver;
+      }
+      return hotReload.handleServerBuild(ver);
+    },
+    isOffline: isClientOffline,
+    allowCrossVersionManifest: !(hasShellWarm && isStaticShell),
+    expectedUiVersion: initialBuildMeta,
+    expectedManifestHash: initialManifestMeta,
+    onError: pushError,
+    onCriticalReady: () => {
+      if (!isStaticShell || manifestLoadedForCss || hasLoadedPluginStylesheet(doc, 'workbench')) {
+        releaseCssBootHold();
+      }
+    },
+    signal: ac.signal,
+  });
+  stylesheetRecovery = cssRecovery;
+  if (inlinePluginManifest) cssRecovery.setManifest(inlinePluginManifest);
   let storeTransport: StoreTransport | null = null;
   let emitTransportResync: (() => void) | null = null;
+  let emitTransportStatus: ((state: 'live' | 'offline') => void) | null = null;
   let emitQuotaTableOps: ((ops: readonly SyncDeltaOp[]) => boolean) | null = null;
   const QUOTA_SYNC_TABLES = Object.freeze(['models', 'quota_buckets', 'quota_samples', 'usage']);
   const USAGE_SYNC_TABLES = Object.freeze(['usage']);
@@ -3062,9 +5522,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const opsStart = edgeInflightOps.length;
     const run = (async (): Promise<void> => {
       try {
-        const res = await fetch('/api/read', {
+        const res = await client.fetch('/api/read', {
           method: 'POST',
-          credentials: 'same-origin',
           cache: 'no-store',
           signal: ac.signal,
           headers: { 'content-type': 'application/json' },
@@ -3103,6 +5562,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           }
         }
         if (diff) edgeSnapVersion.value = edgeSnapVersion.peek() + 1;
+        if (offlineCache) {
+          void offlineCache.putPage({
+            key: snapPageKey('edges'),
+            scopeKey: 'snap',
+            kind: 'snap',
+            payload: raw['Edges'] as unknown as JsonValue,
+            asOfSeq: edgeLoadedSeq,
+          }).catch(() => false);
+        }
       } catch {
         // Offline or aborted; next hello/resync retries.
       } finally {
@@ -3128,17 +5596,48 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
   };
 
+  let onClearFilters: ((persist?: boolean) => void) | null = null;
+  let onStoreUidEvent: ((uid: string, forceClear: boolean) => void) | null = null;
+
   const createLiveSyncTransport = (): SyncTransport => {
     const workerUrl = resolveSseWorkerUrl();
     const onAuthRequired = createAuthRequiredHandler({
       signal: ac.signal,
-      reload: win && !options.url ? () => win.location.reload() : null,
-      resumeAuth: () => storeTransport?.resumeAuth(),
-      onReconnecting: () => { syncPhase.value = 'reconnecting'; },
+      client,
+      ...(nativeRefreshSession ? { refreshSession: nativeRefreshSession } : {}),
+      reload: win && !options.url && !hasNativeAuth ? () => win.location.reload() : null,
+      resumeAuth: () => {
+        storeTransport?.resumeAuth();
+        state.resumeAuth();
+      },
+      onReconnecting: () => { sseLive = false; syncPhase.value = 'reconnecting'; },
+      onAuthExpired: async () => {
+        sseLive = false;
+        iosWarmer?.cancel();
+        if (hasNativeAuth && hasShellWarm) return;
+        try { onClearFilters?.(); } catch { /* ignore cleanup failure */ }
+        if (swHandle) {
+          await swHandle.authExpired();
+          return;
+        }
+        const ctrl = win?.navigator?.serviceWorker?.controller;
+        if (ctrl && typeof MessageChannel === 'function') {
+          await new Promise<void>((ok) => {
+            const mc = new MessageChannel();
+            const t = setTimeout(ok, 150);
+            mc.port1.onmessage = () => { clearTimeout(t); ok(); };
+            try { ctrl.postMessage({ type: 'AUTH_EXPIRED' }, [mc.port2]); } catch { clearTimeout(t); ok(); }
+          });
+        }
+      },
     });
+    const ua = win?.navigator?.userAgent ?? '';
+    const isMobileWebView = isNativeHost || /\bwv\b|Capacitor/i.test(ua);
     const tr = createStoreTransport({
+      client,
+      instanceId,
       signal: ac.signal,
-      ...(workerUrl ? { workerUrl } : { useSharedWorker: false }),
+      ...(workerUrl && !isMobileWebView ? { workerUrl } : { useSharedWorker: false }),
       onAuthRequired,
       onUiVersion: (ver) => {
         uiVersion = ver;
@@ -3183,6 +5682,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         return res;
       },
       commit: (req, sig) => tr.commit(req, sig),
+      ...(tr.probeOp ? { probeOp: (sid, clientOpId, sig) => tr.probeOp!(sid, clientOpId, sig) } : {}),
       connect(cursor, onEvent, sig) {
         if (
           injectedAt !== null &&
@@ -3230,12 +5730,18 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           return true;
         };
         const clearSuppress = (): void => { suppressUntilResync = false; };
+        const emitStatus = (next: 'live' | 'offline'): void => {
+          if (!sig.aborted) onEvent({ kind: 'status', state: next });
+        };
         clearActiveSuppress = clearSuppress;
         emitTransportResync = resyncThis;
+        emitTransportStatus = emitStatus;
         emitQuotaTableOps = injectOps;
         sig.addEventListener('abort', () => {
+          sseLive = false;
           if (clearActiveSuppress === clearSuppress) clearActiveSuppress = null;
           if (emitTransportResync === resyncThis) emitTransportResync = null;
+          if (emitTransportStatus === emitStatus) emitTransportStatus = null;
           if (emitQuotaTableOps === injectOps) emitQuotaTableOps = null;
         }, { once: true });
         const unboundColdBoot = !cursor.storeUid && cursor.sinceSeq === 0;
@@ -3262,13 +5768,21 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               quotaRowDigests.clear();
             }
             if (ev.uiVersion) uiVersion = ev.uiVersion;
+            if (typeof ev.schemaVersion === 'number' && ev.schemaVersion > 0 && ev.schemaVersion !== knownSchemaVersion) {
+              knownSchemaVersion = ev.schemaVersion;
+              persistBootSession();
+              void iosWarmer?.reportSchemaVersion(knownSchemaVersion);
+            }
             const uidRotated = Boolean(ev.storeUid && edgeStoreUid && ev.storeUid !== edgeStoreUid);
             if (initialHeadSeq === null || uidRotated) initialHeadSeq = ev.headSeq;
             if (uidRotated) {
               resetEdgeSeqWatermark();
               syncShellUnread(shellUnread.reset());
             }
-            if (ev.storeUid) edgeStoreUid = ev.storeUid;
+            if (ev.storeUid) {
+              edgeStoreUid = ev.storeUid;
+              onStoreUidEvent?.(ev.storeUid, uidRotated);
+            }
             const isFirstHello = bootHelloState === 'pending';
             const isColdSchemaHandshake = isFirstHello
               && unboundColdBoot
@@ -3291,13 +5805,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               headSeq: ev.headSeq,
               eventsFloorSeq: ev.eventsFloorSeq,
             };
+            sseLive = !forcedOffline;
             batch(() => {
-              syncPhase.value = 'live';
+              if (!forcedOffline) syncPhase.value = 'live';
               if (ev.headSeq > lastSeq.peek() || uidRotated) lastSeq.value = ev.headSeq;
             });
-            outbox.setOffline(false);
-            void outbox.flush();
-            void feedback.flushQueue();
+            if (!forcedOffline) {
+              state.retryNow();
+              triggerStylesheetRecovery(true);
+            }
             if (ev.headSeq > 0 || edgeSnapTotal > 0 || uidRotated) {
               void hydrateEdgeSnapshot(ev.headSeq, uidRotated);
             }
@@ -3384,7 +5900,20 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               edgeStoreUid = ev.storeUid;
               streamUid = ev.storeUid;
             }
-            if (ev.schemaVersion) streamSchema = ev.schemaVersion;
+            if (uidRotated || ev.reason === 'store_changed' || ev.storeUid) {
+              onStoreUidEvent?.(ev.storeUid ?? '', uidRotated || ev.reason === 'store_changed');
+            }
+            if (ev.schemaVersion) {
+              streamSchema = ev.schemaVersion;
+              if (ev.schemaVersion > 0 && ev.schemaVersion !== knownSchemaVersion) {
+                knownSchemaVersion = ev.schemaVersion;
+                persistBootSession();
+                void iosWarmer?.reportSchemaVersion(knownSchemaVersion);
+              }
+            }
+            if (ev.reason === 'schema_changed') {
+              void iosWarmer?.reportSchemaVersion(knownSchemaVersion);
+            }
             if (typeof ev.headSeq === 'number') {
               latestMeta = {
                 ...latestMeta,
@@ -3414,10 +5943,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             if (rSeq > 0 || !isBootCatchup) {
               void hydrateEdgeSnapshot(rSeq, !isBootCatchup);
             }
+            if (ev.reason === 'gap_exceeded' || ev.reason === 'cursor_ahead') {
+              void offlineCache?.markPagesStale().catch(() => 0);
+            }
             if (!isBootCatchup) {
               void refreshSettingsFromEvent([]);
               void hydrateBootstrap();
               void refreshAttachmentSources();
+              quotaVersion.value = quotaVersion.peek() + 1;
+              catalogVersion.value = catalogVersion.peek() + 1;
             }
             const swallowTrailingSync = helloTriggeredSync !== null
               && ev.reason === helloTriggeredSync.reason
@@ -3441,11 +5975,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               helloTriggeredSync = null;
             }
             if (ev.state === 'offline') {
+              sseLive = false;
               syncPhase.value = 'offline';
             } else if (ev.state === 'live') {
+              if (forcedOffline) return;
+              sseLive = true;
+              const wasLive = syncPhase.peek() === 'live';
               syncPhase.value = 'live';
+              if (!wasLive) triggerStylesheetRecovery(true);
             } else {
-              syncPhase.value = win?.navigator && win.navigator.onLine === false ? 'offline' : 'reconnecting';
+              sseLive = false;
+              syncPhase.value = forcedOffline || (win?.navigator && win.navigator.onLine === false) ? 'offline' : 'reconnecting';
             }
           } else if (ev.kind === 'delta') {
             if (suppressUntilResync) return;
@@ -3455,8 +5995,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             if (ev.lastSeq > streamSeq) streamSeq = ev.lastSeq;
             if (ev.lastSeq > latestMeta.headSeq) latestMeta = { ...latestMeta, headSeq: ev.lastSeq };
             if (ev.lastSeq > lastSeq.peek()) lastSeq.value = ev.lastSeq;
-            if (syncPhase.peek() !== 'live') syncPhase.value = 'live';
+            if (!forcedOffline) {
+              sseLive = true;
+              if (syncPhase.peek() !== 'live') syncPhase.value = 'live';
+            }
             let edgeTouched = false;
+            let quotaTouched = false;
+            let catalogTouched = false;
             const isLiveDelta = initialHeadSeq !== null && ev.lastSeq > initialHeadSeq;
             for (const op of ev.ops) {
               if (op.kind === 'put_node') {
@@ -3469,14 +6014,25 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                   op.node,
                   checkUnread ? { isLive: true, alreadyExisted: Boolean(prevCached && !prevCached.deleted) } : undefined,
                 );
+                if (
+                  op.node.id.startsWith('agent:') ||
+                  op.node.tags.includes('actor') ||
+                  op.node.tags.includes('agent')
+                ) {
+                  quotaTouched = true;
+                }
               } else if (op.kind === 'set_tags') {
                 if (!op.tags.includes('message')) {
                   removeFeedMessage(op.id);
                   if (!op.tags.includes('post')) syncShellUnread(shellUnread.remove(op.id));
                 }
                 const isAgent = op.tags.includes('actor') && op.tags.includes('agent');
-                if (!isAgent && (agentMentionNodeIds.has(op.id) || op.id.startsWith('agent:'))) {
+                const wasAgent = agentMentionNodeIds.has(op.id) || op.id.startsWith('agent:');
+                if (!isAgent && wasAgent) {
                   removeAgentMention(op.id);
+                }
+                if (isAgent || wasAgent || op.tags.includes('actor') || op.tags.includes('agent')) {
+                  quotaTouched = true;
                 }
                 const cached = state.node(op.id).peek();
                 if (cached) {
@@ -3489,12 +6045,21 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                 }
               } else if (op.kind === 'delete_node') {
                 const nid = op.id;
+                const wasAgent = agentMentionNodeIds.has(nid) || nid.startsWith('agent:');
                 if (edgeFetchInflight > 0) edgeInflightOps.push(() => { delSnapEdge(nid); });
                 if (delSnapEdge(nid)) edgeTouched = true;
                 removeFeedMessage(nid);
                 syncShellUnread(shellUnread.remove(nid));
                 removeAgentMention(nid);
                 notifyThreadRemoved(nid);
+                if (wasAgent) quotaTouched = true;
+                if (offlineCache) {
+                  const oc = offlineCache;
+                  const runStrip = (): void => { if (!ac.signal.aborted) void oc.stripDeletedNode(nid).catch(() => 0); };
+                  const ric = (win as (Window & { requestIdleCallback?: (cb: () => void) => number }) | null)?.requestIdleCallback;
+                  if (typeof ric === 'function') ric.call(win, runStrip);
+                  else setTimeout(runStrip, 0);
+                }
               } else if (op.kind === 'delete_edge') {
                 const { src, dst, edgeKind } = op;
                 if (edgeFetchInflight > 0) edgeInflightOps.push(() => { delSnapEdge(src, dst, edgeKind); });
@@ -3522,12 +6087,37 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                   : [];
                 void refreshSettingsFromEvent(changed);
                 void refreshAttachmentSources();
+                if (
+                  changed.length === 0 ||
+                  changed.some((p) => p === 'models' || p.startsWith('models.') || p.startsWith('providers'))
+                ) {
+                  catalogTouched = true;
+                  quotaTouched = true;
+                }
+              } else if (
+                (op.kind === 'table_put' && op.row.table === 'models') ||
+                ((op.kind === 'table_patch' || op.kind === 'table_delete') && op.table === 'models')
+              ) {
+                catalogTouched = true;
+                quotaTouched = true;
+              } else if (
+                (op.kind === 'table_put' && (op.row.table === 'quota_buckets' || op.row.table === 'agents')) ||
+                ((op.kind === 'table_patch' || op.kind === 'table_delete') &&
+                  (op.table === 'quota_buckets' || op.table === 'agents'))
+              ) {
+                quotaTouched = true;
               } else if (
                 (op.kind === 'emit_event' && op.eventKind.startsWith('plugin.')) ||
                 (op.kind === 'table_put' && op.row.table === 'plugins') ||
                 ((op.kind === 'table_patch' || op.kind === 'table_delete') && op.table === 'plugins')
               ) {
                 void refreshAttachmentSources();
+                catalogTouched = true;
+              } else if (op.kind === 'emit_event' && op.eventKind === 'models.refresh') {
+                catalogTouched = true;
+                quotaTouched = true;
+              } else if (op.kind === 'emit_event' && op.eventKind.startsWith('agent.')) {
+                quotaTouched = true;
               } else if (
                 op.kind === 'emit_event' &&
                 (op.eventKind === 'quota.updated' ||
@@ -3538,6 +6128,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                 handleQuotaSyncEvent(op.eventKind, ev.lastSeq, op.payload);
               }
             }
+            if (catalogTouched) catalogVersion.value = catalogVersion.peek() + 1;
+            if (quotaTouched) quotaVersion.value = quotaVersion.peek() + 1;
             if (edgeTouched) edgeSnapVersion.value = edgeSnapVersion.peek() + 1;
             if (ev.lastSeq > appliedSeq) appliedSeq = ev.lastSeq;
             if (txOffset > 0) {
@@ -3552,20 +6144,203 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     };
   };
 
-  const stateLocalStorage = (() => {
-    if (!liveSync || !win) return null;
+  const persistBootSession = (override?: { readonly uiVersion?: string; readonly bootUrl?: string }): void => {
+    if (!liveSync || signedOut || !safeLocalStorage) return;
+    if (override?.bootUrl) knownBootUrl = override.bootUrl;
+    writeBootSession(safeLocalStorage, instanceId, {
+      principalHash,
+      userName: viewerUserName.peek(),
+      storeId,
+      schemaVersion: knownSchemaVersion,
+      uiVersion: override?.uiVersion || loadedUiBuildId,
+      authRequired,
+      bootUrl: knownBootUrl,
+    });
+  };
+  const pickManifestBootUrl = (mf: WorkbenchPluginManifest): string =>
+    mf.enabled.find((e) => e.name === 'workbench' && e.bootUrl)?.bootUrl
+    ?? mf.enabled.find((e) => e.bootUrl)?.bootUrl
+    ?? '';
+  const persistPluginManifest = async (
+    mf: WorkbenchPluginManifest,
+    updateSession = true,
+    preserveVersions?: readonly (string | null | undefined)[],
+  ): Promise<boolean> => {
+    if (!liveSync || signedOut || mf.ok === false || mf.enabled.length === 0) return false;
+    if (mf.authRequired !== undefined) authRequired = mf.authRequired;
+    const bootUrl = pickManifestBootUrl(mf);
+    if (updateSession) {
+      persistBootSession({
+        ...(mf.uiVersion ? { uiVersion: mf.uiVersion } : {}),
+        ...(bootUrl ? { bootUrl } : {}),
+      });
+    }
+    if (!offlineCache) return false;
+    const preserveKeys = preserveVersions
+      ?.filter((v): v is string => typeof v === 'string' && v.length > 0)
+      .map((v) => snapPageKey(`mvp_plugins:${v}`));
+    const preserveOpt = preserveKeys?.length ? { preserveKeys } : {};
+    const payload = serializePluginManifestForCache(mf);
+    let ok = true;
+    if (mf.uiVersion) {
+      ok = await offlineCache.putPage({
+        key: snapPageKey(`mvp_plugins:${mf.uiVersion}`),
+        scopeKey: 'snap',
+        kind: 'snap',
+        pinned: 1,
+        schemaVersion: knownSchemaVersion,
+        payload,
+        ...preserveOpt,
+      }).catch(() => false);
+    }
+    if (ok && (updateSession || !mf.uiVersion)) {
+      const snapOk = await offlineCache.putPage({
+        key: snapPageKey('mvp_plugins'),
+        scopeKey: 'snap',
+        kind: 'snap',
+        pinned: 1,
+        schemaVersion: knownSchemaVersion,
+        payload,
+        ...preserveOpt,
+      }).catch(() => false);
+      ok = ok && snapOk;
+    }
+    return ok;
+  };
+  const handleRemotePurge = (): void => {
+    if (signedOut || ac.signal.aborted) return;
+    signedOut = true;
+    onClearFilters?.(false);
+    offlineCache?.clearMemory();
+    destroySelf?.();
+    renderSignedOutScreen();
+  };
+  const stateStorage: StateStorage | null = (() => {
+    if (!liveSync || !win) {
+      idbStorage = createIdbStorage({
+        instanceId,
+        principalHash,
+        storeId,
+        indexedDB: null,
+        signal: ac.signal,
+      });
+      offlineCache = createOfflineCache({
+        idb: idbStorage,
+        client,
+        isOnline: () => !isClientOffline(),
+      });
+      return createWorkbenchIdbStateStorage({
+        idb: idbStorage,
+        offlineCache,
+        storeId,
+        getActiveViewId: () => params.peek().view,
+      });
+    }
     try {
-      return win.localStorage ? createWorkbenchLocalStateStorage(win.localStorage) : null;
+      const idbFactory = (() => { try { return win.indexedDB ?? null; } catch { return null; } })();
+      const cacheStorage = (() => { try { return win.caches ?? null; } catch { return null; } })();
+      idbStorage = createIdbStorage({
+        instanceId,
+        principalHash,
+        storeId,
+        ...(initialSchemaMeta !== undefined ? { schemaVersion: initialSchemaMeta } : {}),
+        indexedDB: idbFactory,
+        signal: ac.signal,
+        onPurge: handleRemotePurge,
+      });
+      const firstDb = isFirstInstanceDb(safeLocalStorage, instanceId, idbStorage.dbName);
+      registerInstanceDb(safeLocalStorage, instanceId, idbStorage.dbName);
+      offlineCache = createOfflineCache({
+        idb: idbStorage,
+        client,
+        isOnline: () => !isClientOffline(),
+      });
+      (globalThis as Record<symbol, unknown>)[OFFLINE_CACHE_SYMBOL] = offlineCache;
+      return createWorkbenchIdbStateStorage({
+        idb: idbStorage,
+        indexedDB: idbFactory,
+        caches: cacheStorage,
+        offlineCache,
+        localStorage: safeLocalStorage,
+        storeId,
+        authRequired,
+        allowLegacyMigration: !authRequired || firstDb,
+        getActiveViewId: () => params.peek().view,
+      });
     } catch {
-      return null;
+      const memIdb = createIdbStorage({ instanceId, principalHash, storeId, indexedDB: null, signal: ac.signal });
+      idbStorage = memIdb;
+      offlineCache = createOfflineCache({ idb: memIdb, client, isOnline: () => !isClientOffline() });
+      const base = safeLocalStorage ? createWorkbenchLocalStateStorage(safeLocalStorage) : null;
+      return base
+        ? {
+            ...base,
+            degraded: true,
+            getBlob: (id) => offlineCache!.getBlob(id),
+            saveOutbox: async (entries, saveOpts) => {
+              offlineCache!.reconcileOutboxBlobPins(entries, saveOpts);
+            },
+          }
+        : createWorkbenchIdbStateStorage({ idb: memIdb, offlineCache, storeId, getActiveViewId: () => params.peek().view });
     }
   })();
+  const activeOfflineCache = offlineCache!;
+  if (offlineCache) {
+    void offlineCache.getPage<unknown>(snapPageKey('edges')).then((hit) => {
+      if (ac.signal.aborted || edgeLoadedSeq > 0 || edgeSnapTotal > 0 || !hit || !Array.isArray(hit.payload)) return;
+      let added = false;
+      for (const item of hit.payload) {
+        if (!isRecord(item) || typeof item['src'] !== 'string' || typeof item['dst'] !== 'string') continue;
+        if (putSnapEdge({
+          src: item['src'],
+          dst: item['dst'],
+          kind: typeof item['kind'] === 'string' ? item['kind'] : '',
+          created_at: typeof item['created_at'] === 'number' ? item['created_at'] : 0,
+        })) added = true;
+      }
+      if (added) edgeSnapVersion.value = edgeSnapVersion.peek() + 1;
+    }).catch(() => undefined);
+  }
+  const leaderLock = liveSync && win
+    ? createLeaderLock({
+        locks: (() => { try { return win.navigator?.locks ?? null; } catch { return null; } })(),
+        storage: safeLocalStorage,
+      })
+    : createLeaderLock({ locks: null, storage: null });
 
   const state = createState({
-    storeId: 'default',
-    transport: liveSync ? createLiveSyncTransport() : createPassiveSyncTransport(),
-    ...(stateLocalStorage ? { storage: stateLocalStorage, checkpointDebounceMs: 60_000 } : {}),
+    storeId,
+    instanceId,
+    principalHash,
+    viewId: params.peek().view,
+    ...(initialSchemaMeta !== undefined ? { schemaVersion: initialSchemaMeta } : {}),
+    transport: liveSync
+      ? createLiveSyncTransport()
+      : createPassiveSyncTransport(isClientOffline, (fn) => { emitTransportStatus = fn; }),
+    ...(stateStorage ? { storage: stateStorage, checkpointDebounceMs: 1_500 } : {}),
+    locks: leaderLock,
+    channelFactory: liveSync
+      ? (name) => {
+          if (typeof BroadcastChannel !== 'function') return null;
+          const bc = new BroadcastChannel(name);
+          let handler: ((ev: { readonly data: unknown }) => void) | null = null;
+          return {
+            get onmessage() { return handler; },
+            set onmessage(fn) { handler = fn; bc.onmessage = fn ? (ev) => fn({ data: ev.data }) : null; },
+            postMessage: (data: unknown) => bc.postMessage(data),
+            close: () => bc.close(),
+          };
+        }
+      : null,
+    onPurge: () => { onClearFilters?.(!liveSync || !idbStorage); },
   });
+  const settingsOffline = computed<boolean>(
+    () => syncPhase.value === 'offline' || state.sync.value.phase === 'offline',
+  );
+  if (liveSync) {
+    persistBootSession();
+    try { void win?.navigator?.storage?.persist?.().catch(() => false); } catch { /* ignore */ }
+  }
 
   const QUOTA_REFRESH_ACK_MS = 4_000;
   const QUOTA_REFRESH_TIMEOUT_MS = 180_000;
@@ -3651,10 +6426,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   if (liveSync && win && typeof win.setInterval === 'function' && !ac.signal.aborted) {
     let lastBgPollMs = Date.now();
     const runBgPoll = (): void => {
-      if (ac.signal.aborted || syncPhase.peek() !== 'live') return;
+      if (ac.signal.aborted || syncPhase.peek() !== 'live' || state.sync.peek().phase !== 'live') return;
       if (doc.visibilityState === 'hidden') return;
       lastBgPollMs = Date.now();
       void refreshQuotaTables(QUOTA_SYNC_TABLES);
+      quotaVersion.value = quotaVersion.peek() + 1;
     };
     const bgTimer = win.setInterval(runBgPoll, QUOTA_BG_POLL_MS);
     ac.signal.addEventListener('abort', () => win.clearInterval(bgTimer), { once: true });
@@ -3663,6 +6439,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       () => {
         if (doc.visibilityState === 'visible') {
           void hotReload.checkVersionOnResume();
+          triggerStylesheetRecovery(true);
           if (Date.now() - lastBgPollMs >= QUOTA_BG_POLL_MS) {
             runBgPoll();
           }
@@ -3676,8 +6453,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     let syncRead: Promise<void> | undefined;
     if (kind === 'quota.updated') {
       syncRead = refreshQuotaTables(QUOTA_SYNC_TABLES);
+      quotaVersion.value = quotaVersion.peek() + 1;
+      catalogVersion.value = catalogVersion.peek() + 1;
     } else if (kind === 'usage.synced') {
       void refreshQuotaTables(USAGE_SYNC_TABLES);
+      quotaVersion.value = quotaVersion.peek() + 1;
     }
     onQuotaRefreshEvent?.(kind, seq, payload, syncRead);
   }
@@ -3861,33 +6641,86 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   });
   keyEngineRef = keyEngine;
 
-  const paramsToJsonObject = (p: WorkbenchParams): JsonObject => {
-    const out: Record<string, string> = { view: p.view, channel: p.channel, thread: p.thread };
-    for (const key of [
-      'tab', 'scope', 'window', 'focus', 'agent', 'pool', 'model', 'section', 'status', 'q', 'modified',
-    ] as const) {
-      const val = p[key];
-      if (val) out[key] = val;
-    }
-    const viewer = viewerUserName.peek();
-    if (viewer) out['selfId'] = viewer;
-    return out;
-  };
+  const filterInstanceId =
+    client.instanceId
+    || doc.querySelector('meta[name="imp-instance-id"]')?.getAttribute('content')?.trim()
+    || resolveUiAssetBase(doc, client.baseUrl)
+    || 'default';
+  const viewFilters = createWorkbenchViewFilterStore({
+    state,
+    instanceId: filterInstanceId,
+    getPrincipal: () => viewerUserName.peek(),
+  });
+  viewFilters.resolveInitial(params.peek(), initialSearch);
+
+  const paramsToJsonObject = (p: WorkbenchParams, widgetKind?: string): JsonObject =>
+    viewFilters.projectWidgetParams(p, widgetKind, viewerUserName.peek());
 
   const activeWidgetHandles = new Map<string, MountedWidget>();
   const syncMountedWidgetParams = (p: WorkbenchParams): void => {
-    const json = paramsToJsonObject(p);
-    for (const mw of activeWidgetHandles.values()) {
+    const viewer = viewerUserName.peek();
+    const active: MountedWidget[] = [];
+    const send = (mw: MountedWidget): void => {
       try {
-        mw.setParams(json);
+        mw.setParams(viewFilters.projectWidgetParams(p, mw.kind, viewer));
       } catch (err) {
         pushError(`widget ${mw.kind} params: ${err instanceof Error ? err.message : String(err)}`);
       }
-    }
+    };
+    // Deliver inactive widgets first inside one batch so the active view wins any shared route bus.
+    batch(() => {
+      for (const mw of activeWidgetHandles.values()) {
+        if (VIEW_WIDGET_OWNERS[mw.kind] === p.view) active.push(mw);
+        else send(mw);
+      }
+      for (const mw of active) send(mw);
+    });
   };
 
-  const sameParams = (a: WorkbenchParams, b: WorkbenchParams): boolean =>
-    (Object.keys(DEFAULT_WORKBENCH_PARAMS) as Array<keyof WorkbenchParams>).every((k) => a[k] === b[k]);
+  const sameParams = sameWorkbenchParams;
+
+  const applySilentParams = (next: WorkbenchParams): void => {
+    if (ac.signal.aborted || sameParams(params.peek(), next)) return;
+    batch(() => {
+      params.value = next;
+      urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), 'replace');
+      syncMountedWidgetParams(next);
+    });
+  };
+
+  const clearPersistedAndActiveFilters = (persist = true): void => {
+    viewFilters.clearAll({ persist });
+    applySilentParams(stripWorkbenchViewFilters(params.peek()));
+  };
+  onClearFilters = clearPersistedAndActiveFilters;
+  onStoreUidEvent = (uid, forceClear) => {
+    if (ac.signal.aborted) return;
+    let next: WorkbenchParams | null = null;
+    if (forceClear) {
+      next = viewFilters.clearScope(params.peek());
+      if (uid) viewFilters.bindStoreUid(uid, next ?? params.peek());
+    } else if (uid) {
+      next = viewFilters.bindStoreUid(uid, params.peek());
+    }
+    if (next) applySilentParams(next);
+  };
+  onCrossTabPurge((target) => {
+    if (ac.signal.aborted) return;
+    const matches = target === null
+      || (idbStorage !== null && target === idbStorage.dbName)
+      || (typeof target === 'object' && target.instanceId === instanceId);
+    if (matches) clearPersistedAndActiveFilters(!idbStorage);
+  }, ac.signal);
+  win?.addEventListener('storage', (ev: StorageEvent) => {
+    if (ev.key === null || (!idbStorage && ev.key === WORKBENCH_LOCAL_STORAGE_KEY && ev.newValue === null)) {
+      viewFilters.clearAll({ persist: false });
+    }
+  }, { signal: ac.signal });
+  void state.ready.then(() => {
+    if (ac.signal.aborted) return;
+    const restored = viewFilters.hydrate(params.peek());
+    if (restored) applySilentParams(restored);
+  });
 
   const findViewScrollContainer = (p: WorkbenchParams): HTMLElement | null => {
     if (p.view === 'chat') {
@@ -3896,12 +6729,19 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
     if (p.view === 'agents') {
       const host = root.querySelector('#agents');
-      if (p.agent || p.focus) {
+      if (p.agent || p.human || p.focus) {
         return host?.querySelector<HTMLElement>('.swarm-agent-detail') ?? null;
       }
       return host?.querySelector<HTMLElement>(
         '.swarm-agents-list:not([hidden]), .swarm-agents-table:not([hidden]), imp-virtual-list:not([hidden]), imp-scroll:not([hidden])',
       ) ?? null;
+    }
+    if (p.view === 'tasks') {
+      const host = p.task ? root.querySelector('#pane-task-detail') : root.querySelector('#pane-tasks');
+      return host?.querySelector<HTMLElement>('imp-virtual-list, imp-scroll, [data-part="scroll"]') ?? null;
+    }
+    if (p.view === 'flywheel') {
+      return root.querySelector<HTMLElement>('#flywheel .fw-scroll, #flywheel imp-flywheel-view');
     }
     if (p.view === 'quota') {
       return root.querySelector<HTMLElement>('#quota imp-models-quota-view');
@@ -3912,10 +6752,60 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     return null;
   };
 
-  const restoreScrollTop = (p: WorkbenchParams, scrollTop: number): void => {
+  const findViewFeed = (p: WorkbenchParams): FeedScrollHost | null => {
+    if (p.view !== 'chat') return null;
+    const host = p.thread ? root.querySelector('#pane-thread') : root.querySelector('#pane-feed');
+    return host?.querySelector<FeedScrollHost>('imp-feed') ?? null;
+  };
+
+  const captureNavEntry = (p: WorkbenchParams): NavStackEntry => {
+    const feed = findViewFeed(p);
+    if (feed && typeof feed.saveScroll === 'function') {
+      return Object.freeze({ params: p, scrollTop: null, feedState: feed.saveScroll() });
+    }
+    const sc = findViewScrollContainer(p);
+    const scrollTop = sc && sc.clientHeight > 0 ? sc.scrollTop : null;
+    return Object.freeze({ params: p, scrollTop, feedState: null });
+  };
+
+  let lastFeedHidden = true;
+  let lastDesktopSplit = false;
+  let lastVisibleFeedKey: string | null = null;
+  let lastHiddenFeedKey: string | null = null;
+  const chatFeedKey = (p: WorkbenchParams): string =>
+    `${p.channel}\0${p.view === 'chat' ? p.q : ''}\0${p.view === 'chat' ? p.filter : ''}`;
+
+  const restoreViewScroll = (p: WorkbenchParams, entry: NavStackEntry, from: WorkbenchParams): void => {
+    if (p.view === 'chat') {
+      const feedStayedVisible = !p.thread && from.view === 'chat' && !(from.thread && viewportWidth.peek() < MOBILE_BREAKPOINT_PX);
+      const pKey = chatFeedKey(p);
+      const sameStream = p.thread
+        ? (from.view !== 'chat' && from.thread === p.thread)
+        : (chatFeedKey(from) === pKey && (feedStayedVisible || lastHiddenFeedKey === pKey));
+      const feed = findViewFeed(p);
+      if (feed && typeof feed.restoreScroll === 'function') {
+        if (sameStream) return;
+        const st = entry.feedState;
+        if (!st || (p.thread && st.pinned)) return;
+        const applyFeed = (): boolean => {
+          if (!sameParams(params.peek(), p)) return true;
+          const curFeed = findViewFeed(p);
+          return Boolean(curFeed?.restoreScroll?.(st));
+        };
+        queueMicrotask(() => {
+          if (!applyFeed() && win && typeof win.requestAnimationFrame === 'function') {
+            win.requestAnimationFrame(() => { applyFeed(); });
+          }
+        });
+        return;
+      }
+    }
+    const scrollTop = entry.scrollTop;
+    if (scrollTop === null) return;
     const apply = (): void => {
+      if (!sameParams(params.peek(), p)) return;
       const sc = findViewScrollContainer(p);
-      if (sc && sc.scrollTop !== scrollTop) {
+      if (sc && sc.clientHeight > 0 && sc.scrollTop !== scrollTop) {
         sc.scrollTop = scrollTop;
       }
     };
@@ -3925,40 +6815,70 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
   };
 
-  const setParams = (patch: Partial<WorkbenchParams>, opts?: { readonly history?: 'push' | 'replace' }): void => {
-    const prev = params.peek();
-    const rawNextChannel = patch.channel !== undefined ? patch.channel.trim() : prev.channel;
-    const next: WorkbenchParams = Object.freeze({
-      view: patch.view !== undefined && isWorkbenchViewId(patch.view) ? patch.view : prev.view,
-      channel: rawNextChannel.toLowerCase() === 'main' ? '' : rawNextChannel,
-      thread: patch.thread !== undefined ? patch.thread.trim() : prev.thread,
-      tab: patch.tab !== undefined ? (patch.tab.trim() || DEFAULT_WORKBENCH_PARAMS.tab) : prev.tab,
-      scope: patch.scope !== undefined ? patch.scope.trim() : prev.scope,
-      window: patch.window !== undefined ? (patch.window.trim() || DEFAULT_WORKBENCH_PARAMS.window) : prev.window,
-      focus: patch.focus !== undefined ? patch.focus.trim() : prev.focus,
-      agent: patch.agent !== undefined ? patch.agent.trim() : prev.agent,
-      pool: patch.pool !== undefined ? patch.pool.trim() : prev.pool,
-      model: patch.model !== undefined ? patch.model.trim() : prev.model,
-      section: patch.section !== undefined ? patch.section.trim() : prev.section,
-      status: patch.status !== undefined ? (patch.status.trim() || DEFAULT_WORKBENCH_PARAMS.status) : prev.status,
-      q: patch.q !== undefined ? patch.q : prev.q,
-      modified: patch.modified !== undefined ? patch.modified.trim() : prev.modified,
+  const isComposerFocus = (el: Element | null): el is HTMLElement =>
+    el instanceof HTMLElement && (isEditableElement(el) || Boolean(el.closest('imp-omnibox, imp-composer')));
+
+  const blurMobileComposer = (): void => {
+    const box = omniboxRef?.element;
+    box?.closeModal();
+    const ae = doc.activeElement;
+    if (ae instanceof HTMLElement && (box?.contains(ae) || ae.closest('imp-omnibox, imp-composer'))) {
+      ae.blur();
+    }
+  };
+
+  const dismissMobileComposerOnChatNav = (prev: WorkbenchParams, next: WorkbenchParams): void => {
+    if (!shouldSuppressAutoFocus(win)) return;
+    if (
+      next.view === 'agents'
+      && (next.agent || next.human)
+      && (prev.view !== 'agents' || prev.agent !== next.agent || prev.human !== next.human)
+    ) {
+      blurMobileComposer();
+      return;
+    }
+    if (next.view !== 'chat') return;
+    if (prev.view === 'chat' && prev.channel === next.channel && prev.thread === next.thread) return;
+    blurMobileComposer();
+  };
+
+  const restoreThreadOrigin = (closingId: string): void => {
+    const origin = threadOriginButtons.get(closingId);
+    threadOriginButtons.delete(closingId);
+    if (!origin || !origin.isConnected) return;
+    if (shouldSuppressAutoFocus(win) && isComposerFocus(origin)) return;
+    queueMicrotask(() => {
+      if (origin.isConnected && !(shouldSuppressAutoFocus(win) && isComposerFocus(origin))) {
+        origin.focus({ preventScroll: true });
+      }
     });
+  };
+
+  const applyParamsTransition = (
+    patch: Partial<WorkbenchParams>,
+    opts?: { readonly history?: 'push' | 'replace'; readonly resetDetail?: boolean },
+  ): void => {
+    const prev = params.peek();
+    const tr = viewFilters.resolveTransition(prev, patch, opts?.resetDetail ? { resetDetail: true } : undefined);
+    const { next } = tr;
     if (sameParams(prev, next)) {
+      if (tr.explicitFilter) viewFilters.commit(next, tr);
       if (patch.thread !== undefined && next.thread) chipDismissed.value = false;
       return;
     }
     const mode = opts?.history ?? 'push';
-    const prevScrollTop = findViewScrollContainer(prev)?.scrollTop ?? 0;
+    const prevEntry = mode === 'push' ? captureNavEntry(prev) : null;
     if (next.view !== prev.view) {
       omniboxRef?.element.closeModal();
     }
-    if (next.thread !== prev.thread || next.view !== prev.view) {
+    if (next.thread !== prev.thread || next.view !== prev.view || next.channel !== prev.channel) {
       omniboxRef?.flushActiveDraft();
     }
+    dismissMobileComposerOnChatNav(prev, next);
+    viewFilters.commit(next, tr);
     batch(() => {
-      if (mode === 'push') {
-        navStack.value = [...navStack.peek().slice(-47), Object.freeze({ params: prev, scrollTop: prevScrollTop })];
+      if (prevEntry) {
+        navStack.value = [...navStack.peek().slice(-47), prevEntry];
       } else {
         const stack = navStack.peek();
         const top = stack[stack.length - 1];
@@ -3972,10 +6892,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         unreadMention.value = false;
         clearShellUnreadIfReading('chat');
       }
+      keyEngine.setContext('view.id', next.view);
+      urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), mode);
+      syncMountedWidgetParams(next);
     });
-    keyEngine.setContext('view.id', next.view);
-    urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), mode);
-    syncMountedWidgetParams(next);
+  };
+
+  const setParams = (patch: Partial<WorkbenchParams>, opts?: { readonly history?: 'push' | 'replace' }): void => {
+    applyParamsTransition(patch, opts);
   };
 
   const navigateView = (
@@ -3983,24 +6907,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     extra?: Partial<WorkbenchParams>,
     opts?: { readonly history?: 'push' | 'replace' },
   ): void => {
-    const prev = params.peek();
-    const resetTransient: Partial<WorkbenchParams> = nextView !== prev.view || !extra
-      ? {
-          ...(nextView === 'chat' && prev.view === 'chat' && !extra ? { thread: '' } : {}),
-          tab: DEFAULT_WORKBENCH_PARAMS.tab,
-          scope: DEFAULT_WORKBENCH_PARAMS.scope,
-          window: DEFAULT_WORKBENCH_PARAMS.window,
-          focus: DEFAULT_WORKBENCH_PARAMS.focus,
-          agent: DEFAULT_WORKBENCH_PARAMS.agent,
-          pool: DEFAULT_WORKBENCH_PARAMS.pool,
-          model: DEFAULT_WORKBENCH_PARAMS.model,
-          section: DEFAULT_WORKBENCH_PARAMS.section,
-          status: DEFAULT_WORKBENCH_PARAMS.status,
-          q: DEFAULT_WORKBENCH_PARAMS.q,
-          modified: DEFAULT_WORKBENCH_PARAMS.modified,
-        }
-      : {};
-    setParams({ ...resetTransient, ...extra, view: nextView }, { history: opts?.history ?? 'push' });
+    applyParamsTransition({ ...extra, view: nextView }, { history: opts?.history ?? 'push', resetDetail: !extra });
   };
 
   const openThread = (threadId: string, opts?: { readonly focusOmnibox?: boolean }): void => {
@@ -4013,7 +6920,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     chipDismissed.value = false;
     setParams({ view: 'chat', thread: id }, { history: 'push' });
     if (opts?.focusOmnibox) {
-      queueMicrotask(() => { omnibox.element.closeModal(); omnibox.focus(false); });
+      queueMicrotask(() => {
+        omnibox.element.closeModal();
+        if (shouldSuppressAutoFocus(win)) blurMobileComposer();
+        else omnibox.focus(false);
+      });
     }
   };
 
@@ -4022,28 +6933,27 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (!cur.thread) return false;
     const closingId = cur.thread;
     omnibox.flushActiveDraft();
+    const nextParams = Object.freeze({ ...cur, thread: '' });
+    dismissMobileComposerOnChatNav(cur, nextParams);
     const stack = navStack.peek();
     const top = stack[stack.length - 1];
-    let restoreScroll: number | null = null;
+    let restoreEntry: NavStackEntry | null = null;
     batch(() => {
       chipDismissed.value = false;
       if (top && top.params.view === cur.view && top.params.thread === '') {
         navStack.value = stack.slice(0, -1);
-        restoreScroll = top.scrollTop;
+        if (top.params.channel === cur.channel && top.params.q === cur.q && top.params.filter === cur.filter) {
+          restoreEntry = top;
+        }
       }
-      params.value = Object.freeze({ ...cur, thread: '' });
+      params.value = nextParams;
+      urlDriver.write(serializeWorkbenchParams(urlDriver.read(), nextParams), 'push');
+      syncMountedWidgetParams(nextParams);
     });
-    const next = params.peek();
-    urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), 'push');
-    syncMountedWidgetParams(next);
-    if (restoreScroll !== null) {
-      restoreScrollTop(next, restoreScroll);
+    if (restoreEntry) {
+      restoreViewScroll(nextParams, restoreEntry, cur);
     }
-    const origin = threadOriginButtons.get(closingId);
-    threadOriginButtons.delete(closingId);
-    if (origin && origin.isConnected) {
-      queueMicrotask(() => origin.focus({ preventScroll: true }));
-    }
+    restoreThreadOrigin(closingId);
     return true;
   };
 
@@ -4054,7 +6964,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const prevEntry = stack[stack.length - 1]!;
       const prev = prevEntry.params;
       omnibox.flushActiveDraft();
+      dismissMobileComposerOnChatNav(cur, prev);
       const closingThread = cur.thread && !prev.thread ? cur.thread : '';
+      viewFilters.record(prev);
       batch(() => {
         navStack.value = stack.slice(0, -1);
         if (prev.thread !== cur.thread) chipDismissed.value = false;
@@ -4063,23 +6975,60 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           unreadMention.value = false;
           clearShellUnreadIfReading('chat');
         }
+        keyEngine.setContext('view.id', prev.view);
+        urlDriver.write(serializeWorkbenchParams(urlDriver.read(), prev), 'push');
+        syncMountedWidgetParams(prev);
       });
-      keyEngine.setContext('view.id', prev.view);
-      urlDriver.write(serializeWorkbenchParams(urlDriver.read(), prev), 'push');
-      syncMountedWidgetParams(prev);
-      restoreScrollTop(prev, prevEntry.scrollTop);
-      if (closingThread) {
-        const origin = threadOriginButtons.get(closingThread);
-        threadOriginButtons.delete(closingThread);
-        if (origin && origin.isConnected) queueMicrotask(() => origin.focus({ preventScroll: true }));
-      }
+      restoreViewScroll(prev, prevEntry, cur);
+      if (closingThread) restoreThreadOrigin(closingThread);
       return true;
     }
     if (cur.view === 'chat' && cur.thread) {
       return closeThread();
     }
+    if (cur.view === 'tasks' && (cur.task || cur.focus)) {
+      let next: WorkbenchParams;
+      if (cur.task) {
+        next = Object.freeze({ ...cur, task: '' });
+      } else {
+        const rawDst = state.edges(cur.focus, 'out', 'subtask_of').peek()[0]?.dst ?? '';
+        const parentId = rawDst.startsWith('node:') ? rawDst.slice(5) : rawDst;
+        const nextFocus = parentId && parentId !== cur.focus ? parentId : '';
+        next = Object.freeze({ ...cur, focus: nextFocus });
+      }
+      params.value = next;
+      urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), 'push');
+      syncMountedWidgetParams(next);
+      return true;
+    }
+    if (cur.view === 'agents' && cur.human) {
+      const tr = viewFilters.resolveTransition(
+        cur,
+        { view: 'chat', agent: '', human: '', focus: '' },
+        { resetDetail: true },
+      );
+      const { next } = tr;
+      viewFilters.commit(next, tr);
+      batch(() => {
+        params.value = next;
+        unreadMention.value = false;
+        clearShellUnreadIfReading('chat');
+        keyEngine.setContext('view.id', 'chat');
+        urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), 'push');
+        syncMountedWidgetParams(next);
+      });
+      return true;
+    }
     if (cur.view === 'agents' && (cur.agent || cur.focus)) {
-      const next = Object.freeze({ ...cur, agent: '', focus: '' });
+      const next = Object.freeze({ ...cur, agent: '', human: '', focus: '' });
+      params.value = next;
+      urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), 'push');
+      syncMountedWidgetParams(next);
+      return true;
+    }
+    if (cur.view === 'flywheel' && (cur.focus || cur.scope || cur.executor || cur.source)) {
+      const next = Object.freeze({ ...cur, focus: '', scope: '', executor: '', source: '' });
+      viewFilters.record(next);
       params.value = next;
       urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), 'push');
       syncMountedWidgetParams(next);
@@ -4122,8 +7071,20 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       closeThread();
       return;
     }
+    if (targetView === 'tasks') {
+      setParams({ task: '', focus: '' }, { history: 'push' });
+      return;
+    }
     if (targetView === 'agents') {
-      setParams({ agent: '', focus: '' }, { history: 'push' });
+      if (cur.human) {
+        goBack();
+        return;
+      }
+      setParams({ agent: '', human: '', focus: '' }, { history: 'push' });
+      return;
+    }
+    if (targetView === 'flywheel') {
+      setParams({ focus: '', scope: '', executor: '', source: '' }, { history: 'push' });
       return;
     }
     if (targetView === 'quota') {
@@ -4157,46 +7118,118 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
     const parsed = parseWorkbenchParams(cleanSearch);
     omnibox.flushActiveDraft();
+    dismissMobileComposerOnChatNav(prev, parsed);
+    viewFilters.record(parsed);
+    let popped: NavStackEntry | null = null;
     batch(() => {
       const stack = navStack.peek();
-      if (stack.length > 0) navStack.value = stack.slice(0, -1);
+      if (stack.length > 0) {
+        const top = stack[stack.length - 1]!;
+        navStack.value = stack.slice(0, -1);
+        if (sameParams(top.params, parsed)) popped = top;
+      }
       if (parsed.thread !== prev.thread) chipDismissed.value = false;
       params.value = parsed;
       if (parsed.view === 'chat') {
         unreadMention.value = false;
         clearShellUnreadIfReading('chat');
       }
+      keyEngine.setContext('view.id', parsed.view);
+      syncMountedWidgetParams(parsed);
     });
-    keyEngine.setContext('view.id', parsed.view);
-    syncMountedWidgetParams(parsed);
+    if (popped) restoreViewScroll(parsed, popped, prev);
   }, ac.signal);
 
   let omniboxRef: MountedWorkbenchOmnibox | null = null;
-  const drafts = createDraftStore(options.draftPersistence ?? createBrowserDraftPersistence(), {
-    limit: DEFAULT_DRAFT_LIMIT,
-    isKeyLocked: (key) => omniboxRef?.isKeyFocused(key) ?? false,
-    onRemoteUpdate: (key) => { omniboxRef?.syncRemoteDraft(key); },
-  });
-  const outbox = createMessageOutbox({
-    persistence: options.outboxPersistence ?? createBrowserOutboxPersistence(),
-    commit: async (rec) => {
-      syncShellUnread(shellUnread.noteOutbound(rec.clientOpId));
-      const res = await backend.commitReply({
-        clientOpId: rec.clientOpId,
-        target: rec.target,
-        body: rec.body,
-        mentions: rec.mentions,
-        attachments: rec.attachments,
-      });
-      if (res.ok) {
-        syncShellUnread(shellUnread.noteOutbound(rec.clientOpId, res.messageId));
+  const drafts = createDraftStore(
+    options.draftPersistence ?? createBrowserDraftPersistence({
+      cache: activeOfflineCache,
+      instanceId,
+      principalHash,
+      storeId,
+      ready: state.ready,
+      ...(liveSync ? {} : { channelFactory: null }),
+    }),
+    {
+      limit: DEFAULT_DRAFT_LIMIT,
+      isKeyLocked: (key) => omniboxRef?.isKeyFocused(key) ?? false,
+      onRemoteUpdate: (key) => { omniboxRef?.syncRemoteDraft(key); },
+    },
+  );
+  const pendingReplyItems = computed(() => projectReplyOutbox(state.outbox.value));
+  const pinDraftAttachments = async (draftKey: string, atts: readonly OmniboxAttachment[]): Promise<void> => {
+    const pinRef = draftBlobPinRef(draftKey);
+    for (const att of atts) {
+      await activeOfflineCache.addBlobPin(att.blobId, pinRef).catch(() => false);
+    }
+  };
+  const dismissReplyWhenFailed = (clientOpId: string): void => {
+    const tryDismiss = (): boolean => {
+      const hit = state.outbox.peek().find((e) => e.clientOpId === clientOpId);
+      if (!hit) return true;
+      if (hit.status === 'failed' || hit.status === 'unknown') {
+        state.dismissOp(clientOpId);
+        return true;
+      }
+      return false;
+    };
+    if (tryDismiss() || ac.signal.aborted) return;
+    const stop = effect(() => {
+      void state.outbox.value;
+      if (untrack(tryDismiss)) queueMicrotask(stop);
+    }, { signal: ac.signal });
+  };
+  const uploadOrStageAttachment = async (
+    file: File,
+    draftKey: string,
+    tryUpload: () => Promise<OmniboxAttachment>,
+  ): Promise<OmniboxAttachment> => {
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`${file.name || 'File'} exceeds 2 MiB attachment limit.`);
+    }
+    if (isClientOffline()) {
+      return stageDraftAttachment({ state, cache: activeOfflineCache, file, draftKey });
+    }
+    try {
+      return await tryUpload();
+    } catch (err) {
+      if (isRetryableUploadError(err)) {
+        return stageDraftAttachment({ state, cache: activeOfflineCache, file, draftKey });
+      }
+      throw err;
+    }
+  };
+  state.registerActionExecutor(
+    ACTION_BLOB_UPLOAD,
+    createBlobUploadExecutor({
+      uploadBlob: (file) => backend.uploadBlob(file),
+      getLastSeq: () => state.sync.peek().lastSeq,
+    }),
+    ac.signal,
+  );
+  state.registerActionExecutor(
+    ACTION_REPLY_SEND,
+    createReplySendExecutor({
+      getLastSeq: () => state.sync.peek().lastSeq,
+      commit: async (rec) => {
+        syncShellUnread(shellUnread.noteOutbound(rec.clientOpId));
+        return backend.commitReply({
+          clientOpId: rec.clientOpId,
+          target: rec.target,
+          body: rec.body,
+          mentions: rec.mentions,
+          attachments: rec.attachments,
+        });
+      },
+      onCommitted: (rec, messageId) => {
+        syncShellUnread(shellUnread.noteOutbound(rec.clientOpId, messageId));
         const tid = rec.target.kind === 'thread' ? rec.target.threadId : '';
         const existing = feedMessages.peek();
-        if (!existing.some((m) => m.id === res.messageId || m.clientOpId === rec.clientOpId)) {
+        if (!existing.some((m) => m.id === messageId || m.clientOpId === rec.clientOpId)) {
           feedMessages.value = [
             ...existing,
             Object.freeze({
-              id: res.messageId,
+              id: messageId,
               threadId: tid,
               replyTo: tid,
               author: viewerUserName.peek() || 'you',
@@ -4206,42 +7239,81 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             }),
           ];
         }
-      }
-      return res;
-    },
-    onFailed: (rec) => {
-      if (rec.attachments.length > 0) {
-        omnibox.restoreDraft(rec.target, rec.body, rec.attachments);
-        outbox.dismissFailed(rec.clientOpId);
+      },
+      onFailed: (rec) => {
+        if (ac.signal.aborted) return;
+        const restoreAndDismiss = (): void => {
+          const key = omniboxTargetKey(rec.target);
+          omniboxRef?.restoreDraft(rec.target, rec.body, rec.attachments);
+          void pinDraftAttachments(key, rec.attachments).finally(() => dismissReplyWhenFailed(rec.clientOpId));
+        };
+        if (rec.attachments.length > 0) {
+          restoreAndDismiss();
+          toast({
+            title: `Send failed: ${rec.error ?? 'rejected'}`,
+            message: 'Draft and attachments preserved.',
+            tone: 'danger',
+            durationMs: 6000,
+            document: doc,
+          });
+          return;
+        }
         toast({
           title: `Send failed: ${rec.error ?? 'rejected'}`,
-          message: 'Draft and attachments preserved.',
           tone: 'danger',
           durationMs: 6000,
+          action: {
+            label: 'Restore draft',
+            onAction: restoreAndDismiss,
+          },
           document: doc,
         });
-        return;
-      }
-      toast({
-        title: `Send failed: ${rec.error ?? 'rejected'}`,
-        tone: 'danger',
-        durationMs: 6000,
-        action: {
-          label: 'Restore draft',
-          onAction: () => {
-            omnibox.restoreDraft(rec.target, rec.body, rec.attachments);
-            outbox.dismissFailed(rec.clientOpId);
-          },
-        },
-        document: doc,
-      });
-    },
-  });
+      },
+    }),
+    ac.signal,
+  );
 
   // --- Minimal 4-slot DOM (`default.layout.json`: `pane-topbar`, `pane-rail`, `views`, `pane-bottombar`) ---
   const shell = doc.createElement('imp-shell') as ImpShell;
   shell.id = 'shell';
   shell.dataset['widget'] = 'workbench.shell';
+  // Brief bounded hold ONLY when a critical UI/workbench stylesheet is missing or failed at boot,
+  // avoiding an unstyled flash while recovery runs without ever trapping the user on a blank screen.
+  const needsCssBootHold = Boolean(
+    win && (
+      cssRecovery.hasUnloadedCriticalStyles()
+      || (isStaticShell && options.loadPlugins !== false && !hasLoadedPluginStylesheet(doc, 'workbench'))
+    ),
+  );
+  if (needsCssBootHold) {
+    let cssBootHoldTimer: ReturnType<typeof setTimeout> | null = null;
+    shell.dataset['stylesPending'] = 'true';
+    shell.style.visibility = 'hidden';
+    releaseCssBootHold = () => {
+      if (cssBootHoldTimer !== null) {
+        clearTimeout(cssBootHoldTimer);
+        cssBootHoldTimer = null;
+      }
+      if (shell.dataset['stylesPending']) {
+        delete shell.dataset['stylesPending'];
+        shell.style.removeProperty('visibility');
+      }
+    };
+    cssBootHoldTimer = setTimeout(releaseCssBootHold, STYLESHEET_BOOT_HOLD_MS);
+    ac.signal.addEventListener('abort', releaseCssBootHold, { once: true });
+  }
+  let bootThreadId = params.peek().thread;
+  let pluginsPendingTimer: ReturnType<typeof setTimeout> | null = null;
+  if (!pluginsSettled.peek()) {
+    shell.dataset['pluginsPending'] = 'true';
+    pluginsPendingTimer = setTimeout(() => {
+      pluginsPendingTimer = null;
+      delete shell.dataset['pluginsPending'];
+    }, 1500);
+    ac.signal.addEventListener('abort', () => {
+      if (pluginsPendingTimer !== null) { clearTimeout(pluginsPendingTimer); pluginsPendingTimer = null; }
+    }, { once: true });
+  }
 
   const topbarPane = doc.createElement('imp-pane') as ImpPane;
   topbarPane.id = 'pane-topbar';
@@ -4292,6 +7364,47 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
 
   chatSplit.append(feedPane, threadPane);
 
+  const tasksSplit = doc.createElement('imp-split') as ImpSplit;
+  tasksSplit.id = 'tasks';
+  tasksSplit.className = 'imp-wb-tasks-split';
+  tasksSplit.dataset['wbView'] = 'tasks';
+  tasksSplit.orientation = 'horizontal';
+  tasksSplit.setAttribute('sizes', '0.58 0.42');
+  tasksSplit.setAttribute('min-px', '340 320');
+  tasksSplit.collapsible = [false, true];
+  tasksSplit.hidden = true;
+
+  const tasksPane = doc.createElement('imp-pane') as ImpPane;
+  tasksPane.id = 'pane-tasks';
+  tasksPane.setAttribute('widget', 'tasks.board');
+  tasksPane.chrome = 'none';
+  const tasksSlot = doc.createElement('div');
+  tasksSlot.className = 'imp-wb-slot';
+  tasksSlot.dataset['widgetSlot'] = 'tasks.board';
+  tasksPane.append(tasksSlot);
+
+  const taskDetailPane = doc.createElement('imp-pane') as ImpPane;
+  taskDetailPane.id = 'pane-task-detail';
+  taskDetailPane.setAttribute('widget', 'tasks.detail');
+  taskDetailPane.chrome = 'none';
+  const taskDetailSlot = doc.createElement('div');
+  taskDetailSlot.className = 'imp-wb-slot';
+  taskDetailSlot.dataset['widgetSlot'] = 'tasks.detail';
+  taskDetailPane.append(taskDetailSlot);
+
+  tasksSplit.append(tasksPane, taskDetailPane);
+
+  const flywheelPane = doc.createElement('imp-pane') as ImpPane;
+  flywheelPane.id = 'flywheel';
+  flywheelPane.dataset['wbView'] = 'flywheel';
+  flywheelPane.setAttribute('widget', 'flywheel.dashboard');
+  flywheelPane.chrome = 'none';
+  flywheelPane.hidden = true;
+  const flywheelSlot = doc.createElement('div');
+  flywheelSlot.className = 'imp-wb-slot';
+  flywheelSlot.dataset['widgetSlot'] = 'flywheel.dashboard';
+  flywheelPane.append(flywheelSlot);
+
   const quotaPane = doc.createElement('imp-pane') as ImpPane;
   quotaPane.id = 'quota';
   quotaPane.dataset['wbView'] = 'quota';
@@ -4331,7 +7444,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     readonly floating: boolean;
     readonly threadCollapsed: boolean;
   }
-  const LAYOUT_STORAGE_KEY = 'imp.wb.layout.v1';
+  const LAYOUT_STORAGE_KEY = wbStorageKey(instanceId, 'layout');
+  const LEGACY_LAYOUT_STORAGE_KEY = 'imp.wb.layout.v1';
   const DEFAULT_CHAT_LAYOUT: ChatLayoutState = Object.freeze({
     feedRatio: 0.64,
     swapped: false,
@@ -4345,7 +7459,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const readStoredLayout = (): ChatLayoutState => {
     if (!win || options.connectEvents === false) return DEFAULT_CHAT_LAYOUT;
     try {
-      const raw = win.localStorage?.getItem(LAYOUT_STORAGE_KEY);
+      const raw = win.localStorage?.getItem(LAYOUT_STORAGE_KEY)
+        ?? win.localStorage?.getItem(LEGACY_LAYOUT_STORAGE_KEY);
       if (!raw) return DEFAULT_CHAT_LAYOUT;
       const parsed: unknown = JSON.parse(raw);
       if (!isRecord(parsed)) return DEFAULT_CHAT_LAYOUT;
@@ -4473,7 +7588,30 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (swipeStart && swipeStart.id === ev.pointerId) swipeStart = null;
   }, { signal: ac.signal, passive: true });
 
-  viewsEl.append(chatSplit, peekEdgeBtn, quotaPane, agentsPane, settingsPane);
+  let taskSwipeStart: { readonly x: number; readonly y: number; readonly id: number } | null = null;
+  taskDetailPane.addEventListener('pointerdown', (ev: PointerEvent) => {
+    if (viewportWidth.peek() >= MOBILE_BREAKPOINT_PX || !params.peek().task) return;
+    if (ev.pointerType && !ev.isPrimary) return;
+    if (isInHorizontalScroller(taskDetailPane, ev.target)) return;
+    const rect = taskDetailPane.getBoundingClientRect();
+    if (ev.clientX - rect.left <= 28) {
+      taskSwipeStart = { x: ev.clientX, y: ev.clientY, id: ev.pointerId };
+    }
+  }, { signal: ac.signal, passive: true });
+  taskDetailPane.addEventListener('pointerup', (ev: PointerEvent) => {
+    if (!taskSwipeStart || taskSwipeStart.id !== ev.pointerId) return;
+    const dx = ev.clientX - taskSwipeStart.x;
+    const dy = Math.abs(ev.clientY - taskSwipeStart.y);
+    taskSwipeStart = null;
+    if (dx >= 56 && dy <= 48 && viewportWidth.peek() < MOBILE_BREAKPOINT_PX && params.peek().task) {
+      goBack();
+    }
+  }, { signal: ac.signal, passive: true });
+  taskDetailPane.addEventListener('pointercancel', (ev: PointerEvent) => {
+    if (taskSwipeStart && taskSwipeStart.id === ev.pointerId) taskSwipeStart = null;
+  }, { signal: ac.signal, passive: true });
+
+  viewsEl.append(chatSplit, peekEdgeBtn, tasksSplit, flywheelPane, quotaPane, agentsPane, settingsPane);
 
   const bottombarPane = doc.createElement('imp-pane') as ImpPane;
   bottombarPane.id = 'pane-bottombar';
@@ -4485,10 +7623,28 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   shell.append(topbarPane, railPane, viewsEl, bottombarPane);
   root.replaceChildren(shell, confirmGate);
 
+  const uiAssetBase = resolveUiAssetBase(doc, client.baseUrl);
   const feedback = createWorkbenchFeedback({
     doc,
-    annotatorCssUrl: resolveAnnotatorCssUrl(doc, options.annotatorCssUrl),
-    getUiVersion: () => uiVersion,
+    annotatorCssUrl: resolveAnnotatorCssUrl(doc, options.annotatorCssUrl, uiAssetBase),
+    isAnnotatorBundleStale: () =>
+      (Boolean(initialManifestHash) && Boolean(latestAssetManifestHash) && latestAssetManifestHash !== initialManifestHash) ||
+      (hasExplicitLoadedBuildId && uiVersion !== loadedUiBuildId) ||
+      updateAvailableBuildId.peek() !== null,
+    resolveAssetManifestHash: async (force) => {
+      if (!force && latestAssetManifestHash && latestManifestBuildId === uiVersion && uiVersion !== loadedUiBuildId) {
+        return latestAssetManifestHash;
+      }
+      const info = await fetchServerVersion(4_000);
+      return info?.assetManifestHash ?? null;
+    },
+    onError: (msg) => {
+      pushError(msg);
+      if (msg.startsWith('feedback annotator load failed:')) {
+        void iosWarmer?.reportNeedsRewarm('missing_asset');
+      }
+    },
+    getUiVersion: () => (hasExplicitLoadedBuildId ? loadedUiBuildId : uiVersion),
     enabled: feedbackEnabled,
     defaultIncludeScreenshot: feedbackIncludeShot,
     getSnapshotMeta: () => {
@@ -4501,11 +7657,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         viewportMode: viewportMode.peek(),
         syncPhase: syncPhase.peek(),
         lastSeq: lastSeq.peek(),
-        pendingCount: outbox.queuedCount.peek() + state.outbox.peek().length,
+        pendingCount: state.sync.peek().visiblePendingCount ?? state.sync.peek().pendingCount,
       };
     },
     getRecentErrors: () => recentErrors,
     submit: (req) => backend.submitFeedback(req),
+    state,
+    offlineCache: activeOfflineCache,
     openSettings: () => navigateView('settings', { q: 'feedback' }),
     signal: ac.signal,
   });
@@ -4530,12 +7688,27 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (!label) continue;
         const title = typeof item['title'] === 'string' && item['title'].trim() ? item['title'].trim() : undefined;
         const meta = typeof item['meta'] === 'string' && item['meta'].trim() ? item['meta'].trim() : undefined;
+        const badge = typeof item['badge'] === 'number' && Number.isFinite(item['badge']) && item['badge'] >= 1
+          ? Math.floor(item['badge'])
+          : undefined;
+        const rawMentionBadge = typeof item['mentionBadge'] === 'number'
+          && Number.isFinite(item['mentionBadge'])
+          && item['mentionBadge'] >= 1
+          ? Math.floor(item['mentionBadge'])
+          : undefined;
+        const mentionBadge = rawMentionBadge !== undefined
+          ? (badge !== undefined ? Math.min(badge, rawMentionBadge) : rawMentionBadge)
+          : undefined;
         const patch = isRecord(item['patch']) ? (item['patch'] as Partial<WorkbenchParams>) : undefined;
+        const action = parseWorkbenchViewAction(item['action']) ?? undefined;
         segments.push({
           label,
           ...(title ? { title } : {}),
           ...(meta ? { meta } : {}),
+          ...(badge !== undefined ? { badge } : {}),
+          ...(mentionBadge !== undefined ? { mentionBadge } : {}),
           ...(patch ? { patch } : {}),
+          ...(action ? { action } : {}),
         });
       }
       const keys = Array.isArray(raw['keys'])
@@ -4549,7 +7722,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         segments: Object.freeze(segments),
       });
       const prev = detailBreadcrumbOverrides.peek()[targetView];
-      if (JSON.stringify(prev ?? null) === JSON.stringify(nextEntry)) return;
+      const sameActions = Boolean(
+        prev
+        && prev.segments.length === segments.length
+        && segments.every((s, i) => (s.action ? sameViewAction(prev.segments[i]!.action, s.action) : !prev.segments[i]!.action)),
+      );
+      if (sameActions && JSON.stringify(prev) === JSON.stringify(nextEntry)) return;
       detailBreadcrumbOverrides.value = {
         ...detailBreadcrumbOverrides.peek(),
         [targetView]: nextEntry,
@@ -4676,12 +7854,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     chatUnreadReg.signal.removeEventListener('abort', chatUnreadReg.onAbort);
     chatUnreadReg = null;
   };
-  const setPluginChatUnread = (next: number | null, regSignal?: AbortSignal): void => {
+  const setPluginChatUnread = (next: number | null, nextMentions: number | null, regSignal?: AbortSignal): void => {
     if (next !== null && regSignal?.aborted) return;
     if (next === null) {
       if (regSignal && chatUnreadReg && chatUnreadReg.signal !== regSignal) return;
       clearChatUnreadReg();
       if (pluginChatUnread.peek() !== null) pluginChatUnread.value = null;
+      if (pluginChatMentions.peek() !== null) pluginChatMentions.value = null;
       return;
     }
     if (chatUnreadReg?.signal !== regSignal) {
@@ -4689,33 +7868,131 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (regSignal) {
         const onAbort = (): void => {
           if (chatUnreadReg?.signal !== regSignal) return;
-          setPluginChatUnread(null);
+          setPluginChatUnread(null, null);
         };
         chatUnreadReg = { signal: regSignal, onAbort };
         regSignal.addEventListener('abort', onAbort, { once: true });
       }
     }
-    if (shellUnreadCount.peek() !== 0) syncShellUnread(shellUnread.clear());
+    if (shellUnreadCount.peek() !== 0 || shellUnreadMentionCount.peek() !== 0) syncShellUnread(shellUnread.clear());
+    const clampedMentions = Math.min(next, Math.max(0, nextMentions ?? 0));
+    if (next === 0 && unreadMention.peek()) unreadMention.value = false;
     if (pluginChatUnread.peek() !== next) pluginChatUnread.value = next;
+    if (pluginChatMentions.peek() !== clampedMentions) pluginChatMentions.value = clampedMentions;
   };
   ac.signal.addEventListener('abort', clearChatUnreadReg, { once: true });
 
-  viewsEl.addEventListener(
+  const onViewUnread = (ev: Event): void => {
+    const raw = (ev as CustomEvent<unknown>).detail;
+    if (!isRecord(raw) || raw['view'] !== 'chat') return;
+    const parsed = parseWorkbenchViewUnreadCount(raw['count']);
+    if (parsed === undefined) return;
+    const parsedMentions = parsed === null ? null : (parseWorkbenchViewUnreadCount(raw['mentions']) ?? 0);
+    const regSignal = raw['signal'] instanceof AbortSignal ? raw['signal'] : undefined;
+    setPluginChatUnread(parsed, parsedMentions, regSignal);
+  };
+  viewsEl.addEventListener(WORKBENCH_VIEW_UNREAD_EVENT, onViewUnread, { signal: ac.signal });
+  doc.addEventListener(
     WORKBENCH_VIEW_UNREAD_EVENT,
-    (ev) => {
-      const raw = (ev as CustomEvent<unknown>).detail;
-      if (!isRecord(raw) || raw['view'] !== 'chat') return;
-      const parsed = parseWorkbenchViewUnreadCount(raw['count']);
-      if (parsed === undefined) return;
-      const regSignal = raw['signal'] instanceof AbortSignal ? raw['signal'] : undefined;
-      setPluginChatUnread(parsed, regSignal);
-    },
+    (ev) => { if (ev.target === doc) onViewUnread(ev); },
     { signal: ac.signal },
   );
 
-  const activeViewActions = computed<readonly TopbarViewAction[]>(
-    () => viewToolbars.value[view.value]?.actions ?? EMPTY_VIEW_ACTIONS,
-  );
+  const isMobileThread = computed<boolean>(() => {
+    const p = params.value;
+    return p.view === 'chat' && resolveChatPageSearchScope({
+      thread: p.thread,
+      viewportWidth: viewportWidth.value,
+    }) === 'thread';
+  });
+  const pageSearchRouteKey = computed<string>(() => {
+    const p = params.value;
+    const threadMode = p.view === 'chat' && p.thread
+      ? (isMobileThread.value ? 'm' : (chatLayout.value.threadCollapsed ? 'c' : 'd'))
+      : '';
+    return [
+      p.view, p.channel, p.thread, threadMode, p.task, p.tab,
+      p.agent, p.human, p.pool, p.model, p.section, p.focus,
+    ].join('\0');
+  });
+  const pageSearchSyncVersion = computed<number>(() => state.sync.value.lastSeq);
+  const pageSearch = createWorkbenchPageSearch({
+    host: root,
+    shell,
+    topbar: topbarPane,
+    getViewRoot: () => {
+      const p = params.peek();
+      if (p.view === 'chat') {
+        return resolveChatPageSearchScope({
+          thread: p.thread,
+          viewportWidth: viewportWidth.peek(),
+          threadHidden: Boolean(threadPane.hidden),
+        }) === 'thread' ? threadPane : feedPane;
+      }
+      if (p.view === 'tasks') return tasksPane.hidden ? taskDetailPane : tasksPane;
+      if (p.view === 'flywheel') return flywheelPane;
+      if (p.view === 'agents') return agentsPane;
+      if (p.view === 'quota') return quotaPane;
+      return settingsPane;
+    },
+    getViewMeta: () => (isMobileThread.peek() ? THREAD_PAGE_SEARCH_META : PAGE_SEARCH_META[view.peek()]),
+    routeKey: pageSearchRouteKey,
+    syncVersion: pageSearchSyncVersion,
+    signal: ac.signal,
+  });
+
+  registerPageSearchHost(shell, (req) => {
+    const inThread = threadPane.contains(req.scopeRoot);
+    pageSearch.toggle({
+      trigger: req.trigger ?? null,
+      actionId: req.actionId ?? (inThread ? THREAD_PAGE_SEARCH_ACTION_ID : 'search-scope'),
+      filterBox: null,
+      scopeRoot: req.scopeRoot,
+      anchor: req.anchor ?? null,
+      meta: inThread ? THREAD_PAGE_SEARCH_META : PAGE_SEARCH_META[view.peek()],
+      syncTriggerAria: true,
+    });
+  }, ac.signal);
+
+  const threadSearchRev = signal(0);
+  if (typeof MutationObserver === 'function') {
+    const threadSearchObs = new MutationObserver(() => {
+      threadSearchRev.value = threadSearchRev.peek() + 1;
+    });
+    threadSearchObs.observe(threadPane, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-imp-page-search', 'data-filter-active'],
+    });
+    ac.signal.addEventListener('abort', () => threadSearchObs.disconnect(), { once: true });
+  }
+
+  const activeViewActions = computed<readonly TopbarViewAction[]>(() => {
+    const mobileThread = isMobileThread.value;
+    const threadFiltered = mobileThread
+      && (void threadSearchRev.value, void pageSearch.open.value, Boolean(findPageSearch(threadPane)?.filterActive?.value));
+    const raw = mobileThread
+      ? (threadFiltered ? THREAD_SEARCH_VIEW_ACTIONS_ACTIVE : THREAD_SEARCH_VIEW_ACTIONS)
+      : (viewToolbars.value[view.value]?.actions ?? EMPTY_VIEW_ACTIONS);
+    return bindPageSearchViewActions(raw, {
+      open: pageSearch.open.value,
+      activeActionId: pageSearch.activeActionId.value,
+      resolveControlled: (id) => (mobileThread ? null : doc.getElementById(id)),
+      onToggle: (req) => {
+        if (mobileThread) {
+          pageSearch.toggle({
+            trigger: req.trigger ?? null,
+            actionId: THREAD_PAGE_SEARCH_ACTION_ID,
+            filterBox: null,
+            scopeRoot: threadPane,
+            meta: THREAD_PAGE_SEARCH_META,
+          });
+          return;
+        }
+        pageSearch.toggle(req);
+      },
+    });
+  });
   const activeViewTabs = computed<TopbarViewTabs | null>(
     () => viewToolbars.value[view.value]?.tabs ?? null,
   );
@@ -4732,9 +8009,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     dispatcher,
     signal: ac.signal,
     updateAvailable: updateAvailableBuildId,
-    onReload: () => {
-      void hotReload.manualReload();
+    onReload: async () => {
+      await hotReload.manualReload();
+      return lastReloadTriggered;
     },
+    ...(hasSwitcher ? { onOpenSwitcher: () => platformAdapter.openInstanceSwitcher() } : {}),
     feedback: {
       enabled: feedbackEnabled,
       open: feedback.open,
@@ -4751,6 +8030,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     canGoBack,
     unreadMention,
     unreadCount: chatUnreadCount,
+    unreadMentionCount: chatUnreadMentionCount,
     pendingRestartCount,
     keyboardOpen,
     slots: chromeSlots,
@@ -4766,12 +8046,19 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   });
   omniboxHostEl = bottombar.omniboxHost;
 
+  const contextPrefill = computed<string>(() => {
+    const p = params.value;
+    if (p.view !== 'agents' || p.human || disabledPlugins.value.includes('swarm')) return '';
+    return resolveAgentMentionPrefill(p.agent || p.focus);
+  });
+
   const omnibox = mountWorkbenchOmnibox(bottombar.omniboxHost, {
     view,
     thread,
+    contextPrefill,
     chipDismissed,
     drafts,
-    outbox,
+    offline: settingsOffline,
     dispatcher,
     keyEngine,
     state,
@@ -4790,16 +8077,34 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     attachmentClient: {
       listItems: (source, query) => backend.listAttachmentSourceItems(source, query),
       attachItem: (source, itemId, sig) => backend.attachSourceItem(source, itemId, sig),
-      uploadFile: (source, file, sig) => backend.uploadSourceAttachment(source, file, sig),
+      uploadFile: (source, file, sig) => {
+        const key = omniboxRef ? omniboxTargetKey(omniboxRef.target.peek()) : 'omni';
+        return uploadOrStageAttachment(file, key, () => backend.uploadSourceAttachment(source, file, sig));
+      },
     },
-    uploadAttachment: (file) => backend.uploadBlob(file),
+    uploadAttachment: (file, draftKey) => {
+      const key = draftKey || (omniboxRef ? omniboxTargetKey(omniboxRef.target.peek()) : 'omni');
+      return uploadOrStageAttachment(file, key, () => backend.uploadBlob(file));
+    },
+    onRemoveAttachment: (att, draftKey) => {
+      void removeStagedDraftAttachment(state, activeOfflineCache, drafts, draftKey, att.blobId);
+    },
+    onPrepareSendAttachments: (atts) => prepareStagedAttachmentsForSend(state, activeOfflineCache, atts),
+    onSentAttachments: (atts, draftKey) => {
+      void releaseDraftAttachmentPins(activeOfflineCache, drafts, draftKey, atts);
+    },
+    onRestoreAttachments: (atts, draftKey) => {
+      void pinDraftAttachments(draftKey, atts);
+    },
     jumpToChat: (tid) => {
       if (tid) {
         setParams({ view: 'chat', thread: tid }, { history: 'push' });
       } else {
         navigateView('chat');
       }
-      queueMicrotask(() => omnibox.focus(false));
+      queueMicrotask(() => {
+        if (!shouldSuppressAutoFocus(win)) omnibox.focus(false);
+      });
     },
     signal: ac.signal,
   });
@@ -4904,6 +8209,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       door: 'two-way',
       capabilities: [],
       run: () => {
+        if (pageSearch.open.peek()) pageSearch.close(false);
         if (!omnibox.getDraftValue().trim()) {
           omnibox.element.openBrowse('?');
         } else {
@@ -4967,6 +8273,44 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       door: 'two-way',
       capabilities: [],
       run: () => { navigateView('chat'); },
+    },
+    {
+      id: 'workbench.view.tasks',
+      title: 'Go to Tasks',
+      description: 'Open the Tasks board and decision queue.',
+      category: 'Navigation',
+      door: 'two-way',
+      capabilities: [],
+      run: (args) => {
+        const focus = typeof args['focus'] === 'string' ? args['focus'].trim() : '';
+        const task = typeof args['task'] === 'string' ? args['task'].trim() : '';
+        navigateView('tasks', focus || task ? { focus, task } : undefined);
+      },
+    },
+    {
+      id: 'workbench.view.flywheel',
+      title: 'Go to Flywheel',
+      description: 'Open the Flywheel queueing pressure & throughput dashboard.',
+      category: 'Navigation',
+      door: 'two-way',
+      capabilities: [],
+      run: (args) => {
+        const winArg = typeof args['window'] === 'string' ? args['window'].trim() : '';
+        const scope = typeof args['scope'] === 'string' ? args['scope'].trim() : '';
+        const executor = typeof args['executor'] === 'string' ? args['executor'].trim() : '';
+        const source = typeof args['source'] === 'string' ? args['source'].trim() : '';
+        navigateView(
+          'flywheel',
+          winArg || scope || executor || source
+            ? {
+                ...(winArg ? { window: winArg } : {}),
+                ...(scope ? { scope } : {}),
+                ...(executor ? { executor } : {}),
+                ...(source ? { source } : {}),
+              }
+            : undefined,
+        );
+      },
     },
     {
       id: 'workbench.view.quota',
@@ -5045,7 +8389,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         const targetView: WorkbenchViewId = isWorkbenchViewId(rawView) ? rawView : cur.view;
         const patch: Partial<Record<keyof WorkbenchParams, string>> = {};
         for (const key of [
-          'channel', 'thread', 'tab', 'scope', 'window', 'focus', 'agent', 'pool', 'model', 'section', 'status', 'q', 'modified',
+          'channel', 'thread', 'task', 'tab', 'scope', 'executor', 'source', 'window', 'focus', 'agent', 'human', 'pool', 'model', 'section', 'status', 'q', 'filter', 'modified',
         ] as const) {
           const val = args[key];
           if (typeof val === 'string') patch[key] = val;
@@ -5153,7 +8497,20 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           ? Object.freeze({ kind: 'thread', threadId: replyTo, shortId: formatThreadShortId(replyTo) })
           : Object.freeze({ kind: 'omni' });
         if (body.trim().length === 0 && attachments.length === 0) return null;
-        return await outbox.enqueue({ target: sendTarget, body, mentions, attachments });
+        const clientOpId = typeof args['clientOpId'] === 'string' && args['clientOpId'].trim()
+          ? args['clientOpId'].trim()
+          : undefined;
+        const channel = typeof args['channel'] === 'string' && args['channel'].trim()
+          ? args['channel'].trim()
+          : undefined;
+        return await enqueueReplySend(state, {
+          target: sendTarget,
+          body,
+          mentions,
+          attachments,
+          ...(clientOpId ? { clientOpId } : {}),
+          ...(channel ? { channel } : {}),
+        });
       },
     },
     {
@@ -5210,7 +8567,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     {
       id: 'workbench.focus.set',
       title: 'Focus view or pane',
-      description: 'Jump focus to Chat, Quota, Guardrails, Agents, Settings, or Omnibox.',
+      description: 'Jump focus to Chat, Tasks, Quota, Guardrails, Agents, Settings, or Omnibox.',
       category: 'Navigation',
       door: 'read',
       capabilities: [],
@@ -5441,6 +8798,19 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   for (const spec of coreCommands) {
     dispatcher.registerCommand(null, spec, ac.signal);
   }
+  if (hasSwitcher) {
+    dispatcher.registerCommand(null, {
+      id: 'workbench.switch_server',
+      title: 'Switch server',
+      description: 'Open the companion app server switcher.',
+      category: 'Workbench',
+      door: 'two-way',
+      capabilities: [],
+      run: () => {
+        platformAdapter.openInstanceSwitcher();
+      },
+    }, ac.signal);
+  }
 
   // --- Strict 2-shortcut keymap (`{ 'Mod+Shift+f', 'Mod+Shift+p' }` ONLY by default) ---
   let bindingAbort: AbortController | null = null;
@@ -5476,7 +8846,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       ev.preventDefault();
       closeThread();
     } else if (
-      (p.view === 'agents' && (p.agent || p.focus))
+      (p.view === 'tasks' && (p.task || p.focus))
+      || (p.view === 'agents' && (p.agent || p.human || p.focus))
       || (p.view === 'quota' && (p.focus || p.pool || p.model))
     ) {
       ev.preventDefault();
@@ -5491,6 +8862,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       omnibox.focus(true);
     } else if (chord && chord === openFeedbackChord.peek()) {
       void feedback.openDialog();
+    } else if (detail?.key === 'Escape' && pageSearch.open.peek()) {
+      pageSearch.close(true);
     } else if (detail?.key === 'Escape' && params.peek().view === 'chat' && params.peek().thread) {
       closeThread();
     }
@@ -5498,17 +8871,26 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
 
   const refreshViewport = (): void => {
     const w = win?.innerWidth ?? 1440;
+    const kbThr = typeof shell.kbThreshold === 'number' ? shell.kbThreshold : KB_INSET_THRESHOLD_PX;
+    const kbOn = Boolean(shell.keyboardOpen?.peek?.()) || shell.hasAttribute('data-kb-open') || readInsetKbPx(doc, win, shell) >= kbThr;
     batch(() => {
       viewportWidth.value = w;
       viewportMode.value = resolveViewportTier(w);
-      keyboardOpen.value = readInsetKbPx(doc, win, shell) > 0;
+      keyboardOpen.value = kbOn;
     });
   };
   refreshViewport();
+  if (shell.keyboardOpen) {
+    effect(() => {
+      void shell.keyboardOpen.value;
+      untrack(refreshViewport);
+    }, { signal: ac.signal });
+  }
 
   if (win) {
     win.addEventListener('resize', refreshViewport, { signal: ac.signal, passive: true });
     win.visualViewport?.addEventListener('resize', refreshViewport, { signal: ac.signal, passive: true });
+    win.visualViewport?.addEventListener('scroll', refreshViewport, { signal: ac.signal, passive: true });
     win.addEventListener('error', (ev: ErrorEvent) => {
       pushError(ev.message || String(ev.error ?? 'Error'));
     }, { signal: ac.signal });
@@ -5517,21 +8899,54 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       pushError(r instanceof Error ? r.message : String(r ?? 'Unhandled rejection'));
     }, { signal: ac.signal });
     win.addEventListener('offline', () => {
+      sseLive = false;
       syncPhase.value = 'offline';
-      outbox.setOffline(true);
     }, { signal: ac.signal });
     win.addEventListener('online', () => {
+      if (forcedOffline) return;
       syncPhase.value = 'live';
-      outbox.setOffline(false);
-      void outbox.flush();
-      void feedback.flushQueue();
+      state.retryNow();
+      triggerStylesheetRecovery(true);
     }, { signal: ac.signal });
+    // `<link>` resource load errors do not bubble; capture them so failed stylesheets are recorded
+    // and recovered (and native iOS shell warming is notified when active).
+    win.addEventListener('error', (ev: Event) => {
+      cssRecovery.handleLinkError(ev.target);
+      if (!hasShellWarm) return;
+      const target = ev.target;
+      if (!(target instanceof Element)) return;
+      const tag = target.tagName;
+      if (tag !== 'SCRIPT' && tag !== 'LINK' && tag !== 'IMG') return;
+      const rawUrl = tag === 'LINK' ? target.getAttribute('href') : target.getAttribute('src');
+      if (rawUrl && classifyWarmAssetUrl(rawUrl, win.location?.origin ?? '', basePath, 'ui')) {
+        void iosWarmer?.reportNeedsRewarm('missing_asset');
+      }
+    }, { capture: true, signal: ac.signal });
+    if (isNativeHost) {
+      doc.addEventListener('click', (ev: MouseEvent) => {
+        if (ev.defaultPrevented || ev.button !== 0) return;
+        const anchor = ev.target instanceof Element ? ev.target.closest('a[href]') : null;
+        if (!(anchor instanceof HTMLAnchorElement)) return;
+        const decision = classifyNativeLinkClick(
+          anchor.getAttribute('href') ?? '',
+          anchor.getAttribute('target') ?? '',
+          anchor.hasAttribute('download'),
+          win.location?.origin ?? '',
+          basePath,
+        );
+        if (decision.action === 'allow') return;
+        ev.preventDefault();
+        if (decision.action === 'open' && ev.isTrusted) {
+          void platformAdapter.openExternal(decision.url);
+        }
+      }, { signal: ac.signal });
+    }
   }
 
   if (typeof MutationObserver === 'function') {
     const mo = new MutationObserver(() => refreshViewport());
     mo.observe(doc.documentElement, { attributes: true, attributeFilter: ['style'] });
-    mo.observe(shell, { attributes: true, attributeFilter: ['style'] });
+    mo.observe(shell, { attributes: true, attributeFilter: ['style', 'data-kb-open'] });
     ac.signal.addEventListener('abort', () => mo.disconnect(), { once: true });
   }
 
@@ -5547,7 +8962,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       btn.size = 'sm';
       btn.variant = 'ghost';
       btn.textContent = 'Open Settings';
-      btn.addEventListener('click', () => navigateView('settings', { section: 'plugins' }));
+      btn.addEventListener('click', () => navigateView('settings', { section: 'plugins', q: '' }));
       sc.append(btn);
     }
     wrap.append(sc);
@@ -5571,7 +8986,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const page = await fetchOlder({
         ...scope,
         cursor,
-        limit: hop === 0 && cursor !== null ? 50 : 100,
+        limit: 75,
         ...(viewer ? { viewerUserName: viewer } : {}),
         signal: reqSignal,
       });
@@ -5626,7 +9041,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (scroll.clientHeight <= 0) return;
       fallbackFeedAtBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
       if (fallbackFeedAtBottom && params.peek().view === 'chat') {
-        syncShellUnread(shellUnread.clear());
+        syncShellUnread(shellUnread.clearChannel(params.peek().channel));
       }
     }, { passive: true, signal: sig });
 
@@ -5636,7 +9051,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const roots = feedMessages.value.filter(
         (m) => !m.replyTo && (!q || m.body.toLowerCase().includes(q) || m.author.toLowerCase().includes(q)),
       );
-      const pending = outbox.items.value.filter((r) => r.target.kind === 'omni');
+      const pending = pendingReplyItems.value.filter((r) => r.target.kind === 'omni');
       const bootDone = bootstrapSettled.value;
       const moreAvail = feedHasMore.value;
       scroll.hasMore = !isSwarmDisabled && !q && bootDone && moreAvail && Boolean(backend.fetchOlderMessages);
@@ -5799,6 +9214,32 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     head.className = 'imp-wb-solo-thread-head';
     const title = doc.createElement('span');
     title.className = 'imp-wb-solo-thread-title';
+    defineIcon();
+    const searchBtn = doc.createElement('imp-button') as ImpButton;
+    searchBtn.size = 'sm';
+    searchBtn.variant = 'ghost';
+    searchBtn.iconOnly = true;
+    searchBtn.dataset['action'] = THREAD_PAGE_SEARCH_ACTION_ID;
+    searchBtn.setAttribute('aria-label', 'Search thread');
+    searchBtn.setAttribute('aria-haspopup', 'dialog');
+    searchBtn.setAttribute('aria-expanded', 'false');
+    searchBtn.setAttribute('aria-pressed', 'false');
+    const searchIcon = doc.createElement('imp-icon') as ImpIcon;
+    searchIcon.name = 'search';
+    searchIcon.setAttribute('aria-hidden', 'true');
+    searchBtn.appendChild(searchIcon);
+    searchBtn.addEventListener('imp-action', (ev) => {
+      ev.stopPropagation();
+      pageSearch.toggle({
+        trigger: searchBtn,
+        actionId: THREAD_PAGE_SEARCH_ACTION_ID,
+        filterBox: null,
+        scopeRoot: wrap,
+        anchor: head,
+        meta: THREAD_PAGE_SEARCH_META,
+        syncTriggerAria: true,
+      });
+    }, { signal: sig });
     const closeBtn = doc.createElement('imp-button') as ImpButton;
     closeBtn.size = 'sm';
     closeBtn.variant = 'ghost';
@@ -5806,7 +9247,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     closeBtn.setAttribute('aria-label', 'Close thread');
     closeBtn.textContent = '\u00d7';
     closeBtn.addEventListener('click', () => { closeThread(); });
-    head.append(title, closeBtn);
+    head.append(title, searchBtn, closeBtn);
 
     const scroll = doc.createElement('imp-scroll') as ImpScroll;
     scroll.className = 'imp-wb-solo-scroll';
@@ -5856,9 +9297,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (exhausted) threadExhausted.value = false;
       }
       scroll.hasMore = Boolean(tid && capped && !(threadChanged ? false : exhausted) && backend.fetchOlderMessages);
+      searchBtn.hidden = viewportWidth.value < MOBILE_BREAKPOINT_PX;
       title.textContent = 'Thread';
       const items = feedMessages.value.filter((m) => m.id === tid || m.replyTo === tid || m.threadId === tid);
-      const pending = outbox.items.value.filter((r) => r.target.kind === 'thread' && r.target.threadId === tid);
+      const pending = pendingReplyItems.value.filter((r) => r.target.kind === 'thread' && r.target.threadId === tid);
       untrack(() => {
         const prevTop = scroll.scrollTop;
         const atBottom = scroll.scrollHeight - scroll.clientHeight - prevTop <= 24;
@@ -5960,24 +9402,45 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     prev.abort.abort();
   };
 
-  const computeFeedbackAllowed = (snap: SettingsSnapshot | null, configOn: boolean): boolean => {
-    const scriptField = snap ? findSettingField(snap, 'ui.feedback.script') : null;
-    const hasScript = typeof scriptField?.effectiveValue === 'string' && scriptField.effectiveValue.trim().length > 0;
-    if (hasScript) return true;
-    return configOn && feedbackPluginEnabled && !disabledPlugins.peek().includes('feedback');
+  const computeFeedbackAllowed = (snap: SettingsSnapshot | null, configEnabled?: boolean): boolean => {
+    const pluginEnabled = feedbackPluginEnabled && !disabledPlugins.peek().includes('feedback');
+    if (!snap) {
+      return resolveFeedbackEnabled(null, {
+        pluginEnabled,
+        cachedDestination: readCachedFeedbackDestination(),
+        ...(configEnabled !== undefined ? { configEnabled } : {}),
+      });
+    }
+    const hasDestination = hasConfiguredFeedbackDestination(snap);
+    try {
+      if (hasDestination) win?.localStorage?.setItem(FEEDBACK_DESTINATION_STORAGE_KEY, '1');
+      else win?.localStorage?.removeItem(FEEDBACK_DESTINATION_STORAGE_KEY);
+      win?.localStorage?.removeItem('imp.wb.feedback_script.v1');
+    } catch { /* storage unavailable */ }
+    return resolveFeedbackEnabled(snap, {
+      pluginEnabled,
+      ...(configEnabled !== undefined ? { configEnabled } : {}),
+    });
   };
 
   const applySnapshot = (snap: SettingsSnapshot, initialHydrate: boolean, changedPaths?: readonly string[]): void => {
     settingsVersion.value = settingsVersion.peek() + 1;
+    let feedbackSynced = false;
     applyLiveSnapshotEffects(snap, {
       initialHydrate,
       ...(changedPaths ? { changedPaths } : {}),
       applyShortcuts: applyShortcutOverrides,
       setPendingRestart: (keys) => { pendingRestartKeys.value = keys; },
-      setFeedbackEnabled: (on) => { feedbackEnabled.value = computeFeedbackAllowed(snap, on); },
+      setFeedbackEnabled: (on) => {
+        feedbackSynced = true;
+        feedbackEnabled.value = computeFeedbackAllowed(snap, on);
+      },
       setFeedbackIncludeScreenshot: (on) => { feedbackIncludeShot.value = on; },
       setDraftLimit: (n) => { drafts.setLimit(n); },
     });
+    if (!feedbackSynced) {
+      feedbackEnabled.value = computeFeedbackAllowed(snap);
+    }
     if (!initialHydrate && changedPaths?.some((p) => p.startsWith('plugins.'))) {
       void refreshAttachmentSources();
     }
@@ -6001,7 +9464,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           });
         }
         doc.querySelector('meta[name="imp-user-name"]')?.setAttribute('content', nextUser);
-        syncMountedWidgetParams(params.peek());
+        const scopedParams = viewFilters.syncPrincipal(params.peek());
+        if (scopedParams) applySilentParams(scopedParams);
+        else syncMountedWidgetParams(params.peek());
       }
     }
     if (initialHydrate && !hadExplicitView) {
@@ -6012,15 +9477,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         isWorkbenchViewId(defView.effectiveValue) &&
         defView.effectiveValue !== 'chat'
       ) {
-        setParams({ view: defView.effectiveValue }, { history: 'replace' });
+        const initExtra = extractExplicitSearchFilterPatch(defView.effectiveValue, initialSearch);
+        navigateView(defView.effectiveValue, initExtra, { history: 'replace' });
       }
     }
   };
 
-  const inlinePluginManifest =
-    options.loadPlugins !== false && !options.backend?.fetchPluginManifest
-      ? readInlinePluginManifest(doc)
-      : null;
   const layoutIndexItems = signal<readonly OmniboxItem[]>([]);
   const registerManifestLayouts = (
     entries: readonly WorkbenchPluginEntry[],
@@ -6074,10 +9536,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (inlinePluginManifest.attachmentSources !== undefined) {
       manifestAttachmentSources.value = Object.freeze([...inlinePluginManifest.attachmentSources]);
     }
-    if (inlinePluginManifest.disabled.includes('feedback')) {
-      feedbackPluginEnabled = false;
-      feedbackEnabled.value = computeFeedbackAllowed(settingsSnapshot.peek(), false);
-    }
+    feedbackPluginEnabled = !inlinePluginManifest.disabled.includes('feedback');
+    feedbackEnabled.value = computeFeedbackAllowed(settingsSnapshot.peek());
   }
   const layoutOmniboxProvider: OmniboxProvider = {
     id: 'workbench.omnibox.layouts',
@@ -6087,7 +9547,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   extraProviders.value = Object.freeze([layoutOmniboxProvider, ...extraProviders.peek()]);
   const hasInlineSwarmEntry = Boolean(
     inlinePluginManifest?.enabled.some(
-      (e) => e.name === 'swarm' && e.entryUrl.startsWith('/plugin-assets/'),
+      (e) => e.name === 'swarm' && client.isPluginAssetUrl(e.entryUrl),
     ),
   );
   const hasSwarmPlugin = (): boolean =>
@@ -6101,19 +9561,60 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   let bootstrapNeedsMessagesRetry = false;
   let bootstrapIncludedMessages = false;
 
+  const cacheSettingsSnapshot = (snap: SettingsSnapshot): void => {
+    if (!offlineCache || signedOut) return;
+    void offlineCache.putPage({
+      key: snapPageKey('settings'),
+      scopeKey: 'snap',
+      kind: 'snap',
+      schemaVersion: knownSchemaVersion,
+      payload: redactSettingsForCache(snap) as unknown as JsonValue,
+    }).catch(() => false);
+  };
+  const readCachedSettings = async (): Promise<SettingsSnapshot | null> => {
+    if (!offlineCache) return null;
+    const hit = await offlineCache.getPage<unknown>(snapPageKey('settings')).catch(() => null);
+    if (!hit || !isRecord(hit.payload) || !Array.isArray(hit.payload['sections'])) return null;
+    return hit.payload as unknown as SettingsSnapshot;
+  };
+  const settingsApi = {
+    ...backend.settings,
+    async getSettings(): Promise<SettingsSnapshot> {
+      try {
+        const snap = await backend.settings.getSettings();
+        cacheSettingsSnapshot(snap);
+        return snap;
+      } catch (err) {
+        const cached = await readCachedSettings();
+        if (cached) return cached;
+        throw err;
+      }
+    },
+  };
+
   const hydrateSettings = (): Promise<SettingsSnapshot | null> => {
     if (settingsInflight) return settingsInflight;
     const g = ++settingsInflightGen;
     const run = (async (): Promise<SettingsSnapshot | null> => {
       try {
+        if (settingsSnapshot.peek() === null && offlineCache) {
+          const cached = await readCachedSettings();
+          if (ac.signal.aborted) return null;
+          if (cached && settingsSnapshot.peek() === null) {
+            settingsSnapshot.value = cached;
+            applySnapshot(cached, true);
+          }
+          if (isClientOffline()) return settingsSnapshot.peek();
+        }
         const snap = await backend.settings.getSettings();
         if (ac.signal.aborted) return null;
+        cacheSettingsSnapshot(snap);
         const first = settingsSnapshot.peek() === null;
         settingsSnapshot.value = snap;
         applySnapshot(snap, first);
         return snap;
       } catch {
-        return null;
+        return settingsSnapshot.peek();
       } finally {
         if (settingsInflightGen === g) settingsInflight = null;
       }
@@ -6131,11 +9632,16 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     try {
       const snap = await backend.settings.getSettings();
       if (ac.signal.aborted || pendingSettingWrites > 0) return;
+      cacheSettingsSnapshot(snap);
       settingsSnapshot.value = snap;
       applySnapshot(snap, false, changed);
       void mountedSettings?.refreshRawIfOpen();
+      void mountedSettings?.refreshDevices({
+        reprobe: changed.length === 0 || changed.includes('ui.device_auth'),
+        silent: true,
+      });
     } catch {
-      // Ignore transient error.
+      // Ignore transient error; keep cached snapshot rendered.
     }
   };
 
@@ -6288,7 +9794,109 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     };
   };
 
+  const readQueuedCount = (track: boolean): number => {
+    const sync = track ? state.sync.value : state.sync.peek();
+    const vis = sync.visiblePendingCount;
+    return typeof vis === 'number' && Number.isFinite(vis)
+      ? vis
+      : (track ? state.outbox.value : state.outbox.peek())
+          .filter((e) => (e.status === 'queued' || e.status === 'inflight') && e.quiet !== true).length;
+  };
+
+  if (isNativeHost || hasShellWarm) {
+    iosWarmer = createIosShellWarmer<WorkbenchPluginManifest>({
+      platform: platformAdapter,
+      origin: win?.location?.origin ?? '',
+      basePath,
+      instanceId,
+      liveUiVersion: loadedUiBuildId,
+      hotReload: isHotReload,
+      getSchemaVersion: () => knownSchemaVersion,
+      isOnline: () => !isClientOffline(),
+      fetch: (url, init) => client.fetch(url, init),
+      fetchManifest: () => backend.fetchPluginManifest(),
+      persistManifest: (mf, ctx) =>
+        persistPluginManifest(mf, true, [ctx.priorWarmedVersion, ctx.liveVersion, mf.uiVersion]),
+      pruneManifests: (keep) => (!signedOut && offlineCache ? offlineCache.prunePluginManifests(keep) : Promise.resolve(0)),
+      onUpdateReady: (ver) => {
+        updateAvailableBuildId.value = ver;
+      },
+      signal: ac.signal,
+    });
+    stopQueuedCountEffect = effect(() => {
+      iosWarmer?.reportQueuedCount(readQueuedCount(true));
+    });
+    nativeBridge = attachNativePlatformBridge({
+      platform: platformAdapter,
+      warmer: iosWarmer,
+      rootStyle: doc.documentElement?.style ?? null,
+      onInsetsApplied: () => {
+        shell.measure();
+        refreshViewport();
+      },
+      getQueuedCount: () => readQueuedCount(false),
+      isOnline: () => (win?.navigator ? win.navigator.onLine !== false : true),
+      ...(nativeRefreshSession ? { refreshSession: nativeRefreshSession } : {}),
+      onFlushState: () => {
+        omniboxRef?.flushActiveDraft();
+        void state.flushCheckpoint().catch(() => undefined);
+      },
+      onPauseSse: () => {
+        sseLive = false;
+        storeTransport?.pause();
+      },
+      onNetworkState: (online) => {
+        if (online) {
+          if (syncPhase.peek() === 'offline') syncPhase.value = 'reconnecting';
+          state.retryNow();
+        } else {
+          sseLive = false;
+          syncPhase.value = 'offline';
+          emitTransportStatus?.('offline');
+        }
+      },
+      onReopenSse: (sessionRefreshed) => {
+        if (sessionRefreshed || (hasNativeAuth && state.sync.peek().authRequired)) {
+          storeTransport?.resumeAuth();
+          state.resumeAuth();
+        } else {
+          storeTransport?.reopen();
+        }
+      },
+      onDrainOutbox: () => {
+        for (const entry of state.outbox.peek()) {
+          if (entry.status === 'unknown') {
+            void state.checkUnknown(entry.clientOpId).catch(() => undefined);
+          }
+        }
+        state.retryNow();
+      },
+      onResumeWarm: () => {
+        void hotReload.checkVersionOnResume();
+        if (liveSync && win) iosWarmer?.schedule({ reason: 'resume', forceFetch: true });
+      },
+      onDeepLink: (patch) => {
+        const { view: targetView, ...extra } = patch;
+        if (Object.keys(extra).length > 0) {
+          setParams(
+            {
+              ...extra,
+              ...(targetView === 'chat' && patch.channel !== undefined && patch.thread === undefined ? { thread: '' } : {}),
+              view: targetView,
+            },
+            { history: 'push' },
+          );
+        } else {
+          navigateView(targetView);
+        }
+      },
+      signal: ac.signal,
+    });
+  }
+
   const handle: WorkbenchHandle = {
+    client,
+    platformAdapter,
     shell,
     params,
     view,
@@ -6303,7 +9911,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     bottombar,
     omnibox,
     drafts,
-    outbox,
     feedback,
     settingsSnapshot,
     disabledPlugins,
@@ -6327,11 +9934,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     activeBindings,
     applyShortcutOverrides,
     setOnline: (online) => {
+      forcedOffline = !online;
+      if (!online) sseLive = false;
       syncPhase.value = online ? 'live' : 'offline';
-      outbox.setOffline(!online);
+      emitTransportStatus?.(online ? 'live' : 'offline');
       if (online) {
-        void outbox.flush();
-        void feedback.flushQueue();
+        state.retryNow();
       }
     },
     hydrateSettings,
@@ -6342,27 +9950,72 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       canGoBack: canGoBack.peek(),
       builtinBindings: activeBindings('builtin'),
       userBindings: userBindings.peek(),
-      pendingOutbox: outbox.queuedCount.peek() + state.outbox.peek().length,
+      pendingOutbox: state.outbox.peek().filter((e) => e.status !== 'acked').length,
       pendingRestartKeys: [...pendingRestartKeys.peek()],
       disabledPlugins: [...disabledPlugins.peek()],
       drivables: drivables.enumerate(),
     }),
+    offlineCache,
+    async signOut(soOpts) {
+      if (signedOut) return;
+      signedOut = true;
+      const wasOffline = isClientOffline();
+      const idbFactory = (() => { try { return win?.indexedDB ?? null; } catch { return null; } })();
+      await performInstanceSignOut({
+        instanceId,
+        basePath,
+        unregisterSw: soOpts?.disconnect === true,
+        indexedDB: idbFactory,
+        localStorage: safeLocalStorage,
+        sessionStorage: safeSessionStorage,
+        serviceWorker: win?.navigator?.serviceWorker ?? null,
+        caches: win?.caches ?? null,
+        offlineCache,
+        onFenceAndClear: () => {
+          // Use destroy() (state.dispose() -> wipe()) rather than state.purgeAll() so sibling
+          // subpath instances' sessionStorage keys are preserved; purgeInstance wipes this instance.
+          clearPersistedAndActiveFilters(!idbStorage);
+          handle.destroy();
+        },
+        logoutFetch: (sig) => client.fetch('/api/auth/logout', { method: 'POST', signal: sig }),
+        ...(hasNativeAuth ? { platformSignOut: () => platformAdapter.auth.signOut() } : {}),
+      });
+      if (soOpts?.navigate === false) return;
+      if (!hasNativeAuth && !wasOffline && win && !options.url) {
+        try { win.location.replace(`${basePath}/`); return; } catch { /* fall through */ }
+      }
+      renderSignedOutScreen();
+    },
     destroy() {
       if (ac.signal.aborted) return;
       for (const id of [...mountedSlots.keys()]) unmountSlot(id);
       mountedSettings = null;
       stopLayoutEffect();
+      stopQueuedCountEffect?.();
+      stopQueuedCountEffect = null;
+      nativeBridge?.dispose();
+      nativeBridge = null;
+      iosWarmer?.dispose();
+      iosWarmer = null;
       bindingAbort?.abort();
       drafts.dispose();
-      outbox.dispose();
       stopThemeSub();
+      swHandle?.dispose();
+      swHandle = null;
+      if (offlineCache) {
+        offlineCache.revokeAllBlobUrls();
+        const g = globalThis as Record<symbol, unknown>;
+        if (g[OFFLINE_CACHE_SYMBOL] === offlineCache) delete g[OFFLINE_CACHE_SYMBOL];
+      }
       state.dispose();
+      idbStorage?.close();
       storeTransport?.close();
       ac.abort();
       shell.remove();
       confirmGate.remove();
     },
   };
+  destroySelf = () => handle.destroy();
 
   drivables.attachDrivable(shell, {
     kind: 'workbench',
@@ -6372,7 +10025,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       view: params.peek().view,
       thread: params.peek().thread,
       canGoBack: canGoBack.peek(),
-      pendingOutbox: outbox.queuedCount.peek() + state.outbox.peek().length,
+      pendingOutbox: state.outbox.peek().filter((e) => e.status !== 'acked').length,
       pendingRestartCount: pendingRestartCount.peek(),
     }),
   }, { signal: ac.signal });
@@ -6425,16 +10078,50 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     untrack(() => {
     shell.dataset['view'] = p.view;
     shell.dataset['viewportMode'] = mode;
-
-    chatSplit.hidden = p.view !== 'chat';
-    quotaPane.hidden = p.view !== 'quota';
-    agentsPane.hidden = p.view !== 'agents';
-    settingsPane.hidden = p.view !== 'settings';
+    if (pluginsDone && shell.dataset['pluginsPending']) {
+      if (pluginsPendingTimer !== null) { clearTimeout(pluginsPendingTimer); pluginsPendingTimer = null; }
+      delete shell.dataset['pluginsPending'];
+    }
+    if (bootThreadId && p.thread === bootThreadId) {
+      threadPane.dataset['bootThread'] = 'true';
+    } else if (bootThreadId) {
+      bootThreadId = '';
+      delete threadPane.dataset['bootThread'];
+    }
 
     const hasThread = p.thread.length > 0;
     const mobileThread = hasThread && w < MOBILE_BREAKPOINT_PX;
     const drawerThread = hasThread && w >= MOBILE_BREAKPOINT_PX && w < DRAWER_BREAKPOINT_PX;
     const desktopSplit = hasThread && !mobileThread && !drawerThread;
+    const feedHidden = p.view !== 'chat' || mobileThread;
+    const feedKey = chatFeedKey(p);
+    const feedHost = feedSlot.querySelector<FeedScrollHost>('imp-feed');
+    if (!lastFeedHidden && (feedHidden || desktopSplit !== lastDesktopSplit)) {
+      feedHost?.saveScroll?.();
+      if (feedHidden) lastHiddenFeedKey = lastVisibleFeedKey === feedKey ? lastVisibleFeedKey : '';
+    } else if (lastFeedHidden && feedHidden && lastHiddenFeedKey !== null && lastHiddenFeedKey !== feedKey) {
+      lastHiddenFeedKey = '';
+    }
+
+    chatSplit.hidden = p.view !== 'chat';
+    tasksSplit.hidden = p.view !== 'tasks';
+    flywheelPane.hidden = p.view !== 'flywheel';
+    quotaPane.hidden = p.view !== 'quota';
+    agentsPane.hidden = p.view !== 'agents';
+    settingsPane.hidden = p.view !== 'settings';
+
+    const hasTask = p.task.length > 0;
+    const mobileTask = hasTask && w < MOBILE_BREAKPOINT_PX;
+    const drawerTask = hasTask && w >= MOBILE_BREAKPOINT_PX && w < DRAWER_BREAKPOINT_PX;
+    tasksSplit.dataset['taskHidden'] = hasTask ? 'false' : 'true';
+    taskDetailPane.dataset['taskHidden'] = hasTask ? 'false' : 'true';
+    taskDetailPane.hidden = !hasTask;
+    taskDetailPane.inert = !hasTask;
+    tasksSplit.dataset['mobileTask'] = mobileTask ? 'true' : 'false';
+    tasksSplit.dataset['drawerTask'] = drawerTask ? 'true' : 'false';
+    taskDetailPane.dataset['wbPeeking'] = drawerTask ? 'true' : 'false';
+    tasksSplit.setAttribute('collapsed', hasTask ? '' : '1');
+
     const swapped = desktopSplit && !layout.floating && layout.swapped;
     const floating = desktopSplit && layout.floating;
     const collapsedByUser = desktopSplit && !floating && layout.threadCollapsed;
@@ -6442,7 +10129,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (swapped) {
       if (chatSplit.firstElementChild !== threadPane) chatSplit.insertBefore(threadPane, feedPane);
     } else if (chatSplit.firstElementChild !== feedPane) {
+      const swapSnap = feedHost?.saveScroll?.() ?? null;
       chatSplit.insertBefore(feedPane, threadPane);
+      if (swapSnap) feedHost?.restoreScroll?.(swapSnap);
     }
 
     const threadIdx = swapped ? 0 : 1;
@@ -6450,19 +10139,27 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const b = Math.round((1 - a) * 1000) / 1000;
     applyingLayoutAttr = true;
     try {
-      chatSplit.collapsible = swapped ? [true, false] : [false, true];
-      chatSplit.setAttribute('min-px', swapped ? '300 360' : '360 300');
-      chatSplit.setAttribute('sizes', `${a} ${b}`);
+      const hideThread = !hasThread || collapsedByUser;
       chatSplit.dataset['swapped'] = swapped ? 'true' : 'false';
       chatSplit.dataset['floating'] = floating ? 'true' : 'false';
       chatSplit.dataset['threadHidden'] = hasThread ? 'false' : 'true';
       threadPane.dataset['threadHidden'] = hasThread ? 'false' : 'true';
       threadPane.dataset['wbFloating'] = floating ? 'true' : 'false';
-      threadPane.hidden = !hasThread || collapsedByUser;
-      threadPane.inert = !hasThread || collapsedByUser;
+      threadPane.hidden = hideThread;
+      threadPane.inert = hideThread;
       chatSplit.dataset['mobileThread'] = mobileThread ? 'true' : 'false';
       chatSplit.dataset['drawerThread'] = drawerThread ? 'true' : 'false';
       threadPane.dataset['wbPeeking'] = drawerThread ? 'true' : 'false';
+      chatSplit.collapsible = swapped ? [true, false] : [false, true];
+      chatSplit.setAttribute('min-px', swapped ? '300 360' : '360 300');
+      if (!hideThread) {
+        const curSizes = chatSplit.sizes;
+        if (curSizes.length !== 2 || curSizes[0] !== a || curSizes[1] !== b) {
+          chatSplit.sizes = [a, b];
+        }
+      } else {
+        chatSplit.setAttribute('sizes', `${a} ${b}`);
+      }
       chatSplit.setAttribute(
         'collapsed',
         hasThread && !collapsedByUser ? '' : String(threadIdx),
@@ -6472,6 +10169,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
     peekEdgeBtn.hidden = !(p.view === 'chat' && collapsedByUser);
     peekEdgeBtn.dataset['side'] = swapped ? 'start' : 'end';
+    if (
+      (lastFeedHidden && !feedHidden && (lastHiddenFeedKey === null || lastHiddenFeedKey === feedKey)) ||
+      (!lastFeedHidden && !feedHidden && desktopSplit !== lastDesktopSplit && lastVisibleFeedKey === feedKey)
+    ) {
+      feedHost?.restoreScroll?.();
+    }
+    lastFeedHidden = feedHidden;
+    lastDesktopSplit = !feedHidden && desktopSplit;
+    if (!feedHidden) lastVisibleFeedKey = feedKey;
 
     if (p.view === 'chat') {
       const isSwarmDisabled = disabled.includes('swarm');
@@ -6491,6 +10197,60 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       } else {
         unmountSlot('swarm.thread');
         threadSlot.replaceChildren();
+      }
+    } else if (p.view === 'tasks') {
+      const isDisabled = disabled.includes('tasks');
+      if (reg['tasks.board'] !== undefined || pluginsDone || isDisabled) {
+        ensureSlotMounted('tasks.board', tasksSlot, (h) => {
+          mountPlaceholder(
+            h,
+            isDisabled ? 'Tasks disabled' : 'Tasks',
+            isDisabled
+              ? 'Enable the tasks plugin in Settings to view active tasks and decision queues.'
+              : 'No tasks board widget registered yet.',
+            isDisabled,
+          );
+        }, isDisabled ? 'disabled' : 'enabled');
+      } else if (mountedSlots.has('tasks.board')) {
+        unmountSlot('tasks.board');
+        tasksSlot.replaceChildren();
+      }
+      if (hasTask) {
+        if (reg['tasks.detail'] !== undefined || pluginsDone || isDisabled) {
+          ensureSlotMounted('tasks.detail', taskDetailSlot, (h) => {
+            mountPlaceholder(
+              h,
+              isDisabled ? 'Tasks disabled' : 'Task',
+              isDisabled
+                ? 'Enable the tasks plugin in Settings to inspect task details.'
+                : 'No task detail widget registered yet.',
+              isDisabled,
+            );
+          }, isDisabled ? 'disabled' : 'enabled');
+        } else if (mountedSlots.has('tasks.detail')) {
+          unmountSlot('tasks.detail');
+          taskDetailSlot.replaceChildren();
+        }
+      } else {
+        unmountSlot('tasks.detail');
+        taskDetailSlot.replaceChildren();
+      }
+    } else if (p.view === 'flywheel') {
+      const isDisabled = disabled.includes('flywheel');
+      if (reg['flywheel.dashboard'] !== undefined || pluginsDone || isDisabled) {
+        ensureSlotMounted('flywheel.dashboard', flywheelSlot, (h) => {
+          mountPlaceholder(
+            h,
+            isDisabled ? 'Flywheel disabled' : 'Flywheel',
+            isDisabled
+              ? 'Enable the flywheel plugin in Settings to view queueing pressure and throughput.'
+              : 'No flywheel dashboard telemetry loaded yet.',
+            isDisabled,
+          );
+        }, isDisabled ? 'disabled' : 'enabled');
+      } else if (mountedSlots.has('flywheel.dashboard')) {
+        unmountSlot('flywheel.dashboard');
+        flywheelSlot.replaceChildren();
       }
     } else if (p.view === 'quota') {
       const isDisabled = disabled.includes('models');
@@ -6533,17 +10293,38 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         }
         const sac = new AbortController();
         mountedSettings = mountWorkbenchSettings(settingsSlot, {
-          api: backend.settings,
+          api: settingsApi,
           snapshot: settingsSnapshot,
           query: settingsQuery,
           modifiedOnly: settingsModified,
           section: settingsSection,
+          syncPhase,
           drivables,
           initialLoad: initialSettingsPromise,
-          setQuery: (q) => setParams({ q }, { history: 'replace' }),
-          setModifiedOnly: (on) => setParams({ modified: on ? '1' : '' }, { history: 'replace' }),
-          setSection: (section) => setParams({ section }, { history: 'replace' }),
-          onSnapshotCommitted: (snap, changedPaths) => applySnapshot(snap, false, changedPaths),
+          offline: settingsOffline,
+          ...(hasShellWarm && iosWarmer ? {
+            offlineShell: {
+              state: iosWarmer.state,
+              clearShellCache: async () => {
+                if (isClientOffline()) {
+                  throw Object.assign(new Error('Online connection required to clear the app shell cache.'), { code: 'online_required' });
+                }
+                iosWarmer?.cancel();
+                await platformAdapter.offline.clearShellCache();
+                iosWarmer?.resetAfterClear();
+                if (win && !options.url && !ac.signal.aborted) {
+                  try { win.location.replace(`${basePath}/`); } catch { /* ignore */ }
+                }
+              },
+            },
+          } : {}),
+          setQuery: (q) => { if (params.peek().view === 'settings') setParams({ q }, { history: 'replace' }); },
+          setModifiedOnly: (on) => { if (params.peek().view === 'settings') setParams({ modified: on ? '1' : '' }, { history: 'replace' }); },
+          setSection: (section) => { if (params.peek().view === 'settings') setParams({ section }, { history: 'replace' }); },
+          onSnapshotCommitted: (snap, changedPaths) => {
+            cacheSettingsSnapshot(snap);
+            applySnapshot(snap, false, changedPaths);
+          },
           signal: sac.signal,
         });
         mountedSlots.set('workbench.settings', {
@@ -6553,6 +10334,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           fallbackKey: 'settings',
         });
       }
+    }
+    if (p.view !== 'settings') {
+      mountedSettings?.closePairingDialog();
     }
     });
   });
@@ -6566,53 +10350,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   }
   void hydrateBootstrap();
 
-  const hasPluginStylesheet = (pluginName: string, href: string): boolean => {
-    for (const el of Array.from(doc.head.querySelectorAll('link[data-imp-plugin-css]'))) {
-      if (
-        el instanceof HTMLLinkElement &&
-        el.dataset['impPluginCss'] === pluginName &&
-        (el.dataset['impPluginBundle'] === '1' || el.getAttribute('href') === href)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const ensurePluginStylesLoaded = (entry: WorkbenchPluginEntry): Promise<void> => {
-    const urls = entry.styleBundleUrl ? [entry.styleBundleUrl] : (entry.styleUrls ?? []);
-    const waits: Promise<void>[] = [];
-    for (const cssUrl of urls) {
-      if (!cssUrl.startsWith('/plugin-assets/') || hasPluginStylesheet(entry.name, cssUrl)) continue;
-      const link = doc.createElement('link');
-      link.rel = 'stylesheet';
-      link.href = cssUrl;
-      link.dataset['impPluginCss'] = entry.name;
-      if (entry.styleBundleUrl && cssUrl === entry.styleBundleUrl) {
-        link.dataset['impPluginBundle'] = '1';
-      }
-      if (win) {
-        waits.push(
-          new Promise<void>((resolve) => {
-            let settled = false;
-            const done = (): void => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              link.removeEventListener('load', done);
-              link.removeEventListener('error', done);
-              resolve();
-            };
-            const timer = setTimeout(done, 2500);
-            link.addEventListener('load', done, { once: true });
-            link.addEventListener('error', done, { once: true });
-          }),
-        );
-      }
-      doc.head.append(link);
-    }
-    return waits.length > 0 ? Promise.all(waits).then(() => {}) : Promise.resolve();
-  };
+  const ensurePluginStylesLoaded = (entry: WorkbenchPluginEntry): Promise<boolean> =>
+    cssRecovery.ensurePluginStyles(entry);
 
   const rawUiState = state as unknown as UiState;
   const widgetUiState: UiState = liveSync
@@ -6653,6 +10392,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   });
 
   const frameBridge: FrameHostBridge = {
+    client,
     dispatcher,
     confirm: (intent, sig) => confirmSeal.request(intent, sig),
   };
@@ -6726,9 +10466,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const pluginHost = Object.freeze({
     signal: ac.signal,
     document: doc,
+    client,
     state: widgetUiState,
+    offlineCache: activeOfflineCache,
     settingsVersion,
     routingVersion: settingsVersion,
+    quotaVersion,
+    catalogVersion,
+    getStoreId: () => 'default',
     getSetting: getSettingEffectiveValue,
     getViewerUserName: () => viewerUserName.peek(),
     frameBridge,
@@ -6750,6 +10495,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       };
     },
     registerOmniboxProvider: registerPluginOmniboxProvider,
+    registerActionExecutor(kind: string, fn: OutboxActionExecutor, sig?: AbortSignal): () => void {
+      return state.registerActionExecutor(kind, fn, sig ?? ac.signal);
+    },
     registerChromeWidget(descriptor: {
       readonly kind?: string;
       readonly widgetId?: string;
@@ -6835,7 +10583,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       });
     },
     clearDraft(key: string): void {
+      const prevAtts = drafts.get(key).attachments;
       drafts.clear(key);
+      for (const att of prevAtts) {
+        void removeStagedDraftAttachment(state, activeOfflineCache, drafts, key, att.blobId);
+      }
     },
     insertMention(agentId: string): void {
       const clean = agentId.trim().replace(/^@+/, '');
@@ -6874,7 +10626,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           paneId,
           root: slotHost,
           signal: ctx.signal,
-          params: paramsToJsonObject(params.peek()),
+          params: paramsToJsonObject(params.peek(), kind),
         }).then((mw) => {
           if (ctx.signal.aborted) {
             mw.unmount();
@@ -6882,7 +10634,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           }
           mounted = mw;
           activeWidgetHandles.set(paneId, mw);
-          mw.setParams(paramsToJsonObject(params.peek()));
+          mw.setParams(paramsToJsonObject(params.peek(), mw.kind));
         }).catch((err: unknown) => {
           pushError(`widget ${kind}: ${err instanceof Error ? err.message : String(err)}`);
         });
@@ -6909,36 +10661,56 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const pluginPriority = (name: string): number => {
       const activeView = params.peek().view;
       if ((activeView === 'chat' || activeView === 'agents') && name === 'swarm') return 0;
+      if (activeView === 'tasks' && name === 'tasks') return 0;
+      if (activeView === 'flywheel' && name === 'flywheel') return 0;
       if (activeView === 'quota' && name === 'models') return 0;
       return 1;
     };
-    const loadAndRegisterEntries = async (entries: readonly WorkbenchPluginEntry[]): Promise<void> => {
+    const loadAndRegisterEntries = async (
+      entries: readonly WorkbenchPluginEntry[],
+    ): Promise<{ readonly failedPrimary: boolean; readonly failedSecondary: boolean }> => {
+      if (ac.signal.aborted) return { failedPrimary: false, failedSecondary: false };
+      // Workbench's JS is already mounted, so skip re-importing its entryUrl, but always ensure
+      // its own stylesheet is present and loaded (covers static-shell boots and dropped SSR CSS).
+      const wbEntry = entries.find((e) => e.name === 'workbench');
+      const wbCssReady = wbEntry ? ensurePluginStylesLoaded(wbEntry) : Promise.resolve(true);
       const pending = entries
-        .filter((e) => e.name !== 'workbench' && e.entryUrl.startsWith('/plugin-assets/') && !loadedPlugins.has(e.name))
+        .filter((e) => e.name !== 'workbench' && client.isPluginAssetUrl(e.entryUrl) && !loadedPlugins.has(e.name))
         .sort((a, b) => pluginPriority(a.name) - pluginPriority(b.name) || a.name.localeCompare(b.name));
-      if (pending.length === 0 || ac.signal.aborted) return;
+      if (pending.length === 0) {
+        await wbCssReady;
+        return { failedPrimary: false, failedSecondary: false };
+      }
       for (const entry of pending) loadedPlugins.add(entry.name);
       // Import all enabled plugin modules (and any unlinked stylesheets) in parallel, then commit
       // registrations in one atomic reactive batch so plugins never serialize on network RTTs.
-      const settled = await Promise.all(
-        pending.map(async (entry) => {
-          const cssReady = ensurePluginStylesLoaded(entry);
-          try {
-            const [mod] = await Promise.all([import(entry.entryUrl) as Promise<unknown>, cssReady]);
-            return { entry, mod, err: null as unknown };
-          } catch (err: unknown) {
-            await cssReady;
-            return { entry, mod: null as unknown, err };
-          }
-        }),
-      );
-      if (ac.signal.aborted) return;
+      const [, settled] = await Promise.all([
+        wbCssReady,
+        Promise.all(
+          pending.map(async (entry) => {
+            const cssReady = ensurePluginStylesLoaded(entry);
+            try {
+              const [mod] = await Promise.all([import(entry.entryUrl) as Promise<unknown>, cssReady]);
+              return { entry, mod, err: null as unknown };
+            } catch (err: unknown) {
+              await cssReady;
+              return { entry, mod: null as unknown, err };
+            }
+          }),
+        ),
+      ]);
+      if (ac.signal.aborted) return { failedPrimary: false, failedSecondary: false };
+      let failedPrimary = false;
+      let failedSecondary = false;
       batch(() => {
         for (const { entry, mod, err } of settled) {
           if (ac.signal.aborted) return;
           if (err !== null) {
             loadedPlugins.delete(entry.name);
+            if (pluginPriority(entry.name) === 0) failedPrimary = true;
+            else failedSecondary = true;
             pushError(`plugin ${entry.name}: ${err instanceof Error ? err.message : String(err)}`);
+            void iosWarmer?.reportNeedsRewarm('missing_asset');
             continue;
           }
           if (!isRecord(mod)) continue;
@@ -6966,7 +10738,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                 scopedHost,
               );
               bridgeRegisteredWidgets(before);
-            } else if (typeof mod['registerWorkbenchPlugin'] === 'function') {
+            }
+            if (typeof mod['registerWorkbenchPlugin'] === 'function') {
               const gatedHandle: WorkbenchHandle = optedIn
                 ? handle
                 : Object.freeze({
@@ -6986,7 +10759,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                       });
                     },
                   });
-              (mod['registerWorkbenchPlugin'] as (wb: WorkbenchHandle) => void)(gatedHandle);
+              const cleanup = (mod['registerWorkbenchPlugin'] as (wb: WorkbenchHandle) => unknown)(gatedHandle);
+              if (typeof cleanup === 'function') {
+                ac.signal.addEventListener('abort', () => { (cleanup as () => void)(); }, { once: true });
+              }
             } else if (isRecord(mod['workbenchPlugin'])) {
               const rawContrib = mod['workbenchPlugin'] as unknown as WorkbenchPluginContribution;
               const gatedContrib: WorkbenchPluginContribution = optedIn
@@ -7010,14 +10786,101 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           }
         }
       });
+      return { failedPrimary, failedSecondary };
     };
+
+    const collectPrecacheAssets = (mf: WorkbenchPluginManifest): string[] => {
+      const set = new Set<string>(mf.uiAssets ?? []);
+      for (const entry of mf.enabled) {
+        for (const u of entry.assetUrls ?? []) set.add(u);
+      }
+      return [...set];
+    };
+    const ensureSwAndPrecache = async (seed: WorkbenchPluginManifest | null, forceFetch = false): Promise<void> => {
+      if (!liveSync || !win || signedOut || ac.signal.aborted || isHotReload) return;
+      if (!swHandle) {
+        try {
+          swHandle = await registerServiceWorker({
+            scriptUrl: `${basePath}/sw.js`,
+            scope: `${basePath}/`,
+            instanceId,
+            origin: win.location?.origin,
+            hotReload: isHotReload,
+            serviceWorker: win.navigator?.serviceWorker ?? null,
+            caches: win.caches ?? null,
+            signal: ac.signal,
+            onUpdateReady: (ver) => {
+              stagedSwVersion = ver;
+              updateAvailableBuildId.value = ver;
+            },
+            onAuthPurged: handleRemotePurge,
+          });
+        } catch {
+          return;
+        }
+      }
+      if (!swHandle.supported || signedOut || ac.signal.aborted) return;
+      let mf = !forceFetch && seed?.uiAssets?.length ? seed : null;
+      if (!mf) {
+        if (isClientOffline()) return;
+        const fetched = await backend.fetchPluginManifest();
+        if (signedOut || ac.signal.aborted || fetched.ok === false || !fetched.uiAssets?.length) return;
+        mf = fetched;
+      }
+      const ver = mf.uiVersion || loadedUiBuildId;
+      const shellUrl = mf.shellUrl || `${basePath}/shell.html`;
+      const assets = collectPrecacheAssets(mf);
+      if (!assets.length) return;
+      const isCurrent = ver === loadedUiBuildId;
+      const ok = await swHandle.precache(ver, assets, shellUrl, isCurrent);
+      if (ok && !signedOut && !ac.signal.aborted) {
+        await persistPluginManifest(mf, isCurrent);
+      }
+    };
+    triggerSwPrecache = (forceFetch = false) => ensureSwAndPrecache(null, forceFetch);
 
     const manifestPromise = inlinePluginManifest
       ? Promise.resolve(inlinePluginManifest)
-      : backend.fetchPluginManifest();
+      : backend.fetchPluginManifest().then(async (mf) => {
+          if (mf.ok !== false || !offlineCache) return mf;
+          const verCached = loadedUiBuildId
+            ? await offlineCache.getPage<unknown>(snapPageKey(`mvp_plugins:${loadedUiBuildId}`)).catch(() => null)
+            : null;
+          const cached = verCached ?? await offlineCache.getPage<unknown>(snapPageKey('mvp_plugins')).catch(() => null);
+          if (!cached || !isRecord(cached.payload)) return mf;
+          const parsed = parseWorkbenchPluginManifest(cached.payload, client);
+          if (initialBuildMeta && parsed.uiVersion !== initialBuildMeta) return mf;
+          if (initialManifestMeta && parsed.assetManifestHash !== initialManifestMeta) return mf;
+          return parsed;
+        });
     void manifestPromise
       .then(async (manifest) => {
         if (ac.signal.aborted) return;
+        // On native iOS, /shell.html is loaded exclusively for cold offline boot (including
+        // when Wi-Fi is up and the 3s probe timed out); native ignores `failed` when online.
+        const manifestVersionMismatch = isStaticShell && (
+          (Boolean(initialBuildMeta) && Boolean(manifest.uiVersion) && manifest.uiVersion !== initialBuildMeta)
+          || (Boolean(initialManifestMeta) && Boolean(manifest.assetManifestHash) && manifest.assetManifestHash !== initialManifestMeta)
+        );
+        if (hasShellWarm && manifestVersionMismatch) {
+          await iosWarmer?.reportFailed('version_mismatch', loadedUiBuildId);
+          return;
+        }
+        manifestLoadedForCss = true;
+        cssRecovery.setManifest(manifest);
+        if (hasShellWarm && !isStaticShell && liveSync) {
+          void platformAdapter.offline.getWarmPolicy().then(
+            (pol) => {
+              void persistPluginManifest(manifest, true, [pol.warmedUiVersion, manifest.uiVersion]);
+              if (pol.warmedSchemaVersion !== null && knownSchemaVersion > pol.warmedSchemaVersion) {
+                void iosWarmer?.reportSchemaVersion(knownSchemaVersion);
+              }
+            },
+            () => persistPluginManifest(manifest, true),
+          );
+        } else {
+          void persistPluginManifest(manifest, true);
+        }
         registerManifestLayouts(manifest.enabled, manifest.disabled);
         disabledPlugins.value = Object.freeze([...manifest.disabled]);
         if (manifest.attachmentSources !== undefined) {
@@ -7026,38 +10889,104 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           void refreshAttachmentSources();
         }
         feedbackPluginEnabled = !manifest.disabled.includes('feedback');
-        if (manifest.disabled.includes('feedback')) {
-          feedbackEnabled.value = computeFeedbackAllowed(settingsSnapshot.peek(), false);
+        feedbackEnabled.value = computeFeedbackAllowed(settingsSnapshot.peek());
+        const loadRes = await loadAndRegisterEntries(manifest.enabled);
+        if (ac.signal.aborted) return;
+        if (manifest.ok !== false && !loadRes.failedPrimary && !loadRes.failedSecondary) {
+          state.setActionsSettled(true);
         }
-        await loadAndRegisterEntries(manifest.enabled);
+        if (iosWarmer || nativeBridge) {
+          await state.ready.catch(() => undefined);
+          if (ac.signal.aborted) return;
+          if (hasShellWarm && isStaticShell && !bootSession && manifest.ok === false) {
+            await iosWarmer?.reportFailed('no_session', loadedUiBuildId);
+          } else if (hasShellWarm && manifestVersionMismatch) {
+            await iosWarmer?.reportFailed('version_mismatch', loadedUiBuildId);
+          } else if (hasShellWarm && isStaticShell && (manifest.ok === false || loadRes.failedPrimary)) {
+            await iosWarmer?.reportFailed('missing_asset', loadedUiBuildId);
+          } else {
+            if (hasShellWarm) {
+              await iosWarmer?.reportReady(loadedUiBuildId);
+              if (loadRes.failedPrimary || loadRes.failedSecondary) {
+                void iosWarmer?.reportNeedsRewarm('missing_asset');
+              }
+            }
+            nativeBridge?.markReady();
+          }
+        }
+        if (liveSync && win && !ac.signal.aborted) {
+          const schedule = (): void => {
+            void ensureSwAndPrecache(manifest, false);
+            iosWarmer?.schedule({
+              reason: 'idle',
+              manifest,
+              hintUiVersion: manifest.uiVersion || loadedUiBuildId,
+            });
+          };
+          const ric = (win as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
+          if (typeof ric === 'function') ric.call(win, schedule, { timeout: 2_000 });
+          else win.setTimeout(schedule, 250);
+        }
       })
       .catch((err: unknown) => {
         if (!ac.signal.aborted) {
           pushError(`plugins: ${err instanceof Error ? err.message : String(err)}`);
+          if (hasShellWarm && isStaticShell) {
+            void iosWarmer?.reportFailed('boot_error', loadedUiBuildId);
+          } else {
+            nativeBridge?.markReady();
+          }
         }
       })
       .finally(() => {
         if (ac.signal.aborted) return;
+        manifestLoadedForCss = true;
+        if (!cssRecovery.hasUnloadedCriticalStyles()) releaseCssBootHold();
+        if (win && cssRecovery.hasUnloadedStyles()) {
+          void cssRecovery.recover({ refreshManifest: true });
+        }
         if (!pluginsSettled.peek()) pluginsSettled.value = true;
         if (!widgetRegistry.peek()['swarm.feed'] && !bootstrapIncludedMessages) {
           void hydrateBootstrap();
         }
       });
-  } else if (typeof options.backend?.fetchAttachmentSources === 'function') {
-    void refreshAttachmentSources();
+    if (win && cssRecovery.hasUnloadedStyles()) {
+      void cssRecovery.recover();
+    }
+  } else {
+    queueMicrotask(() => {
+      if (!ac.signal.aborted) state.setActionsSettled(true);
+    });
+    if (win && cssRecovery.hasUnloadedStyles()) {
+      void cssRecovery.recover();
+    }
+    if (typeof options.backend?.fetchAttachmentSources === 'function') {
+      void refreshAttachmentSources();
+    }
+    if (iosWarmer || nativeBridge) {
+      void state.ready.catch(() => undefined).then(async () => {
+        if (ac.signal.aborted) return;
+        if (hasShellWarm) await iosWarmer?.reportReady(loadedUiBuildId);
+        nativeBridge?.markReady();
+      });
+    }
   }
 
   if (options.connectEvents !== false && !liveSync) {
     backend.subscribeEvents({
       onOpen: () => {
+        if (forcedOffline) return;
+        sseLive = true;
         syncPhase.value = 'live';
-        outbox.setOffline(false);
-        void outbox.flush();
-        void feedback.flushQueue();
+        emitTransportStatus?.('live');
+        state.retryNow();
+        triggerStylesheetRecovery(true);
       },
       onError: () => {
-        const offline = win?.navigator && win.navigator.onLine === false;
+        sseLive = false;
+        const offline = forcedOffline || (win?.navigator && win.navigator.onLine === false);
         syncPhase.value = offline ? 'offline' : 'reconnecting';
+        if (offline) emitTransportStatus?.('offline');
       },
       onEvent: (evt) => {
         if (typeof evt.seq === 'number' && evt.seq > lastSeq.peek()) {
@@ -7072,6 +11001,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               : [];
             applySnapshot(snap, false, changed);
             void mountedSettings?.refreshRawIfOpen();
+            void mountedSettings?.refreshDevices({
+              reprobe: evt.kind === 'resync' || changed.includes('ui.device_auth'),
+              silent: true,
+            });
           }).catch(() => { /* ignore transient error */ });
           if (evt.kind === 'resync') {
             void hydrateBootstrap();

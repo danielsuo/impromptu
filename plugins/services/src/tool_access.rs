@@ -804,7 +804,7 @@ impl ToolAccessRuntime {
             })
     }
 
-    fn effective_principal(&self) -> &str {
+    pub(crate) fn effective_principal(&self) -> &str {
         self.trusted_context
             .as_ref()
             .map(TrustedContext::acting_principal)
@@ -826,13 +826,13 @@ impl ToolAccessRuntime {
         }
     }
 
-    fn is_untrusted_provenance(&self) -> bool {
+    pub(crate) fn is_untrusted_provenance(&self) -> bool {
         self.trusted_context
             .as_ref()
             .is_some_and(|c| c.provenance() == InstructionProvenance::UntrustedData)
     }
 
-    fn effective_role_lc(&self) -> Option<String> {
+    pub(crate) fn effective_role_lc(&self) -> Option<String> {
         if self.is_untrusted_provenance() {
             return Some("guest".to_string());
         }
@@ -1089,12 +1089,19 @@ impl ToolAccessPolicy {
             pol.runtime_allow = runtime_allow;
         }
         if mode == EvalMode::DryRun {
-            // Never trigger interactive confirmation hooks during a dry-run preflight.
+            // Never trigger interactive confirmation hooks or AutoMode judge calls during a dry-run preflight.
             pol.confirm_one_way = None;
             pol.require_one_way_confirmation = false;
+            pol.auto_mode.enabled = false;
+            pol.auto_mode_judge = None;
         }
 
-        let res = pol.check_call_with_door(app, call, effective_door).await;
+        let res = if mode == EvalMode::Live {
+            pol.check_call_with_door_and_runtime(app, call, effective_door, Some(&self.runtime))
+                .await
+        } else {
+            pol.check_call_with_door(app, call, effective_door).await
+        };
         let recorded = lock_or_recover(&diag).clone();
 
         match res {
@@ -1413,6 +1420,23 @@ impl impromptu_turn::ToolAuthorizer for ToolAccessPolicy {
             .map(|names| names.into_iter().filter(|n| effective_doors.contains_key(n)).collect())
             .unwrap_or_else(|| effective_doors.keys().cloned().collect());
         Some(allowed)
+    }
+
+    fn filter_visible_tool_names(
+        &self,
+        state: &State,
+        doors: &BTreeMap<String, DoorClass>,
+    ) -> Option<Vec<String>> {
+        let authorized = self.filter_tool_names(state, doors)?;
+        let authorized_doors: BTreeMap<String, DoorClass> = authorized
+            .iter()
+            .map(|n| (n.clone(), doors.get(n).copied().unwrap_or_default()))
+            .collect();
+        let visible = self
+            .effective_tool_policy()
+            .filter_visible_tool_names_with_doors(state, &authorized_doors)
+            .unwrap_or(authorized);
+        Some(visible)
     }
 
     fn check_call<'a>(

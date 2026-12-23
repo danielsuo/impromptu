@@ -8,9 +8,12 @@
       display: grid;
       grid-template-rows: auto minmax(0, 1fr) auto;
       grid-template-columns: auto minmax(0, 1fr) auto;
+      box-sizing: border-box;
       inline-size: 100%;
       block-size: 100vh;
       block-size: 100dvh;
+      padding-block-start: var(--_shell-vv-top, 0px);
+      padding-block-end: var(--imp-inset-kb, 0px);
       min-inline-size: 0;
       min-block-size: 0;
       overflow: clip;
@@ -68,7 +71,6 @@
       min-inline-size: 0;
       padding-block-end: var(--imp-inset-bottom);
       padding-inline: var(--_inset-s) var(--_inset-e);
-      margin-block-end: var(--imp-inset-kb, 0px);
       z-index: var(--imp-z-chrome);
     }
     /* Subpixel/dynamic-URL-bar/gesture-chin bleed skirt below the bottom bar (clipped by shell/root). */
@@ -111,7 +113,7 @@
       inset-block-start: calc(var(--_shell-top, var(--imp-inset-top)) + var(--_off-y, 0px));
     }
     :scope > [data-slot='float']:is([anchor^='bottom-'], [data-anchor^='bottom-']) {
-      inset-block-end: calc(var(--_shell-bottom, calc(var(--imp-inset-bottom) + var(--imp-inset-kb, 0px))) + var(--_off-y, 0px));
+      inset-block-end: calc(var(--_shell-bottom, max(var(--imp-inset-bottom), var(--imp-inset-kb, 0px))) + var(--_off-y, 0px));
     }
     :scope > [data-slot='float']:is([anchor$='-start'], [data-anchor$='-start']) {
       inset-inline-start: calc(var(--_shell-start, 0px) + var(--_off-x, 0px));

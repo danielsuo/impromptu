@@ -70,7 +70,7 @@ impl SpawnHandle {
     }
 
     #[cfg(feature = "store")]
-    pub(super) fn clear_last_exit(&self, principal: &str) {
+    pub(crate) fn clear_last_exit(&self, principal: &str) {
         self.shared.last_exits.lock().unwrap_or_else(|e| e.into_inner()).remove(principal);
     }
 
@@ -92,18 +92,17 @@ impl SpawnHandle {
                     exit_code: info.exit_code,
                     summary: info.summary.clone(),
                     stopped_by_parent: info.stopped_by_parent,
+                    stop_reason: info.stop_reason.clone(),
                 },
             );
         }
         let cfg = self.config();
-        // Explicit parent/operator stops (`agent_stop`, cancellation, etc.) must never leave a
-        // resumable pause checkpoint behind, even if the child wrote one while handling SIGTERM.
+        // Explicit non-resumable parent stops (`agent_stop`, cancellation, etc.) must never leave
+        // a resumable pause checkpoint behind, even if the child wrote one while handling SIGTERM.
+        // Shutdown, idle page-out, and intentional `supervisor_control_stop` keep it for resume.
         if info.stopped_by_parent
             && (info.delete_actor
-                || !matches!(
-                    info.stop_reason.as_deref(),
-                    Some("parent_shutdown" | "idle_page_out")
-                ))
+                || !super::stop_reason_preserves_checkpoint(info.stop_reason.as_deref()))
         {
             crate::checkpoint::remove_checkpoint_for_principal(
                 cfg.state_dir.as_deref(),
@@ -145,7 +144,15 @@ impl SpawnHandle {
             .hook_state_get(&crate::limits::SpawnLimits::restart_key(&info.principal))
             .and_then(|v| serde_json::from_value::<crate::limits::SpawnRestartState>(v).ok())
             .unwrap_or_default();
+        // `GoalShepherd` children run with `keep_alive = true` so they sleep at zero tokens
+        // between Store wakes, while `TaskDispatcher` owns their bounded crash/restart recovery
+        // and terminal-goal retirement (avoiding duplicate un-tracked respawns here).
+        let dispatcher_managed_shepherd = saved.as_ref().is_some_and(|s| {
+            s.meta.get("pool_binding").and_then(Value::as_str)
+                == Some(crate::agent_types::PoolBinding::GoalShepherd.as_str())
+        });
         let will_respawn = keep_alive
+            && !dispatcher_managed_shepherd
             && matches!(info.scheme.as_str(), PROC_SCHEME | STDIO_SCHEME)
             && !info.stopped_by_parent
             && !info.delete_actor
@@ -353,14 +360,19 @@ impl SpawnHandle {
             }));
         }
         if let Some(ref ext) = cfg.extension {
-            if ext.request_graceful_stop(&cfg.self_principal, principal, reason).await? {
+            let requested =
+                ext.request_graceful_stop(&cfg.self_principal, principal, reason).await?;
+            let terminated_pid = ext
+                .terminate_detached_child(&cfg.self_principal, principal, cfg.stop_grace)
+                .await?;
+            if requested || terminated_pid.is_some() {
                 ext.after_exit(
                     &cfg.self_principal,
                     &ChildExitInfo {
                         principal: principal.to_string(),
                         scheme: cfg.default_scheme.clone(),
                         endpoint: format!("{AGENT_SCHEME}://{principal}"),
-                        pid: None,
+                        pid: terminated_pid,
                         exit_code: None,
                         summary: "stopped".into(),
                         clean: true,
@@ -376,7 +388,8 @@ impl SpawnHandle {
                 return Ok(json!({
                     "ok": true,
                     "principal": principal,
-                    "status": "shutdown_requested",
+                    "status": if terminated_pid.is_some() { "stopped" } else { "shutdown_requested" },
+                    "pid": terminated_pid,
                     "deleted": delete,
                 }));
             }
@@ -401,11 +414,13 @@ impl SpawnHandle {
             a.suppress_exit_hook.store(true, Ordering::Release);
         }
         lock_or_recover(&a.stdin).take();
+        // Claim `child` before requesting cooperative shutdown so the background exit watcher
+        // cannot race `finalize_exit` with `stop_reason: None` and drop a preserved checkpoint.
+        let taken = lock_or_recover(&a.child).take();
         if let Some(ref ext) = cfg.extension {
             let _ = ext.request_graceful_stop(&cfg.self_principal, a.principal, a.reason).await;
         }
         let grace = cfg.stop_grace;
-        let taken = lock_or_recover(&a.child).take();
         let (term_out, uptime_ms) = match taken {
             Some(mut proc_child) => {
                 let coop_budget = grace.min(Duration::from_millis(400));

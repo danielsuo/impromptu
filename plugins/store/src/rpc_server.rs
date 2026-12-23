@@ -1,442 +1,62 @@
 //! Backend-agnostic `core::rpc` server for `store/*` shared by `impromptu-store` and external
 //! [`StoreBackend`] plugins.
 
+mod auth;
+
+#[cfg(feature = "sqlite")]
+use auth::read_store_path_from_config;
+use auth::SessionScopedBackend;
+pub use auth::{
+    SessionReadPolicy, StoreServerAuth, StoreSessionAuth, DEFAULT_ALLOWED_SIBLING_DB,
+    DEFAULT_STORE_CRON_TICK_INTERVAL, STORE_ALLOWED_SIBLINGS_ENV, STORE_AUTH_SCOPE_ENV,
+    STORE_RESTRICTED_TABLES_ENV,
+};
+
 use crate::adapter::DEFAULT_STORE_ALIAS;
 use crate::backend::{
-    canonical_caller_principal, is_actor_principal, validate_droppable_table,
-    validate_sibling_filename, validate_store_relative_path, Caller, CommitError, CommitOp, Handle,
-    StoreBackend, StoreFileAction, StoreRead, StoreReadResult, DEFAULT_HUMAN_PRINCIPAL,
-    MAX_STORE_FILE_ACTION_BYTES, OMITTED_ACTOR, STORE_PRINCIPAL,
+    validate_droppable_table, validate_sibling_filename, validate_store_relative_path, Caller,
+    Handle, StoreBackend, StoreFileAction, StoreRead, StoreReadResult,
+    MAX_STORE_FILE_ACTION_BYTES, STORE_PRINCIPAL,
 };
 use crate::hooks::StoreHooks;
-use crate::policy::{
-    ct_eq_32, decode_hex_32, generate_store_secret, read_admin_token_env,
-    read_admin_token_file, socket_admin_token_path, verify_store_auth_token,
-    write_admin_token_file,
-};
 use crate::pubsub::event_matches_handles_isolated;
 use crate::rpc::{
     commit_error_to_rpc, StoreCloseParams, StoreCloseResult, StoreCommitParams,
     StoreCompleteOpParams, StoreDropTableParams, StoreDropTableResult, StoreEnsureTableParams,
-    StoreFailOpUnknownParams, StoreFileActionParams, StoreOpStatusParams, StoreOpStatusResult,
-    StoreOpenParams, StoreOpenResult, StoreOpenSiblingParams, StoreOpenSiblingResult,
-    StorePruneEventsParams, StorePruneEventsResult, StoreReadParams, StoreReserveOpParams,
-    StoreSimulateScratchParams, StoreTryReadTableParams, StoreTryReadTableResult, StoreWatchEnded,
+    StoreFailOpUnknownParams, StoreFileActionParams, StoreIncomingTreeParams, StoreOkResult,
+    StoreOpStatusParams, StoreOpStatusResult, StoreOpenParams, StoreOpenResult,
+    StoreOpenSiblingParams, StoreOpenSiblingResult, StorePruneEventsParams,
+    StorePruneEventsResult, StoreReadParams, StoreReserveOpParams, StoreSimulateScratchParams,
+    StoreTaggedPageParams, StoreTryReadTableParams, StoreTryReadTableResult, StoreWatchEnded,
     StoreWatchParams, METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_COMPLETE_OP,
     METHOD_STORE_DROP_TABLE, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FAIL_OP_UNKNOWN,
-    METHOD_STORE_FILE_ACTION, METHOD_STORE_OPEN, METHOD_STORE_OPEN_SIBLING, METHOD_STORE_OP_STATUS,
-    METHOD_STORE_PRUNE_EVENTS, METHOD_STORE_READ, METHOD_STORE_RESERVE_OP,
-    METHOD_STORE_SIMULATE_SCRATCH, METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH,
+    METHOD_STORE_FILE_ACTION, METHOD_STORE_INCOMING_TREE, METHOD_STORE_OPEN,
+    METHOD_STORE_OPEN_SIBLING, METHOD_STORE_OP_STATUS, METHOD_STORE_PRUNE_EVENTS,
+    METHOD_STORE_READ, METHOD_STORE_RESERVE_OP, METHOD_STORE_SIMULATE_SCRATCH,
+    METHOD_STORE_TAGGED_PAGE, METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH,
 };
 use crate::scratch::simulate_scratch_commit;
 #[cfg(feature = "sqlite")]
 use crate::sqlite::SqliteBackend;
 use crate::tools::{StoreRouter, StoreSlot};
 use crate::{MemoryBackend, NoopBackend, Store};
-use crate::rpc::StoreOkResult;
-use impromptu_core::plugin::{
-    register_plugin_lifecycle,
-    HostContext,
-    ToolCallParams,
-    ToolsListParams,
-    ToolsListResult,
-    METHOD_TOOLS_CALL,
-    METHOD_TOOLS_LIST,
-};
-use impromptu_turn::plugin::ToolCallResult;
 use impromptu_core::child::{arm_parent_death_signal, spawn_signal_shutdown};
 #[cfg(unix)]
 use impromptu_core::child::{is_die_with_parent_enabled, parent_pid};
+use impromptu_core::plugin::{
+    register_plugin_lifecycle, HostContext, ToolCallParams, ToolsListParams, ToolsListResult,
+    METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+};
 use impromptu_core::rpc::{MethodSpec, RpcChunkSink, RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_turn::plugin::ToolCallResult;
 use impromptu_turn::DoorClass;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
-
-pub const STORE_AUTH_SCOPE_ENV: &str = "IMP_STORE_AUTH_SCOPE";
-/// Default periodic `cron.tick` cadence on live non-readonly authoritative stores that have at
-/// least one installed store hook subscribing to `"cron.tick"` (e.g. `AttentionCap` coalesced wake
-/// flush, `ActorLiveness` stale-heartbeat sweep, and `PathLocks` lease TTL sweep). Idle ticks emit
-/// zero writes; stores with no `"cron.tick"` subscribers spawn no background task.
-pub const DEFAULT_STORE_CRON_TICK_INTERVAL: Duration = Duration::from_secs(1);
-
-/// Server-side HMAC-SHA256 authentication & OOP store-plugin hosting configuration shared by
-/// `impromptu-store` (SQLite/memory) and external store servers.
-#[derive(Clone, Default)]
-pub struct StoreServerAuth {
-    secret: Option<[u8; 32]>,
-    scope: Option<String>,
-    config_path: Option<PathBuf>,
-    plugin_roots: Vec<PathBuf>,
-    preinstalled_hooks: Option<Arc<StoreHooks>>,
-    cron_tick_interval: Option<Duration>,
-    shutdown: Option<CancellationToken>,
-}
-
-impl StoreServerAuth {
-    /// Local/in-process unarmed configuration (still rejects external `"store"` principal
-    /// unconditionally).
-    pub fn unarmed() -> Self {
-        Self::default()
-    }
-
-    pub fn with_secret(secret: [u8; 32], scope: Option<String>) -> Self {
-        Self { secret: Some(secret), scope, ..Self::default() }
-    }
-
-    pub fn from_env() -> Self {
-        Self::from_env_map(&std::collections::BTreeMap::new())
-    }
-
-    pub fn from_env_map(env: &std::collections::BTreeMap<String, String>) -> Self {
-        use impromptu_core::plugin::env_or_process;
-        let scope = env_or_process(env, STORE_AUTH_SCOPE_ENV)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let config_path = env_or_process(env, "IMP_CONFIG_PATH")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let plugin_roots = env
-            .get("IMP_STORE_PLUGIN_ROOTS")
-            .map(std::ffi::OsString::from)
-            .or_else(|| std::env::var_os("IMP_STORE_PLUGIN_ROOTS"))
-            .map(|raw| {
-                std::env::split_paths(&raw)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .collect::<Vec<PathBuf>>()
-            })
-            .unwrap_or_default();
-        let secret = match env.get(crate::policy::STORE_ADMIN_TOKEN_ENV) {
-            Some(raw) => crate::policy::decode_hex_32(raw),
-            None => read_admin_token_env(),
-        };
-        Self {
-            secret,
-            scope,
-            config_path,
-            plugin_roots,
-            preinstalled_hooks: None,
-            cron_tick_interval: None,
-            shutdown: None,
-        }
-    }
-
-    /// Loads `IMP_STORE_ADMIN_TOKEN` or creates/reads the `0600 <socket_path>.token` sidecar.
-    /// Returns `(auth, created_token_file)` so the server cleans up only token files it created.
-    pub fn for_unix_socket(socket_path: &Path) -> Result<(Self, Option<PathBuf>), String> {
-        let mut auth = Self::from_env();
-        if auth.secret.is_some() {
-            return Ok((auth, None));
-        }
-        let tok_path = socket_admin_token_path(socket_path);
-        if let Some(existing) = read_admin_token_file(&tok_path) {
-            auth.secret = Some(existing);
-            return Ok((auth, None));
-        }
-        let fresh = generate_store_secret()?;
-        write_admin_token_file(&tok_path, &fresh)?;
-        auth.secret = Some(fresh);
-        Ok((auth, Some(tok_path)))
-    }
-
-    pub fn with_config_path(mut self, cfg: Option<PathBuf>) -> Self {
-        self.config_path = cfg;
-        self
-    }
-
-    pub fn with_plugin_roots(mut self, roots: Vec<PathBuf>) -> Self {
-        self.plugin_roots = roots;
-        self
-    }
-
-    pub fn with_preinstalled_hooks(mut self, hooks: Arc<StoreHooks>) -> Self {
-        self.preinstalled_hooks = Some(hooks);
-        self
-    }
-
-    pub fn with_cron_tick_interval(mut self, interval: Duration) -> Self {
-        self.cron_tick_interval = Some(interval);
-        self
-    }
-
-    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
-        self.shutdown = Some(shutdown);
-        self
-    }
-
-    /// Attaches `shutdown` only if no server-scoped shutdown token was already configured (so
-    /// multi-client Unix-socket servers preserve their server-wide token across per-client closes).
-    pub fn with_default_shutdown(mut self, shutdown: CancellationToken) -> Self {
-        if self.shutdown.is_none() {
-            self.shutdown = Some(shutdown);
-        }
-        self
-    }
-
-    pub fn cron_tick_interval(&self) -> Duration {
-        self.cron_tick_interval.unwrap_or(DEFAULT_STORE_CRON_TICK_INTERVAL)
-    }
-
-    pub fn shutdown(&self) -> Option<&CancellationToken> {
-        self.shutdown.as_ref()
-    }
-
-    pub fn secret(&self) -> Option<&[u8; 32]> {
-        self.secret.as_ref()
-    }
-
-    pub fn scope(&self) -> Option<&str> {
-        self.scope.as_deref()
-    }
-
-    pub fn is_armed(&self) -> bool {
-        self.secret.is_some()
-    }
-
-    pub fn config_path(&self) -> Option<&Path> {
-        self.config_path.as_deref()
-    }
-
-    pub fn plugin_roots(&self) -> &[PathBuf] {
-        &self.plugin_roots
-    }
-
-    pub fn preinstalled_hooks(&self) -> Option<&Arc<StoreHooks>> {
-        self.preinstalled_hooks.as_ref()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SessionIdentity {
-    /// Armed server, client did not present a valid `HelloParams.auth_token`.
-    Unauthenticated,
-    /// Armed server, client presented a valid HMAC-SHA256 token scoped to one canonical principal.
-    Principal(String),
-    /// Armed server, client presented the `0600` admin token (local host/UI supervisor).
-    Admin,
-    /// Unarmed in-process test harness (still forbids external `"store"`).
-    Unarmed,
-}
-
-/// Per-connection authenticated caller state populated on `plugin/hello` and enforced on every
-/// mutating RPC (`store/commit`, `store/ensure_table`, and non-read `tools/call`).
-#[derive(Clone)]
-pub struct StoreSessionAuth {
-    server: StoreServerAuth,
-    identity: Arc<Mutex<SessionIdentity>>,
-}
-
-impl StoreSessionAuth {
-    pub fn new(server: StoreServerAuth) -> Self {
-        let initial = if server.is_armed() {
-            SessionIdentity::Unauthenticated
-        } else {
-            SessionIdentity::Unarmed
-        };
-        Self { server, identity: Arc::new(Mutex::new(initial)) }
-    }
-
-    pub fn server(&self) -> &StoreServerAuth {
-        &self.server
-    }
-
-    /// Validates `HelloParams.auth_token` (plus optional `store_scope` hint) using constant-time
-    /// HMAC-SHA256 verification. Never logs or echoes token contents.
-    pub fn verify_hello(
-        &self,
-        auth_token: Option<&str>,
-        _scope_override: Option<&str>,
-    ) -> Result<(), RpcError> {
-        let token = auth_token.map(str::trim).filter(|s| !s.is_empty());
-        let Some(secret) = self.server.secret() else {
-            *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = SessionIdentity::Unarmed;
-            return Ok(());
-        };
-        let Some(raw) = token else {
-            *self.identity.lock().unwrap_or_else(|e| e.into_inner()) =
-                SessionIdentity::Unauthenticated;
-            return Ok(());
-        };
-        if let Some(candidate) = decode_hex_32(raw) {
-            if ct_eq_32(&candidate, secret) {
-                *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = SessionIdentity::Admin;
-                return Ok(());
-            }
-        }
-        let eff_scope = self.server.scope();
-        if let Ok(principal) = verify_store_auth_token(secret, eff_scope, raw) {
-            if principal == STORE_PRINCIPAL {
-                return Err(RpcError::new(
-                    RpcErrorCode::Forbidden,
-                    "permission denied: external caller cannot authenticate as 'store'",
-                ));
-            }
-            *self.identity.lock().unwrap_or_else(|e| e.into_inner()) =
-                SessionIdentity::Principal(principal);
-            return Ok(());
-        }
-        *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = SessionIdentity::Unauthenticated;
-        Err(RpcError::new(
-            RpcErrorCode::Forbidden,
-            "permission denied: invalid store auth_token",
-        ))
-    }
-
-    pub fn allows_admin_config(&self) -> bool {
-        matches!(
-            *self.identity.lock().unwrap_or_else(|e| e.into_inner()),
-            SessionIdentity::Admin | SessionIdentity::Unarmed
-        )
-    }
-
-    pub fn is_unauthenticated(&self) -> bool {
-        matches!(
-            *self.identity.lock().unwrap_or_else(|e| e.into_inner()),
-            SessionIdentity::Unauthenticated
-        )
-    }
-
-    pub fn require_write_session(&self) -> Result<(), RpcError> {
-        let id = self.identity.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if matches!(id, SessionIdentity::Unauthenticated) {
-            return Err(commit_error_to_rpc(CommitError::PermissionDenied(
-                "permission denied: unauthenticated store client cannot mutate store".into(),
-            )));
-        }
-        Ok(())
-    }
-
-    /// Resolves and authorizes the `(Caller, delegated_tags)` for an incoming `store/commit`.
-    /// Unconditionally rejects external `"store"` claims regardless of token tier.
-    pub fn is_admin_or_unarmed(&self) -> bool {
-        matches!(
-            *self.identity.lock().unwrap_or_else(|e| e.into_inner()),
-            SessionIdentity::Admin | SessionIdentity::Unarmed
-        )
-    }
-
-    pub fn authorize_commit(
-        &self,
-        requested_caller: Option<&str>,
-        ops: &[CommitOp],
-        delegated_tags: &[String],
-    ) -> Result<(Caller, Vec<String>), CommitError> {
-        let req_trimmed = requested_caller.map(str::trim).filter(|s| !s.is_empty());
-        if req_trimmed == Some(STORE_PRINCIPAL) || ops_claim_reserved_store(ops) {
-            return Err(CommitError::PermissionDenied(
-                "permission denied: external caller cannot authenticate as reserved principal 'store'"
-                    .into(),
-            ));
-        }
-        let id = self.identity.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        match id {
-            SessionIdentity::Unauthenticated => Err(CommitError::PermissionDenied(
-                "permission denied: unauthenticated store client cannot commit".into(),
-            )),
-            SessionIdentity::Principal(bound) => {
-                if !delegated_tags.is_empty() {
-                    return Err(CommitError::PermissionDenied(format!(
-                        "permission denied: principal '{bound}' cannot pass delegated_tags"
-                    )));
-                }
-                if let Some(req) = req_trimmed {
-                    let canon =
-                        canonical_caller_principal(req).map_err(CommitError::Validation)?;
-                    if canon != bound {
-                        return Err(CommitError::PermissionDenied(format!(
-                            "permission denied: session bound to '{bound}' cannot commit as '{canon}'"
-                        )));
-                    }
-                }
-                Ok((Caller::raw(bound), Vec::new()))
-            }
-            SessionIdentity::Admin | SessionIdentity::Unarmed => {
-                let principal = match req_trimmed {
-                    Some(req) => {
-                        canonical_caller_principal(req).map_err(CommitError::Validation)?
-                    }
-                    None => infer_ops_actor(ops)
-                        .unwrap_or_else(|| DEFAULT_HUMAN_PRINCIPAL.to_string()),
-                };
-                if principal == STORE_PRINCIPAL {
-                    return Err(CommitError::PermissionDenied(
-                        "permission denied: external caller cannot authenticate as reserved principal 'store'"
-                            .into(),
-                    ));
-                }
-                Ok((Caller::raw(principal), delegated_tags.to_vec()))
-            }
-        }
-    }
-
-    /// Authorizes the effective `Caller` for a write `tools/call`.
-    pub fn authorize_tool_caller(&self, fallback: &Caller) -> Result<Caller, RpcError> {
-        let (caller, _) = self
-            .authorize_commit(Some(&fallback.principal), &[], &[])
-            .map_err(commit_error_to_rpc)?;
-        Ok(caller)
-    }
-}
-
-fn ops_claim_reserved_store(ops: &[CommitOp]) -> bool {
-    ops.iter().any(|op| {
-        let raw = match op {
-            CommitOp::PutNode { owner, .. } => owner.as_str(),
-            CommitOp::PatchNode { actor, .. }
-            | CommitOp::DeleteNode { actor, .. }
-            | CommitOp::AddTags { actor, .. }
-            | CommitOp::RemoveTags { actor, .. }
-            | CommitOp::PutEdge { actor, .. }
-            | CommitOp::DeleteEdge { actor, .. }
-            | CommitOp::EmitEvent { actor, .. }
-            | CommitOp::TablePut { actor, .. }
-            | CommitOp::TablePatch { actor, .. }
-            | CommitOp::TableDelete { actor, .. } => actor.as_str(),
-        };
-        raw.trim() == STORE_PRINCIPAL
-    })
-}
-
-fn infer_ops_actor(ops: &[CommitOp]) -> Option<String> {
-    let mut seen: Option<String> = None;
-    for op in ops {
-        let raw = match op {
-            CommitOp::PutNode { owner, .. } => owner.as_str(),
-            CommitOp::PatchNode { actor, .. }
-            | CommitOp::DeleteNode { actor, .. }
-            | CommitOp::AddTags { actor, .. }
-            | CommitOp::RemoveTags { actor, .. }
-            | CommitOp::PutEdge { actor, .. }
-            | CommitOp::DeleteEdge { actor, .. }
-            | CommitOp::EmitEvent { actor, .. }
-            | CommitOp::TablePut { actor, .. }
-            | CommitOp::TablePatch { actor, .. }
-            | CommitOp::TableDelete { actor, .. } => actor.as_str(),
-        };
-        let t = raw.trim();
-        if t.is_empty() || t == OMITTED_ACTOR || t == STORE_PRINCIPAL || t == "human" {
-            return None;
-        }
-        let canon = if is_actor_principal(t) {
-            t.to_string()
-        } else if !t.contains(':') && crate::backend::validate_id("principal", t).is_ok() {
-            format!("agent:{t}")
-        } else {
-            return None;
-        };
-        match &seen {
-            None => seen = Some(canon),
-            Some(prev) if prev == &canon => {}
-            Some(_) => return None,
-        }
-    }
-    seen
-}
 
 /// Builds an authoritative hooked [`Store`] over `backend`, loads any configured `scope = "store"`
 /// OOP plugins via [`impromptu_turn::plugin::ExecPlugins`], and replays unapplied
@@ -636,7 +256,13 @@ impl StoreServerOpener for SqliteStoreOpener {
         let target = std::env::var("IMP_STORE_TARGET")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("IMP_STORE_PATH").ok().filter(|s| !s.trim().is_empty()));
+            .or_else(|| std::env::var("IMP_STORE_PATH").ok().filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("IMP_CONFIG_PATH")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|p| read_store_path_from_config(Path::new(&p)))
+            });
         let Some(target) = target else { return Ok(None) };
         let opened = self.open(&StoreOpenParams { target, ..Default::default() })?;
         Ok(Some(("default".into(), opened)))
@@ -692,15 +318,20 @@ type SharedStoreCache =
 
 /// Wraps a [`StoreServerOpener`] to share one [`StoreBackend`] + one [`StoreHooks`] (commit gate,
 /// single-flight `.after` queue, and [`PublishHub`]) per canonical file path across concurrent
-/// `store/open` RPC clients.
+/// `store/open` and `default_store` RPC clients.
 pub struct SharedStoreOpener<T> {
     inner: T,
     cache: SharedStoreCache,
+    default_file: Mutex<Option<(String, PathBuf, String)>>,
 }
 
 impl<T> SharedStoreOpener<T> {
     pub fn new(inner: T) -> Self {
-        Self { inner, cache: Mutex::new(HashMap::new()) }
+        Self {
+            inner,
+            cache: Mutex::new(HashMap::new()),
+            default_file: Mutex::new(None),
+        }
     }
 }
 
@@ -763,11 +394,58 @@ impl<T: StoreServerOpener> StoreServerOpener for SharedStoreOpener<T> {
     }
 
     fn default_store(&self) -> Result<Option<(String, OpenedStore)>, RpcError> {
+        let mut def_guard = self
+            .default_file
+            .lock()
+            .map_err(|_| RpcError::new(RpcErrorCode::InternalError, "default store lock poisoned"))?;
+        if let Some((ref id, ref key, ref raw_path)) = *def_guard {
+            let mut guard = self
+                .cache
+                .lock()
+                .map_err(|_| RpcError::new(RpcErrorCode::InternalError, "store cache poisoned"))?;
+            guard.retain(|_, (weak, _, _)| weak.strong_count() > 0);
+            if let Some((existing, Some(shared_hooks), backend_name)) =
+                guard.get(key).and_then(|(w, hw, name)| {
+                    w.upgrade().map(|b| (b, hw.upgrade(), name.clone()))
+                })
+            {
+                return Ok(Some((
+                    id.clone(),
+                    OpenedStore {
+                        backend: existing,
+                        backend_name,
+                        path: Some(raw_path.clone()),
+                        shared_hooks: Some(shared_hooks),
+                    },
+                )));
+            }
+        }
         let Some((id, mut opened)) = self.inner.default_store()? else {
             return Ok(None);
         };
         if let Some(ref p) = opened.path {
             let key = normalize_store_cache_key(p);
+            let mut guard = self
+                .cache
+                .lock()
+                .map_err(|_| RpcError::new(RpcErrorCode::InternalError, "store cache poisoned"))?;
+            guard.retain(|_, (weak, _, _)| weak.strong_count() > 0);
+            if let Some((existing, Some(shared_hooks), backend_name)) =
+                guard.get(&key).and_then(|(w, hw, name)| {
+                    w.upgrade().map(|b| (b, hw.upgrade(), name.clone()))
+                })
+            {
+                *def_guard = Some((id.clone(), key, p.clone()));
+                return Ok(Some((
+                    id,
+                    OpenedStore {
+                        backend: existing,
+                        backend_name,
+                        path: Some(p.clone()),
+                        shared_hooks: Some(shared_hooks),
+                    },
+                )));
+            }
             let hooks = match opened.shared_hooks.clone() {
                 Some(h) => h,
                 None => {
@@ -781,17 +459,15 @@ impl<T: StoreServerOpener> StoreServerOpener for SharedStoreOpener<T> {
                     h
                 }
             };
-            if let Ok(mut guard) = self.cache.lock() {
-                guard.retain(|_, (weak, _, _)| weak.strong_count() > 0);
-                guard.insert(
-                    key,
-                    (
-                        Arc::downgrade(&opened.backend),
-                        Arc::downgrade(&hooks),
-                        opened.backend_name.clone(),
-                    ),
-                );
-            }
+            guard.insert(
+                key.clone(),
+                (
+                    Arc::downgrade(&opened.backend),
+                    Arc::downgrade(&hooks),
+                    opened.backend_name.clone(),
+                ),
+            );
+            *def_guard = Some((id.clone(), key, p.clone()));
         }
         Ok(Some((id, opened)))
     }
@@ -802,19 +478,118 @@ struct StoreEntry {
     read_only: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AnchoredTarget {
+    Virtual(String),
+    Uri(String),
+    File(PathBuf),
+}
+
+fn canonicalize_non_existent_or_existing(p: &Path) -> Result<PathBuf, RpcError> {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, format!("cwd unavailable: {e}")))?
+            .join(p)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
+    if std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(RpcError::new(
+            RpcErrorCode::Forbidden,
+            "permission denied: symlink store targets are not permitted",
+        ));
+    }
+    let mut cur = abs.as_path();
+    let mut tail = Vec::new();
+    while std::fs::symlink_metadata(cur).is_err() {
+        let Some(name) = cur.file_name() else { break };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
+    }
+    let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    Ok(base)
+}
+
+fn parse_target_kind(raw: &str) -> Result<AnchoredTarget, RpcError> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err(RpcError::new(RpcErrorCode::InvalidParams, "store target must be non-empty"));
+    }
+    let low = t.to_ascii_lowercase();
+    if matches!(low.as_str(), "memory" | "memory://" | ":memory:") {
+        return Ok(AnchoredTarget::Virtual("memory".into()));
+    }
+    if matches!(low.as_str(), "noop" | "noop://" | ":noop:") {
+        return Ok(AnchoredTarget::Virtual("noop".into()));
+    }
+    if matches!(low.as_str(), "inproc" | "inproc://" | ":inproc:") {
+        return Ok(AnchoredTarget::Virtual("inproc".into()));
+    }
+    if low.starts_with("file:") {
+        return Err(RpcError::new(
+            RpcErrorCode::Forbidden,
+            "permission denied: file: URIs are not supported for store targets",
+        ));
+    }
+    if t.contains("://") && !t.starts_with("sqlite://") {
+        return Ok(AnchoredTarget::Uri(t.to_string()));
+    }
+    let path_str = t.strip_prefix("sqlite://").unwrap_or(t);
+    if path_str.trim().is_empty() {
+        return Err(RpcError::new(RpcErrorCode::InvalidParams, "store target must be non-empty"));
+    }
+    let p = Path::new(path_str);
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(RpcError::new(
+            RpcErrorCode::Forbidden,
+            "permission denied: store target path must not contain '..'",
+        ));
+    }
+    Ok(AnchoredTarget::File(canonicalize_non_existent_or_existing(p)?))
+}
+
 struct StoreTable {
     stores: RwLock<HashMap<String, StoreEntry>>,
     pending_default: Mutex<Option<(String, OpenedStore)>>,
+    deferred_opener: Mutex<Option<Arc<dyn StoreServerOpener>>>,
+    anchored_primary: Option<AnchoredTarget>,
     default_auth: StoreServerAuth,
     next_id: AtomicU64,
     lazy_open_lock: tokio::sync::Mutex<()>,
 }
 
 impl StoreTable {
-    fn new(pending_default: Option<(String, OpenedStore)>, default_auth: StoreServerAuth) -> Self {
+    fn new(
+        pending_default: Option<(String, OpenedStore)>,
+        deferred_opener: Option<Arc<dyn StoreServerOpener>>,
+        default_auth: StoreServerAuth,
+    ) -> Self {
+        let anchored_primary = if let Some((_, ref opened)) = pending_default {
+            match opened.path.as_deref() {
+                Some(p) => parse_target_kind(p).ok(),
+                None => Some(AnchoredTarget::Virtual(match opened.backend_name.as_str() {
+                    "noop" => "noop".into(),
+                    "inproc" => "inproc".into(),
+                    _ => "memory".into(),
+                })),
+            }
+        } else if let Some(prim) = default_auth.primary_target() {
+            parse_target_kind(prim).ok()
+        } else {
+            None
+        };
         Self {
             stores: RwLock::new(HashMap::new()),
             pending_default: Mutex::new(pending_default),
+            deferred_opener: Mutex::new(deferred_opener),
+            anchored_primary,
             default_auth,
             next_id: AtomicU64::new(0),
             lazy_open_lock: tokio::sync::Mutex::new(()),
@@ -822,14 +597,29 @@ impl StoreTable {
     }
 
     async fn ensure_pending_default(&self) -> Result<(), RpcError> {
-        if self.pending_default.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        let has_pending = self.pending_default.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || self.deferred_opener.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if !has_pending {
             return Ok(());
         }
         let _guard = self.lazy_open_lock.lock().await;
-        let Some((id, opened)) =
-            self.pending_default.lock().unwrap_or_else(|e| e.into_inner()).take()
-        else {
-            return Ok(());
+        let maybe_opened = self.pending_default.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (id, opened) = match maybe_opened {
+            Some(pair) => pair,
+            None => {
+                let Some(opener) =
+                    self.deferred_opener.lock().unwrap_or_else(|e| e.into_inner()).take()
+                else {
+                    return Ok(());
+                };
+                match run_blocking(move || opener.default_store()).await {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => return Ok(()),
+                    Err(e) => {
+                        return Err(e);
+                    }
+                }
+            }
         };
         let store_key = opened.path.clone().unwrap_or_else(|| id.clone());
         let backend = Arc::clone(&opened.backend);
@@ -995,10 +785,12 @@ fn head_seq_sync(backend: &dyn StoreBackend) -> Result<u64, RpcError> {
 
 async fn drain_watch_events(
     backend: &Arc<dyn StoreBackend>,
+    policy: &SessionReadPolicy,
     last_seq: &mut u64,
     handles: Option<&[Handle]>,
     sink: &RpcChunkSink<crate::backend::StoreEvent>,
 ) -> Result<bool, RpcError> {
+    let mut vis_cache = HashMap::new();
     loop {
         let since = *last_seq;
         let b = backend.clone();
@@ -1014,7 +806,13 @@ async fn drain_watch_events(
             *last_seq = (*last_seq).max(ev.seq);
             let matched =
                 handles.is_none_or(|hs| event_matches_handles_isolated(&ev, hs, &isolated));
-            if matched && sink.send(ev).await.is_err() {
+            if !matched {
+                continue;
+            }
+            if !policy.is_event_visible(backend.as_ref(), &ev, &mut vis_cache)? {
+                continue;
+            }
+            if sink.send(ev).await.is_err() {
                 return Ok(false);
             }
         }
@@ -1026,11 +824,19 @@ async fn drain_watch_events(
 
 async fn handle_watch(
     table: Arc<StoreTable>,
+    session: StoreSessionAuth,
     p: StoreWatchParams,
     sink: RpcChunkSink<crate::backend::StoreEvent>,
     cancel: CancellationToken,
     shutdown: CancellationToken,
 ) -> Result<StoreWatchEnded, RpcError> {
+    let policy = session.read_policy();
+    if matches!(policy, SessionReadPolicy::DenyAll) {
+        return Err(RpcError::new(
+            RpcErrorCode::Forbidden,
+            "permission denied: unauthenticated store client cannot watch store events",
+        ));
+    }
     let backend = table.get(&p.store_id).await?;
     // Subscribe BEFORE replaying since_seq so zero events fall into the gap.
     let mut sub = match &p.handles {
@@ -1038,7 +844,15 @@ async fn handle_watch(
         None => backend.subscribe_all(),
     };
     let mut last_seq = p.since_seq.unwrap_or(0);
-    if !drain_watch_events(&backend, &mut last_seq, p.handles.as_deref(), &sink).await? {
+    if !drain_watch_events(
+        &backend,
+        &policy,
+        &mut last_seq,
+        p.handles.as_deref(),
+        &sink,
+    )
+    .await?
+    {
         return Ok(StoreWatchEnded { stopped: "closed".into(), last_seq });
     }
     let mut poll = p.poll_ms.filter(|&ms| ms > 0).map(|ms| {
@@ -1055,7 +869,7 @@ async fn handle_watch(
                     break "closed";
                 }
                 while sub.try_recv().is_some() {}
-                if !drain_watch_events(&backend, &mut last_seq, p.handles.as_deref(), &sink).await? {
+                if !drain_watch_events(&backend, &policy, &mut last_seq, p.handles.as_deref(), &sink).await? {
                     break "closed";
                 }
             }
@@ -1065,7 +879,7 @@ async fn handle_watch(
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                if !drain_watch_events(&backend, &mut last_seq, p.handles.as_deref(), &sink).await? {
+                if !drain_watch_events(&backend, &policy, &mut last_seq, p.handles.as_deref(), &sink).await? {
                     break "closed";
                 }
             }
@@ -1090,6 +904,13 @@ async fn handle_tool_call(
     let tool_door = StoreRouter::tool_door(&p.name).ok_or_else(|| {
         RpcError::new(RpcErrorCode::MethodNotFound, format!("store: unknown tool '{}'", p.name))
     })?;
+    let policy = session.read_policy();
+    if matches!(policy, SessionReadPolicy::DenyAll) {
+        return Err(RpcError::new(
+            RpcErrorCode::Forbidden,
+            "permission denied: unauthenticated store client cannot invoke store tools",
+        ));
+    }
     let state = oop_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let eff_caller = if tool_door != DoorClass::Read {
         session.authorize_tool_caller(&state.caller)?
@@ -1102,6 +923,7 @@ async fn handle_tool_call(
             if session.is_unauthenticated() {
                 reject_unauthenticated_file_creation(&target)?;
             }
+            authorize_open_target_for_session(&table, &session, &target).await?;
             entries = table
                 .get_or_open_default(&opener, session.server(), target, session.is_unauthenticated())
                 .await?;
@@ -1134,12 +956,17 @@ async fn handle_tool_call(
             format!("store '{resolved_alias}' is read-only"),
         ));
     }
+    let allowed_siblings = session.server().allowed_siblings();
     let slots = entries
         .into_iter()
         .map(|(alias, store, _)| StoreSlot {
             primary: alias == primary_alias,
             alias,
-            store,
+            store: SessionScopedBackend::wrap_store(
+                store,
+                policy.clone(),
+                allowed_siblings.clone(),
+            ),
             default_caller: eff_caller.clone(),
         })
         .collect();
@@ -1247,44 +1074,88 @@ pub fn build_store_registry_with_auth(
     // Route pre-opened `default` store through `build_authoritative_store` on first access inside
     // the server's live async runtime so `load_oop_store_plugins` and paginated `after_cursor`
     // replay run identically to `store/open` and propagate any error instead of being dropped.
-    let pending_default = opener.default_store().map_err(|e| e.message)?;
-    let table = Arc::new(StoreTable::new(pending_default, session.server().clone()));
+    let (pending_default, deferred_opener) = if session.server().primary_target().is_some() {
+        (None, Some(opener.clone()))
+    } else {
+        (opener.default_store().map_err(|e| e.message)?, None)
+    };
+    let table = Arc::new(StoreTable::new(pending_default, deferred_opener, session.server().clone()));
 
     register_open_close(&mut reg, &table, &opener, session.clone())?;
     register_rw_methods(&mut reg, &table, &session)?;
     register_tool_methods(&mut reg, &table, &opener, &session, &oop_state)?;
 
-    let t_watch = table.clone();
+    let (t_watch, s_watch) = (table.clone(), session);
     reg.register_stream(METHOD_STORE_WATCH, move |p: StoreWatchParams, sink, cancel| {
-        handle_watch(t_watch.clone(), p, sink, cancel, reg_shutdown.clone())
+        handle_watch(t_watch.clone(), s_watch.clone(), p, sink, cancel, reg_shutdown.clone())
     })?;
     let _ = advertised.set(reg.specs());
     Ok(reg)
 }
 
+async fn authorize_open_target_for_session(
+    table: &StoreTable,
+    session: &StoreSessionAuth,
+    raw_target: &str,
+) -> Result<(), RpcError> {
+    if session.is_admin_or_unarmed() {
+        return Ok(());
+    }
+    let Some(ref anchored) = table.anchored_primary else {
+        return Err(RpcError::new(
+            RpcErrorCode::Forbidden,
+            "permission denied: armed store server has no anchored primary target",
+        ));
+    };
+    let req_kind = parse_target_kind(raw_target)?;
+    let policy = session.read_policy();
+    match (anchored, req_kind) {
+        (AnchoredTarget::Virtual(a), AnchoredTarget::Virtual(b)) if a == &b => Ok(()),
+        (AnchoredTarget::Uri(a), AnchoredTarget::Uri(b)) if a == &b => Ok(()),
+        (AnchoredTarget::File(prim), AnchoredTarget::File(req)) => {
+            if &req == prim {
+                return Ok(());
+            }
+            if !matches!(policy, SessionReadPolicy::DenyAll) {
+                if let (Some(prim_dir), Some(req_dir), Some(req_name)) = (
+                    prim.parent(),
+                    req.parent(),
+                    req.file_name().and_then(|n| n.to_str()),
+                ) {
+                    if prim_dir == req_dir
+                        && session.server().allowed_siblings().contains(req_name)
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                "permission denied: store session cannot open a different store target",
+            ))
+        }
+        _ => Err(RpcError::new(
+            RpcErrorCode::Forbidden,
+            "permission denied: store session cannot pivot store targets",
+        )),
+    }
+}
+
 /// Prevents unauthenticated `store/open` (or lazy tool open) on an armed server from creating new
 /// SQLite database files on disk (only pre-existing files may be opened read-only).
 fn reject_unauthenticated_file_creation(raw_target: &str) -> Result<(), RpcError> {
-    let raw = raw_target.trim();
-    if raw.is_empty() {
-        return Err(RpcError::new(RpcErrorCode::InvalidParams, "store target must be non-empty"));
+    match parse_target_kind(raw_target)? {
+        AnchoredTarget::Virtual(_) | AnchoredTarget::Uri(_) => Ok(()),
+        AnchoredTarget::File(canon) => {
+            if !canon.is_file() {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    "permission denied: unauthenticated store client cannot create a new store file",
+                ));
+            }
+            Ok(())
+        }
     }
-    let low = raw.to_ascii_lowercase();
-    if matches!(low.as_str(), "memory" | "memory://" | ":memory:" | "noop" | "noop://" | ":noop:") {
-        return Ok(());
-    }
-    if raw.contains("://") && !raw.starts_with("sqlite://") {
-        // Non-sqlite remote URI schemes (e.g. `postgres://`) do not create local files.
-        return Ok(());
-    }
-    let path_str = raw.strip_prefix("sqlite://").unwrap_or(raw);
-    if !Path::new(path_str).is_file() {
-        return Err(RpcError::new(
-            RpcErrorCode::Forbidden,
-            "permission denied: unauthenticated store client cannot create a new store file",
-        ));
-    }
-    Ok(())
 }
 
 fn register_open_close(
@@ -1307,6 +1178,7 @@ fn register_open_close(
             if unauth {
                 reject_unauthenticated_file_creation(&p.target)?;
             }
+            authorize_open_target_for_session(&t, &session, &p.target).await?;
             let read_only = p.read_only || unauth;
             let open_cfg = p.config_path.clone();
             let mut open_params = p;
@@ -1361,6 +1233,8 @@ fn register_open_close(
                 .and_then(|n| n.to_str());
             let clean = validate_sibling_filename(&p.filename, primary_base)
                 .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+            let allowed = s.server().allowed_siblings();
+            s.read_policy().authorize_open_sibling(&allowed, &clean)?;
             let unauth = s.is_unauthenticated();
             if unauth || primary_ro {
                 if let Some(pp) = primary_store.path() {
@@ -1446,6 +1320,7 @@ fn register_rw_methods(
         let (t, s) = (t_ens.clone(), s_ens.clone());
         async move {
             s.require_write_session()?;
+            s.read_policy().authorize_ensure_table(&p.spec.name)?;
             let b = t.get_writable(&p.store_id).await?;
             run_blocking(move || {
                 b.ensure_table_spec(&p.spec)
@@ -1478,27 +1353,70 @@ fn register_rw_methods(
         }
     })?;
 
-    let t_read = table.clone();
+    let (t_read, s_read) = (table.clone(), session.clone());
     reg.register_rpc(METHOD_STORE_READ, move |p: StoreReadParams| {
-        let t = t_read.clone();
+        let (t, s) = (t_read.clone(), s_read.clone());
         async move {
+            let policy = s.read_policy();
+            policy.authorize_read_req(&p.req)?;
+            if matches!(policy, SessionReadPolicy::DenyAll) {
+                if let Some(prim) = s.server().primary_target() {
+                    reject_unauthenticated_file_creation(prim)?;
+                }
+            }
             let b = t.get(&p.store_id).await?;
-            run_blocking(move || {
-                b.read(p.req).map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
-            })
-            .await
+            run_blocking(move || policy.execute_read(b.as_ref(), p.req)).await
         }
     })?;
 
-    let t_try = table.clone();
-    reg.register_rpc(METHOD_STORE_TRY_READ_TABLE, move |p: StoreTryReadTableParams| {
-        let t = t_try.clone();
+    let (t_tpage, s_tpage) = (table.clone(), session.clone());
+    reg.register_rpc(METHOD_STORE_TAGGED_PAGE, move |p: StoreTaggedPageParams| {
+        let (t, s) = (t_tpage.clone(), s_tpage.clone());
         async move {
+            let policy = s.read_policy();
+            if matches!(policy, SessionReadPolicy::DenyAll) {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    "permission denied: unauthenticated store client cannot query tagged pages",
+                ));
+            }
+            let b = t.get(&p.store_id).await?;
+            run_blocking(move || policy.execute_tagged_page(b.as_ref(), &p.req)).await
+        }
+    })?;
+
+    let (t_itree, s_itree) = (table.clone(), session.clone());
+    reg.register_rpc(METHOD_STORE_INCOMING_TREE, move |p: StoreIncomingTreeParams| {
+        let (t, s) = (t_itree.clone(), s_itree.clone());
+        async move {
+            let policy = s.read_policy();
+            if matches!(policy, SessionReadPolicy::DenyAll) {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    "permission denied: unauthenticated store client cannot query incoming trees",
+                ));
+            }
+            let b = t.get(&p.store_id).await?;
+            run_blocking(move || policy.execute_incoming_tree(b.as_ref(), &p.req)).await
+        }
+    })?;
+
+    let (t_try, s_try) = (table.clone(), session.clone());
+    reg.register_rpc(METHOD_STORE_TRY_READ_TABLE, move |p: StoreTryReadTableParams| {
+        let (t, s) = (t_try.clone(), s_try.clone());
+        async move {
+            let policy = s.read_policy();
+            if matches!(policy, SessionReadPolicy::DenyAll) {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    "permission denied: unauthenticated store client cannot read tables",
+                ));
+            }
             let b = t.get(&p.store_id).await?;
             run_blocking(move || {
-                b.try_read_table_spec(&p.spec, p.req)
+                policy
+                    .execute_try_read_table(b.as_ref(), &p.spec, p.req)
                     .map(|result| StoreTryReadTableResult { result })
-                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
             })
             .await
         }
@@ -1511,7 +1429,20 @@ fn register_rw_methods(
             let (caller, allowed_roles) = s
                 .authorize_commit(p.caller.as_deref(), &p.ops, &p.delegated_tags)
                 .map_err(commit_error_to_rpc)?;
+            let policy = s.read_policy();
+            policy
+                .authorize_commit_tables(&p.preconditions, &p.ops)
+                .map_err(commit_error_to_rpc)?;
             let store = t.get_writable_store(&p.store_id).await?;
+            if !matches!(policy, SessionReadPolicy::AllowAll) {
+                let b = store.backend().clone();
+                let pre = p.preconditions.clone();
+                let ops = p.ops.clone();
+                run_blocking(move || {
+                    policy.authorize_commit_nodes(b.as_ref(), &pre, &ops).map_err(commit_error_to_rpc)
+                })
+                .await?;
+            }
             if !p.isolated_edge_kinds.is_empty() && s.is_admin_or_unarmed() {
                 for k in p.isolated_edge_kinds.iter().take(32) {
                     if let Ok(valid) = crate::backend::validate_edge_kind(Some(k)) {
@@ -1622,12 +1553,28 @@ fn register_rw_methods(
         }
     })?;
 
-    let t_scratch = table.clone();
+    let (t_scratch, s_scratch) = (table.clone(), session.clone());
     reg.register_rpc(METHOD_STORE_SIMULATE_SCRATCH, move |p: StoreSimulateScratchParams| {
-        let t = t_scratch.clone();
+        let (t, s) = (t_scratch.clone(), s_scratch.clone());
         async move {
+            let policy = s.read_policy();
+            policy.authorize_scratch_request(&p.req)?;
+            let allowed_siblings = s.server().allowed_siblings();
             let store = match p.store_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(id) => Some(t.get_store(id).await?),
+                Some(id) => {
+                    let b = t.get(id).await?;
+                    let scoped: Arc<dyn StoreBackend> = if matches!(policy, SessionReadPolicy::AllowAll)
+                    {
+                        b
+                    } else {
+                        Arc::new(SessionScopedBackend {
+                            inner: b,
+                            policy,
+                            allowed_siblings,
+                        })
+                    };
+                    Some(Store::from_backend_unhooked(scoped))
+                }
                 None => None,
             };
             run_blocking(move || {
@@ -1668,9 +1615,13 @@ fn register_rw_methods(
                 }
                 StoreFileAction::Write { overwrite: false, .. } => {
                     s.require_write_session()?;
+                    s.read_policy().authorize_file_write_noclobber(&rel)?;
                     t.get_writable(&p.store_id).await?
                 }
-                StoreFileAction::Read | StoreFileAction::Exists => t.get(&p.store_id).await?,
+                StoreFileAction::Read | StoreFileAction::Exists => {
+                    s.read_policy().authorize_file_read(&rel)?;
+                    t.get(&p.store_id).await?
+                }
             };
             run_blocking(move || {
                 b.file_action(&rel, p.action)

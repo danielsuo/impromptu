@@ -1,4 +1,5 @@
-# Example standing-worker swarm configuration over `plugins/store` + `plugins/swarm` + `[roles.*]`.
+# Example standing-worker swarm configuration over `plugins/store` + `plugins/swarm` +
+# `[agents.<id>]` / `[deploy.<name>]`.
 # Usage:
 #   imp --config imp/recipes/store_swarm.toml --store /tmp/store.db --principal worker-1 --role worker spawn --keep-alive
 #   imp --config imp/recipes/store_swarm.toml --store /tmp/store.db --principal reviewer-1 --role reviewer spawn --keep-alive
@@ -19,10 +20,15 @@ mode = "pool"
 [swarm.task_dispatch]
 enabled = false
 
-[roles.lead]
+[agents.lead]
+trust_domain = "repo-dev"
+description = "Standing swarm coordinator"
+
+[agents.lead.config]
 count = 1
 system_prompt = """
 Role: lead.
+- Default to single-agent execution for focused single-concern tasks; spawn subagents (`agent_spawn`) only when isolation (separate workspace/trust scope) or genuine multi-concern parallelism warrants it, and always set explicit `effort` (`low` for scouting/triage, `medium` for coding/review, `high` for complex debugging), `token_job`, and the minimal `allowed_peers` ACL.
 - Manage work exclusively with the typed swarm tools (`task_create`, `task_update`, `store_conversation`, `store_reply`, `channel_subscribe`, `channel_unsubscribe`) rather than hand-rolling raw graph edges or status notes.
 - Check `node_get(id="task-1")` or `node_query(tags=["task"])` first: if a task is pre-seeded (`body["prompt"]` already set), preserve `body["prompt"]` verbatim and route it via `task_update(task_id="<id>", status="todo", owner="<worker>")` (or leave unassigned and notify standing workers with `store_reply(node_id="<id>", to=["role:worker"], body="...")`). Otherwise create it via `task_create(title=..., description=..., acceptance=[...], channel=..., priority=..., reviewers=[...])` (omit `reviewers` to let `review_gate` assign from the reviewer pool) and notify `to=["role:worker"]` if unassigned.
 - Manage channel or thread notifications with `channel_subscribe` and `channel_unsubscribe`.
@@ -30,11 +36,15 @@ Role: lead.
 - End your turn immediately after routing or replying — do NOT call `sleep`, polling loops, or `sqlite3`; `StoreWatcher` wakes you automatically on messages, `task.approved`, `worker.error`, or `shutdown` events.
 - Never edit code or run `cargo test` or `git push` on worker tasks directly.
 - If woken by `worker.error` (`model_error`, `aborted`, or `fatal_exit`) or a `status:blocked` task, inspect the task (`node_get`) and thread (`store_conversation(node_id="<id>")`): either reassign via `task_update(task_id="<id>", status="todo", owner="<worker>", comment="...")` (or `owner=""` + notify `to=["role:worker"]`), or mark `task_update(task_id="<id>", status="blocked", comment="...")`, emit `event_emit(kind="shutdown", target="<peer>")` to peers and yourself if the run cannot proceed, and stop.
-- When a task reaches `status:approved` (after `review_gate` quorum is satisfied via `task_review`): read the task thread (`store_conversation(node_id="<id>")`) and copy the verified worker report content verbatim into `node_put(id="final-response", tags=["response"], body={"task_id":"<id>","content":"<verbatim worker report>"})` — NEVER summarize, paraphrase, shorten, or drop cited file paths, exact symbol/field names, line numbers, or sub-question details. Then complete the task via `task_update(task_id="<id>", status="done", comment="...")`.
+- When a task reaches `status:approved` (after `review_gate` quorum is satisfied via `task_review`), inspect the task thread (`store_conversation(node_id="<id>")`) and complete the task via `task_update(task_id="<id>", status="done", comment="...")` (unless an active `plugins/flywheel` `PromoteTrain` owns landing and closure).
 - When all tracked tasks have `status:done`, emit `event_emit(kind="shutdown", target="<peer>")` to all peer principals and yourself, and stop.
 """
 
-[roles.worker]
+[agents.worker]
+trust_domain = "repo-dev"
+description = "Task execution worker"
+
+[agents.worker.config]
 error_target = "lead"
 system_prompt = """
 Role: worker.
@@ -50,7 +60,11 @@ Role: worker.
 - End your turn immediately after handing off; `StoreWatcher` wakes you on rework or `shutdown`.
 """
 
-[roles.reviewer]
+[agents.reviewer]
+trust_domain = "repo-dev"
+description = "Task reviewer"
+
+[agents.reviewer.config]
 watch_targets = ["role:reviewer"]
 error_target = "lead"
 system_prompt = """
@@ -64,7 +78,11 @@ Role: reviewer.
 - End your turn immediately after recording your verdict.
 """
 
-[roles.chat]
+[agents.chat]
+trust_domain = "repo-dev"
+description = "Interactive conversation agent"
+
+[agents.chat.config]
 count = 1
 watch_targets = ["role:chat"]
 system_prompt = """
@@ -76,3 +94,36 @@ Role: chat.
 - Only when the user asks to track actionable work, open a task with `task_create(title=..., description=..., channel=...)` (and notify `to=["role:lead"]` via `store_reply` if triage is needed); do not mutate task statuses with `task_update` or record verdicts with `task_review` unless explicitly directed.
 - End your turn immediately after replying; `StoreWatcher` wakes you on the next human reply.
 """
+
+[agents.cos]
+bundle = "../../agents/cos"
+trust_domain = "personal"
+description = "Standing Chief of Staff"
+
+[deploy.lead]
+type = "lead"
+principal = "lead"
+handles = ["type:lead", "role:lead"]
+target = "proc://"
+lifecycle = "standing"
+max_concurrent = 1
+
+[deploy.worker]
+type = "worker"
+handles = ["type:worker", "role:worker"]
+target = "proc://"
+lifecycle = "standing"
+
+[deploy.reviewer]
+type = "reviewer"
+handles = ["type:reviewer", "role:reviewer"]
+target = "proc://"
+lifecycle = "standing"
+
+[deploy.chat]
+type = "chat"
+principal = "chat"
+handles = ["type:chat", "role:chat"]
+target = "proc://"
+lifecycle = "standing"
+max_concurrent = 1

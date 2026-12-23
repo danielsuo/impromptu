@@ -5,39 +5,47 @@
 use agent_test_common as common;
 use async_trait::async_trait;
 use common::{reply_text, write_executable, write_file};
-use impromptu_core::{CancellationToken, Context, Event, EventQueue, Plugin};
+use impromptu_core::{CancellationToken, Context, Event, EventQueue, Func, Input, Output, Plugin};
 use impromptu_store::backend::{CommitError, CommitOp, Handle, NodeQuery, StoreEvent};
 use impromptu_store::{
     in_memory_store, open_store_path, Caller, NodePutReq, ProtectedWrites, Store,
 };
 use impromptu_swarm::activity::{
     record_turn_start, META_ACTIVE_NODE, META_ACTIVE_THREAD, META_ACTIVE_TURN,
+    META_CONSUMED_WAKE_SEQ, META_FORK_CONSUMED_SEQS,
 };
 use impromptu_swarm::{
     actor_get, actor_patch_meta, actor_upsert, canonicalize_json, classify_actor_lifecycle,
     configure_swarm_store, consume_pending_tail_receipts, derive_state_home_from_tape_path,
-    fork_of_tag, fork_receipt_id, fork_trunk_tag, format_fork_wake_prompt,
-    format_tail_receipts_message, is_fork_actor, is_fork_actor_retired, list_fork_receipts,
+    fork_of_tag, fork_prefix_snapshot_path, fork_receipt_id, fork_trunk_tag,
+    format_fork_wake_prompt, format_tail_receipts_message, is_fork_actor, is_fork_actor_retired,
+    is_human_or_external_wake_item, list_fork_receipts, load_fork_prefix_snapshot,
     persist_fork_receipt, record_actor_turn_checkpoint, register_agent_spec, reply_in_store,
-    retire_fork_actor, wire_store_agent_lifecycle, ActorBridge, ActorBridgeConfig, ActorLifecycle,
-    ActorUpsertReq, AgentStopArgs, AttentionCap, ForkReceipt, ForkReceiptStatus, ForkSkipReason,
-    ReplyReq, RoleForkConfig, RoleForkPolicy, Spawn, SpawnConfig, SpawnHandle, SpawnLimits,
-    StoreAgentSpec, StoreWiringOpts, TurnCheckpoint,
-    WakeForkDecision, WakeRouter, DEFAULT_MAX_TAIL_RECEIPTS, EDGE_KIND_APPROVES, EDGE_KIND_CLAIMS,
-    ENV_FORK_OF, ENV_FORK_ORIGIN_NODE, ENV_FORK_ORIGIN_THREAD, ENV_FORK_TURN_ID,
-    EVENT_TASK_APPROVED, EVENT_TASK_PROMOTED, EVENT_WAKE_DELIVER, FORK_FOLLOWUP_SOURCE,
-    FORK_RECEIPT_PREFIX, FORK_RECOVERY_SOURCE, FORK_WAKE_PREFIX, MAX_RECEIPT_SUMMARY_CHARS,
+    retire_fork_actor, wire_store_agent_lifecycle, write_fork_prefix_snapshot, ActorBridge,
+    ActorBridgeConfig, ActorLifecycle, ActorUpsertReq, AgentSpawnArgs, AgentStopArgs,
+    AttentionCap, ForkPrefixSnapshot, ForkReceipt, ForkReceiptStatus, ForkSkipReason, ReplyReq,
+    RoleForkConfig, RoleForkPolicy, Spawn, SpawnConfig, SpawnHandle, SpawnLimits, StoreAgentSpec,
+    StoreWiringOpts, TurnCheckpoint, WakeForkDecision, WakeRouter, DEFAULT_MAX_TAIL_RECEIPTS,
+    EDGE_KIND_APPROVES, EDGE_KIND_CLAIMS, ENV_FORK_OF, ENV_FORK_ORIGIN_NODE,
+    ENV_FORK_ORIGIN_THREAD, ENV_FORK_PREFIX_PATH, ENV_FORK_PRINCIPAL, ENV_FORK_TURN_ID,
+    ENV_SWARM_AGENT, EVENT_TASK_APPROVED, EVENT_TASK_PROMOTED, EVENT_WAKE_DELIVER,
+    FORK_FOLLOWUP_SOURCE, FORK_PREFIX_SNAPSHOT_VERSION, FORK_RECEIPT_PREFIX, FORK_RECOVERY_SOURCE,
+    FORK_WAKE_PREFIX, MAX_FORK_PREFIX_SNAPSHOT_BYTES, MAX_RECEIPT_SUMMARY_CHARS,
     META_FORKED_FROM_TURN_ID, META_FORK_OF, META_FORK_ORIGIN_NODE, META_FORK_ORIGIN_THREAD,
+    META_LAST_COMMITTED_PREFIX_PATH, META_LAST_COMMITTED_SESSION_ID,
     META_LAST_COMMITTED_TAPE_PATH, META_LAST_COMMITTED_TURN_ID, META_LAST_TURN_STATUS,
     META_LAST_TURN_SUMMARY, META_SESSION_ID, META_TRACE_ID, PAYLOAD_FORK_DISPATCH_ID,
     PAYLOAD_FORK_FOLLOWUP, PAYLOAD_FORK_RECOVERY, PROC_SCHEME, REPLY_BOUNDARY_PROMPT,
     TAG_FORK_RECEIPT, TAG_FORK_RECEIPT_CONSUMED, TAG_FORK_RECEIPT_DEFERRED,
-    TAG_FORK_RECEIPT_UNCONSUMED,
+    TAG_FORK_RECEIPT_UNCONSUMED, WAKE_REASON_FEEDBACK_PROMOTED,
 };
 use impromptu_tape::BranchMode;
-use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model, ModelReply, Turn};
+use impromptu_turn::{
+    ChunkSink, ContextToolExt, ContextTurnExt, FuncToolExt, Message, Model, ModelReply,
+    OutputTurnExt, StatePatch, ToolCall, Turn, TurnState,
+};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -202,9 +210,13 @@ printf '%s\0' "$@" > "{gate}/$tag.argv.tmp"
 mv "{gate}/$tag.argv.tmp" "{gate}/$tag.argv"
 {{
   printf 'IMP_FORK_OF=%s\n' "${{IMP_FORK_OF:-}}"
+  printf 'IMP_FORK_PRINCIPAL=%s\n' "${{IMP_FORK_PRINCIPAL:-}}"
   printf 'IMP_FORK_TURN_ID=%s\n' "${{IMP_FORK_TURN_ID:-}}"
   printf 'IMP_FORK_ORIGIN_THREAD=%s\n' "${{IMP_FORK_ORIGIN_THREAD:-}}"
   printf 'IMP_FORK_ORIGIN_NODE=%s\n' "${{IMP_FORK_ORIGIN_NODE:-}}"
+  printf 'IMP_FORK_PREFIX_PATH=%s\n' "${{IMP_FORK_PREFIX_PATH:-}}"
+  printf 'SWARM_AGENT=%s\n' "${{SWARM_AGENT:-}}"
+  printf 'IMP_SESSION_ID=%s\n' "${{IMP_SESSION_ID:-}}"
   printf 'XDG_STATE_HOME=%s\n' "${{XDG_STATE_HOME:-}}"
   printf 'IMP_STORE_AUTH_TOKEN=%s\n' "${{IMP_STORE_AUTH_TOKEN:-}}"
   printf 'IMP_STORE_ADMIN_TOKEN=%s\n' "${{IMP_STORE_ADMIN_TOKEN:-}}"
@@ -2607,15 +2619,33 @@ async fn claims_edge_isolation_and_correlated_scope_mutual_exclusion() {
         WakeForkDecision::DeliverToTrunk(ForkSkipReason::SameThreadAsTrunk)
     );
 
-    // 3. Move trunk onto unrelated `t1`, then spawn fork F1 for `task_approved` on `task-42`.
+    // 3. Move trunk onto unrelated `t1`: an internal `task_approved` wake stays on the trunk
+    //    (`InternalWake`), while a concurrent human wake on `task-42` / `t-42` spawns fork F1.
     upsert_standing_trunk(&store, "triage", "triage", Some("t1"), Some("sess-t:turn-4"), None, &[]);
-    let w_spawn = emit_wake(
+    let w_internal_approved = emit_wake(
         &store,
         "triage",
         json!({
             "node_id": "task-42",
             "thread_id": "t-42",
             "reason": EVENT_TASK_APPROVED,
+        }),
+    );
+    let d_internal = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:triage", &w_internal_approved, None, store.now_ms())
+        .await
+        .unwrap();
+    assert_eq!(d_internal, WakeForkDecision::DeliverToTrunk(ForkSkipReason::InternalWake));
+    let w_spawn = emit_wake(
+        &store,
+        "triage",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": "human_post",
+            "actor": "human:alice",
         }),
     );
     let d_spawn = h
@@ -2705,14 +2735,15 @@ async fn completed_task_fork_absorbs_redundant_lifecycle_wakes_and_preserves_rou
     let cfg = RoleForkConfig::default().with_role("coordinator", RoleForkPolicy::with_max_forks(2));
     let h = build_harness(store.clone(), "coordinator", bin, tmp.path().join("state"), cfg, 8);
 
-    // 1. Spawn fork F1 for `task_approved` on `task-42`.
+    // 1. Spawn fork F1 for a concurrent human request on `task-42` (F1 will close `task-42` done).
     let w_approved = emit_system_wake(
         &store,
         "coordinator",
         json!({
             "node_id": "task-42",
             "thread_id": "t-42",
-            "reason": EVENT_TASK_APPROVED,
+            "reason": "human_post",
+            "actor": "human:alice",
         }),
     );
     let d_spawn = h
@@ -2974,7 +3005,8 @@ async fn failed_fork_recovery_never_absorbs_queued_task_lifecycle_wakes() {
         json!({
             "node_id": "task-43",
             "thread_id": "t-43",
-            "reason": EVENT_TASK_APPROVED,
+            "reason": "human_post",
+            "actor": "human:alice",
         }),
     );
     let d_spawn = h
@@ -3099,14 +3131,15 @@ async fn non_terminal_fork_never_poisons_first_approval_or_reopen_via_blocked_bo
     let cfg = RoleForkConfig::default().with_role("coordinator", RoleForkPolicy::with_max_forks(2));
     let h = build_harness(store.clone(), "coordinator", bin, tmp.path().join("state"), cfg, 8);
 
-    // Part A: Non-terminal `role:coordinator` ping on `task-50` (`status:in_review`) spawns F1.
+    // Part A: Non-terminal human ping on `task-50` (`status:in_review`) spawns F1.
     let w_ping = emit_system_wake(
         &store,
         "coordinator",
         json!({
             "node_id": "task-50",
             "thread_id": "t-50",
-            "reason": "role:coordinator",
+            "reason": "mention",
+            "actor": "human:alice",
         }),
     );
     let d_f1 = h
@@ -3195,7 +3228,8 @@ async fn non_terminal_fork_never_poisons_first_approval_or_reopen_via_blocked_bo
                 json!({
                     "node_id": tid,
                     "thread_id": th,
-                    "reason": EVENT_TASK_APPROVED,
+                    "reason": "human_post",
+                    "actor": "human:alice",
                 }),
             );
             let d = h
@@ -3204,11 +3238,26 @@ async fn non_terminal_fork_never_poisons_first_approval_or_reopen_via_blocked_bo
                 .route_wake(&store, &h.spawn, "agent:coordinator", &w, Some(true), store.now_ms())
                 .await
                 .unwrap();
-            assert!(matches!(d, WakeForkDecision::Forked { .. }), "expected fork for {tid}: {d:?}");
+            let WakeForkDecision::Forked { fork_principal: fp, .. } = d else {
+                panic!("expected fork for {tid}: {d:?}");
+            };
             wait_until(&format!("{tid} started"), Duration::from_secs(5), || {
                 gate.join(format!("started-{th}")).exists()
             })
             .await;
+            // Have the fork close `tid` done so `terminal_handled_tasks` is genuinely populated
+            // (ensuring the reopen & scan-cap assertions below are non-vacuous).
+            store
+                .node_put(
+                    &Caller::agent(&fp).unwrap(),
+                    NodePutReq {
+                        id: Some(tid.into()),
+                        tags: vec!["task".into(), "status:done".into()],
+                        body: json!({ "title": format!("Work {tid}"), "thread_id": th, "status": "done" }),
+                        ..NodePutReq::default()
+                    },
+                )
+                .unwrap();
         }
         fs::write(gate.join("release"), "ok").unwrap();
         wait_until("batch forks exit", Duration::from_secs(5), || {
@@ -3216,6 +3265,21 @@ async fn non_terminal_fork_never_poisons_first_approval_or_reopen_via_blocked_bo
         })
         .await;
     }
+
+    // Sanity check: prior to reopen/scan-cap, a pure lifecycle wake on task-51 IS absorbed.
+    let w_51_pre = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({ "node_id": "task-51", "thread_id": "t-51", "reason": EVENT_TASK_APPROVED }),
+    );
+    assert!(matches!(
+        h.bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:coordinator", &w_51_pre, Some(false), store.now_ms())
+            .await
+            .unwrap(),
+        WakeForkDecision::AlreadyHandledByFork { .. }
+    ));
 
     // 1) Reopen task-51 via `status:blocked` -> `status:approved`.
     store
@@ -3358,14 +3422,15 @@ async fn multi_item_wake_never_partially_drops_human_or_unhandled_task() {
     let cfg = RoleForkConfig::default().with_role("coordinator", RoleForkPolicy::with_max_forks(2));
     let h = build_harness(store.clone(), "coordinator", bin, tmp.path().join("state"), cfg, 8);
 
-    // Spawn F1 on task-42 ONLY.
+    // Spawn F1 on task-42 ONLY (via a concurrent human request; internal lifecycle wakes stay on trunk).
     let w_42 = emit_system_wake(
         &store,
         "coordinator",
         json!({
             "node_id": "task-42",
             "thread_id": "t-42",
-            "reason": EVENT_TASK_APPROVED,
+            "reason": "human_post",
+            "actor": "human:alice",
         }),
     );
     let d_f1 = h
@@ -3418,7 +3483,19 @@ async fn multi_item_wake_never_partially_drops_human_or_unhandled_task() {
         assert!(matches!(d, WakeForkDecision::QueuedOnFork { ref fork_principal, .. } if fork_principal == &f1));
     }
 
-    // Complete F1 -> BOTH mixed batches MUST survive and drain to trunk!
+    // F1 closes `task-42` done (so `task-42` is genuinely in `terminal_handled_tasks`) and exits
+    // -> BOTH mixed batches MUST survive and drain to trunk!
+    store
+        .node_put(
+            &Caller::agent(&f1).unwrap(),
+            NodePutReq {
+                id: Some("task-42".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                body: json!({ "title": "Work task-42", "thread_id": "t-42", "status": "done" }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
     fs::write(gate.join("release"), "ok").unwrap();
     let mut delivered = Vec::new();
     wait_until("both mixed followups survive", Duration::from_secs(5), || {
@@ -3473,4 +3550,2136 @@ async fn multi_item_wake_never_partially_drops_human_or_unhandled_task() {
             "{label} must NOT be suppressed as AlreadyHandledByFork"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn prefix_fork_survives_restart_readopts_recovers_dead_fork_and_supports_explicit_stop() {
+    use impromptu_swarm::{
+        has_fork_inflight, is_live_detached_fork_pid, is_live_non_zombie_pid,
+        terminate_detached_fork_pid, META_FORK_CONSUMED_SEQS,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let alice = Caller::human("alice").unwrap();
+    let store = new_store();
+    for id in ["t1", "t2", "t3", "t4"] {
+        put_post(&store, id, &alice, &format!("msg {id}"), &[]);
+    }
+    upsert_standing_trunk(
+        &store,
+        "coordinator",
+        "coordinator",
+        Some("t1"),
+        Some("sess-t:turn-5"),
+        None,
+        &[],
+    );
+
+    let gate = tmp.path().join("gate");
+    let bin = write_gated_fake_imp(tmp.path(), &gate, true, 0);
+    let state_dir = tmp.path().join("state");
+    let cfg =
+        RoleForkConfig::default().with_role("coordinator", RoleForkPolicy::with_max_forks(4));
+    let h1 = build_harness(
+        store.clone(),
+        "coordinator",
+        bin.clone(),
+        state_dir.clone(),
+        cfg.clone(),
+        8,
+    );
+
+    let spawn_fork = |h: &Harness, th: &str, marker: &str| {
+        let store = store.clone();
+        let h_bridge = h.bridge.clone();
+        let h_spawn = h.spawn.clone();
+        let th = th.to_string();
+        let marker = marker.to_string();
+        async move {
+            let w = emit_wake(
+                &store,
+                "coordinator",
+                json!({ "node_id": th, "thread_id": th, "marker": marker }),
+            );
+            let d = h_bridge
+                .role_fork()
+                .route_wake(&store, &h_spawn, "agent:coordinator", &w, Some(true), store.now_ms())
+                .await
+                .unwrap();
+            let WakeForkDecision::Forked { fork_principal, .. } = d else {
+                panic!("expected Forked for {th}, got {d:?}");
+            };
+            (w, fork_principal)
+        }
+    };
+
+    let (w_t2, f_live) = spawn_fork(&h1, "t2", "LIVE_T2").await;
+    let (w_t3, f_dead) = spawn_fork(&h1, "t3", "DEAD_T3").await;
+    let (_w_t4, f_stop) = spawn_fork(&h1, "t4", "STOP_T4").await;
+
+    wait_until("all 3 forks started", Duration::from_secs(5), || {
+        gate.join("started-t2").exists()
+            && gate.join("started-t3").exists()
+            && gate.join("started-t4").exists()
+    })
+    .await;
+
+    // Queue same-thread follow-ups on both the surviving fork and the soon-to-crash fork.
+    let w_t2_fu = emit_wake(
+        &store,
+        "coordinator",
+        json!({ "node_id": "t2", "thread_id": "t2", "marker": "FU_T2_1" }),
+    );
+    let w_t3_fu = emit_wake(
+        &store,
+        "coordinator",
+        json!({ "node_id": "t3", "thread_id": "t3", "marker": "FU_T3_1" }),
+    );
+    for (w, expected) in [(&w_t2_fu, &f_live), (&w_t3_fu, &f_dead)] {
+        let d = h1
+            .bridge
+            .role_fork()
+            .route_wake(&store, &h1.spawn, "agent:coordinator", w, Some(true), store.now_ms())
+            .await
+            .unwrap();
+        assert!(
+            matches!(d, WakeForkDecision::QueuedOnFork { ref fork_principal, .. } if fork_principal == expected),
+            "expected QueuedOnFork({expected}), got {d:?}"
+        );
+    }
+
+    let pid_of = |fp: &str| -> u32 {
+        actor_get(&store, fp)
+            .unwrap()
+            .unwrap()
+            .meta
+            .get("pid")
+            .and_then(Value::as_u64)
+            .unwrap() as u32
+    };
+    let (pid_live, pid_dead, pid_stop) = (pid_of(&f_live), pid_of(&f_dead), pid_of(&f_stop));
+
+    // Graceful supervisor restart preserves all detached `proc://` prefix forks.
+    h1.spawn.shutdown_for_restart().await;
+    drop(h1);
+    for (fp, pid) in [(&f_live, pid_live), (&f_dead, pid_dead), (&f_stop, pid_stop)] {
+        assert!(
+            is_live_detached_fork_pid(pid, Some(fp), Some("coordinator")),
+            "detached prefix fork {fp} (pid {pid}) must survive shutdown_for_restart"
+        );
+        assert!(
+            !is_fork_actor_retired(&actor_get(&store, fp).unwrap().unwrap()),
+            "surviving fork {fp} must not be retired on shutdown_for_restart"
+        );
+    }
+    // PID-reuse guard: wrong principal must never terminate a live fork.
+    assert!(!terminate_detached_fork_pid(
+        pid_live,
+        "coordinator-f-wrong",
+        Some("coordinator"),
+        Duration::from_millis(50),
+    ));
+    assert!(is_live_non_zombie_pid(pid_live));
+
+    // Simulate `f_dead` dying mid-turn during restart before committing a turn or receipt.
+    assert!(terminate_detached_fork_pid(
+        pid_dead,
+        &f_dead,
+        Some("coordinator"),
+        Duration::from_millis(250),
+    ));
+    assert!(!is_live_non_zombie_pid(pid_dead));
+
+    // Boot replacement supervisor `h2` and reconcile persisted in-flight forks.
+    let h2 = build_harness(store.clone(), "coordinator", bin, state_dir, cfg, 8);
+    h2.bridge.reconcile_persisted_forks().await;
+    // Second reconcile must be strictly idempotent (zero duplicate recovery/follow-up wakes).
+    h2.bridge.reconcile_persisted_forks().await;
+
+    assert_eq!(h2.bridge.role_fork().active_fork_count("coordinator", &h2.spawn), 2);
+    assert!(is_fork_actor_retired(&actor_get(&store, &f_dead).unwrap().unwrap()));
+    assert!(!has_fork_inflight(&store, &actor_get(&store, &f_dead).unwrap().unwrap()));
+
+    let recovered = drain_queue(&h2.sink);
+    assert_eq!(
+        recovered.len(),
+        2,
+        "expected exactly 1 recovery wake + 1 queued follow-up for dead fork: {recovered:?}"
+    );
+    assert_eq!(recovered[0].payload[PAYLOAD_FORK_RECOVERY], json!(true));
+    assert_eq!(recovered[0].payload["payload"]["marker"], json!("DEAD_T3"));
+    assert_eq!(recovered[1].payload[PAYLOAD_FORK_FOLLOWUP], json!(true));
+    assert_eq!(recovered[1].payload["payload"]["original_wake_seq"], json!(w_t3_fu.seq));
+
+    // Replaying `w_t3` (already failed+recovered) must not spawn a duplicate fork.
+    let d_t3_replay = h2
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h2.spawn, "agent:coordinator", &w_t3, Some(true), store.now_ms())
+        .await
+        .unwrap();
+    assert!(
+        matches!(d_t3_replay, WakeForkDecision::AlreadyHandledByFork { .. }),
+        "replayed dead-fork wake must be suppressed: {d_t3_replay:?}"
+    );
+
+    // Replaying `w_t2` and sending a new follow-up on `t2` attach to the re-adopted live fork.
+    let d_t2_replay = h2
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h2.spawn, "agent:coordinator", &w_t2, Some(true), store.now_ms())
+        .await
+        .unwrap();
+    assert!(
+        matches!(d_t2_replay, WakeForkDecision::QueuedOnFork { ref fork_principal, queued_len: 1, .. } if fork_principal == &f_live),
+        "replayed live-fork wake must dedup onto adopted fork: {d_t2_replay:?}"
+    );
+    let w_t2_fu2 = emit_wake(
+        &store,
+        "coordinator",
+        json!({ "node_id": "t2", "thread_id": "t2", "marker": "FU_T2_2" }),
+    );
+    let d_t2_fu2 = h2
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h2.spawn, "agent:coordinator", &w_t2_fu2, Some(true), store.now_ms())
+        .await
+        .unwrap();
+    assert!(
+        matches!(d_t2_fu2, WakeForkDecision::QueuedOnFork { ref fork_principal, queued_len: 2, .. } if fork_principal == &f_live),
+        "new same-thread wake must queue onto adopted fork: {d_t2_fu2:?}"
+    );
+
+    // Complete `f_live` cleanly (marking `last_turn_status = completed` as `ActorBridge` does).
+    record_actor_turn_checkpoint(
+        &store,
+        &f_live,
+        &TurnCheckpoint {
+            status: Some("completed".into()),
+            summary: Some("handled t2 across restart".into()),
+            ..TurnCheckpoint::default()
+        },
+    )
+    .unwrap();
+    fs::write(gate.join("release-t2"), "ok").unwrap();
+    wait_until("adopted f_live exited", Duration::from_secs(5), || {
+        !is_live_non_zombie_pid(pid_live)
+    })
+    .await;
+    h2.bridge.reconcile_persisted_forks().await;
+
+    let receipts = list_fork_receipts(&store, "coordinator", false).unwrap();
+    let live_rec = receipts.iter().find(|r| r.fork_principal == f_live).expect("f_live receipt");
+    assert_eq!(live_rec.status, ForkReceiptStatus::Completed);
+    assert!(live_rec.handled);
+    let trunk_after = actor_get(&store, "coordinator").unwrap().unwrap();
+    let consumed: Vec<u64> = trunk_after
+        .meta
+        .get(META_FORK_CONSUMED_SEQS)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    assert!(consumed.contains(&w_t2.seq), "completed fork wake must be marked consumed: {consumed:?}");
+    let drained_t2 = drain_queue(&h2.sink);
+    assert_eq!(drained_t2.len(), 2, "expected both t2 follow-ups and zero recovery: {drained_t2:?}");
+    assert_eq!(drained_t2[0].payload["payload"]["original_wake_seq"], json!(w_t2_fu.seq));
+    assert_eq!(drained_t2[1].payload["payload"]["original_wake_seq"], json!(w_t2_fu2.seq));
+
+    // Explicit `agent_stop` on a re-adopted detached fork still kills its OS process cleanly.
+    let stop_res = h2
+        .spawn
+        .tool_stop(AgentStopArgs {
+            principal: f_stop.clone(),
+            delete: Some(false),
+            reason: Some("operator_cancel".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(stop_res["status"], json!("stopped"), "stop_res={stop_res}");
+    assert!(
+        !is_live_non_zombie_pid(pid_stop),
+        "explicit tool_stop must terminate re-adopted detached fork pid {pid_stop}"
+    );
+    assert_eq!(h2.bridge.role_fork().active_fork_count("coordinator", &h2.spawn), 0);
+}
+
+fn fork_consumed_seqs(store: &Store, bare: &str) -> Vec<u64> {
+    actor_get(store, bare)
+        .unwrap()
+        .and_then(|a| a.meta.get(META_FORK_CONSUMED_SEQS).cloned())
+        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()))
+        .unwrap_or_default()
+}
+
+struct ScriptedModel {
+    calls: Arc<Mutex<Vec<CapturedCall>>>,
+    replies: Mutex<Vec<ModelReply>>,
+}
+
+impl ScriptedModel {
+    fn new(replies: Vec<ModelReply>) -> (Arc<Self>, Arc<Mutex<Vec<CapturedCall>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rev = replies;
+        rev.reverse();
+        (Arc::new(Self { calls: Arc::clone(&calls), replies: Mutex::new(rev) }), calls)
+    }
+}
+
+#[async_trait]
+impl Model for ScriptedModel {
+    async fn complete(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        _on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
+        self.calls.lock().unwrap().push(CapturedCall {
+            messages: messages.to_vec(),
+            tools: tools.to_vec(),
+        });
+        Ok(self.replies.lock().unwrap().pop().unwrap_or_else(|| ModelReply {
+            text: "ok".into(),
+            ..ModelReply::default()
+        }))
+    }
+}
+
+#[tokio::test]
+async fn busy_trunk_gates_internal_wakes_and_forks_human_external_and_feedback() {
+    let tmp = TempDir::new().unwrap();
+    let store = new_store();
+    let alice = Caller::human("alice").unwrap();
+    let worker = Caller::agent("worker-1").unwrap();
+    let reviewer = Caller::agent("reviewer-1").unwrap();
+    let sibling_fork = Caller::agent("lead-f-0001").unwrap();
+    let bridge_agent = Caller::agent("chat-bridge").unwrap();
+    let fb_agent = Caller::agent("feedback").unwrap();
+
+    put_post(&store, "t1", &alice, "active trunk thread", &[]);
+    put_post(&store, "p-human-unattr", &alice, "unattributed human post", &[]);
+    put_post(&store, "p-worker", &worker, "worker handoff", &[]);
+    put_post(&store, "p-fb-human", &fb_agent, "button clipped on mobile", &["feedback"]);
+    put_post(
+        &store,
+        "p-fb-audit",
+        &fb_agent,
+        "automated audit finding",
+        &["feedback", "source:auto_audit"],
+    );
+    store
+        .node_put(
+            &bridge_agent,
+            NodePutReq {
+                id: Some("p-bridged".into()),
+                tags: vec!["post".into()],
+                body: json!({
+                    "body": "hello from external bridge",
+                    "external_id": "ext-msg-99",
+                    "author": "human:carol",
+                }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+
+    upsert_standing_trunk(&store, "lead", "lead", Some("t1"), Some("sess-l:turn-3"), None, &[]);
+    let gate = tmp.path().join("gate");
+    let bin = write_gated_fake_imp(tmp.path(), &gate, true, 0);
+    let cfg = RoleForkConfig::default().with_role("lead", RoleForkPolicy::with_max_forks(4));
+    let h = build_harness(store.clone(), "lead", bin, tmp.path().join("state"), cfg, 8);
+
+    // 1. Routine internal lifecycle reasons & event_kinds stay on trunk (`InternalWake`).
+    let mut internal_wakes = Vec::new();
+    for (idx, reason) in [
+        EVENT_TASK_APPROVED,
+        "task.approved",
+        EVENT_TASK_PROMOTED,
+        "task_done",
+        "task_blocked",
+        "task_dispatch.started",
+        "task_dispatch.failed",
+        "worker.error",
+        "worker_error",
+        "goal_stale",
+        "changes_requested",
+        "review_requested",
+        "review.approved",
+        "edge.put",
+        "edge_put",
+        "node.tags_added",
+        "spare_quota",
+        "agent_error",
+        "error_relay",
+        "wake.retry_exhausted",
+        "cron.fired",
+        "watchdog.stall",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let th = format!("t-int-{idx}");
+        internal_wakes.push((
+            format!("reason={reason}"),
+            emit_system_wake(
+                &store,
+                "lead",
+                json!({ "node_id": th, "thread_id": th, "reason": reason, "actor": "store" }),
+            ),
+        ));
+    }
+    internal_wakes.push((
+        "event_kind=task_dispatch.retry".into(),
+        emit_system_wake(
+            &store,
+            "lead",
+            json!({
+                "node_id": "t-int-ek",
+                "thread_id": "t-int-ek",
+                "reason": "role:lead",
+                "event_kind": "task_dispatch.retry",
+                "actor": "human:alice",
+            }),
+        ),
+    ));
+
+    // Internal agent messages (store-forwarded and direct caller) + spoofed payload.actor.
+    for (label, actor_str, caller, reason) in [
+        ("worker", "agent:worker-1", &worker, "role:lead"),
+        ("reviewer", "agent:reviewer-1", &reviewer, "mention"),
+        ("fork", "agent:lead-f-0001", &sibling_fork, "reply"),
+    ] {
+        let th_s = format!("t-ag-store-{label}");
+        internal_wakes.push((
+            format!("store-forwarded {label}"),
+            emit_system_wake(
+                &store,
+                "lead",
+                json!({ "node_id": "p-worker", "thread_id": th_s, "reason": reason, "actor": actor_str }),
+            ),
+        ));
+        let th_d = format!("t-ag-direct-{label}");
+        internal_wakes.push((
+            format!("direct {label}"),
+            store
+                .emit_event(
+                    caller,
+                    EVENT_WAKE_DELIVER,
+                    "agent:lead",
+                    Some(json!({
+                        "target": "agent:lead",
+                        "node_id": th_d,
+                        "thread_id": th_d,
+                        "reason": reason,
+                    })),
+                )
+                .unwrap(),
+        ));
+    }
+    internal_wakes.push((
+        "spoofed top-level actor".into(),
+        store
+            .emit_event(
+                &worker,
+                EVENT_WAKE_DELIVER,
+                "agent:lead",
+                Some(json!({
+                    "target": "agent:lead",
+                    "node_id": "t-spoof-1",
+                    "thread_id": "t-spoof-1",
+                    "reason": "human_post",
+                    "actor": "human:alice",
+                })),
+            )
+            .unwrap(),
+    ));
+    internal_wakes.push((
+        "spoofed single-item actor".into(),
+        store
+            .emit_event(
+                &worker,
+                EVENT_WAKE_DELIVER,
+                "agent:lead",
+                Some(json!({
+                    "target": "agent:lead",
+                    "actor": "human:alice",
+                    "items": [{ "node_id": "t-spoof-2", "thread_id": "t-spoof-2", "reason": "mention" }],
+                })),
+            )
+            .unwrap(),
+    ));
+
+    // Automated/audit feedback must never fork.
+    for (label, pl) in [
+        (
+            "auto_audit=true",
+            json!({ "node_id": "t-aa-1", "thread_id": "t-aa-1", "reason": WAKE_REASON_FEEDBACK_PROMOTED, "actor": "agent:feedback", "auto_audit": true }),
+        ),
+        (
+            "source=auto_audit",
+            json!({ "node_id": "t-aa-2", "thread_id": "t-aa-2", "reason": WAKE_REASON_FEEDBACK_PROMOTED, "actor": "agent:feedback", "source": "auto_audit" }),
+        ),
+        (
+            "source=demo-audit",
+            json!({ "node_id": "t-aa-3", "thread_id": "t-aa-3", "reason": WAKE_REASON_FEEDBACK_PROMOTED, "actor": "agent:feedback", "source": "demo-audit-1" }),
+        ),
+        (
+            "source=cron",
+            json!({ "node_id": "t-aa-4", "thread_id": "t-aa-4", "reason": WAKE_REASON_FEEDBACK_PROMOTED, "actor": "store", "source": "cron:nightly" }),
+        ),
+        (
+            "node tagged source:auto_audit",
+            json!({ "node_id": "p-fb-audit", "thread_id": "p-fb-audit", "reason": WAKE_REASON_FEEDBACK_PROMOTED, "actor": "agent:feedback" }),
+        ),
+    ] {
+        internal_wakes.push((label.into(), emit_system_wake(&store, "lead", pl)));
+    }
+
+    // Mixed/coalesced internal burst on one thread stays on trunk.
+    internal_wakes.push((
+        "coalesced internal burst".into(),
+        emit_system_wake(
+            &store,
+            "lead",
+            json!({
+                "actor": "store",
+                "items": [
+                    { "node_id": "t-burst", "thread_id": "t-burst", "reason": "role:lead", "actor": "agent:worker-1" },
+                    { "node_id": "t-burst", "thread_id": "t-burst", "reason": "task.approved", "actor": "store" },
+                    { "node_id": "t-burst", "thread_id": "t-burst", "reason": "goal_stale", "actor": "store" },
+                    { "node_id": "t-burst", "thread_id": "t-burst", "reason": "worker.error", "actor": "store" },
+                ],
+            }),
+        ),
+    ));
+
+    let mut internal_seqs = Vec::new();
+    for (label, ev) in &internal_wakes {
+        internal_seqs.push(ev.seq);
+        let dec = h
+            .bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:lead", ev, Some(true), store.now_ms())
+            .await
+            .unwrap();
+        assert_eq!(
+            dec,
+            WakeForkDecision::DeliverToTrunk(ForkSkipReason::InternalWake),
+            "expected InternalWake for {label}"
+        );
+        assert!(!dec.suppresses_trunk_delivery(), "{label} must not suppress trunk delivery");
+    }
+    assert_eq!(h.bridge.role_fork().active_fork_count("lead", &h.spawn), 0);
+    assert!(fork_consumed_seqs(&store, "lead").is_empty(), "internal wakes must remain unconsumed");
+    assert!(
+        actor_get(&store, "lead").unwrap().unwrap().meta.get(META_CONSUMED_WAKE_SEQ).is_none(),
+        "consumed_wake_seq must not advance for skipped internal wakes"
+    );
+
+    // Direct classifier checks for external principal prefixes and non-owner agent on bridged node.
+    let bridged_node = store.node_get("p-bridged").unwrap().unwrap();
+    assert!(is_human_or_external_wake_item(&json!({ "actor": "ext:u1" }), None, "store"));
+    assert!(is_human_or_external_wake_item(&json!({ "actor": "user:u2" }), None, "store"));
+    assert!(!is_human_or_external_wake_item(
+        &json!({ "actor": "agent:worker-1", "reason": "reply" }),
+        Some(&bridged_node),
+        "store"
+    ));
+
+    // 2. Concurrent human, external, bridged, and user-feedback wakes still fork while busy.
+    let eligible_batches = [
+        vec![
+            (
+                "t-h-direct",
+                json!({ "node_id": "t-h-direct", "thread_id": "t-h-direct", "reason": "mention", "actor": "human:alice" }),
+            ),
+            (
+                "p-human-unattr",
+                json!({ "node_id": "p-human-unattr", "thread_id": "p-human-unattr", "reason": "channel", "actor": "store" }),
+            ),
+            (
+                "t-ext-actor",
+                json!({ "node_id": "t-ext-actor", "thread_id": "t-ext-actor", "reason": "mention", "actor": "external:chat-u1" }),
+            ),
+            (
+                "t-ext-source",
+                json!({ "node_id": "t-ext-source", "thread_id": "t-ext-source", "reason": "role:lead", "actor": "agent:chat-bridge", "source": "bridge:chat" }),
+            ),
+        ],
+        vec![
+            (
+                "p-bridged",
+                json!({ "node_id": "p-bridged", "thread_id": "p-bridged", "reason": "role:lead", "actor": "agent:chat-bridge" }),
+            ),
+            (
+                "t-fb-prom",
+                json!({ "node_id": "t-fb-prom", "thread_id": "t-fb-prom", "reason": WAKE_REASON_FEEDBACK_PROMOTED, "actor": "agent:feedback" }),
+            ),
+            (
+                "p-fb-human",
+                json!({ "node_id": "p-fb-human", "thread_id": "p-fb-human", "reason": "channel", "actor": "store" }),
+            ),
+            (
+                "t-mixed-human",
+                json!({
+                    "actor": "store",
+                    "items": [
+                        { "node_id": "t-mixed-human", "thread_id": "t-mixed-human", "reason": "task.approved", "actor": "store" },
+                        { "node_id": "t-mixed-human", "thread_id": "t-mixed-human", "reason": "reply", "actor": "human:alice" },
+                    ],
+                }),
+            ),
+        ],
+    ];
+    for batch in eligible_batches {
+        for (th, pl) in &batch {
+            let ev = emit_system_wake(&store, "lead", pl.clone());
+            let dec = h
+                .bridge
+                .role_fork()
+                .route_wake(&store, &h.spawn, "agent:lead", &ev, Some(true), store.now_ms())
+                .await
+                .unwrap();
+            assert!(
+                matches!(dec, WakeForkDecision::Forked { .. }),
+                "expected Forked for {th}, got {dec:?}"
+            );
+            wait_until(&format!("{th} started"), Duration::from_secs(5), || {
+                gate.join(format!("started-{th}")).exists()
+            })
+            .await;
+        }
+        for (th, _) in &batch {
+            fs::write(gate.join(format!("release-{th}")), "ok").unwrap();
+        }
+        wait_until("eligible batch exited", Duration::from_secs(5), || {
+            h.bridge.role_fork().active_fork_count("lead", &h.spawn) == 0
+        })
+        .await;
+    }
+    let consumed = fork_consumed_seqs(&store, "lead");
+    for seq in internal_seqs {
+        assert!(!consumed.contains(&seq), "internal seq {seq} must never enter fork_consumed_seqs");
+    }
+}
+
+#[tokio::test]
+async fn watcher_queues_internal_wakes_unconsumed_and_drains_on_trunk_while_human_forks() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("watch-gate.db");
+    let cfg_path = write_file(
+        &tmp.path().join("config.toml"),
+        &format!(
+            r#"
+[store]
+path = "{}"
+watch = true
+
+[swarm.pools.lead]
+lifecycle = "standing"
+max_forks = 2
+"#,
+            db_path.display()
+        ),
+    );
+    let store = open_store_path(&db_path).unwrap();
+    configure_swarm_store(&store);
+    let alice = Caller::human("alice").unwrap();
+    let worker = Caller::agent("worker-7").unwrap();
+    put_post(&store, "t1", &alice, "trunk active", &[]);
+    put_post(&store, "t2", &worker, "worker done", &[]);
+    put_post(&store, "t-human", &alice, "urgent question", &[]);
+    upsert_standing_trunk(&store, "lead", "lead", None, Some("sess-wg:turn-1"), None, &[]);
+
+    let gate = tmp.path().join("gate");
+    let bin = write_gated_fake_imp(tmp.path(), &gate, true, 0);
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let model = Arc::new(GatedFirstTurnModel {
+        calls: Arc::clone(&calls),
+        first_entered: Arc::clone(&first_entered),
+        release_first: Arc::clone(&release_first),
+        count: Mutex::new(0),
+    });
+
+    let mut ctx = Context::with_model(model);
+    Turn::default().register(&mut ctx);
+    let wired = wire_store_agent_lifecycle(
+        &mut ctx,
+        StoreWiringOpts {
+            cfg_path: Some(&cfg_path),
+            principal: Some("lead"),
+            role: Some("lead"),
+            force_keep_alive_watch: true,
+            ..StoreWiringOpts::default()
+        },
+    )
+    .expect("wire store");
+    assert!(wired.watcher_bg);
+
+    let spawn = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        persistent: true,
+        default_scheme: PROC_SCHEME.into(),
+        imp_binary: bin,
+        state_dir: Some(tmp.path().join("state")),
+        stop_grace: Duration::from_millis(250),
+        config_path: Some(cfg_path.clone()),
+        ..SpawnConfig::default()
+    });
+    let spawn_h = spawn.handle();
+    let bridge = ActorBridge::new(ActorBridgeConfig {
+        store: store.clone(),
+        extra_stores: Vec::new(),
+        spawn: spawn_h.clone(),
+        default_model: None,
+        config_path: Some(cfg_path.clone()),
+        store_socket: None,
+        store_secret: None,
+        auth_scope: None,
+        human_sink: None,
+        poll_control_events: false,
+    });
+    let rf = bridge.role_fork().clone();
+    spawn.register(&mut ctx).unwrap();
+    bridge.register(&mut ctx).unwrap();
+
+    let stop_notify = Arc::new(tokio::sync::Notify::new());
+    let stop_c = Arc::clone(&stop_notify);
+    ctx.source(move |sink, _| {
+        let stop_c = Arc::clone(&stop_c);
+        async move {
+            sink.push(Event::new(
+                "external",
+                json!({ "source": "u", "text": "handle t1", "thread_id": "t1", "node_id": "t1" }),
+            ));
+            stop_c.notified().await;
+            sink.push(Event::new("shutdown", Value::Null));
+        }
+    });
+
+    let entered_fut = first_entered.notified();
+    let runner = tokio::spawn(async move { ctx.run().await });
+    tokio::time::timeout(Duration::from_secs(5), entered_fut)
+        .await
+        .expect("trunk entered turn 1");
+
+    // Emit 5 internal wakes BEFORE a concurrent human wake while trunk is busy on t1.
+    // (`open_store_path` forbids external callers from authenticating as reserved `store`, so emit
+    // the worker wake directly as `agent:worker-7` and lifecycle wakes with `payload.actor = "store"`.)
+    let internal_specs = [
+        ("t2", "INT_WORKER_T2", "role:lead", "agent:worker-7", &worker),
+        ("t3", "INT_APPROVED_T3", "task.approved", "store", &alice),
+        ("t4", "INT_DISPATCH_T4", "task_dispatch.failed", "store", &alice),
+        ("t5", "INT_GOAL_T5", "goal_stale", "store", &alice),
+        ("t6", "INT_WERR_T6", "worker.error", "store", &alice),
+    ];
+    let mut internal_seqs = Vec::new();
+    for (th, marker, reason, actor, caller) in internal_specs {
+        let ev = store
+            .emit_event(
+                caller,
+                EVENT_WAKE_DELIVER,
+                "agent:lead",
+                Some(json!({
+                    "target": "agent:lead",
+                    "node_id": th,
+                    "thread_id": th,
+                    "reason": reason,
+                    "actor": actor,
+                    "preview": marker,
+                    "marker": marker,
+                })),
+            )
+            .expect("emit internal wake.deliver");
+        internal_seqs.push(ev.seq);
+    }
+    let w_human = emit_wake(
+        &store,
+        "lead",
+        json!({
+            "node_id": "t-human",
+            "thread_id": "t-human",
+            "reason": "mention",
+            "actor": "human:alice",
+            "preview": "HUMAN_FORK_ONLY",
+            "marker": "HUMAN_FORK_ONLY",
+        }),
+    );
+
+    wait_until("watcher spawned t-human fork", Duration::from_secs(5), || {
+        gate.join("started-t-human").exists()
+    })
+    .await;
+    for (th, _, _, _, _) in internal_specs {
+        assert!(!gate.join(format!("started-{th}")).exists(), "internal {th} must not spawn fork");
+    }
+    assert_eq!(rf.active_fork_count("lead", &spawn_h), 1);
+
+    // While trunk is still mid-turn on t1, internal wakes remain unconsumed.
+    let consumed_mid = fork_consumed_seqs(&store, "lead");
+    for seq in &internal_seqs {
+        assert!(!consumed_mid.contains(seq), "internal seq {seq} consumed mid-turn");
+    }
+    let trunk_cursor = actor_get(&store, "lead")
+        .unwrap()
+        .unwrap()
+        .meta
+        .get(META_CONSUMED_WAKE_SEQ)
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    assert!(
+        trunk_cursor < internal_seqs[0],
+        "trunk consumed_wake_seq={trunk_cursor} must stay below first internal seq {}",
+        internal_seqs[0]
+    );
+
+    // Complete the human fork first, then release trunk turn 1 so all 5 internal wakes drain.
+    // Wait for both `persist_fork_receipt` and the subsequent `record_fork_consumed_wake` write.
+    fs::write(gate.join("release-t-human"), "ok").unwrap();
+    wait_until("t-human receipt persisted and wake consumed", Duration::from_secs(5), || {
+        list_fork_receipts(&store, "lead", true).map(|v| v.len()).unwrap_or(0) == 1
+            && fork_consumed_seqs(&store, "lead").contains(&w_human.seq)
+    })
+    .await;
+    let consumed_after_fork = fork_consumed_seqs(&store, "lead");
+    assert!(consumed_after_fork.contains(&w_human.seq), "human fork wake marked consumed");
+    for seq in &internal_seqs {
+        assert!(!consumed_after_fork.contains(seq), "internal seq {seq} must stay unconsumed");
+    }
+
+    release_first.notify_waiters();
+    wait_until("all 5 internal wakes drained on trunk", Duration::from_secs(8), || {
+        let guard = calls.lock().unwrap();
+        let Some(last) = guard.last() else { return false };
+        let joined = serde_json::to_string(&last.messages).unwrap();
+        internal_specs.iter().all(|(_, marker, _, _, _)| joined.contains(marker))
+            && joined.contains(FORK_RECEIPT_PREFIX)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let recorded = calls.lock().unwrap().clone();
+    let last = recorded.last().unwrap();
+    for (th, marker, _, _, _) in internal_specs {
+        assert!(!gate.join(format!("started-{th}")).exists(), "internal {th} must never fork");
+        let hits = last
+            .messages
+            .iter()
+            .filter(|m| m.role == "user" && m.content.contains(marker))
+            .count();
+        assert_eq!(hits, 1, "expected exactly 1 trunk delivery for {marker}, got {hits}");
+    }
+    for (i, c) in recorded.iter().enumerate() {
+        let s = serde_json::to_string(&c.messages).unwrap();
+        assert!(!s.contains("HUMAN_FORK_ONLY"), "human forked wake leaked into trunk call {i}");
+    }
+
+    stop_notify.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), runner)
+        .await
+        .expect("runner stopped")
+        .unwrap()
+        .expect("ctx.run ok");
+}
+
+#[tokio::test]
+async fn fork_prefix_snapshot_enforces_byte_identical_post_compaction_prefix_and_guards_host_tools()
+{
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("snap.db");
+    let xdg_home = tmp.path().join("xdg");
+    let imp_state_dir = xdg_home.join("impromptu");
+    fs::create_dir_all(&imp_state_dir).unwrap();
+    let cfg_path = write_file(
+        &tmp.path().join("config.toml"),
+        &format!(
+            r#"
+[store]
+path = "{}"
+watch = false
+
+[swarm.pools.lead]
+lifecycle = "standing"
+max_forks = 2
+"#,
+            db_path.display()
+        ),
+    );
+    let store = open_store_path(&db_path).unwrap();
+    configure_swarm_store(&store);
+    upsert_standing_trunk(&store, "lead", "lead", None, None, None, &[]);
+
+    let make_tool = |name: &'static str, reply: &'static str| {
+        Func::tool(
+            json!({
+                "name": name,
+                "description": format!("tool {name}"),
+                "parameters": { "type": "object", "properties": {} },
+            }),
+            move |_inp: Input| async move { Ok(Output::text(reply)) },
+        )
+    };
+
+    let build_ctx = |principal: &str,
+                     model: Arc<ScriptedModel>,
+                     bm: &BranchMode,
+                     session: &str,
+                     is_trunk: bool|
+     -> (Context, PathBuf) {
+        let mut ctx = Context::with_model(model);
+        Turn::default().register(&mut ctx);
+        ctx.set_system_prompt(if is_trunk {
+            "Static lead prompt.".to_string()
+        } else {
+            format!("Divergent fork prompt for {principal}.")
+        });
+        wire_store_agent_lifecycle(
+            &mut ctx,
+            StoreWiringOpts {
+                cfg_path: Some(&cfg_path),
+                principal: Some(principal),
+                role: Some("lead"),
+                force_keep_alive_watch: false,
+                ..StoreWiringOpts::default()
+            },
+        )
+        .expect("wire store");
+
+        // Interleave host-only UI/cron tools only on the standing trunk.
+        ctx.tool(make_tool("shared_ping", "pong"));
+        if is_trunk {
+            ctx.tool(make_tool("ui_construct", "ui-ok"));
+            ctx.tool(make_tool("cron_trigger_create", "cron-ok"));
+        }
+        ctx.tool(make_tool("shared_tail", "tail-ok"));
+
+        // Simulate `oop.skills` emitting extra UI-bundled skills on trunk, fewer on fork, plus a
+        // trailing `<skill_hint>` on the fork's first turn.
+        let hint_sent = Arc::new(Mutex::new(false));
+        ctx.func(Func::on("test.skills", ["turn.start"], move |_inp, _| {
+            let hint_sent = Arc::clone(&hint_sent);
+            async move {
+                if is_trunk {
+                    Ok(Output::default().with_patch(StatePatch {
+                        append_system: Some(
+                            "### Available Skills\n- core-skill\n- ui-skill-a\n- ui-skill-b".into(),
+                        ),
+                        ..StatePatch::default()
+                    }))
+                } else {
+                    let mut append_messages = Vec::new();
+                    let mut sent = hint_sent.lock().unwrap();
+                    if !*sent {
+                        *sent = true;
+                        append_messages.push(Message::user("<skill_hint name=\"core-skill\"/>"));
+                    }
+                    Ok(Output::default().with_patch(StatePatch {
+                        append_system: Some("### Available Skills\n- core-skill".into()),
+                        append_messages,
+                        ..StatePatch::default()
+                    }))
+                }
+            }
+        }));
+
+        if is_trunk {
+            // Simulate proactive compaction on turn 2 step 2 (immediately after a tool result).
+            let compacted = Arc::new(Mutex::new(false));
+            ctx.func(Func::on("test.compaction", ["step.start"], move |inp, _| {
+                let compacted = Arc::clone(&compacted);
+                async move {
+                    if inp.seq != 2 {
+                        return Ok(Output::default());
+                    }
+                    let Some(c) = inp.ctx.as_deref() else {
+                        return Ok(Output::default());
+                    };
+                    let st = c.turn_state();
+                    let has_tool_result = st.messages.last().is_some_and(|m| !m.results.is_empty());
+                    if !has_tool_result {
+                        return Ok(Output::default());
+                    }
+                    let mut done = compacted.lock().unwrap();
+                    if *done {
+                        return Ok(Output::default());
+                    }
+                    *done = true;
+                    let sys = st.messages[0].clone();
+                    let tail_call = st.messages[st.messages.len() - 2].clone();
+                    let tail_res = st.messages[st.messages.len() - 1].clone();
+                    let mut psp = BTreeMap::new();
+                    psp.insert(
+                        "compaction".into(),
+                        json!({
+                            "compaction_count": 1,
+                            "prefix_anchor": 2,
+                            "last_input_tokens": 12345,
+                        }),
+                    );
+                    psp.insert(
+                        "compaction.config".into(),
+                        json!({
+                            "threshold_tokens": 512000,
+                            "strategy": "cache_preserving",
+                            "local_history_path": "/trunk/history.jsonl",
+                            "spawn_depth": 0,
+                        }),
+                    );
+                    Ok(Output::default().with_patch(StatePatch {
+                        replace_messages: Some(vec![
+                            sys,
+                            Message::user("[Compacted history] summary of turn 1"),
+                            tail_call,
+                            tail_res,
+                        ]),
+                        plugin_state_patch: psp,
+                        ..StatePatch::default()
+                    }))
+                }
+            }));
+        }
+
+        bm.apply(&mut ctx);
+        let (tape_path, tape) =
+            bm.tape_run(&imp_state_dir, session).into_tape().expect("into_tape");
+        let mut ts = ctx.turn_state();
+        ts.plugin_state.insert(
+            "tape".into(),
+            json!({
+                "session_id": session,
+                "path": tape_path.to_string_lossy().into_owned(),
+            }),
+        );
+        if !is_trunk {
+            ts.plugin_state.insert(
+                "compaction.config".into(),
+                json!({
+                    "local_history_path": "/fork/history.jsonl",
+                    "spawn_depth": 1,
+                }),
+            );
+        }
+        ctx.set_turn_state(ts);
+        tape.attach(&mut ctx);
+
+        let spawn = Spawn::new(SpawnConfig {
+            self_principal: principal.to_string(),
+            default_scheme: PROC_SCHEME.into(),
+            state_dir: Some(tmp.path().join(format!("spawn-{principal}"))),
+            ..SpawnConfig::default()
+        });
+        let bridge = ActorBridge::new(ActorBridgeConfig {
+            store: store.clone(),
+            extra_stores: Vec::new(),
+            spawn: spawn.handle(),
+            default_model: None,
+            config_path: Some(cfg_path.clone()),
+            store_socket: None,
+            store_secret: None,
+            auth_scope: None,
+            human_sink: None,
+            poll_control_events: false,
+        });
+        spawn.register(&mut ctx).unwrap();
+        bridge.register(&mut ctx).unwrap();
+        (ctx, tape_path)
+    };
+
+    // Run trunk: background turn=0 tool call, turn 1, turn 2 (tool call + step.start compaction),
+    // pause to inspect checkpoint, then turn 3 to capture trunk's exact next-turn wire prefix.
+    let (trunk_model, trunk_calls) = ScriptedModel::new(vec![
+        ModelReply { text: "trunk reply 1".into(), ..ModelReply::default() },
+        ModelReply {
+            calls: vec![ToolCall {
+                id: "c-ping-1".into(),
+                name: "shared_ping".into(),
+                args: json!({}),
+                signature: None,
+            }],
+            ..ModelReply::default()
+        },
+        ModelReply { text: "trunk reply 2 post-compaction".into(), ..ModelReply::default() },
+        ModelReply { text: "trunk reply 3".into(), ..ModelReply::default() },
+    ]);
+    let (mut trunk_ctx, trunk_tape_path) =
+        build_ctx("lead", trunk_model, &BranchMode::Fresh, "sess-lead-1", true);
+    let bg_q = EventQueue::default();
+    let bg_stop = CancellationToken::new();
+    let bg_res = trunk_ctx
+        .invoke_tool_checked(
+            ToolCall {
+                id: "bg-0".into(),
+                name: "shared_ping".into(),
+                args: json!({}),
+                signature: None,
+            },
+            0,
+            0,
+            &bg_q,
+            &bg_stop,
+        )
+        .await
+        .expect("bg tool");
+    assert_eq!(bg_res.output.as_deref(), Ok("pong"));
+
+    let run_turn3 = Arc::new(tokio::sync::Notify::new());
+    let run_turn3_c = Arc::clone(&run_turn3);
+    trunk_ctx.source(move |sink, _| {
+        let run_turn3_c = Arc::clone(&run_turn3_c);
+        async move {
+            sink.push(Event::new("external", json!({ "source": "u", "text": "turn 1 prompt" })));
+            sink.push(Event::new("external", json!({ "source": "u", "text": "turn 2 prompt" })));
+            run_turn3_c.notified().await;
+            sink.push(Event::new("external", json!({ "source": "u", "text": "turn 3 prompt" })));
+            sink.push(Event::new("shutdown", Value::Null));
+        }
+    });
+    let trunk_runner = tokio::spawn(async move { trunk_ctx.run().await });
+
+    let committed_turn_id = "sess-lead-1:turn-2";
+    wait_until("trunk committed turn 2", Duration::from_secs(5), || {
+        actor_get(&store, "lead")
+            .ok()
+            .flatten()
+            .and_then(|a| {
+                a.meta.get(META_LAST_COMMITTED_TURN_ID).and_then(Value::as_str).map(str::to_string)
+            })
+            .as_deref()
+            == Some(committed_turn_id)
+    })
+    .await;
+
+    let trunk_actor = actor_get(&store, "lead").unwrap().unwrap();
+    assert_eq!(
+        trunk_actor.meta.get(META_LAST_COMMITTED_SESSION_ID).and_then(Value::as_str),
+        Some("sess-lead-1")
+    );
+    let expected_snap_path = fork_prefix_snapshot_path(&imp_state_dir, "lead", committed_turn_id);
+    assert_eq!(
+        trunk_actor.meta.get(META_LAST_COMMITTED_PREFIX_PATH).and_then(Value::as_str),
+        Some(expected_snap_path.to_string_lossy().as_ref())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&expected_snap_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "snapshot must be persisted 0600");
+    }
+    let snap = load_fork_prefix_snapshot(&expected_snap_path, "lead", committed_turn_id).unwrap();
+    assert_eq!(snap.version, FORK_PREFIX_SNAPSHOT_VERSION);
+    assert!(
+        snap.messages.iter().any(|m| m.content.contains("[Compacted history]")),
+        "snapshot must capture post-compaction view"
+    );
+    assert!(
+        !snap.messages.iter().any(|m| m.content == "turn 1 prompt"),
+        "snapshot must not contain dropped pre-compaction turn 1"
+    );
+
+    // Finish trunk turn 3 so we have the trunk's actual next-turn wire call after checkpoint k.
+    run_turn3.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), trunk_runner)
+        .await
+        .expect("trunk done")
+        .unwrap()
+        .expect("trunk run ok");
+    let t_calls = trunk_calls.lock().unwrap().clone();
+    assert_eq!(t_calls.len(), 4, "expected turn1, turn2-s1, turn2-s2, turn3");
+    let trunk_turn2_s2 = &t_calls[2];
+    let trunk_turn3 = &t_calls[3];
+    let k = snap.messages.len();
+    assert_eq!(
+        serde_json::to_vec(&trunk_turn3.messages[..k]).unwrap(),
+        serde_json::to_vec(&snap.messages).unwrap(),
+        "snapshot must match trunk turn-3 wire prefix[0..k] byte-for-byte"
+    );
+
+    // Confirm raw BranchMode tape replay diverges (orphan turn=0 tool / duplicated tool result).
+    let direct_spec = format!("{}@{committed_turn_id}", trunk_tape_path.display());
+    let fork_bm = BranchMode::resolve(&imp_state_dir, None, Some(&direct_spec)).unwrap();
+    let mut raw_ctx = Context::default();
+    fork_bm.apply(&mut raw_ctx);
+    assert_ne!(
+        serde_json::to_vec(raw_ctx.turn_state().messages.as_slice()).unwrap(),
+        serde_json::to_vec(&snap.messages).unwrap(),
+        "raw tape replay should diverge so snapshot hydration is genuinely exercised"
+    );
+
+    // Register and run ephemeral fork `lead-f-0001` lacking UI/cron tools and UI skills.
+    actor_upsert(
+        &store,
+        &Caller::human("admin").unwrap(),
+        ActorUpsertReq {
+            id: Some("lead-f-0001".into()),
+            tags: vec!["ephemeral".into(), "fork_of:lead".into(), "role:lead".into()],
+            meta: Some(json!({
+                "ephemeral": true,
+                META_FORK_OF: "lead",
+                META_FORK_ORIGIN_THREAD: "t-fork",
+                META_FORKED_FROM_TURN_ID: committed_turn_id,
+            })),
+            ..ActorUpsertReq::default()
+        },
+    )
+    .unwrap();
+    let (fork_model, fork_calls) = ScriptedModel::new(vec![
+        ModelReply {
+            calls: vec![
+                ToolCall {
+                    id: "fc-ui".into(),
+                    name: "ui_construct".into(),
+                    args: json!({}),
+                    signature: None,
+                },
+                ToolCall {
+                    id: "fc-ping".into(),
+                    name: "shared_ping".into(),
+                    args: json!({}),
+                    signature: None,
+                },
+            ],
+            ..ModelReply::default()
+        },
+        ModelReply { text: "fork done 1".into(), ..ModelReply::default() },
+        ModelReply { text: "fork done 2".into(), ..ModelReply::default() },
+    ]);
+    let (mut fork_ctx, _) = build_ctx("lead-f-0001", fork_model, &fork_bm, "sess-fork-1", false);
+    let wake = emit_wake(&store, "lead", json!({ "node_id": "t-fork", "thread_id": "t-fork" }));
+    let fork_prompt =
+        format_fork_wake_prompt(&wake, "t-fork", Some("t-fork"), "lead", "lead-f-0001", committed_turn_id);
+    fork_ctx.source(move |sink, _| {
+        let p = fork_prompt.clone();
+        async move {
+            sink.push(Event::new("external", json!({ "source": "cli", "text": p })));
+            sink.push(Event::new("external", json!({ "source": "cli", "text": "fork turn 2" })));
+            sink.push(Event::new("shutdown", Value::Null));
+        }
+    });
+    fork_ctx.run().await.expect("fork run ok");
+
+    let f_calls = fork_calls.lock().unwrap().clone();
+    assert_eq!(f_calls.len(), 3, "expected fork turn1-s1, turn1-s2, turn2");
+    let fork_c1 = &f_calls[0];
+    let fork_c2 = &f_calls[1];
+    let fork_c3 = &f_calls[2];
+
+    // Byte-identical `system + tools + turns[0..k]` against trunk's committed & turn-3 wire call.
+    let trunk_tools_bytes = serde_json::to_vec(&trunk_turn3.tools).unwrap();
+    assert_eq!(trunk_tools_bytes, serde_json::to_vec(&trunk_turn2_s2.tools).unwrap());
+    assert_eq!(serde_json::to_vec(&fork_c1.tools).unwrap(), trunk_tools_bytes);
+    let tool_names: Vec<&str> =
+        fork_c1.tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(tool_names.contains(&"ui_construct") && tool_names.contains(&"cron_trigger_create"));
+    assert_eq!(fork_c1.messages[0].content.as_bytes(), trunk_turn3.messages[0].content.as_bytes());
+    assert!(fork_c1.messages[0].content.contains("- ui-skill-b"));
+    assert!(!fork_c1.messages[0].content.contains("lead-f-0001"));
+    assert_eq!(
+        serde_json::to_vec(&fork_c1.messages[..k]).unwrap(),
+        serde_json::to_vec(&trunk_turn3.messages[..k]).unwrap(),
+        "fork call #1 system + turns[0..k] must be byte-identical to trunk turn 3"
+    );
+    assert_eq!(fork_c1.messages.len(), k + 2, "only trailing skill hint + fork wake prompt");
+    assert_eq!(fork_c1.messages[k].content, "<skill_hint name=\"core-skill\"/>");
+    assert!(fork_c1.messages[k + 1].content.starts_with(FORK_WAKE_PREFIX));
+    assert!(fork_c1.messages[k + 1].content.contains("lead-f-0001"));
+
+    // Host-only tool is rejected with a clear error while installed shared tool succeeds.
+    let results: Vec<_> = fork_c2
+        .messages
+        .iter()
+        .skip(k)
+        .flat_map(|m| m.results.iter())
+        .collect();
+    let ui_res = results.iter().find(|r| r.id == "fc-ui").expect("ui_construct result");
+    let ui_err = ui_res.output.as_ref().expect_err("ui_construct must be denied in fork");
+    assert!(
+        ui_err.contains("only available on the standing 'lead' host process")
+            && ui_err.contains("lead-f-0001"),
+        "unexpected ui_construct err: {ui_err}"
+    );
+    let ping_res = results.iter().find(|r| r.id == "fc-ping").expect("shared_ping result");
+    assert_eq!(ping_res.output.as_deref(), Ok("pong"));
+
+    // Compaction state copied verbatim; compaction.config preserves fork's path & spawn_depth.
+    let fork_ts = fork_ctx.turn_state();
+    assert_eq!(
+        fork_ts.plugin_state.get("compaction"),
+        Some(&json!({
+            "compaction_count": 1,
+            "prefix_anchor": 2,
+            "last_input_tokens": 12345,
+        }))
+    );
+    assert_eq!(
+        fork_ts.plugin_state.get("compaction.config"),
+        Some(&json!({
+            "threshold_tokens": 512000,
+            "strategy": "cache_preserving",
+            "local_history_path": "/fork/history.jsonl",
+            "spawn_depth": 1,
+        }))
+    );
+
+    // Fork turn 2 keeps `system + tools + turns[0..k]` pinned without wiping turn 1's reply.
+    assert_eq!(serde_json::to_vec(&fork_c3.tools).unwrap(), trunk_tools_bytes);
+    assert_eq!(
+        serde_json::to_vec(&fork_c3.messages[..k]).unwrap(),
+        serde_json::to_vec(&trunk_turn3.messages[..k]).unwrap()
+    );
+    assert!(fork_c3.messages.iter().any(|m| m.content == "fork done 1"));
+
+    // Store writes from the hydrated fork still enforce caller principal `agent:lead-f-0001`.
+    put_post(&store, "t-fork", &Caller::human("alice").unwrap(), "fork root", &[]);
+    let fq = EventQueue::default();
+    let fstop = CancellationToken::new();
+    let reply_res = fork_ctx
+        .invoke_tool_checked(
+            ToolCall {
+                id: "fc-reply".into(),
+                name: "store_reply".into(),
+                args: json!({ "body": "fork reply audit", "thread_id": "t-fork" }),
+                signature: None,
+            },
+            2,
+            1,
+            &fq,
+            &fstop,
+        )
+        .await
+        .expect("store_reply");
+    let reply_json: Value =
+        serde_json::from_str(&reply_res.output.expect("store_reply ok")).unwrap();
+    let reply_id = reply_json["message"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing message.id in {reply_json}"));
+    let reply_node = store.node_get(reply_id).unwrap().unwrap();
+    assert_eq!(reply_node.owner, "agent:lead-f-0001");
+
+    // Snapshot validation (trunk/turn/version mismatch, symlink) + retention pinning + size cap.
+    assert!(load_fork_prefix_snapshot(&expected_snap_path, "other", committed_turn_id).is_err());
+    assert!(load_fork_prefix_snapshot(&expected_snap_path, "lead", "sess-lead-1:turn-9").is_err());
+    let bad_ver_path = tmp.path().join("bad-ver.json");
+    let mut bad_snap = snap.clone();
+    bad_snap.version = FORK_PREFIX_SNAPSHOT_VERSION + 1;
+    fs::write(&bad_ver_path, serde_json::to_vec(&bad_snap).unwrap()).unwrap();
+    assert!(load_fork_prefix_snapshot(&bad_ver_path, "lead", committed_turn_id).is_err());
+    #[cfg(unix)]
+    {
+        let link_path = tmp.path().join("snap-link.json");
+        std::os::unix::fs::symlink(&expected_snap_path, &link_path).unwrap();
+        assert!(load_fork_prefix_snapshot(&link_path, "lead", committed_turn_id).is_err());
+    }
+
+    let ret_root = tmp.path().join("ret-state");
+    let pinned = BTreeSet::from(["s:turn-1".to_string()]);
+    let mut written = Vec::new();
+    for i in 1..=6 {
+        let tid = format!("s:turn-{i}");
+        let s = ForkPrefixSnapshot::capture("lead", &tid, Some("s"), &TurnState::default());
+        let p = write_fork_prefix_snapshot(&s, None, Some(&ret_root), &pinned)
+            .unwrap()
+            .expect("written");
+        written.push(p);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(written[0].is_file(), "pinned s:turn-1 must survive pruning");
+    assert!(!written[1].exists(), "unpinned oldest s:turn-2 must be pruned");
+    assert!(written[5].is_file(), "newest s:turn-6 must survive");
+
+    let mut huge = ForkPrefixSnapshot::capture("lead", "s:turn-huge", Some("s"), &TurnState::default());
+    huge.system_prompt = "x".repeat(MAX_FORK_PREFIX_SNAPSHOT_BYTES + 1);
+    assert_eq!(
+        write_fork_prefix_snapshot(&huge, None, Some(&ret_root), &BTreeSet::new()).unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn stale_cross_session_checkpoint_is_cold_trunk_and_fork_env_affinity_and_scrubbing() {
+    if let Ok(mode) = std::env::var("IMP_TEST_FORK_ENV_MODE") {
+        let tmp = TempDir::new().unwrap();
+        let store = new_store();
+        let state_dir = tmp.path().join("state");
+        let gate = tmp.path().join("gate");
+        let bin = write_gated_fake_imp(tmp.path(), &gate, true, 0);
+        let cfg = RoleForkConfig::default().with_role("lead", RoleForkPolicy::with_max_forks(2));
+        let h = build_harness(store.clone(), "lead", bin, state_dir.clone(), cfg, 4);
+        match mode.as_str() {
+            "trunk" => {
+                upsert_standing_trunk(
+                    &store,
+                    "lead",
+                    "lead",
+                    Some("t1"),
+                    Some("sess-env:turn-1"),
+                    None,
+                    &[],
+                );
+                let snap = ForkPrefixSnapshot::capture(
+                    "lead",
+                    "sess-env:turn-1",
+                    Some("sess-env"),
+                    &TurnState::default(),
+                );
+                let snap_path = write_fork_prefix_snapshot(
+                    &snap,
+                    None,
+                    Some(&state_dir),
+                    &BTreeSet::new(),
+                )
+                .unwrap()
+                .unwrap();
+                let w = emit_wake(&store, "lead", json!({ "node_id": "t2", "thread_id": "t2" }));
+                let dec = h
+                    .bridge
+                    .role_fork()
+                    .route_wake(&store, &h.spawn, "agent:lead", &w, Some(true), store.now_ms())
+                    .await
+                    .unwrap();
+                let WakeForkDecision::Forked { fork_principal, .. } = dec else {
+                    panic!("expected Forked, got {dec:?}");
+                };
+                assert_ne!(fork_principal, "lead-pinned");
+                wait_until("fork t2 started", Duration::from_secs(5), || {
+                    gate.join("started-t2").exists()
+                })
+                .await;
+                let fenv = read_recorded_env(&gate, "t2");
+                assert_eq!(fenv.get(ENV_SWARM_AGENT).map(String::as_str), Some("lead-pinned"));
+                assert_eq!(fenv.get("IMP_SESSION_ID").map(String::as_str), Some("lead-pinned"));
+                assert_eq!(
+                    fenv.get(ENV_FORK_PREFIX_PATH).map(String::as_str),
+                    Some(snap_path.to_string_lossy().as_ref())
+                );
+
+                // Non-fork child gets isolated SWARM_AGENT and spoofed IMP_FORK_PREFIX_PATH removed.
+                h.spawn
+                    .tool_spawn(AgentSpawnArgs {
+                        target: Some(format!("{PROC_SCHEME}://worker-iso")),
+                        principal: Some("worker-iso".into()),
+                        role: Some("worker".into()),
+                        prompt: Some("hi".into()),
+                        env: Some(BTreeMap::from([(
+                            ENV_FORK_PREFIX_PATH.to_string(),
+                            "/tmp/spoofed-prefix.json".to_string(),
+                        )])),
+                        ..AgentSpawnArgs::default()
+                    })
+                    .await
+                    .expect("spawn worker-iso");
+                wait_until("worker-iso started", Duration::from_secs(5), || {
+                    gate.join("started-unknown").exists()
+                })
+                .await;
+                let wenv = read_recorded_env(&gate, "unknown");
+                assert_eq!(wenv.get(ENV_SWARM_AGENT).map(String::as_str), Some("worker-iso"));
+                assert_eq!(wenv.get("IMP_SESSION_ID").map(String::as_str), Some("worker-iso"));
+                assert_eq!(wenv.get(ENV_FORK_PREFIX_PATH).map(String::as_str), Some(""));
+                assert_eq!(wenv.get(ENV_FORK_OF).map(String::as_str), Some(""));
+                fs::write(gate.join("release"), "ok").unwrap();
+                wait_until("fork exited", Duration::from_secs(5), || {
+                    h.bridge.role_fork().active_fork_count("lead", &h.spawn) == 0
+                })
+                .await;
+            }
+            "fork_parent" => {
+                h.spawn
+                    .tool_spawn(AgentSpawnArgs {
+                        target: Some(format!("{PROC_SCHEME}://child-of-fork")),
+                        principal: Some("child-of-fork".into()),
+                        role: Some("worker".into()),
+                        prompt: Some("hi".into()),
+                        ..AgentSpawnArgs::default()
+                    })
+                    .await
+                    .expect("spawn child-of-fork");
+                wait_until("child-of-fork started", Duration::from_secs(5), || {
+                    gate.join("started-unknown").exists()
+                })
+                .await;
+                let cenv = read_recorded_env(&gate, "unknown");
+                for key in [
+                    ENV_FORK_OF,
+                    ENV_FORK_PRINCIPAL,
+                    ENV_FORK_TURN_ID,
+                    ENV_FORK_ORIGIN_THREAD,
+                    ENV_FORK_ORIGIN_NODE,
+                    ENV_FORK_PREFIX_PATH,
+                ] {
+                    assert_eq!(cenv.get(key).map(String::as_str), Some(""), "{key} must be scrubbed");
+                }
+                assert_eq!(cenv.get(ENV_SWARM_AGENT).map(String::as_str), Some("child-of-fork"));
+                fs::write(gate.join("release"), "ok").unwrap();
+            }
+            "trunk_unset_env" => {
+                upsert_standing_trunk(
+                    &store,
+                    "lead",
+                    "lead",
+                    Some("t1"),
+                    Some("sess-env:turn-1"),
+                    None,
+                    &[],
+                );
+                let snap = ForkPrefixSnapshot::capture(
+                    "lead",
+                    "sess-env:turn-1",
+                    Some("sess-env"),
+                    &TurnState::default(),
+                );
+                let _ = write_fork_prefix_snapshot(&snap, None, Some(&state_dir), &BTreeSet::new())
+                    .unwrap()
+                    .unwrap();
+                let w = emit_wake(&store, "lead", json!({ "node_id": "t2", "thread_id": "t2" }));
+                let dec = h
+                    .bridge
+                    .role_fork()
+                    .route_wake(&store, &h.spawn, "agent:lead", &w, Some(true), store.now_ms())
+                    .await
+                    .unwrap();
+                assert!(matches!(dec, WakeForkDecision::Forked { .. }), "dec={dec:?}");
+                wait_until("fork t2 started", Duration::from_secs(5), || {
+                    gate.join("started-t2").exists()
+                })
+                .await;
+                let fenv = read_recorded_env(&gate, "t2");
+                assert_eq!(
+                    fenv.get(ENV_SWARM_AGENT).map(String::as_str),
+                    Some("lead"),
+                    "fork must unconditionally fall back SWARM_AGENT to trunk_bare when unset"
+                );
+                assert_eq!(
+                    fenv.get("IMP_SESSION_ID").map(String::as_str),
+                    Some("lead"),
+                    "fork must align IMP_SESSION_ID with trunk_bare fallback when unset"
+                );
+                fs::write(gate.join("release"), "ok").unwrap();
+                wait_until("fork exited", Duration::from_secs(5), || {
+                    h.bridge.role_fork().active_fork_count("lead", &h.spawn) == 0
+                })
+                .await;
+            }
+            other => panic!("unexpected IMP_TEST_FORK_ENV_MODE={other}"),
+        }
+        return;
+    }
+
+    // Part A: stale cross-session checkpoint returns ColdTrunk until the new session commits.
+    let tmp = TempDir::new().unwrap();
+    let store = new_store();
+    let gate = tmp.path().join("gate");
+    let bin = write_gated_fake_imp(tmp.path(), &gate, true, 0);
+    let cfg = RoleForkConfig::default().with_role("lead", RoleForkPolicy::with_max_forks(2));
+    let mut h = build_harness(store.clone(), "lead", bin, tmp.path().join("state"), cfg, 4);
+
+    // Legacy actor (no META_LAST_COMMITTED_SESSION_ID) with stale `sess-old:turn-5`.
+    upsert_standing_trunk(&store, "lead", "lead", Some("t1"), Some("sess-old:turn-5"), None, &[]);
+    record_actor_turn_checkpoint(
+        &store,
+        "lead",
+        &TurnCheckpoint { session_id: Some("sess-new".into()), ..TurnCheckpoint::default() },
+    )
+    .unwrap();
+    let w1 = emit_wake(&store, "lead", json!({ "node_id": "t2", "thread_id": "t2" }));
+    assert_eq!(
+        h.bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:lead", &w1, Some(true), store.now_ms())
+            .await
+            .unwrap(),
+        WakeForkDecision::DeliverToTrunk(ForkSkipReason::ColdTrunk)
+    );
+
+    // Explicit META_LAST_COMMITTED_SESSION_ID = "sess-new", then `turn.start` opens "sess-new-2"
+    // (even if Store META_SESSION_ID lags behind as "sess-new", local_session_id blocks the fork).
+    record_actor_turn_checkpoint(
+        &store,
+        "lead",
+        &TurnCheckpoint {
+            status: Some("completed".into()),
+            turn: Some(1),
+            session_id: Some("sess-new".into()),
+            ..TurnCheckpoint::default()
+        },
+    )
+    .unwrap();
+    h.ctx.update_turn_state(|s| {
+        s.plugin_state.insert("tape".into(), json!({ "session_id": "sess-new-2" }));
+    });
+    let q = EventQueue::default();
+    let stop = CancellationToken::new();
+    h.ctx
+        .dispatch_turn_event(
+            Event::new("turn.start", json!({ "turn": 1, "thread_id": "t1", "node_id": "t1" })),
+            1,
+            &q,
+            &stop,
+        )
+        .await
+        .expect("dispatch turn.start");
+    actor_patch_meta(
+        &store,
+        &Caller::agent("lead").unwrap(),
+        "lead",
+        vec![(META_SESSION_ID.into(), Some(json!("sess-new")))],
+        None,
+    )
+    .unwrap();
+    let w2 = emit_wake(&store, "lead", json!({ "node_id": "t3", "thread_id": "t3" }));
+    assert_eq!(
+        h.bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:lead", &w2, Some(true), store.now_ms())
+            .await
+            .unwrap(),
+        WakeForkDecision::DeliverToTrunk(ForkSkipReason::ColdTrunk)
+    );
+
+    // Once `sess-new-2` commits turn 1, a concurrent human wake forks cleanly.
+    record_actor_turn_checkpoint(
+        &store,
+        "lead",
+        &TurnCheckpoint {
+            status: Some("completed".into()),
+            turn: Some(1),
+            session_id: Some("sess-new-2".into()),
+            ..TurnCheckpoint::default()
+        },
+    )
+    .unwrap();
+    let w3 = emit_wake(&store, "lead", json!({ "node_id": "t4", "thread_id": "t4" }));
+    let d3 = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:lead", &w3, Some(true), store.now_ms())
+        .await
+        .unwrap();
+    assert!(
+        matches!(d3, WakeForkDecision::Forked { ref forked_from_turn_id, .. } if forked_from_turn_id == "sess-new-2:turn-1"),
+        "expected fork from sess-new-2:turn-1, got {d3:?}"
+    );
+    fs::write(gate.join("release"), "ok").unwrap();
+    wait_until("t4 fork exited", Duration::from_secs(5), || {
+        h.bridge.role_fork().active_fork_count("lead", &h.spawn) == 0
+    })
+    .await;
+
+    // Part B: run env-sensitive affinity & scrubbing checks in isolated child processes.
+    let exe = std::env::current_exe().unwrap();
+    let test_name = "stale_cross_session_checkpoint_is_cold_trunk_and_fork_env_affinity_and_scrubbing";
+    let mut trunk_cmd = std::process::Command::new(&exe);
+    trunk_cmd
+        .args(["--exact", test_name, "--nocapture"])
+        .env("IMP_TEST_FORK_ENV_MODE", "trunk")
+        .env(ENV_SWARM_AGENT, "lead-pinned");
+    for key in [
+        ENV_FORK_OF,
+        ENV_FORK_PRINCIPAL,
+        ENV_FORK_TURN_ID,
+        ENV_FORK_ORIGIN_THREAD,
+        ENV_FORK_ORIGIN_NODE,
+        ENV_FORK_PREFIX_PATH,
+    ] {
+        trunk_cmd.env_remove(key);
+    }
+    let out_trunk = trunk_cmd.output().expect("run trunk env child");
+    assert!(
+        out_trunk.status.success(),
+        "trunk env child failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_trunk.stdout),
+        String::from_utf8_lossy(&out_trunk.stderr)
+    );
+
+    let out_fork = std::process::Command::new(&exe)
+        .args(["--exact", test_name, "--nocapture"])
+        .env("IMP_TEST_FORK_ENV_MODE", "fork_parent")
+        .env(ENV_SWARM_AGENT, "lead-pinned")
+        .env(ENV_FORK_OF, "lead")
+        .env(ENV_FORK_PRINCIPAL, "lead-f-0001")
+        .env(ENV_FORK_TURN_ID, "sess-old:turn-1")
+        .env(ENV_FORK_ORIGIN_THREAD, "t-old")
+        .env(ENV_FORK_ORIGIN_NODE, "n-old")
+        .env(ENV_FORK_PREFIX_PATH, "/tmp/old-prefix.json")
+        .output()
+        .expect("run fork_parent env child");
+    assert!(
+        out_fork.status.success(),
+        "fork_parent env child failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_fork.stdout),
+        String::from_utf8_lossy(&out_fork.stderr)
+    );
+
+    let mut unset_cmd = std::process::Command::new(&exe);
+    unset_cmd
+        .args(["--exact", test_name, "--nocapture"])
+        .env("IMP_TEST_FORK_ENV_MODE", "trunk_unset_env")
+        .env_remove(ENV_SWARM_AGENT);
+    for key in [
+        ENV_FORK_OF,
+        ENV_FORK_PRINCIPAL,
+        ENV_FORK_TURN_ID,
+        ENV_FORK_ORIGIN_THREAD,
+        ENV_FORK_ORIGIN_NODE,
+        ENV_FORK_PREFIX_PATH,
+    ] {
+        unset_cmd.env_remove(key);
+    }
+    let out_unset = unset_cmd.output().expect("run trunk_unset_env child");
+    assert!(
+        out_unset.status.success(),
+        "trunk_unset_env child failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_unset.stdout),
+        String::from_utf8_lossy(&out_unset.stderr)
+    );
+}
+
+#[tokio::test]
+async fn trunk_vs_fork_serialized_request_prefix_parity_with_skills_taint_and_post_turn_start_guard()
+{
+    use impromptu_turn::{
+        ContextTurnExt, DoorClass, Message, Model, ModelReply, StatePatch, StreamChunk, ToolCall,
+        Turn,
+    };
+
+    type CapturedRequests = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    #[derive(Clone)]
+    struct SerializedCaptureModel {
+        replies: Arc<Mutex<std::collections::VecDeque<ModelReply>>>,
+        captured: CapturedRequests,
+    }
+    impl SerializedCaptureModel {
+        fn new(replies: Vec<ModelReply>) -> (Arc<Self>, CapturedRequests) {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            (
+                Arc::new(Self {
+                    replies: Arc::new(Mutex::new(replies.into_iter().collect())),
+                    captured: Arc::clone(&captured),
+                }),
+                captured,
+            )
+        }
+    }
+    #[async_trait::async_trait]
+    impl Model for SerializedCaptureModel {
+        async fn complete(
+            &self,
+            msgs: &[Message],
+            tools: &[Value],
+            _stream: &mut (dyn FnMut(StreamChunk) + Send),
+        ) -> Result<ModelReply, String> {
+            let system = msgs.first().filter(|m| m.role == "system").map(|m| m.content.as_str()).unwrap_or("");
+            let wire_req = json!({
+                "system": system,
+                "tools": tools,
+                "messages": msgs,
+            });
+            self.captured.lock().unwrap().push(serde_json::to_vec(&wire_req).unwrap());
+            Ok(self.replies.lock().unwrap().pop_front().unwrap_or_default())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("parity.db");
+    let imp_state_dir = tmp.path().join("xdg").join("impromptu");
+    fs::create_dir_all(&imp_state_dir).unwrap();
+    let cfg_path = write_file(
+        &tmp.path().join("config.toml"),
+        &format!(
+            r#"
+[store]
+path = "{}"
+watch = false
+
+[swarm.pools.lead]
+lifecycle = "standing"
+max_forks = 2
+"#,
+            db_path.display()
+        ),
+    );
+    let store = open_store_path(&db_path).unwrap();
+    configure_swarm_store(&store);
+    upsert_standing_trunk(&store, "lead", "lead", None, None, None, &[]);
+
+    let trunk_skills_sync = json!({
+        "frozen_index": "## Available Skills\n- core-skill\n- ui-skill",
+        "frozen_pinned": "<pinned_skills>\n<pinned_skill name=\"flywheel\"/>\n</pinned_skills>",
+        "frozen_pinned_names": ["flywheel"],
+        "frozen_pinned_digest": "sha256:abc123",
+    });
+    let trunk_skills_state = json!({ "loaded_count": 2, "pinned_skills": ["flywheel"] });
+    let trunk_skills_loaded = json!({ "loaded": ["core-skill", "ui-skill"], "matched": [] });
+    let trunk_skills_guard = json!({ "rules": {} });
+
+    let make_tool = |name: &str, door: DoorClass, reply: &'static str| {
+        Func::tool(
+            json!({
+                "name": name,
+                "description": format!("tool {name}"),
+                "parameters": { "type": "object", "properties": {} },
+            }),
+            move |_inp: Input| async move { Ok(Output::text(reply)) },
+        )
+        .with_door(door)
+    };
+
+    let build_ctx = |principal: &str,
+                     model: Arc<SerializedCaptureModel>,
+                     bm: &BranchMode,
+                     session: &str,
+                     is_trunk: bool,
+                     mutate_post_turn_start: bool|
+     -> (Context, PathBuf) {
+        let mut ctx = Context::with_model(model);
+        Turn::default().register(&mut ctx);
+        ctx.set_system_prompt(if is_trunk {
+            "Static lead prompt.".to_string()
+        } else {
+            format!("Divergent fork prompt for {principal}.")
+        });
+        wire_store_agent_lifecycle(
+            &mut ctx,
+            StoreWiringOpts {
+                cfg_path: Some(&cfg_path),
+                principal: Some(principal),
+                role: Some("lead"),
+                force_keep_alive_watch: false,
+                ..StoreWiringOpts::default()
+            },
+        )
+        .expect("wire store");
+
+        ctx.tool(make_tool("shared_ping", DoorClass::Read, "pong"));
+        ctx.tool(make_tool("shared_edit", DoorClass::TwoWay, "edited"));
+        if is_trunk {
+            ctx.tool(make_tool("ui_construct", DoorClass::Read, "ui-ok"));
+            ctx.tool(make_tool("cron_trigger_create", DoorClass::TwoWay, "cron-ok"));
+        }
+
+        let sync_clone = trunk_skills_sync.clone();
+        let st_clone = trunk_skills_state.clone();
+        let loaded_clone = trunk_skills_loaded.clone();
+        let guard_clone = trunk_skills_guard.clone();
+        ctx.func(Func::on("test.skills_parity", ["turn.start"], move |inp, _| {
+            let sync_clone = sync_clone.clone();
+            let st_clone = st_clone.clone();
+            let loaded_clone = loaded_clone.clone();
+            let guard_clone = guard_clone.clone();
+            async move {
+                let mut psp = BTreeMap::new();
+                if is_trunk {
+                    psp.insert("skills.sync".into(), sync_clone);
+                    psp.insert("skills".into(), st_clone);
+                    psp.insert("skills.loaded".into(), loaded_clone);
+                    psp.insert("skills.guard".into(), guard_clone);
+                    psp.insert("skills.config".into(), json!({ "role": "lead", "scope": "trunk" }));
+                    Ok(Output::default().with_patch(StatePatch {
+                        append_system: Some("### Available Skills\n- core-skill\n- ui-skill".into()),
+                        tainted: Some(true),
+                        plugin_state_patch: psp,
+                        ..StatePatch::default()
+                    }))
+                } else {
+                    // Simulate divergent fork skill catalog & config before `actor_bridge.fork_tail`
+                    // hydrates `ForkPrefixSnapshot` at `priority = i32::MAX`. Real `oop.skills`
+                    // only initializes `skills.sync` when `existing_sync` is `None` (first turn).
+                    let first_turn = inp.seq <= 1;
+                    if first_turn {
+                        psp.insert(
+                            "skills.sync".into(),
+                            json!({ "frozen_index": "## Divergent Fork Skills\n- wrong-skill" }),
+                        );
+                    }
+                    psp.insert("skills.config".into(), json!({ "role": "lead", "scope": "fork-local" }));
+                    Ok(Output::default().with_patch(StatePatch {
+                        append_system: if first_turn {
+                            Some("### Divergent Fork Skills\n- wrong-skill".into())
+                        } else {
+                            None
+                        },
+                        plugin_state_patch: psp,
+                        ..StatePatch::default()
+                    }))
+                }
+            }
+        }));
+
+        if mutate_post_turn_start {
+            ctx.func(Func::on("test.drift_injector", ["step.start"], |_inp, _| async move {
+                Ok(Output::default().with_patch(StatePatch {
+                    append_system: Some("UNEXPECTED_DRIFT".into()),
+                    ..StatePatch::default()
+                }))
+            }));
+        }
+
+        bm.apply(&mut ctx);
+        let (tape_path, tape) =
+            bm.tape_run(&imp_state_dir, session).into_tape().expect("into_tape");
+        let mut ts = ctx.turn_state();
+        ts.plugin_state.insert(
+            "tape".into(),
+            json!({
+                "session_id": session,
+                "path": tape_path.to_string_lossy().into_owned(),
+            }),
+        );
+        ctx.set_turn_state(ts);
+        tape.attach(&mut ctx);
+
+        let spawn = Spawn::new(SpawnConfig {
+            self_principal: principal.to_string(),
+            default_scheme: PROC_SCHEME.into(),
+            state_dir: Some(tmp.path().join(format!("spawn-{principal}"))),
+            ..SpawnConfig::default()
+        });
+        let bridge = ActorBridge::new(ActorBridgeConfig {
+            store: store.clone(),
+            extra_stores: Vec::new(),
+            spawn: spawn.handle(),
+            default_model: None,
+            config_path: Some(cfg_path.clone()),
+            store_socket: None,
+            store_secret: None,
+            auth_scope: None,
+            human_sink: None,
+            poll_control_events: false,
+        });
+        spawn.register(&mut ctx).unwrap();
+        bridge.register(&mut ctx).unwrap();
+        (ctx, tape_path)
+    };
+
+    // 1. Run trunk Turn 1 (tainted = true! `apply_tool_policy_now` strips TwoWay tools on a normal
+    //    unpinned run, wait: verify trunk itself vs fork uses identical committed wire state!).
+    let (trunk_model, trunk_captured) = SerializedCaptureModel::new(vec![
+        ModelReply { text: "trunk turn 1".into(), ..ModelReply::default() },
+        ModelReply { text: "trunk turn 2".into(), ..ModelReply::default() },
+    ]);
+    let (mut trunk_ctx, trunk_tape_path) =
+        build_ctx("lead", trunk_model, &BranchMode::Fresh, "sess-parity", true, false);
+    let run_turn2 = Arc::new(tokio::sync::Notify::new());
+    let run_turn2_c = Arc::clone(&run_turn2);
+    trunk_ctx.source(move |sink, _| {
+        let run_turn2_c = Arc::clone(&run_turn2_c);
+        async move {
+            sink.push(Event::new("external", json!({ "source": "u", "text": "hello trunk" })));
+            run_turn2_c.notified().await;
+            sink.push(Event::new("external", json!({ "source": "u", "text": "trunk turn 2" })));
+            sink.push(Event::new("shutdown", Value::Null));
+        }
+    });
+    let trunk_runner = tokio::spawn(async move { trunk_ctx.run().await });
+
+    let committed_turn_id = "sess-parity:turn-1";
+    wait_until("trunk committed turn 1", Duration::from_secs(5), || {
+        actor_get(&store, "lead")
+            .ok()
+            .flatten()
+            .and_then(|a| {
+                a.meta.get(META_LAST_COMMITTED_TURN_ID).and_then(Value::as_str).map(str::to_string)
+            })
+            .as_deref()
+            == Some(committed_turn_id)
+    })
+    .await;
+
+    let snap_path = fork_prefix_snapshot_path(&imp_state_dir, "lead", committed_turn_id);
+    let snap = load_fork_prefix_snapshot(&snap_path, "lead", committed_turn_id).unwrap();
+    assert!(snap.tainted, "snapshot must record trunk tainted=true");
+    assert_eq!(snap.skills_state.get("skills.sync"), Some(&trunk_skills_sync));
+    assert_eq!(snap.skills_state.get("skills"), Some(&trunk_skills_state));
+    assert_eq!(snap.skills_state.get("skills.loaded"), Some(&trunk_skills_loaded));
+    assert_eq!(snap.skills_state.get("skills.guard"), Some(&trunk_skills_guard));
+    assert!(!snap.skills_state.contains_key("skills.config"));
+
+    run_turn2.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), trunk_runner)
+        .await
+        .expect("trunk done")
+        .unwrap()
+        .expect("trunk run ok");
+    let t_bytes = trunk_captured.lock().unwrap().clone();
+    assert_eq!(t_bytes.len(), 2);
+    let trunk_req2: Value = serde_json::from_slice(&t_bytes[1]).unwrap();
+
+    // 2. Register and run ephemeral fork `lead-f-0001` from committed snapshot.
+    actor_upsert(
+        &store,
+        &Caller::human("admin").unwrap(),
+        ActorUpsertReq {
+            id: Some("lead-f-0001".into()),
+            tags: vec!["ephemeral".into(), "fork_of:lead".into(), "role:lead".into()],
+            meta: Some(json!({
+                "ephemeral": true,
+                META_FORK_OF: "lead",
+                META_FORK_ORIGIN_THREAD: "t-parity",
+                META_FORKED_FROM_TURN_ID: committed_turn_id,
+            })),
+            ..ActorUpsertReq::default()
+        },
+    )
+    .unwrap();
+    let direct_spec = format!("{}@{committed_turn_id}", trunk_tape_path.display());
+    let fork_bm = BranchMode::resolve(&imp_state_dir, None, Some(&direct_spec)).unwrap();
+
+    let (fork_model, fork_captured) = SerializedCaptureModel::new(vec![
+        ModelReply {
+            calls: vec![
+                ToolCall { id: "c-ui".into(), name: "ui_construct".into(), args: json!({}), signature: None },
+                ToolCall { id: "c-edit".into(), name: "shared_edit".into(), args: json!({}), signature: None },
+                ToolCall { id: "c-ping".into(), name: "shared_ping".into(), args: json!({}), signature: None },
+            ],
+            ..ModelReply::default()
+        },
+        ModelReply { text: "fork done 1".into(), ..ModelReply::default() },
+        ModelReply { text: "fork done 2".into(), ..ModelReply::default() },
+    ]);
+    let (mut fork_ctx, _) =
+        build_ctx("lead-f-0001", fork_model, &fork_bm, "sess-fork-parity", false, false);
+    let wake = emit_wake(&store, "lead", json!({ "node_id": "t-parity", "thread_id": "t-parity" }));
+    let fork_prompt = format_fork_wake_prompt(
+        &wake,
+        "t-parity",
+        Some("t-parity"),
+        "lead",
+        "lead-f-0001",
+        committed_turn_id,
+    );
+    fork_ctx.source(move |sink, _| {
+        let p = fork_prompt.clone();
+        async move {
+            sink.push(Event::new("external", json!({ "source": "cli", "text": p })));
+            sink.push(Event::new("external", json!({ "source": "cli", "text": "fork turn 2" })));
+            sink.push(Event::new("shutdown", Value::Null));
+        }
+    });
+    fork_ctx.run().await.expect("fork run ok");
+
+    let f_bytes = fork_captured.lock().unwrap().clone();
+    assert_eq!(f_bytes.len(), 3, "fork turn1-s1, turn1-s2, turn2");
+    let k = snap.messages.len();
+    for (idx, label) in [(0usize, "fork turn1-s1"), (2usize, "fork turn2")] {
+        let freq: Value = serde_json::from_slice(&f_bytes[idx]).unwrap();
+        let trunk_prefix = json!({
+            "system": trunk_req2["system"],
+            "tools": trunk_req2["tools"],
+            "messages": trunk_req2["messages"].as_array().unwrap()[..k],
+        });
+        let fork_prefix = json!({
+            "system": freq["system"],
+            "tools": freq["tools"],
+            "messages": freq["messages"].as_array().unwrap()[..k],
+        });
+        assert_eq!(
+            serde_json::to_vec(&fork_prefix).unwrap(),
+            serde_json::to_vec(&trunk_prefix).unwrap(),
+            "{label}: serialized (system, tools, messages[0..k]) must be 100% byte-identical to trunk"
+        );
+    }
+
+    // Verify wire tools preserved all trunk tools despite taint, while call-time enforced both
+    // host-only/missing tools (`ui_construct`) and tainted `TwoWay` tools (`shared_edit`).
+    let freq_s2: Value = serde_json::from_slice(&f_bytes[1]).unwrap();
+    let s2_msgs = freq_s2["messages"].as_array().unwrap();
+    let res_entries: Vec<&Value> = s2_msgs
+        .iter()
+        .skip(k)
+        .filter_map(|m| m.get("results").and_then(Value::as_array))
+        .flatten()
+        .collect();
+    let find_err = |id: &str| -> String {
+        res_entries
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
+            .and_then(|r| r.get("output"))
+            .and_then(|o| o.get("Err"))
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("expected Err for {id}, got {res_entries:?}"))
+            .to_string()
+    };
+    let ui_err = find_err("c-ui");
+    assert!(
+        ui_err.contains("only available on the standing 'lead' host process")
+            || ui_err.contains("tainted turn restricts"),
+        "unexpected c-ui err: {ui_err}"
+    );
+    let edit_err = find_err("c-edit");
+    assert!(
+        edit_err.contains("tainted turn restricts 'shared_edit'"),
+        "unexpected c-edit err: {edit_err}"
+    );
+    let ping_ok = res_entries
+        .iter()
+        .find(|r| r.get("id").and_then(Value::as_str) == Some("c-ping"))
+        .and_then(|r| r.get("output"))
+        .and_then(|o| o.get("Ok"))
+        .and_then(Value::as_str);
+    assert_eq!(ping_ok, Some("pong"));
+
+    // Verify `skills` state hydrated verbatim from trunk while `skills.config` stayed fork-local.
+    let fts = fork_ctx.turn_state();
+    assert_eq!(fts.plugin_state.get("skills.sync"), Some(&trunk_skills_sync));
+    assert_eq!(fts.plugin_state.get("skills"), Some(&trunk_skills_state));
+    assert_eq!(fts.plugin_state.get("skills.loaded"), Some(&trunk_skills_loaded));
+    assert_eq!(fts.plugin_state.get("skills.guard"), Some(&trunk_skills_guard));
+    assert_eq!(
+        fts.plugin_state.get("skills.config"),
+        Some(&json!({ "role": "lead", "scope": "fork-local" }))
+    );
+
+    // 3. Post-turn.start parity guard aborts before issuing any model call if prefix drifts.
+    actor_upsert(
+        &store,
+        &Caller::human("admin").unwrap(),
+        ActorUpsertReq {
+            id: Some("lead-f-0002".into()),
+            tags: vec!["ephemeral".into(), "fork_of:lead".into(), "role:lead".into()],
+            meta: Some(json!({
+                "ephemeral": true,
+                META_FORK_OF: "lead",
+                META_FORK_ORIGIN_THREAD: "t-drift",
+                META_FORKED_FROM_TURN_ID: committed_turn_id,
+            })),
+            ..ActorUpsertReq::default()
+        },
+    )
+    .unwrap();
+    let (drift_model, drift_captured) = SerializedCaptureModel::new(vec![ModelReply {
+        text: "must never be called".into(),
+        ..ModelReply::default()
+    }]);
+    let (mut drift_ctx, _) =
+        build_ctx("lead-f-0002", drift_model, &fork_bm, "sess-fork-drift", false, true);
+    let drift_prompt = format_fork_wake_prompt(
+        &wake,
+        "t-drift",
+        Some("t-drift"),
+        "lead",
+        "lead-f-0002",
+        committed_turn_id,
+    );
+    drift_ctx.source(move |sink, _| {
+        let p = drift_prompt.clone();
+        async move {
+            sink.push(Event::new("external", json!({ "source": "cli", "text": p })));
+            sink.push(Event::new("shutdown", Value::Null));
+        }
+    });
+    let drift_err = drift_ctx
+        .run()
+        .await
+        .expect_err("post-turn.start prefix drift guard must abort turn before model call");
+    assert!(
+        drift_err.contains("prefix-fork drift detected post-turn.start"),
+        "unexpected drift abort error: {drift_err}"
+    );
+    assert!(
+        drift_captured.lock().unwrap().is_empty(),
+        "post-turn.start prefix drift guard must block model call before sending busted prefix"
+    );
 }

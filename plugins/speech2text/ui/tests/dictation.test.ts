@@ -639,3 +639,107 @@ await runTest('insecure context, coarse pointer hint, and cancel() aborting in-f
   assert.equal(surface.getValue(), '');
   cAbort.destroy();
 });
+
+await runTest('syncExternalChange(true) detaches interim across fields with identical text and caret', () => {
+  const summary = makeSurface('', 0);
+  const details = makeSurface('hello', 5);
+  let current = summary;
+  const { FakeSpeechRecognition, instances } = makeFakeSpeechRecognitionClass();
+  const ctrl = createSpeech2TextController({
+    surface: {
+      getValue: () => current.getValue(),
+      setValue: (next, pos) => current.setValue(next, pos),
+      getSelection: () => current.getSelection(),
+      focus: () => current.focus(),
+    },
+    env: { speechRecognitionCtor: FakeSpeechRecognition },
+    onStateChange: () => {},
+  });
+  ctrl.start();
+  instances[0].emitResult([{ isFinal: false, length: 1, 0: { transcript: 'hello' } }], 0);
+  assert.equal(summary.getValue(), 'hello');
+
+  // Switch to Details, which happens to hold the exact same 'hello' string and caret 5.
+  current = details;
+  ctrl.syncExternalChange(true);
+  // Retraction of the prior interim must NOT wipe Details' pre-existing 'hello'.
+  instances[0].emitResult([{ isFinal: false, length: 1, 0: { transcript: '' } }], 0);
+  assert.equal(details.getValue(), 'hello');
+  // Continued speech appends only the unsuppressed suffix into Details, leaving Summary intact.
+  instances[0].emitResult([{ isFinal: true, length: 1, 0: { transcript: 'hello world' } }], 0);
+  assert.equal(summary.getValue(), 'hello');
+  assert.equal(details.getValue(), 'hello world');
+  ctrl.destroy();
+});
+
+await runTest('cancel() and destroy() stop async-stopping MediaRecorder tracks immediately without uploading', async () => {
+  for (const mode of ['cancel', 'destroy'] as const) {
+    let stoppedTracks = 0;
+    let uploads = 0;
+    let pendingOnStop = null;
+    const surface = makeSurface('keep me', 7);
+    const ctrl = createSpeech2TextController({
+      surface,
+      initialConfig: {
+        enabled: true,
+        provider: 'server',
+        language: 'en-US',
+        continuous: true,
+        interim_results: true,
+        max_duration_secs: 60,
+      },
+      env: {
+        hasMediaRecorder: true,
+        getUserMedia: async () => ({ getTracks: () => [{ stop: () => { stoppedTracks += 1; } }] }),
+        createMediaRecorder: () => ({
+          mimeType: 'audio/webm',
+          state: 'recording',
+          ondataavailable: null,
+          onstop: null,
+          onerror: null,
+          start() {},
+          stop() {
+            this.state = 'inactive';
+            const dataCb = this.ondataavailable;
+            const stopCb = this.onstop;
+            pendingOnStop = () => {
+              dataCb?.({ data: new Blob(['audio'], { type: 'audio/webm' }) });
+              stopCb?.();
+            };
+          },
+        }),
+        fetch: async (url) => {
+          if (url === '/api/transcribe/status') {
+            return new Response(JSON.stringify({ enabled: true, provider: 'server' }), { status: 200 });
+          }
+          uploads += 1;
+          return new Response(JSON.stringify({ text: 'ghost' }), { status: 200 });
+        },
+      },
+      onStateChange: () => {},
+    });
+    ctrl.start();
+    await new Promise((r) => setTimeout(r, 20));
+    // Initiate stop; real MediaRecorder fires onstop asynchronously.
+    ctrl.toggle();
+    assert.equal(ctrl.isActive(), true, `${mode}: remains active while awaiting async onstop`);
+    assert.equal(ctrl.getState().phase, 'transcribing', `${mode}: phase is transcribing`);
+    assert.equal(stoppedTracks, 0);
+
+    if (mode === 'cancel') {
+      ctrl.cancel();
+      assert.equal(ctrl.isActive(), false);
+      assert.equal(ctrl.getState().phase, 'idle');
+    } else {
+      ctrl.destroy();
+    }
+    assert.equal(stoppedTracks, 1, `${mode}: stops tracks synchronously`);
+    // Even if a captured late onstop callback fires, it must not upload, double-stop, or mutate text.
+    pendingOnStop?.();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(stoppedTracks, 1);
+    assert.equal(uploads, 0);
+    assert.equal(surface.getValue(), 'keep me');
+    ctrl.destroy();
+  }
+});

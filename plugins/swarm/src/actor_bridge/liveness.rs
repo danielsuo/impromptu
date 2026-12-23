@@ -160,6 +160,41 @@ impl ActorLiveness {
         if age_ms <= self.ttl_ms {
             return Ok(None);
         }
+        // Keep verified live detached `proc://` pool children and prefix forks online across
+        // transient Store/supervisor restart heartbeat gaps (identity-checked via `/proc` environ
+        // so recycled PIDs never suppress expiry).
+        if let Some(pid) = node
+            .body
+            .pointer("/meta/pid")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok())
+        {
+            let pool_trace = node
+                .body
+                .pointer("/meta/pool_trace_id")
+                .or_else(|| node.body.pointer("/meta/trace_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if pool_trace.is_some_and(|tid| {
+                crate::role_pool::is_live_detached_pool_child_pid(pid, Some(tid))
+            }) {
+                return Ok(None);
+            }
+            let bare = crate::actors::strip_agent_prefix(&node.id);
+            let fork_of = crate::role_fork::fork_parent_of_tags(&node.tags).or_else(|| {
+                node.body
+                    .pointer("/meta/fork_of")
+                    .and_then(Value::as_str)
+                    .map(|s| crate::actors::strip_agent_prefix(s).to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            });
+            if let Some(ref trunk) = fork_of {
+                if crate::role_fork::is_live_detached_fork_pid(pid, Some(bare), Some(trunk)) {
+                    return Ok(None);
+                }
+            }
+        }
 
         let work_edges = read_edges(sf, &format!("edges?src={}&kind=working_on", node.id)).await?;
         let mut released_tasks = Vec::new();

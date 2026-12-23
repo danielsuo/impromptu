@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const CORE_DIST = resolve(TEST_DIR, '..', 'core', 'dist');
 const TR_DIST = resolve(TEST_DIR, '..', 'core', 'transports', 'dist');
-const CORE_FILES = new Set(['idb.js', 'sw.js']);
+const CORE_FILES = new Set(['idb.js', 'sw.js', 'reactive.js', 'queue.js', 'state_ops.js', 'state.js']);
 const TR_FILES = new Set(['sse_worker.js', 'store.js', 'frame.js', 'memory.js']);
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -649,7 +649,7 @@ describe('M2a live headless Chrome CDP suite', () => {
         const t0 = performance.now();
         await IDB.purgeAll();
         const purgeMs = performance.now() - t0;
-        const dbs = (await indexedDB.databases()).map((d) => d.name || '').filter((n) => n.startsWith('imp-ui-v1:'));
+        const dbs = (await indexedDB.databases()).map((d) => d.name || '').filter((n) => n.startsWith('imp-ui-v1:') || n.startsWith('imp-ui-v2:'));
         window.__stA.close();
         return { purgeMs, remainingDbs: dbs, unrelated: localStorage.getItem('unrelated'), impKey: localStorage.getItem('imp-ui-v1:test') };
       })()`);
@@ -788,7 +788,7 @@ describe('M2a live headless Chrome CDP suite', () => {
       const authState = await cdp!.eval<{ wiped: number; authEv: boolean; dbs: number }>(tab2.sessionId, `(async () => ({
         wiped: window.__authWiped,
         authEv: window.__evs.some((e) => e.kind === 'status' && e.state === 'auth_required'),
-        dbs: (await indexedDB.databases()).filter((d) => (d.name || '').startsWith('imp-ui-v1:')).length,
+        dbs: (await indexedDB.databases()).filter((d) => (d.name || '').startsWith('imp-ui-v1:') || (d.name || '').startsWith('imp-ui-v2:')).length,
       }))()`);
       assert.equal(authState.wiped, 1);
       assert.equal(authState.authEv, true);
@@ -1013,10 +1013,10 @@ describe('M2a live headless Chrome CDP suite', () => {
       assert.equal(reg.controlled, true);
       assert.equal(reg.bootVer, V1);
       assert.equal(reg.failedOk, false);
-      assert.equal(srv.assetHits.get(`/assets/${V1}/ui/boot.js`), 2); // 1 for V1 precache + 1 for rolled-back badver precache; 0 for dynamic import!
+      assert.equal(srv.assetHits.get(`/assets/${V1}/ui/boot.js`), 1); // 1 for V1 precache; badver reuses hashed asset from active V1, 0 for dynamic import!
       assert.equal(reg.api1, 1);
       assert.equal(reg.api2, 2);
-      assert.deepEqual(reg.keys, [`imp-sw-v1:ver:${V1}`]);
+      assert.deepEqual(reg.keys, [`imp-sw-v2:default:ver:${V1}`]);
 
       // 2. Stage V2 while Tab 1 stays booted on V1 -> Tab 1 stays pinned to V1 (zero split-brain!), Tab 2 navigates and boots V2!
       srv.uiVersion = V2;
@@ -1046,7 +1046,7 @@ describe('M2a live headless Chrome CDP suite', () => {
         // Second offline tab calling registerServiceWorker({ uiVersion: V2, assets }) must NOT wipe live V2 cache!
         const sw2 = await registerServiceWorker({ scriptUrl: '/sw.js', scope: '/', uiVersion: '${V2}', assets: ['/assets/${V2}/ui/boot.js', '/assets/${V2}/ui/chunk.js'], shellUrl: '/sw-app' });
         const failExtra = await sw2.precache('${V2}', ['/assets/${V2}/ui/boot.js', '/assets/${V2}/ui/missing.js'], '/sw-app');
-        const hasV2 = !failExtra && await caches.has('imp-sw-v1:ver:${V2}');
+        const hasV2 = !failExtra && await caches.has('imp-sw-v2:default:ver:${V2}');
         sw2.dispose();
         const m = await import('/assets/${V2}/ui/boot.js');
         let apiFailed = false;
@@ -1080,6 +1080,157 @@ describe('M2a live headless Chrome CDP suite', () => {
     } finally {
       await cdp!.closeTab(tab1.targetId);
       if (tab2) await cdp!.closeTab(tab2.targetId);
+    }
+  });
+
+  it('state.ts + idb.ts (Offline M2.1): real IndexedDB same-frame enqueue, blob pins, edit/cancel cascade, 2-tab non-stealing Web Lock, and probeOp reload recovery', async () => {
+    const tabA = await cdp!.openTab(`${srv.baseUrl}/tab`);
+    const tabB = await cdp!.openTab(`${srv.baseUrl}/tab`);
+    try {
+      const offlineRes = await cdp!.eval<{
+        syncTx: Array<{ names: string[]; mode: string }>;
+        editedText: string | undefined;
+        noCascadeReason: string;
+        cancelled: string[];
+        orphanGone: boolean;
+        draftKept: boolean;
+      }>(tabA.sessionId, `(async () => {
+        const { createIdbStorage, createLeaderLock } = await import('/core/idb.js');
+        const { createState } = await import('/core/state.js');
+        const idb = createIdbStorage({ instanceId: 'inst_cdp', principalHash: 'ph_cdp', storeId: 'default' });
+        await idb.runWrite((d) => new Promise((ok, no) => {
+          const tx = d.transaction('blobs', 'readwrite');
+          const s = tx.objectStore('blobs');
+          s.put({ id: 'b1', mime: 'image/png', filename: '1.png', size: 2, data: new Blob(['ok']), state: 'staged', pinned: 0, pinRefs: [], createdAt: 1, touchedAt: 1 });
+          s.put({ id: 'b2', mime: 'image/png', filename: '2.png', size: 2, data: new Blob(['ok']), state: 'staged', pinned: 1, pinRefs: ['draft:x'], createdAt: 1, touchedAt: 1 });
+          tx.oncomplete = ok; tx.onerror = () => no(tx.error);
+        }));
+        window.__commitsA = [];
+        window.__emitA = null;
+        const tr = {
+          connect(_c, fn) { window.__emitA = fn; fn({ kind: 'status', state: 'offline' }); },
+          read: async () => ({ kind: 'nodes', items: [], totalExact: 0, hasMore: false, nextCursor: null, asOfSeq: 0 }),
+          commit: async (req) => {
+            window.__commitsA.push(req.clientOpId);
+            if (req.clientOpId === 'op-hold') await new Promise((r) => { window.__relA = r; });
+            return { ok: true, headSeq: 1 };
+          },
+          probeOp: async () => ({ status: 'not_found' }),
+        };
+        const st = createState({
+          transport: tr, storage: idb, instanceId: 'inst_cdp', principalHash: 'ph_cdp',
+          url: null, locks: createLeaderLock(),
+        });
+        window.__stA = st; window.__idbA = idb;
+        await st.ready;
+        const db = await idb.open();
+        const syncTx = [];
+        const origTx = db.transaction.bind(db);
+        db.transaction = (names, mode) => { syncTx.push({ names: Array.isArray(names) ? names : [names], mode }); return origTx(names, mode); };
+        const p = st.enqueue({ clientOpId: 'up-1', door: 'two-way', ops: [], action: { kind: 'blob.upload', payload: {} }, blobRefs: ['b1', 'b2'], quiet: true });
+        const snap = syncTx.slice();
+        db.transaction = origTx;
+        await p;
+        await st.enqueue({ clientOpId: 'm-1', door: 'two-way', dependsOn: ['up-1'], ops: [{ PutNode: { id: 'n1', body: { text: 'a' } } }], blobRefs: ['b1'] });
+        await st.enqueue({ clientOpId: 'm-2', door: 'two-way', dependsOn: ['m-1'], ops: [{ PutNode: { id: 'n2', body: { text: 'b' } } }] });
+        const ed = await st.editQueued('m-1', { ops: [{ PutNode: { id: 'n1', body: { text: 'edited' } } }] });
+        const noCas = await st.cancelQueued('m-1');
+        const cas = await st.cancelQueued('m-1', { cascade: true });
+        const orphanGone = (await idb.getBlob('b1')) === null;
+        const draftKept = (await idb.getBlob('b2'))?.pinned === 1;
+        await st.enqueue({ clientOpId: 'op-hold', door: 'two-way', ops: [{ PutNode: { id: 'nh', body: {} } }] });
+        await st.enqueue({ clientOpId: 'op-next', door: 'two-way', dependsOn: ['op-hold'], ops: [{ PutNode: { id: 'nn', body: {} } }] });
+        return {
+          syncTx: snap,
+          editedText: ed.ok ? ed.entry.ops[0].PutNode.body.text : undefined,
+          noCascadeReason: noCas.ok ? 'ok' : noCas.reason,
+          cancelled: cas.ok ? cas.cancelled.map((e) => e.clientOpId).sort() : [],
+          orphanGone, draftKept,
+        };
+      })()`);
+      assert.deepEqual(offlineRes.syncTx, [{ names: ['outbox', 'blobs'], mode: 'readwrite' }]);
+      assert.equal(offlineRes.editedText, 'edited');
+      assert.equal(offlineRes.noCascadeReason, 'has_dependents');
+      assert.deepEqual(offlineRes.cancelled, ['m-1', 'm-2', 'up-1']);
+      assert.equal(offlineRes.orphanGone, true);
+      assert.equal(offlineRes.draftKept, true);
+
+      // Tab A goes live and holds the real scoped Web Lock on op-hold.
+      const heldLocks = await cdp!.eval<string[]>(tabA.sessionId, `(async () => {
+        window.__emitA({ kind: 'hello', storeId: 'default', storeUid: 'u1', headSeq: 0, schemaVersion: 1 });
+        for (let i = 0; i < 60 && !window.__commitsA.includes('op-hold'); i++) await new Promise((r) => setTimeout(r, 10));
+        return (await navigator.locks.query()).held.map((l) => l.name);
+      })()`);
+      assert.ok(heldLocks.includes('imp-ui-v2:lock:inst_cdp:ph_cdp:default:ob'), `held=${JSON.stringify(heldLocks)}`);
+
+      // Tab B opens live on the same scope: must NOT steal, and edit/cancel return already_sending.
+      const followerRes = await cdp!.eval<{ commitsB: string[]; editReason: string; cancelReason: string }>(tabB.sessionId, `(async () => {
+        const { createIdbStorage, createLeaderLock } = await import('/core/idb.js');
+        const { createState } = await import('/core/state.js');
+        window.__commitsB = []; window.__probesB = [];
+        const idb = createIdbStorage({ instanceId: 'inst_cdp', principalHash: 'ph_cdp', storeId: 'default' });
+        const tr = {
+          connect(_c, fn) { fn({ kind: 'hello', storeId: 'default', storeUid: 'u1', headSeq: 1, schemaVersion: 1 }); },
+          read: async () => ({ kind: 'nodes', items: [], totalExact: 0, hasMore: false, nextCursor: null, asOfSeq: 1 }),
+          commit: async (req) => { window.__commitsB.push(req.clientOpId); return { ok: true, headSeq: 2 }; },
+          probeOp: async (_s, id) => {
+            window.__probesB.push(id);
+            return id === 'op-hold' ? { status: 'committed', seq: 1 } : { status: 'not_found' };
+          },
+        };
+        window.__stB = createState({
+          transport: tr, storage: idb, instanceId: 'inst_cdp', principalHash: 'ph_cdp',
+          url: null, locks: createLeaderLock(),
+        });
+        await window.__stB.ready;
+        await new Promise((r) => setTimeout(r, 150));
+        const er = await window.__stB.editQueued('op-next', { label: 'race' });
+        const cr = await window.__stB.cancelQueued('op-next');
+        return { commitsB: window.__commitsB.slice(), editReason: er.ok ? 'ok' : er.reason, cancelReason: cr.ok ? 'ok' : cr.reason };
+      })()`);
+      assert.deepEqual(followerRes, { commitsB: [], editReason: 'already_sending', cancelReason: 'already_sending' });
+
+      // Crash/close Tab A mid-flight: Tab B acquires the Web Lock, probes op-hold (committed, 0 resend), then drains op-next.
+      await cdp!.closeTab(tabA.targetId);
+      const takeover = await cdp!.eval<{ probesB: string[]; commitsB: string[]; staleStatus: string | undefined; freshResent: string[] }>(tabB.sessionId, `(async () => {
+        for (let i = 0; i < 80 && !window.__commitsB.includes('op-next'); i++) await new Promise((r) => setTimeout(r, 25));
+        const probesB = window.__probesB.slice(), commitsB = window.__commitsB.slice();
+        window.__stB.dispose();
+
+        // Reload probeOp 6-day TTL check against real IndexedDB.
+        const { createIdbStorage, purgeInstance } = await import('/core/idb.js');
+        const { createState } = await import('/core/state.js');
+        const now = 1_700_000_000_000, sixD = 518_400_000;
+        const idb2 = createIdbStorage({ instanceId: 'inst_cdp', principalHash: 'ph_cdp', storeId: 'ttl' });
+        await idb2.saveOutbox([
+          { clientOpId: 'f', storeId: 'ttl', door: 'two-way', dependsOn: [], preconditions: [], ops: [{ PutNode: { id: 'f', body: {} } }], baseSnapshot: {}, status: 'inflight', attempts: 1, createdAt: now - sixD, lastAttemptAt: now - (sixD - 1) },
+          { clientOpId: 's', storeId: 'ttl', door: 'two-way', dependsOn: [], preconditions: [], ops: [{ PutNode: { id: 's', body: {} } }], baseSnapshot: {}, status: 'inflight', attempts: 1, createdAt: now - sixD, lastAttemptAt: now - sixD },
+        ]);
+        const freshResent = [];
+        const st2 = createState({
+          storeId: 'ttl', instanceId: 'inst_cdp', principalHash: 'ph_cdp', storage: idb2, url: null, now: () => now,
+          transport: {
+            connect(_c, fn) { fn({ kind: 'hello', storeId: 'ttl', storeUid: 'u1', headSeq: 0, schemaVersion: 1 }); },
+            read: async () => ({ kind: 'nodes', items: [], totalExact: 0, hasMore: false, nextCursor: null, asOfSeq: 0 }),
+            commit: async (req) => { freshResent.push(req.clientOpId); return { ok: true, headSeq: 0 }; },
+            probeOp: async () => ({ status: 'not_found' }),
+          },
+        });
+        await st2.ready;
+        for (let i = 0; i < 60 && st2.outbox.value.find((e) => e.clientOpId === 's')?.status !== 'unknown'; i++) await new Promise((r) => setTimeout(r, 15));
+        const staleStatus = st2.outbox.value.find((e) => e.clientOpId === 's')?.status;
+        st2.dispose();
+        await purgeInstance('inst_cdp');
+        return { probesB, commitsB, staleStatus, freshResent };
+      })()`);
+      assert.deepEqual(takeover.probesB, ['op-hold']);
+      assert.deepEqual(takeover.commitsB, ['op-next']);
+      assert.equal(takeover.staleStatus, 'unknown');
+      assert.deepEqual(takeover.freshResent, ['f']);
+      assert.deepEqual(cdp!.pageErrors.get(tabB.sessionId), []);
+    } finally {
+      await cdp!.closeTab(tabA.targetId).catch(() => {});
+      await cdp!.closeTab(tabB.targetId).catch(() => {});
     }
   });
 });

@@ -1,8 +1,16 @@
 // workbench.feedback — Silent pre-dialog secret-masked viewport capture, lazy <imp-canvas-annotator>, and feedback submit.
 import { mintClientOpId } from '@imp/core/dispatch';
-import { getResponderChain, getTopFocusLayer, pushFocusScope } from '@imp/core/focus';
+import { getActiveModalRoot, getResponderChain, getTopFocusLayer, hasOpenOverlay, isElementInert, isElementVisible, pushFocusScope } from '@imp/core/focus';
 import { type KeyPlatform, detectPlatform } from '@imp/core/key';
-import { type ReadonlySignal, type Signal, signal } from '@imp/core/reactive';
+import { type ReadonlySignal, type Signal, computed, signal } from '@imp/core/reactive';
+import type {
+  JsonObject,
+  JsonValue,
+  OutboxActionExecutor,
+  OutboxEntry,
+  StateController,
+  TransportCommitResult,
+} from '@imp/core/state';
 import { type ResolvedTheme, getResolvedTheme, onThemeChange } from '@imp/theme';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpButton, defineButton } from '@imp/components/button';
@@ -13,8 +21,27 @@ import type { ImpDialog } from '@imp/components/dialog';
 import { type ImpField, defineField } from '@imp/components/field';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
 import { type ImpInput, defineInput } from '@imp/components/input';
+import {
+  type DictationInputElement,
+  OMNIBOX_CANCEL_ICON,
+  OMNIBOX_SEND_ICON,
+  registerDictationTarget,
+  syncSendActionButton,
+} from '@imp/components/omnibox_helpers';
+import '@imp/components/popover';
+import type { ImpPopover } from '@imp/components/popover';
+import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers';
 import { type ImpTextarea, defineTextarea } from '@imp/components/textarea';
 import { toast } from '@imp/components/toast';
+import {
+  ACTION_FEEDBACK_SUBMIT,
+  BLOB_ID_RE,
+  FEEDBACK_DRAFT_KEY,
+  MAX_BLOB_ENTRY_BYTES,
+  type OfflineCache,
+  blobToBase64DataUrl,
+  dataUrlToBlob,
+} from './offline_cache';
 
 export interface FeedbackMaskRect {
   readonly x: number;
@@ -71,8 +98,15 @@ export interface FeedbackSubmitRequest {
 }
 
 export type FeedbackSubmitOutcome =
-  | { readonly ok: true; readonly id: string; readonly taskId?: string }
-  | { readonly ok: false; readonly retryable: boolean; readonly message: string };
+  | { readonly ok: true; readonly id: string; readonly taskId?: string; readonly seq?: number; readonly deduped?: boolean }
+  | {
+      readonly ok: false;
+      readonly retryable: boolean;
+      readonly message: string;
+      readonly status?: number;
+      readonly code?: string;
+      readonly retryAfterMs?: number;
+    };
 
 type SwatchKey = 'danger' | 'warn' | 'accent' | 'ok';
 type SwatchToken = '--imp-danger' | '--imp-warn' | '--imp-accent' | '--imp-ok';
@@ -100,6 +134,7 @@ export const MAX_FEEDBACK_BODY = 16_000;
 export const MAX_FEEDBACK_IMAGES = 4;
 export const MAX_CAPTURE_EDGE_PX = 2560;
 export const MAX_CAPTURE_PNG_BYTES = 4 * 1024 * 1024;
+export const MAX_FEEDBACK_REQUEST_BYTES = 12 * 1024 * 1024;
 export const CAPTURE_TIMEOUT_MS = 250;
 export const FEEDBACK_DRAFT_TTL_MS = 10 * 60 * 1000;
 /** DOM id for the fixed top-right topbar feedback trigger button. */
@@ -112,8 +147,9 @@ export const FEEDBACK_ZOOM_MIN = 1;
 export const FEEDBACK_ZOOM_MAX = 5;
 /** Multiplicative zoom step for toolbar buttons and keyboard +/- shortcuts. */
 export const FEEDBACK_ZOOM_STEP = 1.25;
-/** Media query matching compact/coarse-pointer viewports where feedback footer buttons show touch labels. */
+/** Media query matching compact/coarse-pointer viewports where feedback footer buttons render icon-only. */
 export const FEEDBACK_TOUCH_ACTIONS_MEDIA = '(max-width: 34rem), (pointer: coarse)';
+const FEEDBACK_WIDE_TOOLBAR_MEDIA = '(min-width: 52rem)';
 
 /** Platform-aware shortcut badge & accessibility copy for feedback modal footer actions. */
 export interface FeedbackActionAffordances {
@@ -132,10 +168,12 @@ export interface FeedbackActionAffordances {
 export function getFeedbackActionAffordances(
   platform: KeyPlatform = detectPlatform(),
   touchLayout = false,
+  dictating = false,
 ): FeedbackActionAffordances {
   const isMac = platform === 'mac';
   const submitBadge = isMac ? '\u2318\u21b5' : 'Ctrl+\u21b5';
   const cancelBadge = 'Esc';
+  const cancelBase = dictating ? 'Cancel dictation' : 'Cancel feedback';
   return Object.freeze({
     platform,
     submitBadge,
@@ -145,8 +183,8 @@ export function getFeedbackActionAffordances(
     submitTitle: touchLayout ? 'Send feedback' : `Send feedback (${submitBadge})`,
     submitKeyShortcuts: isMac ? 'Meta+Enter' : 'Control+Enter',
     cancelBadge,
-    cancelAriaLabel: touchLayout ? 'Cancel feedback' : 'Cancel feedback (Escape)',
-    cancelTitle: touchLayout ? 'Cancel feedback' : `Cancel feedback (${cancelBadge})`,
+    cancelAriaLabel: touchLayout ? cancelBase : `${cancelBase} (Escape)`,
+    cancelTitle: touchLayout ? cancelBase : `${cancelBase} (${cancelBadge})`,
     cancelKeyShortcuts: 'Escape',
   });
 }
@@ -238,7 +276,6 @@ const STRIP_CAPTURE_TAGS = new Set([
   'AUDIO',
   'SOURCE',
   'TRACK',
-  'IMP-TOOLTIP',
 ]);
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const XLINK_NS = 'http://www.w3.org/1999/xlink';
@@ -469,11 +506,20 @@ function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob | null> {
   });
 }
 
+function readCssColorAlpha(color: string): number {
+  const c = color.trim().toLowerCase();
+  if (!c || c === 'transparent') return 0;
+  const match =
+    /\/\s*([0-9]*\.?[0-9]+)(%?)\s*\)$/.exec(c) ??
+    /^(?:rgba|hsla)\([^,]+,[^,]+,[^,]+,\s*([0-9]*\.?[0-9]+)(%?)\s*\)$/.exec(c);
+  if (!match) return 1;
+  const raw = Number.parseFloat(match[1] ?? '');
+  if (!Number.isFinite(raw)) return 1;
+  return Math.max(0, Math.min(1, match[2] === '%' ? raw / 100 : raw));
+}
+
 function isTransparentColor(c: string): boolean {
-  if (!c || c === 'transparent') return true;
-  if (c.startsWith('rgba(') && /,\s*0(?:\.0+)?\s*\)$/.test(c)) return true;
-  if (/\/\s*0(?:\.0+)?%?\s*\)$/.test(c)) return true;
-  return false;
+  return readCssColorAlpha(c) <= 0;
 }
 
 function isSafeInlineAssetUrl(target: string): boolean {
@@ -516,7 +562,9 @@ function sanitizeCaptureCssLeaf(css: string, vpW: number, vpH: number): string {
     const idx = preserved.push(full) - 1;
     return `__IMP_CAPTURE_URL_${idx}__`;
   });
-  const rewritten = rewriteViewportUnits(masked, vpW, vpH);
+  const rewritten = rewriteViewportUnits(masked, vpW, vpH)
+    .replace(/:popover-open\b/g, '[data-imp-capture-popover-open="1"]')
+    .replace(/:modal\b/g, '[data-imp-capture-modal="1"]');
   return preserved.length === 0
     ? rewritten
     : rewritten.replace(/__IMP_CAPTURE_URL_(\d+)__/g, (_m, idx: string) => preserved[Number(idx)] ?? 'none');
@@ -646,6 +694,7 @@ function buildCaptureSettleCss(vpW: number, vpH: number, theme: ResolvedTheme): 
     'html[data-imp-capture="1"] dialog[open] { position: fixed; z-index: 9999; }',
     'html[data-imp-capture="1"] [data-imp-capture-toplayer-root="1"] { position: fixed; inset: 0; z-index: 9999; pointer-events: none; overflow: visible; transform: none; }',
     'html[data-imp-capture="1"] [data-imp-capture-scope-shell="1"] { display: contents; position: static; transform: none; filter: none; contain: none; clip-path: none; overflow: visible; }',
+    'html[data-imp-capture="1"] [data-imp-capture-scope-shell="1"]::before, html[data-imp-capture="1"] [data-imp-capture-scope-shell="1"]::after { content: none; display: none; }',
   ].join('\n');
 }
 
@@ -666,7 +715,9 @@ interface CaptureTopLayerEntry {
 }
 
 function shouldStripCaptureElement(el: Element): boolean {
-  if (STRIP_CAPTURE_TAGS.has(el.tagName.toUpperCase())) return true;
+  const tag = el.tagName.toUpperCase();
+  if (STRIP_CAPTURE_TAGS.has(tag)) return true;
+  if (tag === 'IMP-TOOLTIP' && !el.hasAttribute('open')) return true;
   if (el.id === FEEDBACK_DIALOG_ID) return true;
   if (el instanceof HTMLElement) {
     if (el.dataset['widget'] === 'workbench.feedback') return true;
@@ -939,6 +990,18 @@ function prepareCapturePair(
     }
   }
 
+  // Bake active WAAPI compositor transforms/opacity (e.g. mid-spring <imp-drawer>/<imp-sheet>
+  // and their scrims, whose inline CSS variables stay at the start offset until settle).
+  if (live instanceof HTMLElement && copy instanceof HTMLElement && typeof live.getAnimations === 'function') {
+    const anims = live.getAnimations();
+    if (anims.some((a) => a.playState === 'running' || a.playState === 'paused' || a.playState === 'finished')) {
+      const cs = win.getComputedStyle(live);
+      copy.style.transform = cs.transform;
+      if (cs.translate && cs.translate !== 'none') copy.style.translate = cs.translate;
+      copy.style.opacity = cs.opacity;
+    }
+  }
+
   // Preserve scrolled container positions (including RTL negative `scrollLeft`).
   if (
     live !== doc.documentElement &&
@@ -955,7 +1018,7 @@ function prepareCapturePair(
       const pos = win.getComputedStyle(liveKid).position;
       if (pos === 'fixed' || pos === 'sticky') continue;
       const prev = outKid.style.transform;
-      outKid.style.transform = prev ? `translate(${sx}px, ${sy}px) ${prev}` : `translate(${sx}px, ${sy}px)`;
+      outKid.style.transform = prev && prev !== 'none' ? `translate(${sx}px, ${sy}px) ${prev}` : `translate(${sx}px, ${sy}px)`;
     }
   }
 
@@ -965,11 +1028,14 @@ function prepareCapturePair(
     const isOpenDialog = live instanceof HTMLDialogElement && live.open;
     const isOpenPopover = live.hasAttribute('popover') && matchesSelectorSafe(live, ':popover-open');
     if ((isOpenDialog || isOpenPopover) && isNodeRendered(live)) {
+      const isModal = isOpenDialog && matchesSelectorSafe(live, ':modal');
       copy.setAttribute('data-imp-capture-toplayer', '1');
+      if (isOpenPopover) copy.setAttribute('data-imp-capture-popover-open', '1');
+      if (isModal) copy.setAttribute('data-imp-capture-modal', '1');
       topLayer.push({
         live,
         copy,
-        modal: isOpenDialog && matchesSelectorSafe(live, ':modal'),
+        modal: isModal,
         seq: topLayer.length,
       });
     }
@@ -978,6 +1044,28 @@ function prepareCapturePair(
 }
 
 const SKIP_SCOPE_SHELL_ATTRS = new Set(['id', 'style', 'popover', 'hidden', 'inert']);
+const POPOVER_SURFACE_PROPS = [
+  'background-color',
+  'color',
+  'border-block-start-width',
+  'border-block-start-style',
+  'border-block-start-color',
+  'border-block-end-width',
+  'border-block-end-style',
+  'border-block-end-color',
+  'border-inline-start-width',
+  'border-inline-start-style',
+  'border-inline-start-color',
+  'border-inline-end-width',
+  'border-inline-end-style',
+  'border-inline-end-color',
+  'border-radius',
+  'padding-block-start',
+  'padding-block-end',
+  'padding-inline-start',
+  'padding-inline-end',
+  'box-shadow',
+] as const;
 
 function hoistCaptureTopLayer(
   doc: Document,
@@ -1011,17 +1099,18 @@ function hoistCaptureTopLayer(
       return;
     }
     const cs = win.getComputedStyle(live);
-    if (modal) {
-      const bcs = win.getComputedStyle(live, '::backdrop');
-      const bg = !isTransparentColor(bcs.backgroundColor)
-        ? bcs.backgroundColor
-        : theme.colors['--imp-scrim'];
+    const wasPopover = live.hasAttribute('popover');
+    // Only modal dialogs and open popovers render a Top-Layer `::backdrop` (non-modal `<dialog open>` does not).
+    const bcs = modal || wasPopover ? win.getComputedStyle(live, '::backdrop') : null;
+    const hasBackdropBg = bcs !== null && !isTransparentColor(bcs.backgroundColor);
+    if (modal || hasBackdropBg) {
+      const bg = hasBackdropBg ? bcs.backgroundColor : theme.colors['--imp-scrim'];
       const bd = doc.createElement('div');
       bd.setAttribute('data-imp-capture-backdrop', '1');
       bd.style.position = 'fixed';
       bd.style.inset = '0';
       bd.style.backgroundColor = bg;
-      bd.style.opacity = bcs.opacity || '1';
+      bd.style.opacity = bcs?.opacity || '1';
       bd.style.zIndex = String(10_000 + idx * 2);
       bd.style.pointerEvents = 'none';
       tlRoot.append(bd);
@@ -1029,6 +1118,17 @@ function hoistCaptureTopLayer(
 
     copy.removeAttribute('popover');
     copy.removeAttribute('hidden');
+    if (wasPopover) {
+      // Preserve UA/author `[popover]` surface styling after stripping `popover` for foreignObject.
+      for (const prop of POPOVER_SURFACE_PROPS) {
+        const val = cs.getPropertyValue(prop);
+        if (val) copy.style.setProperty(prop, val);
+      }
+      if (!copy.style.overflow) {
+        copy.style.overflowX = cs.overflowX;
+        copy.style.overflowY = cs.overflowY;
+      }
+    }
     for (const prop of [
       'inset-inline',
       'inset-inline-start',
@@ -1053,16 +1153,19 @@ function hoistCaptureTopLayer(
     copy.style.maxInlineSize = 'none';
     copy.style.maxBlockSize = 'none';
     copy.style.transform = 'none';
+    copy.style.translate = 'none';
+    copy.style.scale = 'none';
+    copy.style.rotate = 'none';
     copy.style.display = cs.display === 'none' ? 'block' : cs.display;
     copy.style.visibility = cs.visibility;
     copy.style.opacity = cs.opacity;
     copy.style.zIndex = String(10_001 + idx * 2);
 
-    // Wrap in shallow `display: contents` shells of ancestor custom elements / `[dir]` hosts so
-    // `@scope (imp-*)` rules keep matching while escaping ancestor overflow/transform/contain.
+    // Wrap in shallow `display: contents` shells of ancestor custom elements / `[dir]` / class /
+    // `[data-widget]` hosts so `@scope` rules keep matching while escaping overflow/transform/contain.
     let wrapped: HTMLElement = copy;
     for (let p = live.parentElement; p && p !== doc.body && p !== doc.documentElement; p = p.parentElement) {
-      if (!p.tagName.includes('-') && !p.hasAttribute('dir')) continue;
+      if (!p.tagName.includes('-') && !p.hasAttribute('dir') && !p.hasAttribute('class') && !p.hasAttribute('data-widget')) continue;
       const shell = doc.createElement(p.tagName.toLowerCase());
       for (const name of p.getAttributeNames()) {
         const lower = name.toLowerCase();
@@ -1157,7 +1260,7 @@ async function rasterizeViewportForeignObject(
       const liveCh = liveByCopy.get(ch);
       if (liveCh && win.getComputedStyle(liveCh).position === 'fixed') continue;
       const prev = ch.style.transform;
-      ch.style.transform = prev ? `${tr} ${prev}` : tr;
+      ch.style.transform = prev && prev !== 'none' ? `${tr} ${prev}` : tr;
     }
   }
   if (body instanceof HTMLElement && topLayer.length > 0) {
@@ -1205,64 +1308,91 @@ function paintViewportFallback2d(
 ): void {
   const c = theme.colors;
   const root = doc.body ?? doc.getElementById('imp-root');
-  const stack: Element[] = root ? [root] : [];
-  for (let painted = 0; stack.length > 0 && painted < 700; ) {
-    const el = stack.pop()!;
-    if (isSecretElement(el) || shouldStripCaptureElement(el) || !isNodeRendered(el)) continue;
-    const r = clampRect(el.getBoundingClientRect(), vpW, vpH);
-    if (!r) continue;
-    painted++;
-    if (el.matches(FRAME_REGION_SELECTOR)) {
-      ctx.fillStyle = c['--imp-surface-2'];
-      ctx.fillRect(r.x, r.y, r.width, r.height);
-      ctx.strokeStyle = c['--imp-border'];
-      ctx.lineWidth = 1;
-      ctx.strokeRect(r.x + 0.5, r.y + 0.5, Math.max(0, r.width - 1), Math.max(0, r.height - 1));
-      if (r.width >= 60 && r.height >= 20) {
-        ctx.fillStyle = c['--imp-fg-muted'];
-        ctx.font = `500 11px ${theme.fontSans}`;
-        ctx.textBaseline = 'middle';
-        ctx.fillText(scrubSecrets((el.getAttribute('title') || 'Sandboxed frame').slice(0, 48)), r.x + 8, r.y + r.height / 2);
+  const overlays: Element[] = [];
+  if (typeof doc.querySelectorAll === 'function') {
+    const seen = new Set<Element>();
+    for (const sel of ['imp-drawer[open], imp-sheet[open]', 'dialog[open]', ':popover-open']) {
+      try {
+        for (const el of doc.querySelectorAll(sel)) {
+          if (!seen.has(el) && !shouldStripCaptureElement(el) && !el.closest('[data-widget="workbench.feedback"]')) {
+            seen.add(el);
+            overlays.push(el);
+          }
+        }
+      } catch {
+        // Ignore unsupported pseudo-classes in minimal DOMs.
       }
-      continue;
     }
-    const cs = win.getComputedStyle(el);
-    if (!isTransparentColor(cs.backgroundColor)) {
-      ctx.fillStyle = cs.backgroundColor;
-      ctx.fillRect(r.x, r.y, r.width, r.height);
-    }
-    const bt = Math.min(2, Number.parseFloat(cs.borderTopWidth || '0'));
-    if (bt > 0 && !isTransparentColor(cs.borderTopColor)) { ctx.fillStyle = cs.borderTopColor; ctx.fillRect(r.x, r.y, r.width, bt); }
-    const bb = Math.min(2, Number.parseFloat(cs.borderBottomWidth || '0'));
-    if (bb > 0 && !isTransparentColor(cs.borderBottomColor)) { ctx.fillStyle = cs.borderBottomColor; ctx.fillRect(r.x, r.y + r.height - bb, r.width, bb); }
-    const bl = Math.min(3, Number.parseFloat(cs.borderLeftWidth || '0'));
-    if (bl > 0 && !isTransparentColor(cs.borderLeftColor)) { ctx.fillStyle = cs.borderLeftColor; ctx.fillRect(r.x, r.y, bl, r.height); }
-    const fontSpec = `${cs.fontWeight || '400'} ${cs.fontSize || '13px'} ${cs.fontFamily || theme.fontSans}`;
-    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-      const ph = el.value.length === 0 ? scrubSecrets(el.placeholder.slice(0, 80)) : '';
-      if (ph && r.width >= 24 && r.height >= 12) {
-        ctx.save(); ctx.beginPath(); ctx.rect(r.x + 4, r.y + 1, r.width - 8, r.height - 2); ctx.clip();
-        ctx.fillStyle = c['--imp-fg-subtle']; ctx.font = fontSpec; ctx.textBaseline = 'middle';
-        ctx.fillText(ph, r.x + 8, r.y + r.height / 2); ctx.restore();
-      }
-      continue;
-    }
-    const fpx = Math.max(9, Number.parseFloat(cs.fontSize || '13') || 13);
-    const lh = Math.max(fpx * 1.25, Number.parseFloat(cs.lineHeight || '') || fpx * 1.4);
-    for (let ch = el.firstChild; ch; ch = ch.nextSibling) {
-      if (ch.nodeType !== 3) continue;
-      const txt = scrubSecrets((ch.nodeValue ?? '').replace(/\s+/g, ' ').trim());
-      if (!txt) continue;
-      const rg = doc.createRange(); rg.selectNodeContents(ch);
-      const tr = clampRect(rg.getBoundingClientRect(), vpW, vpH);
-      if (!tr) continue;
-      ctx.save(); ctx.beginPath(); ctx.rect(r.x, r.y, r.width, r.height); ctx.clip();
-      ctx.fillStyle = cs.color || c['--imp-fg']; ctx.font = fontSpec; ctx.textBaseline = 'top';
-      paintWrappedTextFallback(ctx, txt.slice(0, 360), tr.x, tr.y, Math.max(24, tr.width + 4), r.y + r.height, lh);
-      ctx.restore();
-    }
-    for (let k = el.children.length - 1; k >= 0; k--) stack.push(el.children[k]!);
   }
+  const overlaySet = new Set(overlays);
+  const paintPass = (roots: readonly Element[], limit: number, skipOverlays: boolean): void => {
+    const stack: Element[] = [...roots].reverse();
+    for (let painted = 0; stack.length > 0 && painted < limit; ) {
+      const el = stack.pop()!;
+      if (skipOverlays && overlaySet.has(el)) continue;
+      if (isSecretElement(el) || shouldStripCaptureElement(el) || !isNodeRendered(el)) continue;
+      const r = clampRect(el.getBoundingClientRect(), vpW, vpH);
+      if (!r) {
+        if (win.getComputedStyle(el).display === 'contents') {
+          for (let k = el.children.length - 1; k >= 0; k--) stack.push(el.children[k]!);
+        }
+        continue;
+      }
+      painted++;
+      if (el.matches(FRAME_REGION_SELECTOR)) {
+        ctx.fillStyle = c['--imp-surface-2'];
+        ctx.fillRect(r.x, r.y, r.width, r.height);
+        ctx.strokeStyle = c['--imp-border'];
+        ctx.lineWidth = 1;
+        ctx.strokeRect(r.x + 0.5, r.y + 0.5, Math.max(0, r.width - 1), Math.max(0, r.height - 1));
+        if (r.width >= 60 && r.height >= 20) {
+          ctx.fillStyle = c['--imp-fg-muted'];
+          ctx.font = `500 11px ${theme.fontSans}`;
+          ctx.textBaseline = 'middle';
+          ctx.fillText(scrubSecrets((el.getAttribute('title') || 'Sandboxed frame').slice(0, 48)), r.x + 8, r.y + r.height / 2);
+        }
+        continue;
+      }
+      const cs = win.getComputedStyle(el);
+      if (!isTransparentColor(cs.backgroundColor)) {
+        ctx.fillStyle = cs.backgroundColor;
+        ctx.fillRect(r.x, r.y, r.width, r.height);
+      }
+      const bt = Math.min(2, Number.parseFloat(cs.borderTopWidth || '0'));
+      if (bt > 0 && !isTransparentColor(cs.borderTopColor)) { ctx.fillStyle = cs.borderTopColor; ctx.fillRect(r.x, r.y, r.width, bt); }
+      const bb = Math.min(2, Number.parseFloat(cs.borderBottomWidth || '0'));
+      if (bb > 0 && !isTransparentColor(cs.borderBottomColor)) { ctx.fillStyle = cs.borderBottomColor; ctx.fillRect(r.x, r.y + r.height - bb, r.width, bb); }
+      const bl = Math.min(3, Number.parseFloat(cs.borderLeftWidth || '0'));
+      if (bl > 0 && !isTransparentColor(cs.borderLeftColor)) { ctx.fillStyle = cs.borderLeftColor; ctx.fillRect(r.x, r.y, bl, r.height); }
+      const fontSpec = `${cs.fontWeight || '400'} ${cs.fontSize || '13px'} ${cs.fontFamily || theme.fontSans}`;
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+        const ph = el.value.length === 0 ? scrubSecrets(el.placeholder.slice(0, 80)) : '';
+        if (ph && r.width >= 24 && r.height >= 12) {
+          ctx.save(); ctx.beginPath(); ctx.rect(r.x + 4, r.y + 1, r.width - 8, r.height - 2); ctx.clip();
+          ctx.fillStyle = c['--imp-fg-subtle']; ctx.font = fontSpec; ctx.textBaseline = 'middle';
+          ctx.fillText(ph, r.x + 8, r.y + r.height / 2); ctx.restore();
+        }
+        continue;
+      }
+      const fpx = Math.max(9, Number.parseFloat(cs.fontSize || '13') || 13);
+      const lh = Math.max(fpx * 1.25, Number.parseFloat(cs.lineHeight || '') || fpx * 1.4);
+      for (let ch = el.firstChild; ch; ch = ch.nextSibling) {
+        if (ch.nodeType !== 3) continue;
+        const txt = scrubSecrets((ch.nodeValue ?? '').replace(/\s+/g, ' ').trim());
+        if (!txt) continue;
+        const rg = doc.createRange(); rg.selectNodeContents(ch);
+        const tr = clampRect(rg.getBoundingClientRect(), vpW, vpH);
+        if (!tr) continue;
+        ctx.save(); ctx.beginPath(); ctx.rect(r.x, r.y, r.width, r.height); ctx.clip();
+        ctx.fillStyle = cs.color || c['--imp-fg']; ctx.font = fontSpec; ctx.textBaseline = 'top';
+        paintWrappedTextFallback(ctx, txt.slice(0, 360), tr.x, tr.y, Math.max(24, tr.width + 4), r.y + r.height, lh);
+        ctx.restore();
+      }
+      for (let k = el.children.length - 1; k >= 0; k--) stack.push(el.children[k]!);
+    }
+  };
+  if (root) paintPass([root], 700, true);
+  if (overlays.length > 0) paintPass(overlays, 300, false);
 }
 
 function paintRedactedBoxes(
@@ -1399,48 +1529,343 @@ export async function captureSecretMaskedViewport(doc: Document): Promise<Captur
 }
 
 type AnnotatorModule = typeof import('@imp/components/canvas_annotator');
-let annotatorPromise: Promise<AnnotatorModule> | null = null;
 
 const LAZY_CSS_TIMEOUT_MS = 2500;
+const LAZY_JS_TIMEOUT_MS = 12_000;
+const ASSET_HASH_RE = /^[0-9a-f]{16}$/;
+const ASSET_PATH_RE = /^(.*)\/assets\/([0-9a-f]{16})\//;
+const ANNOTATOR_JS_REL = 'ui/components/canvas_annotator.js';
+const ANNOTATOR_CSS_REL = 'ui/components/canvas_annotator.css';
+const RASTER_PREVIEW_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=\s]+$/i;
 
-function ensureAnnotatorStylesheet(doc: Document, cssUrl: string): Promise<void> {
-  if (!cssUrl) return Promise.resolve();
-  const existing = doc.querySelector('link[data-imp-lazy="canvas-annotator"]');
-  const link = existing instanceof HTMLLinkElement ? existing : (() => {
+export interface AnnotatorAssetUrls {
+  readonly hash: string;
+  readonly jsUrl: string;
+  readonly cssUrl: string;
+}
+
+export interface AnnotatorLoaderDeps<T> {
+  readonly importPrimary: () => Promise<T>;
+  readonly importUrl: (url: string) => Promise<T>;
+  readonly loadCss: (cssUrl: string) => Promise<boolean>;
+  readonly isValidModule: (mod: unknown) => mod is T;
+  readonly timeoutMs?: number;
+}
+
+export interface AnnotatorLoadRequest {
+  readonly cssUrl: string;
+  readonly assetBase: string;
+  readonly bootHash: string;
+  readonly origin?: string;
+  readonly isBundleStale?: () => boolean;
+  readonly resolveLatestHash?: (force: boolean) => Promise<string | null>;
+}
+
+/** Builds strictly same-origin, root-relative `/assets/<sha16>/` URLs for the lazy annotator. */
+export function buildAnnotatorAssetUrls(
+  hash: string,
+  rawBase: string,
+  origin?: string,
+): AnnotatorAssetUrls | null {
+  const cleanHash = hash.trim().toLowerCase();
+  if (!ASSET_HASH_RE.test(cleanHash)) return null;
+  let prefix = rawBase.trim();
+  if (prefix.length > 0) {
+    if (/^https?:\/\//i.test(prefix)) {
+      if (!origin) return null;
+      try {
+        const parsed = new URL(prefix);
+        if (parsed.origin !== origin) return null;
+        prefix = parsed.pathname;
+      } catch {
+        return null;
+      }
+    } else if (!prefix.startsWith('/') || prefix.startsWith('//') || /[\\?#\s]/.test(prefix)) {
+      return null;
+    }
+    prefix = prefix.replace(/\/+$/, '');
+    if (prefix.startsWith('//') || /(?:^|\/)\.\.(?:\/|$)/.test(prefix)) return null;
+    if (prefix === '/') prefix = '';
+  }
+  const root = `${prefix}/assets/${cleanHash}`;
+  return Object.freeze({
+    hash: cleanHash,
+    jsUrl: `${root}/${ANNOTATOR_JS_REL}`,
+    cssUrl: `${root}/${ANNOTATOR_CSS_REL}`,
+  });
+}
+
+function parseAnnotatorAssetLocation(
+  doc: Document,
+  cssUrl: string,
+): { readonly base: string; readonly hash: string } {
+  const fromCss = ASSET_PATH_RE.exec(cssUrl.trim());
+  if (fromCss) return { base: fromCss[1] ?? '', hash: fromCss[2] ?? '' };
+  const bundleHref = doc.querySelector('link[data-imp-ui-bundle]')?.getAttribute('href')?.trim() ?? '';
+  const fromBundle = ASSET_PATH_RE.exec(bundleHref);
+  const metaHash = doc.querySelector('meta[name="imp-asset-manifest"]')?.getAttribute('content')?.trim().toLowerCase() ?? '';
+  return {
+    base: fromBundle?.[1] ?? '',
+    hash: ASSET_HASH_RE.test(metaHash) ? metaHash : (fromBundle?.[2] ?? ''),
+  };
+}
+
+function withLoadTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  if (!(ms > 0)) return promise;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(message));
+    }, ms);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
+ * Single-flight lazy annotator loader that recovers cleanly when the server's
+ * `asset_manifest_hash` rotates after page load (hot UI-asset swap, CSS-only
+ * update, or deferred reload) or after a transient fetch failure (appending a
+ * `?retry=N` query when retrying a previously failed hash so browsers that
+ * cache failed ESM module-map entries re-fetch).
+ */
+export function createAnnotatorLoader<T>(deps: AnnotatorLoaderDeps<T>): {
+  load(req: AnnotatorLoadRequest): Promise<T>;
+} {
+  const timeoutMs = deps.timeoutMs ?? LAZY_JS_TIMEOUT_MS;
+  let loaded: T | null = null;
+  let inflight: Promise<T> | null = null;
+  let activeCssUrl = '';
+  let primaryFailed = false;
+  const failedHashes = new Set<string>();
+  let retrySeq = 0;
+
+  const safeResolveHash = async (req: AnnotatorLoadRequest, force: boolean): Promise<string | null> => {
+    if (!req.resolveLatestHash) return null;
+    try {
+      const raw = await req.resolveLatestHash(force);
+      const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+      return ASSET_HASH_RE.test(clean) ? clean : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const tryImport = async (
+    target: AnnotatorAssetUrls | null,
+    usePrimary: boolean,
+    cssUrl: string,
+    hash: string,
+  ): Promise<{ readonly mod: T; readonly cssOk: boolean; readonly cssUrl: string }> => {
+    const cssReady = deps.loadCss(cssUrl);
+    const jsPromise = usePrimary || !target
+      ? deps.importPrimary()
+      : deps.importUrl(failedHashes.has(target.hash) ? `${target.jsUrl}?retry=${++retrySeq}` : target.jsUrl);
+    let mod: unknown;
+    try {
+      mod = await withLoadTimeout(jsPromise, timeoutMs, 'Timed out loading screenshot annotator module.');
+      if (!deps.isValidModule(mod)) {
+        throw new Error('Invalid screenshot annotator module.');
+      }
+    } catch (err) {
+      if (usePrimary || !target) primaryFailed = true;
+      if (hash) failedHashes.add(hash);
+      throw err;
+    }
+    const cssOk = await cssReady;
+    return { mod, cssOk, cssUrl };
+  };
+
+  const load = async (req: AnnotatorLoadRequest): Promise<T> => {
+    if (loaded !== null) {
+      const css = activeCssUrl || req.cssUrl;
+      if (css) await deps.loadCss(css);
+      return loaded;
+    }
+    if (inflight) return inflight;
+
+    const run = (async (): Promise<T> => {
+      const bootHash = ASSET_HASH_RE.test(req.bootHash.trim().toLowerCase())
+        ? req.bootHash.trim().toLowerCase()
+        : '';
+      const hadFailure = primaryFailed || failedHashes.size > 0;
+      let firstTarget: AnnotatorAssetUrls | null = null;
+      let usePrimary = !primaryFailed;
+      let firstCss = req.cssUrl;
+      let firstHash = bootHash;
+      let probedFresh = false;
+
+      if (hadFailure || req.isBundleStale?.()) {
+        const latest = await safeResolveHash(req, hadFailure);
+        if (hadFailure) probedFresh = true;
+        if (latest && latest !== bootHash) {
+          const urls = buildAnnotatorAssetUrls(latest, req.assetBase, req.origin);
+          if (urls) {
+            firstTarget = urls;
+            usePrimary = false;
+            firstCss = urls.cssUrl;
+            firstHash = latest;
+          }
+        } else if (primaryFailed) {
+          const retryHash = latest ?? bootHash;
+          const urls = retryHash ? buildAnnotatorAssetUrls(retryHash, req.assetBase, req.origin) : null;
+          if (urls) {
+            firstTarget = urls;
+            usePrimary = false;
+            firstCss = urls.cssUrl;
+            firstHash = retryHash;
+          } else {
+            usePrimary = true;
+          }
+        }
+      }
+
+      try {
+        const res = await tryImport(firstTarget, usePrimary, firstCss, firstHash);
+        loaded = res.mod;
+        activeCssUrl = res.cssUrl;
+        if (!res.cssOk && req.resolveLatestHash && firstHash) {
+          // JS may have hit HTTP/SW cache while lazy CSS missed after a manifest rotation.
+          void safeResolveHash(req, true).then((latest) => {
+            if (!latest || latest === firstHash) return;
+            const next = buildAnnotatorAssetUrls(latest, req.assetBase, req.origin);
+            if (next) {
+              activeCssUrl = next.cssUrl;
+              void deps.loadCss(next.cssUrl);
+            }
+          });
+        }
+        return res.mod;
+      } catch (firstErr) {
+        if (probedFresh || !req.resolveLatestHash) throw firstErr;
+        const latest = await safeResolveHash(req, true);
+        if (!latest) throw firstErr;
+        const next = buildAnnotatorAssetUrls(latest, req.assetBase, req.origin);
+        if (!next) throw firstErr;
+        const res = await tryImport(next, false, next.cssUrl, next.hash);
+        loaded = res.mod;
+        activeCssUrl = res.cssUrl;
+        return res.mod;
+      }
+    })();
+
+    inflight = run;
+    try {
+      return await run;
+    } finally {
+      if (inflight === run) inflight = null;
+    }
+  };
+
+  return { load };
+}
+
+const lazyCssCancel = new WeakMap<HTMLLinkElement, () => void>();
+
+export function ensureAnnotatorStylesheet(doc: Document, cssUrl: string): Promise<boolean> {
+  if (!cssUrl) return Promise.resolve(false);
+  const existing = doc.querySelector<HTMLLinkElement>('link[data-imp-lazy="canvas-annotator"]');
+  const existingHref = existing?.getAttribute('href') ?? '';
+  const canReuse =
+    existing !== null &&
+    (existingHref === cssUrl || (Boolean(existing.sheet) && existingHref.split('?')[0] === cssUrl)) &&
+    existing.dataset['impLazyState'] !== 'error';
+  if (existing && !canReuse) {
+    lazyCssCancel.get(existing)?.();
+    existing.remove();
+  }
+  const link = canReuse && existing ? existing : (() => {
     const el = doc.createElement('link');
     el.rel = 'stylesheet';
-    el.href = cssUrl;
+    el.setAttribute('href', cssUrl);
     el.dataset['impLazy'] = 'canvas-annotator';
     doc.head.append(el);
     return el;
   })();
-  if (link.sheet || !doc.defaultView) return Promise.resolve();
-  return new Promise<void>((resolve) => {
+  if (link.sheet) {
+    link.dataset['impLazyState'] = 'loaded';
+    return Promise.resolve(true);
+  }
+  if (!doc.defaultView) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
     let settled = false;
-    const done = (): void => {
+    const finish = (ok: boolean): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      link.removeEventListener('load', done);
-      link.removeEventListener('error', done);
-      resolve();
+      link.removeEventListener('load', onLoad);
+      link.removeEventListener('error', onError);
+      if (lazyCssCancel.get(link) === onCancel) lazyCssCancel.delete(link);
+      link.dataset['impLazyState'] = ok ? 'loaded' : 'error';
+      resolve(ok);
     };
-    const timer = setTimeout(done, LAZY_CSS_TIMEOUT_MS);
-    link.addEventListener('load', done, { once: true });
-    link.addEventListener('error', done, { once: true });
+    const onLoad = (): void => finish(true);
+    const onError = (): void => finish(false);
+    const onCancel = (): void => finish(false);
+    const timer = setTimeout(onError, LAZY_CSS_TIMEOUT_MS);
+    lazyCssCancel.set(link, onCancel);
+    link.addEventListener('load', onLoad, { once: true });
+    link.addEventListener('error', onError, { once: true });
   });
 }
 
-async function lazyLoadAnnotator(doc: Document, cssUrl: string): Promise<AnnotatorModule> {
-  const cssReady = ensureAnnotatorStylesheet(doc, cssUrl);
-  if (!annotatorPromise) {
-    annotatorPromise = import('@imp/components/canvas_annotator').catch((err: unknown) => {
-      annotatorPromise = null;
-      throw err;
+function isAnnotatorModule(mod: unknown): mod is AnnotatorModule {
+  if (!mod || typeof mod !== 'object') return false;
+  const rec = mod as Record<string, unknown>;
+  return typeof rec['IMP_CANVAS_ANNOTATOR_TAG'] === 'string' && typeof rec['ImpCanvasAnnotator'] === 'function';
+}
+
+const annotatorLoaders = new WeakMap<Document, ReturnType<typeof createAnnotatorLoader<AnnotatorModule>>>();
+
+function getAnnotatorLoader(doc: Document): ReturnType<typeof createAnnotatorLoader<AnnotatorModule>> {
+  let loader = annotatorLoaders.get(doc);
+  if (!loader) {
+    loader = createAnnotatorLoader<AnnotatorModule>({
+      importPrimary: () => import('@imp/components/canvas_annotator'),
+      importUrl: (url) => import(url) as Promise<AnnotatorModule>,
+      loadCss: (url) => ensureAnnotatorStylesheet(doc, url),
+      isValidModule: isAnnotatorModule,
     });
+    annotatorLoaders.set(doc, loader);
   }
-  const [mod] = await Promise.all([annotatorPromise, cssReady]);
-  if (!customElements.get(mod.IMP_CANVAS_ANNOTATOR_TAG)) {
+  return loader;
+}
+
+interface AnnotatorLoadOptions {
+  readonly isBundleStale?: () => boolean;
+  readonly resolveLatestHash?: (force: boolean) => Promise<string | null>;
+}
+
+async function lazyLoadAnnotator(
+  doc: Document,
+  cssUrl: string,
+  loadOpts?: AnnotatorLoadOptions,
+): Promise<AnnotatorModule> {
+  const loc = parseAnnotatorAssetLocation(doc, cssUrl);
+  const origin = doc.defaultView?.location?.origin;
+  const mod = await getAnnotatorLoader(doc).load({
+    cssUrl,
+    assetBase: loc.base,
+    bootHash: loc.hash,
+    ...(origin ? { origin } : {}),
+    ...(loadOpts?.isBundleStale ? { isBundleStale: loadOpts.isBundleStale } : {}),
+    ...(loadOpts?.resolveLatestHash ? { resolveLatestHash: loadOpts.resolveLatestHash } : {}),
+  });
+  if (typeof customElements !== 'undefined' && !customElements.get(mod.IMP_CANVAS_ANNOTATOR_TAG)) {
     customElements.define(mod.IMP_CANVAS_ANNOTATOR_TAG, mod.ImpCanvasAnnotator);
   }
   return mod;
@@ -1449,6 +1874,9 @@ async function lazyLoadAnnotator(doc: Document, cssUrl: string): Promise<Annotat
 export interface WorkbenchFeedbackOptions {
   readonly doc: Document;
   readonly annotatorCssUrl: string;
+  readonly isAnnotatorBundleStale?: () => boolean;
+  readonly resolveAssetManifestHash?: (force: boolean) => Promise<string | null>;
+  readonly onError?: (message: string) => void;
   readonly getUiVersion: () => string;
   readonly enabled: ReadonlySignal<boolean>;
   readonly defaultIncludeScreenshot: ReadonlySignal<boolean>;
@@ -1464,6 +1892,14 @@ export interface WorkbenchFeedbackOptions {
   };
   readonly getRecentErrors: () => readonly string[];
   readonly submit: (req: FeedbackSubmitRequest) => Promise<FeedbackSubmitOutcome>;
+  readonly state: Pick<
+    StateController,
+    'sync' | 'outbox' | 'enqueue' | 'cancelQueued' | 'dismissOp' | 'registerActionExecutor' | 'retryNow'
+  >;
+  readonly offlineCache: Pick<
+    OfflineCache,
+    'stageBlob' | 'releaseBlobPin' | 'getBlob' | 'getDraft' | 'putDraft' | 'deleteDraft'
+  >;
   readonly openSettings: () => void;
   readonly signal: AbortSignal;
 }
@@ -1528,9 +1964,167 @@ function isSpaceActivatableTarget(target: EventTarget | null): boolean {
   );
 }
 
-interface QueuedFeedbackEntry {
+const FEEDBACK_DRAFT_PIN = `draft:${FEEDBACK_DRAFT_KEY}`;
+
+/**
+ * Stages up to 4 feedback screenshots as pinned `blobs` rows (no base64 in `outbox`) and enqueues
+ * a durable `feedback.submit` action onto the unified `ui/core` outbox (`specs/offline.md` §5.2).
+ */
+export async function enqueueFeedbackSubmit(opts: {
+  readonly state: Pick<StateController, 'enqueue'>;
+  readonly cache: Pick<OfflineCache, 'stageBlob' | 'releaseBlobPin'>;
   readonly req: FeedbackSubmitRequest;
-  readonly recoveryDraft: FeedbackTransientDraft;
+}): Promise<OutboxEntry> {
+  const { state, cache, req } = opts;
+  const images = req.images.slice(0, MAX_FEEDBACK_IMAGES);
+  const encodedBytes = new TextEncoder().encode(
+    JSON.stringify({
+      title: req.title,
+      body: req.body,
+      images,
+      client_op_id: req.clientOpId,
+      ...(req.context !== null ? { context: req.context } : {}),
+    }),
+  ).byteLength;
+  if (encodedBytes > MAX_FEEDBACK_REQUEST_BYTES) {
+    throw new Error('Feedback payload exceeds 12 MiB limit.');
+  }
+  const tempPin = `stage:${req.clientOpId}`;
+  const stagedIds: string[] = [];
+  const imageRefs: JsonObject[] = [];
+  const releaseTemp = async (): Promise<void> => {
+    for (const id of new Set(stagedIds)) {
+      await cache.releaseBlobPin(id, tempPin).catch(() => undefined);
+    }
+  };
+  try {
+    for (const img of images) {
+      const blob = dataUrlToBlob(img.data_url);
+      if (blob.size > MAX_BLOB_ENTRY_BYTES) {
+        throw new Error(`Screenshot '${img.name}' exceeds 8 MiB limit.`);
+      }
+      const rec = await cache.stageBlob(blob, {
+        pinRef: tempPin,
+        mime: blob.type,
+        filename: img.name || 'screenshot.png',
+        maxBytes: MAX_BLOB_ENTRY_BYTES,
+      });
+      stagedIds.push(rec.id);
+      imageRefs.push({ name: img.name || 'screenshot.png', blobId: rec.id, mime: rec.mime });
+    }
+    const blobRefs = [...new Set(stagedIds)];
+    const entry = await state.enqueue({
+      clientOpId: req.clientOpId,
+      door: 'two-way',
+      ops: [],
+      ...(blobRefs.length > 0 ? { blobRefs } : {}),
+      mergePolicy: 'additive',
+      action: {
+        kind: ACTION_FEEDBACK_SUBMIT,
+        payload: {
+          title: req.title,
+          body: req.body,
+          images: imageRefs,
+          context: req.context as unknown as JsonValue,
+        },
+      },
+      label: `Feedback: ${req.title.trim()}`.slice(0, 60),
+    });
+    await releaseTemp();
+    return entry;
+  } catch (err) {
+    await releaseTemp();
+    throw err;
+  }
+}
+
+/** Outbox executor for `feedback.submit`, re-encoding pinned screenshot blobs to `images[].data_url`. */
+export function createFeedbackSubmitExecutor(opts: {
+  readonly submit: (req: FeedbackSubmitRequest) => Promise<FeedbackSubmitOutcome>;
+  readonly getLastSeq: () => number;
+  readonly onCommitted?: (clientOpId: string, outcome: Extract<FeedbackSubmitOutcome, { ok: true }>) => void;
+  readonly onRetryable?: (clientOpId: string, req: FeedbackSubmitRequest) => void;
+  readonly onFailed?: (clientOpId: string, message: string, req: FeedbackSubmitRequest | null) => void;
+}): OutboxActionExecutor {
+  return async (entry, ctx): Promise<TransportCommitResult> => {
+    const p = entry.action?.payload;
+    const title = typeof p?.['title'] === 'string' ? p['title'] : '';
+    const body = typeof p?.['body'] === 'string' ? p['body'] : '';
+    if (!title.trim()) {
+      const msg = 'Invalid feedback.submit payload.';
+      opts.onFailed?.(entry.clientOpId, msg, null);
+      return { ok: false, kind: 'validation', message: msg };
+    }
+    const rawImages = Array.isArray(p?.['images']) ? p['images'].slice(0, MAX_FEEDBACK_IMAGES) : [];
+    const images: FeedbackImagePayload[] = [];
+    for (const item of rawImages) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const ir = item as Record<string, unknown>;
+      const blobId = typeof ir['blobId'] === 'string' ? ir['blobId'] : '';
+      const name = typeof ir['name'] === 'string' && ir['name'] ? ir['name'] : 'screenshot.png';
+      const mime = typeof ir['mime'] === 'string' ? ir['mime'] : undefined;
+      if (!BLOB_ID_RE.test(blobId)) {
+        const msg = 'Invalid feedback screenshot blob reference.';
+        opts.onFailed?.(entry.clientOpId, msg, null);
+        return { ok: false, kind: 'validation', message: msg };
+      }
+      const rec = await ctx.getBlob(blobId);
+      if (!rec) {
+        const msg = `Queued screenshot '${name}' is missing from local storage.`;
+        opts.onFailed?.(entry.clientOpId, msg, null);
+        return { ok: false, kind: 'validation', message: msg };
+      }
+      images.push({ name, data_url: await blobToBase64DataUrl(rec.data, mime || rec.mime) });
+    }
+    const rawCtx = p?.['context'];
+    const context = rawCtx && typeof rawCtx === 'object' && !Array.isArray(rawCtx)
+      ? (rawCtx as unknown as FeedbackContextPayload)
+      : null;
+    const req: FeedbackSubmitRequest = { clientOpId: entry.clientOpId, title, body, images, context };
+    let res: FeedbackSubmitOutcome;
+    try {
+      res = await opts.submit(req);
+    } catch (err) {
+      res = {
+        ok: false,
+        retryable: true,
+        status: 0,
+        message: err instanceof Error && err.message ? err.message : 'Network error while sending feedback.',
+      };
+    }
+    if (res.ok) {
+      opts.onCommitted?.(entry.clientOpId, res);
+      return {
+        ok: true,
+        headSeq: typeof res.seq === 'number' && Number.isSafeInteger(res.seq) ? res.seq : opts.getLastSeq(),
+        clientOpId: entry.clientOpId,
+        ...(res.deduped !== undefined ? { deduped: res.deduped } : {}),
+      };
+    }
+    if (res.status === 401) {
+      opts.onRetryable?.(entry.clientOpId, req);
+      return { ok: false, kind: 'auth_required', message: res.message, sent: true };
+    }
+    if (res.code === 'E_OP_UNKNOWN') {
+      return { ok: false, kind: 'unknown', code: res.code, message: res.message, sent: true };
+    }
+    if (res.retryable) {
+      opts.onRetryable?.(entry.clientOpId, req);
+      return {
+        ok: false,
+        kind: res.status === 0 ? 'network' : 'backend',
+        message: res.message,
+        sent: true,
+        ...(res.code ? { code: res.code } : {}),
+        ...(res.retryAfterMs !== undefined ? { retryAfterMs: res.retryAfterMs } : {}),
+      };
+    }
+    const kind = res.status === 403
+      ? 'permission'
+      : (res.code === 'E_IDEMPOTENCY_MISMATCH' ? 'idempotency' : 'validation');
+    opts.onFailed?.(entry.clientOpId, res.message || 'Could not submit feedback.', req);
+    return { ok: false, kind, message: res.message, ...(res.code ? { code: res.code } : {}) };
+  };
 }
 
 interface PendingFeedbackSend {
@@ -1621,12 +2215,13 @@ async function flattenAnnotatedCapture(
   capture: CapturedViewport,
   shapes: readonly AnnotatorShape[],
   liveAnnotator: ImpCanvasAnnotator | null,
+  loadOpts?: AnnotatorLoadOptions,
 ): Promise<{ readonly ok: true; readonly dataUrl: string } | { readonly ok: false; readonly message: string }> {
   let target = liveAnnotator && liveAnnotator.naturalWidth > 0 ? liveAnnotator : null;
   let tempHost: ImpCanvasAnnotator | null = null;
   try {
     if (!target) {
-      const mod = await lazyLoadAnnotator(doc, annotatorCssUrl);
+      const mod = await lazyLoadAnnotator(doc, annotatorCssUrl, loadOpts);
       if (!doc.body) {
         return { ok: false, message: 'Could not flatten screenshot annotations.' };
       }
@@ -1689,33 +2284,205 @@ async function flattenAnnotatedCapture(
 
 export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): WorkbenchFeedbackController {
   const { doc } = opts;
+  const annotatorLoadOpts: AnnotatorLoadOptions = {
+    ...(opts.isAnnotatorBundleStale ? { isBundleStale: opts.isAnnotatorBundleStale } : {}),
+    ...(opts.resolveAssetManifestHash ? { resolveLatestHash: opts.resolveAssetManifestHash } : {}),
+  };
   const isOpen: Signal<boolean> = signal(false);
-  const queued: QueuedFeedbackEntry[] = [];
-  const queuedCount: Signal<number> = signal(0);
+  const queuedCount: ReadonlySignal<number> = computed(() =>
+    opts.state.outbox.value.filter(
+      (e) => e.action?.kind === ACTION_FEEDBACK_SUBMIT && (e.status === 'queued' || e.status === 'inflight'),
+    ).length,
+  );
+  const recoveryDrafts = new Map<string, FeedbackTransientDraft>();
+  const exitPromises = new Map<string, Promise<void>>();
+  const notifiedQueued = new Set<string>();
+  const committedOpIds = new Set<string>();
   const lastCapture: Signal<CapturedViewport | null> = signal(null);
   let draft: FeedbackTransientDraft | null = null;
   let failedDraftOpId: string | null = null;
+  let persistedDraftBlobIds: string[] = [];
+  let draftPersistTail: Promise<void> = Promise.resolve();
+  let draftVersion = 0;
   let activeDialog: ImpDialog | null = null;
   let activeDialogAc: AbortController | null = null;
   let activeSummary: ImpInput | null = null;
-  let draining = false;
   const isOpening: Signal<boolean> = signal(false);
 
-  const safeSubmit = async (req: FeedbackSubmitRequest): Promise<FeedbackSubmitOutcome> => {
-    try {
-      return await opts.submit(req);
-    } catch (err) {
-      const message = err instanceof Error && err.message ? err.message : 'Network error while sending feedback.';
-      return { ok: false, retryable: true, message };
+  const persistActiveDraft = (next: FeedbackTransientDraft | null, nextFailedOpId: string | null): void => {
+    draft = next;
+    failedDraftOpId = nextFailedOpId;
+    const ver = ++draftVersion;
+    const run = async (): Promise<void> => {
+      const prevIds = persistedDraftBlobIds;
+      if (!next) {
+        persistedDraftBlobIds = [];
+        await opts.offlineCache.deleteDraft(FEEDBACK_DRAFT_KEY).catch(() => undefined);
+        for (const id of prevIds) {
+          await opts.offlineCache.releaseBlobPin(id, FEEDBACK_DRAFT_PIN).catch(() => undefined);
+        }
+        return;
+      }
+      const nextIds: string[] = [];
+      const stageImg = async (dataUrl: string, filename: string): Promise<{ blobId: string; mime: string } | null> => {
+        try {
+          const blob = dataUrlToBlob(dataUrl);
+          const rec = await opts.offlineCache.stageBlob(blob, {
+            pinRef: FEEDBACK_DRAFT_PIN,
+            mime: blob.type,
+            filename,
+            maxBytes: MAX_BLOB_ENTRY_BYTES,
+          });
+          nextIds.push(rec.id);
+          return { blobId: rec.id, mime: rec.mime };
+        } catch {
+          return null;
+        }
+      };
+      let captureRef: JsonObject | null = null;
+      if (next.capture) {
+        const st = await stageImg(next.capture.dataUrl, 'viewport.png');
+        if (st) {
+          captureRef = {
+            blobId: st.blobId,
+            mime: st.mime,
+            width: next.capture.width,
+            height: next.capture.height,
+            scale: next.capture.scale,
+          };
+        }
+      }
+      const extraRefs: JsonObject[] = [];
+      for (const extra of next.extraImages.slice(0, MAX_FEEDBACK_IMAGES)) {
+        const st = await stageImg(extra.data_url, extra.name || 'image.png');
+        if (st) extraRefs.push({ name: extra.name, blobId: st.blobId, mime: st.mime });
+      }
+      const keep = new Set(nextIds);
+      persistedDraftBlobIds = [...keep];
+      if (ver === draftVersion) {
+        await opts.offlineCache.putDraft(FEEDBACK_DRAFT_KEY, {
+          summary: next.summary,
+          details: next.details,
+          includeCapture: next.includeCapture,
+          includeContext: next.includeContext,
+          shotExpanded: next.shotExpanded,
+          shapes: next.shapes as unknown as JsonValue,
+          savedAtMs: next.savedAtMs,
+          failedDraftOpId: nextFailedOpId,
+          capture: captureRef,
+          extraImages: extraRefs,
+        }).catch(() => undefined);
+      }
+      for (const id of prevIds) {
+        if (!keep.has(id)) await opts.offlineCache.releaseBlobPin(id, FEEDBACK_DRAFT_PIN).catch(() => undefined);
+      }
+    };
+    draftPersistTail = draftPersistTail.then(run, run);
+  };
+
+  void opts.offlineCache.getDraft<JsonObject>(FEEDBACK_DRAFT_KEY).then(async (raw) => {
+    if (opts.signal.aborted || !raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    const blobIds: string[] = [];
+    const capObj = raw['capture'] && typeof raw['capture'] === 'object' && !Array.isArray(raw['capture'])
+      ? (raw['capture'] as Record<string, unknown>)
+      : null;
+    if (capObj && typeof capObj['blobId'] === 'string') blobIds.push(capObj['blobId']);
+    const rawExtras = Array.isArray(raw['extraImages']) ? raw['extraImages'] : [];
+    for (const ex of rawExtras) {
+      if (ex && typeof ex === 'object' && !Array.isArray(ex)) {
+        const bid = (ex as Record<string, unknown>)['blobId'];
+        if (typeof bid === 'string') blobIds.push(bid);
+      }
     }
+    const savedAtMs = typeof raw['savedAtMs'] === 'number' ? raw['savedAtMs'] : 0;
+    const savedFailedOpId = typeof raw['failedDraftOpId'] === 'string' ? raw['failedDraftOpId'] : null;
+    if (!savedAtMs || Date.now() - savedAtMs > FEEDBACK_DRAFT_TTL_MS || (savedFailedOpId && committedOpIds.has(savedFailedOpId))) {
+      await opts.offlineCache.deleteDraft(FEEDBACK_DRAFT_KEY).catch(() => undefined);
+      for (const id of blobIds) await opts.offlineCache.releaseBlobPin(id, FEEDBACK_DRAFT_PIN).catch(() => undefined);
+      return;
+    }
+    if (draftVersion !== 0) return;
+    let capture: CapturedViewport | null = null;
+    if (capObj && typeof capObj['blobId'] === 'string') {
+      const rec = await opts.offlineCache.getBlob(capObj['blobId']).catch(() => null);
+      if (rec) {
+        capture = Object.freeze({
+          dataUrl: await blobToBase64DataUrl(rec.data, typeof capObj['mime'] === 'string' ? capObj['mime'] : rec.mime),
+          width: typeof capObj['width'] === 'number' ? capObj['width'] : 0,
+          height: typeof capObj['height'] === 'number' ? capObj['height'] : 0,
+          scale: typeof capObj['scale'] === 'number' ? capObj['scale'] : 1,
+          maskedRects: Object.freeze([]),
+        });
+      }
+    }
+    const extraImages: FeedbackImagePayload[] = [];
+    for (const ex of rawExtras) {
+      if (!ex || typeof ex !== 'object' || Array.isArray(ex)) continue;
+      const er = ex as Record<string, unknown>;
+      if (typeof er['blobId'] !== 'string') continue;
+      const rec = await opts.offlineCache.getBlob(er['blobId']).catch(() => null);
+      if (rec) {
+        extraImages.push({
+          name: typeof er['name'] === 'string' ? er['name'] : 'image.png',
+          data_url: await blobToBase64DataUrl(rec.data, typeof er['mime'] === 'string' ? er['mime'] : rec.mime),
+        });
+      }
+    }
+    if (opts.signal.aborted || draftVersion !== 0) return;
+    if (savedFailedOpId && committedOpIds.has(savedFailedOpId)) {
+      await opts.offlineCache.deleteDraft(FEEDBACK_DRAFT_KEY).catch(() => undefined);
+      for (const id of blobIds) await opts.offlineCache.releaseBlobPin(id, FEEDBACK_DRAFT_PIN).catch(() => undefined);
+      return;
+    }
+    persistedDraftBlobIds = [...new Set(blobIds)];
+    draft = Object.freeze({
+      summary: typeof raw['summary'] === 'string' ? raw['summary'] : '',
+      details: typeof raw['details'] === 'string' ? raw['details'] : '',
+      includeCapture: raw['includeCapture'] === true && capture !== null,
+      includeContext: raw['includeContext'] !== false,
+      shotExpanded: raw['shotExpanded'] === true,
+      capture,
+      shapes: Object.freeze(Array.isArray(raw['shapes']) ? (raw['shapes'] as unknown as AnnotatorShape[]) : []),
+      extraImages: Object.freeze(extraImages),
+      savedAtMs,
+    });
+    failedDraftOpId = typeof raw['failedDraftOpId'] === 'string' ? raw['failedDraftOpId'] : null;
+  }).catch(() => undefined);
+
+  const draftFromRequest = (req: FeedbackSubmitRequest): FeedbackTransientDraft => {
+    const first = req.images[0];
+    return Object.freeze({
+      summary: req.title,
+      details: req.body,
+      includeCapture: Boolean(first),
+      includeContext: req.context !== null,
+      shotExpanded: false,
+      capture: first ? Object.freeze({ dataUrl: first.data_url, width: 0, height: 0, scale: 1, maskedRects: Object.freeze([]) }) : null,
+      shapes: Object.freeze([]),
+      extraImages: Object.freeze(req.images.slice(1)),
+      savedAtMs: Date.now(),
+    });
   };
 
   const dequeueByOpId = (opId: string): void => {
-    const idx = queued.findIndex((entry) => entry.req.clientOpId === opId);
-    if (idx >= 0) {
-      queued.splice(idx, 1);
-      queuedCount.value = queued.length;
+    recoveryDrafts.delete(opId);
+    notifiedQueued.delete(opId);
+    const entry = opts.state.outbox.peek().find((e) => e.clientOpId === opId);
+    if (!entry) return;
+    if (entry.status === 'queued' && entry.attempts === 0) {
+      void opts.state.cancelQueued(opId).catch(() => undefined);
+    } else if (entry.status === 'failed' || entry.status === 'unknown') {
+      opts.state.dismissOp(opId);
     }
+  };
+
+  const afterExit = (opId: string, fn: () => void): void => {
+    const p = exitPromises.get(opId);
+    if (!p) {
+      fn();
+      return;
+    }
+    void p.then(fn, fn);
   };
 
   const reportSendFailure = (
@@ -1725,8 +2492,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
   ): void => {
     const saved = Object.freeze({ ...recoveryDraft, savedAtMs: Date.now() });
     if (draft === null) {
-      draft = saved;
-      failedDraftOpId = opId;
+      persistActiveDraft(saved, opId);
     }
     if (opts.signal.aborted) return;
     const trimmed = rawMessage.trim().replace(/[.!?]+$/, '');
@@ -1747,6 +2513,68 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     });
   };
 
+  const reportQueuedOffline = (opId: string, recoveryDraft: FeedbackTransientDraft): void => {
+    if (notifiedQueued.has(opId)) return;
+    notifiedQueued.add(opId);
+    persistActiveDraft(recoveryDraft, opId);
+    if (opts.signal.aborted) return;
+    toast({
+      title: 'Feedback queued offline',
+      message: 'Will submit automatically on reconnect.',
+      tone: 'warn',
+      durationMs: 5000,
+      action: {
+        label: 'Reopen',
+        onAction: () => {
+          void openDialog(true, recoveryDraft, opId);
+        },
+      },
+      document: doc,
+    });
+  };
+
+  opts.state.registerActionExecutor(
+    ACTION_FEEDBACK_SUBMIT,
+    createFeedbackSubmitExecutor({
+      submit: opts.submit,
+      getLastSeq: () => opts.state.sync.peek().lastSeq,
+      onCommitted: (opId, outcome) => {
+        committedOpIds.add(opId);
+        recoveryDrafts.delete(opId);
+        notifiedQueued.delete(opId);
+        if (failedDraftOpId === opId) persistActiveDraft(null, null);
+        afterExit(opId, () => {
+          exitPromises.delete(opId);
+          if (opts.signal.aborted) return;
+          toast({
+            title: `Feedback submitted \u00b7 ${outcome.id}`,
+            tone: 'ok',
+            durationMs: 4000,
+            document: doc,
+          });
+        });
+      },
+      onRetryable: (opId, req) => {
+        const rec = recoveryDrafts.get(opId) ?? draftFromRequest(req);
+        recoveryDrafts.set(opId, rec);
+        afterExit(opId, () => reportQueuedOffline(opId, rec));
+      },
+      onFailed: (opId, message, req) => {
+        const rec = recoveryDrafts.get(opId) ?? (req ? draftFromRequest(req) : null);
+        recoveryDrafts.delete(opId);
+        notifiedQueued.delete(opId);
+        afterExit(opId, () => {
+          exitPromises.delete(opId);
+          if (rec) reportSendFailure(message, opId, rec);
+          else if (!opts.signal.aborted) {
+            toast({ title: 'Feedback failed to send', message, tone: 'danger', durationMs: 8000, document: doc });
+          }
+        });
+      },
+    }),
+    opts.signal,
+  );
+
   const submitInBackground = async (job: PendingFeedbackSend): Promise<void> => {
     const images: FeedbackImagePayload[] = [];
     if (job.capture) {
@@ -1763,6 +2591,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
             job.capture,
             job.shapes,
             job.liveAnnotator,
+            annotatorLoadOpts,
           );
         } finally {
           job.releaseDialog();
@@ -1799,71 +2628,35 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       context: job.context,
     };
 
-    const [outcome] = await Promise.all([safeSubmit(req), job.exitPromise]);
+    recoveryDrafts.set(job.clientOpId, job.recoveryDraft);
+    exitPromises.set(job.clientOpId, job.exitPromise);
+    try {
+      await enqueueFeedbackSubmit({ state: opts.state, cache: opts.offlineCache, req });
+    } catch (err) {
+      recoveryDrafts.delete(job.clientOpId);
+      exitPromises.delete(job.clientOpId);
+      await job.exitPromise;
+      if (opts.signal.aborted) return;
+      reportSendFailure(
+        err instanceof Error && err.message ? err.message : 'Could not save feedback.',
+        job.clientOpId,
+        job.recoveryDraft,
+      );
+      return;
+    }
+    await job.exitPromise;
     if (opts.signal.aborted) return;
-    if (outcome.ok) {
-      toast({
-        title: `Feedback submitted \u00b7 ${outcome.id}`,
-        tone: 'ok',
-        durationMs: 4000,
-        document: doc,
-      });
-      return;
-    }
-    if (outcome.retryable) {
-      queued.push({ req, recoveryDraft: job.recoveryDraft });
-      queuedCount.value = queued.length;
-      toast({
-        title: 'Feedback queued offline',
-        message: 'Will submit automatically on reconnect.',
-        tone: 'warn',
-        durationMs: 5000,
-        action: {
-          label: 'Reopen',
-          onAction: () => {
-            void openDialog(true, job.recoveryDraft, job.clientOpId);
-          },
-        },
-        document: doc,
-      });
-      draft = job.recoveryDraft;
-      failedDraftOpId = job.clientOpId;
-      return;
-    }
-    reportSendFailure(
-      outcome.message || 'Could not submit feedback.',
-      job.clientOpId,
-      job.recoveryDraft,
+    const stillQueued = opts.state.outbox.peek().some(
+      (e) => e.clientOpId === job.clientOpId && e.status === 'queued',
     );
+    if (stillQueued && opts.state.sync.peek().phase !== 'live') {
+      reportQueuedOffline(job.clientOpId, job.recoveryDraft);
+    }
   };
 
   const flushQueue = async (): Promise<void> => {
-    if (draining || queued.length === 0) return;
-    draining = true;
-    try {
-      while (queued.length > 0) {
-        const head = queued[0]!;
-        const res = await safeSubmit(head.req);
-        if (res.ok) {
-          queued.shift();
-          queuedCount.value = queued.length;
-          if (failedDraftOpId === head.req.clientOpId) {
-            draft = null;
-            failedDraftOpId = null;
-          }
-          if (!opts.signal.aborted) {
-            toast({ title: `Feedback submitted \u00b7 ${res.id}`, tone: 'ok', durationMs: 4000, document: doc });
-          }
-          continue;
-        }
-        if (res.retryable) break;
-        queued.shift();
-        queuedCount.value = queued.length;
-        reportSendFailure(res.message, head.req.clientOpId, head.recoveryDraft);
-      }
-    } finally {
-      draining = false;
-    }
+    if (opts.signal.aborted || queuedCount.peek() === 0) return;
+    opts.state.retryNow();
   };
 
   const openDialog = async (
@@ -1890,6 +2683,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     }
     if (isOpening.peek()) return true;
     isOpening.value = true;
+    const releasePopoverHold = holdAutoPopovers(doc);
+    let keepPopoverHold = false;
 
     let prevActive: HTMLElement | null = null;
     let opener: HTMLElement | null = null;
@@ -1912,9 +2707,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       context = buildFeedbackContext(doc, opts);
       const validDraft =
         draft && Date.now() - draft.savedAtMs <= FEEDBACK_DRAFT_TTL_MS ? draft : null;
-      if (!validDraft) {
-        draft = null;
-        failedDraftOpId = null;
+      if (!validDraft && draft !== null) {
+        persistActiveDraft(null, null);
       }
       preparedDraft =
         explicitDraft ??
@@ -1924,8 +2718,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       if (consumedFailedOpId !== null) {
         dequeueByOpId(consumedFailedOpId);
         if (failedDraftOpId === consumedFailedOpId) {
-          draft = null;
-          failedDraftOpId = null;
+          persistActiveDraft(null, null);
         }
       }
 
@@ -1936,15 +2729,19 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       captured = preparedDraft !== null
         ? preparedDraft.capture
         : (wantCapture ? await captureSecretMaskedViewport(doc) : null);
+      keepPopoverHold = !opts.signal.aborted && !activeDialog?.open && opts.enabled.peek();
     } finally {
       isOpening.value = false;
+      if (!keepPopoverHold) releasePopoverHold();
     }
-    if (opts.signal.aborted || activeDialog?.open || !opts.enabled.peek()) return false;
+    if (!keepPopoverHold) return false;
+    opts.signal.addEventListener('abort', releasePopoverHold, { once: true });
     const chosenDraft = preparedDraft;
     const useSaved = chosenDraft !== null;
     lastCapture.value = captured;
 
     const dialogAc = new AbortController();
+    opts.signal.addEventListener('abort', () => dialogAc.abort(), { once: true, signal: dialogAc.signal });
     const dlg = doc.createElement('imp-dialog') as ImpDialog;
     dlg.id = FEEDBACK_DIALOG_ID;
     dlg.title = 'Send Feedback';
@@ -1954,6 +2751,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
 
     const form = doc.createElement('div');
     form.className = 'imp-wb-fb-form';
+    attachKeyboardScrollAnchor(form, { signal: dialogAc.signal });
 
     const fieldsWrap = doc.createElement('div');
     fieldsWrap.className = 'imp-wb-fb-fields';
@@ -1991,6 +2789,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     detailsField.append(detailsHint, detailsInput);
 
     let annotator: ImpCanvasAnnotator | null = null;
+    let annotatorLoadFailed = false;
     let activeTool: AnnotatorTool = 'box';
     let panMode = false;
     let spaceHeld = false;
@@ -2140,6 +2939,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       if (panMode) stage.dataset['panMode'] = 'true';
       else delete stage.dataset['panMode'];
       syncSwatchUi();
+      syncZoomUi();
     };
 
     const selectTool = (next: AnnotatorTool): void => {
@@ -2223,10 +3023,6 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
 
     panBtn.addEventListener('click', () => setPanMode(!panMode));
 
-    const zoomSpacer = doc.createElement('span');
-    zoomSpacer.className = 'imp-wb-fb-zoom-spacer';
-    zoomSpacer.setAttribute('aria-hidden', 'true');
-
     const zoomControls = doc.createElement('div');
     zoomControls.className = 'imp-wb-fb-group';
     zoomControls.setAttribute('role', 'group');
@@ -2245,7 +3041,56 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     zoomResetBtn.append(zoomLabel);
     const zoomInBtn = makeIconBtn('zoomIn', 'Zoom in', 'Zoom in (+)', { action: 'zoom-in' });
     zoomControls.append(zoomOutBtn, zoomResetBtn, zoomInBtn);
-    zoomRow.append(panBtn, zoomSpacer, zoomControls);
+
+    const zoomItems = doc.createElement('div');
+    zoomItems.className = 'imp-wb-fb-zoom-items';
+    zoomItems.append(panBtn, zoomControls);
+
+    const zoomPopover = doc.createElement('imp-popover') as ImpPopover;
+    zoomPopover.id = `${shotBodyId}-zoom`;
+    zoomPopover.className = 'imp-wb-fb-zoom-popover';
+    zoomPopover.trigger = 'manual';
+    zoomPopover.placement = 'bottom-end';
+    zoomPopover.setAttribute('aria-label', 'Zoom and pan controls');
+
+    const zoomToggleBtn = doc.createElement('imp-button') as ImpButton;
+    zoomToggleBtn.size = 'sm';
+    zoomToggleBtn.variant = 'outline';
+    zoomToggleBtn.className = 'imp-wb-fb-zoom-toggle';
+    zoomToggleBtn.dataset['action'] = 'toggle-zoom';
+    zoomToggleBtn.setAttribute('aria-haspopup', 'true');
+    zoomToggleBtn.setAttribute('aria-controls', zoomPopover.id);
+    zoomToggleBtn.setAttribute('aria-expanded', 'false');
+    const zoomToggleIcon = makeIcon(doc, 'pan', 'imp-wb-fb-zoom-toggle-icon');
+    zoomToggleIcon.toggleAttribute('hidden', true);
+    const zoomToggleLabel = doc.createElement('span');
+    zoomToggleLabel.className = 'imp-wb-fb-zoom-toggle-label';
+    zoomToggleLabel.textContent = '100%';
+    zoomToggleBtn.append(zoomToggleIcon, zoomToggleLabel);
+    zoomPopover.anchor = zoomToggleBtn;
+    zoomToggleBtn.addEventListener('click', () => {
+      if (!zoomToggleBtn.disabled) zoomPopover.toggle(zoomToggleBtn);
+    });
+    zoomPopover.addEventListener('imp-open-change', (ev: Event) => {
+      ev.stopPropagation();
+      zoomToggleBtn.setAttribute('aria-expanded', zoomPopover.open ? 'true' : 'false');
+    });
+    zoomPopover.addEventListener('imp-close', (ev: Event) => ev.stopPropagation());
+
+    zoomRow.append(zoomToggleBtn, zoomItems);
+    const wideToolbarMql = doc.defaultView?.matchMedia?.(FEEDBACK_WIDE_TOOLBAR_MEDIA) ?? null;
+    const syncZoomLayout = (): void => {
+      const wide = wideToolbarMql ? wideToolbarMql.matches : true;
+      zoomToggleBtn.hidden = wide;
+      if (wide) {
+        if (zoomPopover.open) zoomPopover.hide();
+        if (zoomItems.parentElement !== zoomRow) zoomRow.append(zoomItems);
+      } else if (zoomItems.parentElement !== zoomPopover) {
+        zoomPopover.append(zoomItems);
+      }
+    };
+    syncZoomLayout();
+    wideToolbarMql?.addEventListener('change', syncZoomLayout, { signal: dialogAc.signal });
     toolbarWrap.append(toolsRow, zoomRow);
 
     const getAnnotStage = (): HTMLElement | null =>
@@ -2273,6 +3118,14 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         'aria-label',
         zoomed ? `Reset zoom to fit (${pct}%)` : 'Zoom 100% (fit)',
       );
+      const zoomState = panMode ? `${pct}%, pan active` : (zoomed ? `${pct}%` : '100%, fit');
+      zoomToggleLabel.textContent = `${pct}%`;
+      zoomToggleLabel.hidden = panMode;
+      zoomToggleIcon.toggleAttribute('hidden', !panMode);
+      zoomToggleBtn.dataset['active'] = panMode || zoomed ? 'true' : 'false';
+      zoomToggleBtn.setAttribute('aria-label', `Zoom and pan (${zoomState})`);
+      zoomToggleBtn.title = `Zoom and pan (${zoomState})`;
+      zoomToggleBtn.disabled = !hasShot;
       zoomOutBtn.disabled = !hasShot || !zoomed;
       zoomInBtn.disabled = !hasShot || viewState.zoom >= FEEDBACK_ZOOM_MAX - 0.001;
       zoomResetBtn.disabled = !hasShot || (!zoomed && viewState.panX === 0 && viewState.panY === 0);
@@ -2402,7 +3255,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     }, { signal: dialogAc.signal });
 
     stage.addEventListener('pointerdown', (ev: PointerEvent) => {
-      if (!includeCapture || !activeCapture) return;
+      if (!includeCapture || !activeCapture || !annotator) return;
       if (ev.pointerType === 'touch') {
         activeTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
         if (activeTouches.size >= 2) {
@@ -2541,7 +3394,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     emptyShot.dataset['part'] = 'empty-shot';
     emptyShot.textContent = 'No screenshot attached. Retake the viewport, attach an image, or drop one here.';
 
-    shotBody.append(toolbarWrap, stage, emptyShot);
+    shotBody.append(toolbarWrap, zoomPopover, stage, emptyShot);
     shotCard.append(shotHeader, shotBody);
 
     const activeMarkCount = (): number =>
@@ -2557,9 +3410,10 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       dlg.dataset['shotExpanded'] = shotExpanded && hasShot ? 'true' : 'false';
       shotBody.hidden = !shotExpanded;
       removeShotBtn.hidden = !hasShot;
-      toolbarWrap.hidden = !hasShot;
-      toolsRow.hidden = !hasShot;
-      zoomRow.hidden = !hasShot;
+      toolbarWrap.hidden = !hasShot || annotatorLoadFailed;
+      toolsRow.hidden = !hasShot || annotatorLoadFailed;
+      zoomRow.hidden = !hasShot || annotatorLoadFailed;
+      if ((!shotExpanded || !hasShot || annotatorLoadFailed) && zoomPopover.open) zoomPopover.hide();
       stage.hidden = !hasShot;
       emptyShot.hidden = hasShot;
       undoBtn.disabled = !hasShot || !(annotator?.canUndo ?? false);
@@ -2573,20 +3427,95 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       summaryInput.invalid = invalidSummary;
     };
 
-    summaryInput.addEventListener('input', () => {
+    const onSummaryInput = (): void => {
       if (summaryInput.invalid && summaryInput.value.trim().length > 0) {
         setErr('');
       }
-    });
+      syncSendState();
+    };
+    summaryInput.addEventListener('input', onSummaryInput, { signal: dialogAc.signal });
+    summaryInput.addEventListener('imp-input', onSummaryInput, { signal: dialogAc.signal });
+    summaryInput.addEventListener('change', onSummaryInput, { signal: dialogAc.signal });
+
+    const renderAnnotatorFallback = (
+      dataUrl: string,
+      shapes: readonly AnnotatorShape[],
+      resetHistory: boolean,
+    ): void => {
+      const box = doc.createElement('div');
+      box.className = 'imp-wb-fb-fallback';
+      box.dataset['part'] = 'annotator-fallback';
+      if (RASTER_PREVIEW_RE.test(dataUrl)) {
+        const preview = doc.createElement('img');
+        preview.className = 'imp-wb-fb-fallback-img';
+        preview.alt = 'Captured screenshot preview (unannotated)';
+        preview.decoding = 'async';
+        preview.src = dataUrl;
+        box.append(preview);
+      }
+      const bar = doc.createElement('div');
+      bar.className = 'imp-wb-fb-fallback-bar';
+      const msg = doc.createElement('span');
+      msg.className = 'imp-wb-fb-fallback-msg';
+      msg.textContent = shapes.length > 0
+        ? 'Annotation tools unavailable. Retry to keep saved marks.'
+        : 'Annotation tools unavailable. Screenshot stays attached as-is.';
+      const retryBtn = doc.createElement('imp-button') as ImpButton;
+      retryBtn.size = 'sm';
+      retryBtn.variant = 'outline';
+      retryBtn.dataset['action'] = 'retry-annotator';
+      retryBtn.textContent = 'Retry';
+      retryBtn.addEventListener('click', () => {
+        if (!includeCapture || !activeCapture) return;
+        retryBtn.loading = true;
+        retryBtn.disabled = true;
+        mountAnnotatorSafe(activeCapture.dataUrl, pendingSavedShapes, resetHistory || annotator === null);
+      });
+      bar.append(msg, retryBtn);
+      box.append(bar);
+      stage.replaceChildren(box);
+    };
+
+    const handleAnnotatorFailure = (
+      err: unknown,
+      dataUrl: string,
+      shapes: readonly AnnotatorShape[],
+      resetHistory: boolean,
+    ): void => {
+      if (!dlg.isConnected || !includeCapture || !activeCapture) return;
+      if (shapes.length > 0 && pendingSavedShapes.length === 0) {
+        pendingSavedShapes = [...shapes];
+      }
+      annotator = null;
+      annotatorLoadFailed = true;
+      resetViewport();
+      setPanMode(false);
+      const detail = err instanceof Error ? err.message : String(err ?? 'unknown error');
+      const diag = scrubSecrets(`feedback annotator load failed: ${detail}`).slice(0, 512);
+      opts.onError?.(diag);
+      context = Object.freeze({
+        ...context,
+        recent_errors: Object.freeze([...context.recent_errors, diag].slice(-25)),
+      });
+      renderAnnotatorFallback(dataUrl, shapes, resetHistory);
+      syncShotUi();
+      setErr(
+        shapes.length > 0
+          ? 'Screenshot annotator failed to load. Retry to apply saved annotations, or remove the screenshot.'
+          : 'Screenshot annotator failed to load. Retry, or send feedback with the unannotated screenshot.',
+      );
+    };
 
     const mountAnnotator = async (
       src: string,
       initialShapes: readonly AnnotatorShape[] = [],
       resetHistory = false,
+      seq = ++mountSeq,
     ): Promise<void> => {
-      const seq = ++mountSeq;
-      const mod = await lazyLoadAnnotator(doc, opts.annotatorCssUrl);
+      if (annotatorLoadFailed) setErr('');
+      const mod = await lazyLoadAnnotator(doc, opts.annotatorCssUrl, annotatorLoadOpts);
       if (seq !== mountSeq || !dlg.isConnected) return;
+      annotatorLoadFailed = false;
       if (!annotator || resetHistory) {
         const el = doc.createElement(mod.IMP_CANVAS_ANNOTATOR_TAG) as ImpCanvasAnnotator;
         el.setAttribute('data-fit-stage', '');
@@ -2598,6 +3527,12 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
           resetViewport();
           syncShotUi();
         });
+        el.addEventListener('imp-error', (ev: Event) => {
+          if (annotator !== el || !dlg.isConnected || !includeCapture || !activeCapture) return;
+          const msg = (ev as CustomEvent<{ readonly message?: string }>).detail?.message || 'Failed to load image';
+          const saved = el.annotations.length > 0 ? [...el.annotations] : pendingSavedShapes;
+          handleAnnotatorFailure(new Error(msg), activeCapture.dataUrl, saved, true);
+        });
         annotator = el;
         stage.replaceChildren(el);
         const innerStage = getAnnotStage();
@@ -2607,9 +3542,24 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       annotator.tool = activeTool;
       annotator.color = resolveActiveColor();
       annotator.src = src;
+      if (!annotator) return;
       for (const s of initialShapes) annotator.addShape(s);
       pendingSavedShapes = [];
       syncShotUi();
+    };
+
+    const mountAnnotatorWithFallback = async (
+      dataUrl: string,
+      shapes: readonly AnnotatorShape[] = [],
+      resetHistory = false,
+    ): Promise<void> => {
+      const seq = ++mountSeq;
+      try {
+        await mountAnnotator(dataUrl, shapes, resetHistory, seq);
+      } catch (err) {
+        if (seq !== mountSeq) return;
+        handleAnnotatorFailure(err, dataUrl, shapes, resetHistory);
+      }
     };
 
     const mountAnnotatorSafe = (
@@ -2617,9 +3567,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       shapes: readonly AnnotatorShape[] = [],
       resetHistory = false,
     ): void => {
-      void mountAnnotator(dataUrl, shapes, resetHistory).catch(() => {
-        setErr('Screenshot annotator failed to load. Remove the screenshot or retake to retry.');
-      });
+      void mountAnnotatorWithFallback(dataUrl, shapes, resetHistory);
     };
 
     shotToggle.addEventListener('click', () => {
@@ -2632,6 +3580,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
 
     removeShotBtn.addEventListener('click', () => {
       mountSeq++;
+      const wasFailed = annotatorLoadFailed;
+      annotatorLoadFailed = false;
       includeCapture = false;
       activeCapture = null;
       pendingSavedShapes = [];
@@ -2640,6 +3590,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       resetViewport();
       setPanMode(false);
       shotExpanded = false;
+      if (wasFailed) setErr('');
       syncShotUi();
       shotToggle.focus({ preventScroll: true });
     });
@@ -2648,7 +3599,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       if (retaking || submitting) return;
       retaking = true;
       retakeBtn.disabled = true;
-      sendBtn.disabled = true;
+      syncSendState();
+      if (zoomPopover.open) zoomPopover.hide();
       setErr('');
       void (async () => {
         let fresh: CapturedViewport | null = null;
@@ -2668,7 +3620,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
           delete dlg.dataset['capturing'];
           retaking = false;
           retakeBtn.disabled = false;
-          if (!submitting) sendBtn.disabled = false;
+          if (!submitting) syncSendState();
         }
         if (!dlg.isConnected) return;
         if (!fresh) {
@@ -2721,10 +3673,13 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     };
     renderExtras();
 
-    // Grounded full-bleed footer bar: Include UI context on start, Cancel + Send Feedback on end.
+    // Grounded full-bleed footer bar: Include UI context (+ live status) on start, [Cancel] [Mic?] [Send] on end.
     const footer = doc.createElement('div');
     footer.className = 'imp-wb-fb-footer';
     footer.dataset['slot'] = 'footer';
+
+    const footerStart = doc.createElement('div');
+    footerStart.className = 'imp-wb-fb-footer-start';
 
     const contextCheck = doc.createElement('imp-checkbox') as ImpCheckbox;
     contextCheck.className = 'imp-wb-fb-context';
@@ -2732,28 +3687,35 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     contextCheck.checked = useSaved ? chosenDraft.includeContext : opts.defaultIncludeScreenshot.peek();
     contextCheck.textContent = 'Include UI context';
 
+    const footerMeta = doc.createElement('div');
+    footerMeta.className = 'imp-wb-fb-meta';
+    footerMeta.dataset['part'] = 'meta';
+    footerMeta.hidden = true;
+    footerStart.append(contextCheck, footerMeta);
+
     const footerActions = doc.createElement('div');
     footerActions.className = 'imp-wb-fb-actions';
+    footerActions.dataset['part'] = 'actions';
     const actionPlatform = detectPlatform();
     const touchActionsMql = doc.defaultView?.matchMedia?.(FEEDBACK_TOUCH_ACTIONS_MEDIA) ?? null;
 
     const makeFooterAction = (
       action: 'cancel' | 'submit',
-      variant: 'outline' | 'primary',
-      iconName: 'x' | 'send',
-      touchLabel: string,
+      part: 'cancel' | 'send',
+      iconName: typeof OMNIBOX_CANCEL_ICON | typeof OMNIBOX_SEND_ICON,
       badgeText: string,
       keyShortcuts: string,
     ): ImpButton => {
       const btn = doc.createElement('imp-button') as ImpButton;
       btn.size = 'sm';
-      btn.variant = variant;
+      btn.variant = 'ghost';
       btn.dataset['action'] = action;
+      btn.dataset['part'] = part;
       btn.dataset['platform'] = actionPlatform;
       btn.setAttribute('aria-keyshortcuts', keyShortcuts);
       const icon = doc.createElement('imp-icon') as ImpIcon;
       icon.name = iconName;
-      icon.size = 'sm';
+      icon.size = 'md';
       icon.className = 'imp-wb-fb-action-icon';
       icon.setAttribute('aria-hidden', 'true');
       const kbd = doc.createElement('kbd');
@@ -2761,46 +3723,74 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       kbd.dataset['part'] = 'shortcut';
       kbd.setAttribute('aria-hidden', 'true');
       kbd.textContent = badgeText;
-      const label = doc.createElement('span');
-      label.className = 'imp-wb-fb-action-label';
-      label.textContent = touchLabel;
-      btn.append(icon, kbd, label);
+      btn.append(icon, kbd);
       return btn;
     };
 
     const initialAffordances = getFeedbackActionAffordances(actionPlatform, Boolean(touchActionsMql?.matches));
     const cancelBtn = makeFooterAction(
       'cancel',
-      'outline',
-      'x',
-      'Cancel',
+      'cancel',
+      OMNIBOX_CANCEL_ICON,
       initialAffordances.cancelBadge,
       initialAffordances.cancelKeyShortcuts,
     );
     const sendBtn = makeFooterAction(
       'submit',
-      'primary',
       'send',
-      'Send',
+      OMNIBOX_SEND_ICON,
       initialAffordances.submitBadge,
       initialAffordances.submitKeyShortcuts,
     );
+    let dictating = false;
     const syncActionLabels = (): void => {
-      const aff = getFeedbackActionAffordances(actionPlatform, Boolean(touchActionsMql?.matches));
+      const touch = Boolean(touchActionsMql?.matches);
+      const aff = getFeedbackActionAffordances(actionPlatform, touch, dictating);
       cancelBtn.setAttribute('aria-label', aff.cancelAriaLabel);
       cancelBtn.title = aff.cancelTitle;
+      cancelBtn.iconOnly = touch;
       sendBtn.setAttribute('aria-label', aff.submitAriaLabel);
       sendBtn.title = aff.submitTitle;
+      sendBtn.iconOnly = touch;
+    };
+    const syncSendState = (): void => {
+      const ready = !submitting && !retaking && !sendBtn.loading && summaryInput.value.trim().length > 0;
+      syncSendActionButton(sendBtn, !ready);
+      sendBtn.variant = ready ? 'primary' : 'ghost';
     };
     syncActionLabels();
+    syncSendState();
     touchActionsMql?.addEventListener('change', syncActionLabels, { signal: dialogAc.signal });
     footerActions.append(cancelBtn, sendBtn);
-    footer.append(contextCheck, footerActions);
+    footer.append(footerStart, footerActions);
 
     fieldsWrap.append(summaryField, detailsField);
     form.append(errEl, fieldsWrap, shotCard, extrasEl);
     dlg.append(form, footer);
     doc.body.append(dlg);
+
+    // Expose Summary (default) and Details to an optional dictation provider (e.g. speech2text)
+    // without cross-plugin imports; omitted cleanly when no provider is active.
+    const dictationInputs: DictationInputElement[] = [];
+    if (summaryInput.inputElement) dictationInputs.push(summaryInput.inputElement);
+    if (detailsInput.textareaElement) dictationInputs.push(detailsInput.textareaElement);
+    const dictationReg = dictationInputs.length > 0
+      ? registerDictationTarget(
+          doc,
+          {
+            root: dlg,
+            insertBefore: sendBtn,
+            statusContainer: footerMeta,
+            inputs: dictationInputs,
+            handleEscape: false,
+            onActiveChange: (active) => {
+              dictating = active;
+              syncActionLabels();
+            },
+          },
+          dialogAc.signal,
+        )
+      : null;
 
     // Prepend leading feedback icon to dialog header and label close control cleanly.
     const chrome = dlg.querySelector('.imp-dialog-chrome');
@@ -2879,11 +3869,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
           pendingSavedShapes = [];
           shotExpanded = true;
           syncShotUi();
-          try {
-            await mountAnnotator(dataUrl, [], true);
-          } catch {
-            setErr('Screenshot annotator failed to load. Remove the screenshot or retry.');
-          }
+          await mountAnnotatorWithFallback(dataUrl, [], true);
         } else {
           extraImages = [...extraImages, { name: f.name || `image-${extraImages.length + 1}.png`, data_url: dataUrl }];
           renderExtras();
@@ -2920,7 +3906,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     });
 
     const doSubmit = (): void => {
-      if (submitting || retaking || !dlg.open || sendBtn.disabled || sendBtn.loading) return;
+      if (submitting || retaking || !dlg.open || sendBtn.loading) return;
       const rawSummary = summaryInput.value;
       const title = rawSummary.trim();
       if (!title) {
@@ -2928,6 +3914,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         summaryInput.inputElement?.focus();
         return;
       }
+      if (sendBtn.disabled) return;
+      dlg.dispatchEvent(new CustomEvent('imp-before-submit', { bubbles: false }));
       setErr('');
       submitting = true;
       submitted = true;
@@ -2960,8 +3948,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       });
 
       // Clear any non-failure scratch draft so a fresh reopen starts clean unless this send fails.
-      if (failedDraftOpId === null) {
-        draft = null;
+      if (failedDraftOpId === null && draft !== null) {
+        persistActiveDraft(null, null);
       }
 
       holdDialogForExport = annotatorSnap !== null;
@@ -2993,14 +3981,19 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
 
     const doCancel = (): void => {
       if (submitting || retaking || !dlg.open || cancelBtn.disabled) return;
-      if (failedDraftOpId === null) {
-        draft = null;
+      if (failedDraftOpId === null && draft !== null) {
+        persistActiveDraft(null, null);
       }
       submitted = true;
       dlg.close('close-button');
     };
-    cancelBtn.addEventListener('click', doCancel);
-    sendBtn.addEventListener('click', doSubmit);
+    const handleCancel = (): void => {
+      if (submitting || retaking || !dlg.open || cancelBtn.disabled) return;
+      if (dictationReg?.cancelActive()) return;
+      doCancel();
+    };
+    cancelBtn.addEventListener('imp-action', handleCancel, { signal: dialogAc.signal });
+    sendBtn.addEventListener('imp-action', doSubmit, { signal: dialogAc.signal });
     // Capture Cmd/Ctrl+Enter before focused <imp-button> press handlers consume Enter,
     // while still honoring active IME composition (including Safari compositionend ordering).
     dlg.addEventListener('keydown', (ev: KeyboardEvent) => {
@@ -3045,6 +4038,28 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         else if (ev.key === '0') { ev.preventDefault(); resetViewport(); }
       }
     });
+    // Shield topmost Feedback Escape from document-capture listeners on inert background overlays
+    // while still yielding to nested popovers (e.g. inside Feedback) and active annotator edits.
+    doc.defaultView?.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (imeComposing || ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
+      if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
+      if (!dlg.open || !dlg.dismissible || !fbSurface || isElementInert(fbSurface)) return;
+      if (getActiveModalRoot(doc) !== fbSurface) return;
+      if (panDrag || pinching) return;
+      if (annotator && (annotator.querySelector('input:not([hidden])') || matchesSelectorSafe(annotator, ':active'))) return;
+      const hasNestedPopover = queryOpenPopovers(doc).some(
+        (p) =>
+          !p.hasAttribute('data-imp-toast-region') &&
+          !p.hasAttribute('data-hud') &&
+          !isElementInert(p) &&
+          (dlg.contains(p) || getResponderChain(p).includes(dlg)),
+      );
+      if (hasNestedPopover) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (dictationReg?.cancelActive()) return;
+      dlg.close('escape');
+    }, { capture: true, signal: dialogAc.signal });
     doc.addEventListener('keyup', (ev: KeyboardEvent) => {
       if (ev.key === ' ' && spaceHeld) {
         spaceHeld = false;
@@ -3052,7 +4067,9 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       }
     }, { signal: dialogAc.signal });
 
-    dlg.addEventListener('imp-close', () => {
+    dlg.addEventListener('imp-close', (ev: Event) => {
+      if (ev.target !== dlg) return;
+      if (zoomPopover.open) zoomPopover.hide();
       dialogAc.abort();
       const shapes = annotator ? [...annotator.annotations] : [...pendingSavedShapes];
       const hasContent =
@@ -3061,8 +4078,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         shapes.length > 0 ||
         extraImages.length > 0;
       if (!submitted && hasContent) {
-        failedDraftOpId = null;
-        draft = Object.freeze({
+        persistActiveDraft(Object.freeze({
           summary: summaryInput.value,
           details: detailsInput.value,
           includeCapture,
@@ -3072,7 +4088,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
           shapes: Object.freeze(shapes),
           extraImages: Object.freeze([...extraImages]),
           savedAtMs: Date.now(),
-        });
+        }), null);
         toast({
           title: 'Draft saved',
           tone: 'neutral',
@@ -3094,16 +4110,40 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         if (!holdDialogForExport && dlg.isConnected) {
           dlg.remove();
         }
-        if (!activeDialog?.open && opener && opener.isConnected && !opener.hidden) {
-          const ae = doc.activeElement;
-          const shouldRestore =
-            !ae ||
-            ae === doc.body ||
-            ae === doc.documentElement ||
-            dlg.contains(ae) ||
-            (explicitTrigger != null && opener === explicitTrigger && ae === prevActive);
-          if (shouldRestore && ae !== opener) {
-            opener.focus({ preventScroll: true });
+        opts.signal.removeEventListener('abort', releasePopoverHold);
+        releasePopoverHold();
+        if (!activeDialog?.open) {
+          const activeModal = getActiveModalRoot(doc);
+          const inActiveModal = (el: HTMLElement): boolean =>
+            !activeModal || activeModal.contains(el) || getResponderChain(el).includes(activeModal);
+          const canFocus = (el: HTMLElement | null): el is HTMLElement =>
+            Boolean(el && el.isConnected && !el.hidden && !isElementInert(el) && inActiveModal(el));
+          const hasLiveOverlay =
+            activeModal !== null ||
+            hasOpenOverlay(doc) ||
+            queryOpenPopovers(doc).some(
+              (p) => !p.hasAttribute('data-imp-toast-region') && !p.hasAttribute('data-hud') && !dlg.contains(p),
+            );
+          const keepPrev =
+            hasLiveOverlay &&
+            prevActive !== null &&
+            prevActive !== doc.body &&
+            prevActive !== doc.documentElement &&
+            canFocus(prevActive);
+          const restoreTarget = keepPrev
+            ? prevActive
+            : (canFocus(opener) ? opener : (canFocus(prevActive) ? prevActive : null));
+          if (restoreTarget) {
+            const ae = doc.activeElement;
+            const shouldRestore =
+              !ae ||
+              ae === doc.body ||
+              ae === doc.documentElement ||
+              dlg.contains(ae) ||
+              (explicitTrigger != null && restoreTarget === explicitTrigger && ae === prevActive);
+            if (shouldRestore && ae !== restoreTarget) {
+              restoreTarget.focus({ preventScroll: true });
+            }
           }
         }
       });
@@ -3131,6 +4171,468 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     openDialog: (trigger) => openDialog(false, undefined, undefined, trigger),
     flushQueue,
   };
+}
+
+interface HeldAutoPopover {
+  readonly el: HTMLElement;
+  readonly prevAttr: string;
+}
+
+interface AutoPopoverHoldState {
+  count: number;
+  readonly items: HeldAutoPopover[];
+}
+
+const autoPopoverHolds = new WeakMap<Document, AutoPopoverHoldState>();
+const OVERLAY_SURFACE_SELECTORS = [
+  'imp-drawer[open], imp-sheet[open], dialog[open], imp-toast, [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+  ':popover-open',
+] as const;
+const TRIGGER_CLICK_GRACE_MS = 400;
+const SCRIM_MAX_ALPHA = 0.98;
+const SCRIM_EDGE_TOL_PX = 2;
+
+function isElementLike(v: unknown): v is Element {
+  return Boolean(v && typeof v === 'object' && (v as Node).nodeType === 1);
+}
+
+function pointInRect(r: Pick<DOMRectReadOnly, 'left' | 'top' | 'right' | 'bottom' | 'width' | 'height'>, x: number, y: number): boolean {
+  return r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+function queryOpenPopovers(doc: Document): HTMLElement[] {
+  if (typeof doc.querySelectorAll !== 'function') return [];
+  try {
+    return Array.from(doc.querySelectorAll<HTMLElement>(':popover-open'));
+  } catch {
+    return [];
+  }
+}
+
+function withMutedPopoverFlip(doc: Document, targets: ReadonlySet<HTMLElement>, fn: () => void): void {
+  const host = doc.defaultView ?? doc;
+  const canListen = typeof host.addEventListener === 'function' && typeof host.removeEventListener === 'function';
+  const prevActive = isElementLike(doc.activeElement) ? (doc.activeElement as HTMLElement) : null;
+  const isTargetNode = (t: EventTarget | null): boolean => {
+    if (!isElementLike(t)) return false;
+    for (const el of targets) {
+      if (el === t || (typeof el.contains === 'function' && el.contains(t))) return true;
+    }
+    return false;
+  };
+  const muteToggle = (ev: Event): void => {
+    if (isElementLike(ev.target) && targets.has(ev.target as HTMLElement)) ev.stopImmediatePropagation();
+  };
+  const muteFocus = (ev: Event): void => {
+    if (isTargetNode(ev.target)) ev.stopImmediatePropagation();
+  };
+  if (canListen) {
+    host.addEventListener('beforetoggle', muteToggle, true);
+    host.addEventListener('blur', muteFocus, true);
+    host.addEventListener('focusout', muteFocus, true);
+    host.addEventListener('focus', muteFocus, true);
+    host.addEventListener('focusin', muteFocus, true);
+  }
+  try {
+    fn();
+    if (prevActive && prevActive.isConnected && doc.activeElement !== prevActive && typeof prevActive.focus === 'function') {
+      prevActive.focus({ preventScroll: true });
+    }
+  } finally {
+    if (canListen) {
+      host.removeEventListener('beforetoggle', muteToggle, true);
+      host.removeEventListener('blur', muteFocus, true);
+      host.removeEventListener('focusout', muteFocus, true);
+      host.removeEventListener('focus', muteFocus, true);
+      host.removeEventListener('focusin', muteFocus, true);
+    }
+  }
+}
+
+function isAutoPopoverAttr(raw: string | null): raw is string {
+  if (raw === null) return false;
+  const v = raw.trim().toLowerCase();
+  return v === '' || v === 'auto' || v === 'hint';
+}
+
+/**
+ * Reference-counted hold that temporarily switches open native `popover="auto"` / `"hint"`
+ * elements to `popover="manual"` so non-cancelable UA light-dismiss (between `pointerup` and
+ * `click`) and `dialog.showModal()` do not close them before screenshot capture or while the
+ * feedback modal is open. Returns an idempotent release callback that restores original modes.
+ */
+export function holdAutoPopovers(doc: Document): () => void {
+  let state = autoPopoverHolds.get(doc);
+  if (!state) {
+    state = { count: 0, items: [] };
+    autoPopoverHolds.set(doc, state);
+  }
+  state.count++;
+
+  const already = new Set(state.items.map((it) => it.el));
+  const fresh = queryOpenPopovers(doc).filter((el) => {
+    if (already.has(el)) return false;
+    if (typeof el.closest === 'function' && el.closest('[data-widget="workbench.feedback"]')) return false;
+    return isAutoPopoverAttr(el.getAttribute('popover'));
+  });
+  if (fresh.length > 0) {
+    fresh.sort((a, b) => {
+      if (a === b) return 0;
+      if (a.contains(b) || getResponderChain(b).includes(a)) return -1;
+      if (b.contains(a) || getResponderChain(a).includes(b)) return 1;
+      return 0;
+    });
+    const snaps = fresh.map((el) => ({
+      el,
+      prevAttr: el.getAttribute('popover') ?? 'auto',
+      scrollTop: el.scrollTop,
+      scrollLeft: el.scrollLeft,
+    }));
+    const targetSet = new Set(fresh);
+    withMutedPopoverFlip(doc, targetSet, () => {
+      for (const s of snaps) {
+        s.el.setAttribute('popover', 'manual');
+        if (!matchesSelectorSafe(s.el, ':popover-open') && typeof s.el.showPopover === 'function') {
+          try { s.el.showPopover(); } catch { /* ignore disconnected/unshowable popover */ }
+        }
+        s.el.scrollTop = s.scrollTop;
+        s.el.scrollLeft = s.scrollLeft;
+        state!.items.push({ el: s.el, prevAttr: s.prevAttr });
+      }
+    });
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const cur = autoPopoverHolds.get(doc);
+    if (!cur) return;
+    cur.count--;
+    if (cur.count > 0) return;
+    autoPopoverHolds.delete(doc);
+    if (cur.items.length === 0) return;
+    const snaps = cur.items
+      .filter((it) => it.el.isConnected && it.el.getAttribute('popover') === 'manual')
+      .map((it) => ({
+        ...it,
+        wasOpen: matchesSelectorSafe(it.el, ':popover-open'),
+        scrollTop: it.el.scrollTop,
+        scrollLeft: it.el.scrollLeft,
+      }));
+    if (snaps.length === 0) return;
+    withMutedPopoverFlip(doc, new Set(snaps.map((s) => s.el)), () => {
+      for (const s of snaps) {
+        s.el.setAttribute('popover', s.prevAttr);
+        if (s.wasOpen && !matchesSelectorSafe(s.el, ':popover-open') && typeof s.el.showPopover === 'function') {
+          try { s.el.showPopover(); } catch { /* ignore disconnected/unshowable popover */ }
+        }
+        s.el.scrollTop = s.scrollTop;
+        s.el.scrollLeft = s.scrollLeft;
+      }
+    });
+  };
+}
+
+function isTranslucentStyle(cs: CSSStyleDeclaration | undefined): boolean {
+  if (!cs) return true;
+  const bgImg = (cs.backgroundImage ?? '').trim();
+  if (bgImg && bgImg !== 'none') return false;
+  const op = Number.parseFloat(cs.opacity || '1');
+  const effOp = Number.isFinite(op) ? Math.max(0, Math.min(1, op)) : 1;
+  return readCssColorAlpha(cs.backgroundColor ?? '') * effOp < SCRIM_MAX_ALPHA;
+}
+
+function isModalDialogBackdrop(el: Element, x: number, y: number, win: Window | null): boolean {
+  if (el.tagName.toUpperCase() !== 'DIALOG' || !el.hasAttribute('open')) return false;
+  if (!matchesSelectorSafe(el, ':modal')) return false;
+  if (typeof el.closest === 'function' && el.closest('[data-widget="workbench.feedback"]')) return false;
+  if (pointInRect(el.getBoundingClientRect(), x, y)) return false;
+  const bcs = win?.getComputedStyle?.(el, '::backdrop');
+  return isTranslucentStyle(bcs);
+}
+
+function isOverlayScrim(el: Element, button: HTMLElement, doc: Document, win: Window | null): boolean {
+  if (el === button || el.contains(button) || button.contains(el)) return false;
+  if (
+    el.getAttribute('data-focus-live') === 'scrim' ||
+    el.hasAttribute('data-imp-drawer-scrim') ||
+    el.hasAttribute('data-imp-sheet-scrim') ||
+    el.hasAttribute('data-imp-scrim')
+  ) {
+    return isTranslucentStyle(win?.getComputedStyle?.(el));
+  }
+  const tag = el.tagName.toUpperCase();
+  if (tag !== 'DIV' && tag !== 'SPAN') return false;
+  const role = el.getAttribute('role');
+  if (role && role !== 'presentation' && role !== 'none') return false;
+  if (el.childElementCount > 0 || (el.textContent ?? '').trim().length > 0) return false;
+  const cs = win?.getComputedStyle?.(el);
+  if (!cs || cs.position !== 'fixed' || !isTranslucentStyle(cs)) return false;
+  const vpW = win?.innerWidth || doc.documentElement?.clientWidth || 0;
+  const vpH = win?.innerHeight || doc.documentElement?.clientHeight || 0;
+  if (vpW <= 0 || vpH <= 0) return false;
+  const r = el.getBoundingClientRect();
+  return (
+    r.left <= SCRIM_EDGE_TOL_PX &&
+    r.top <= SCRIM_EDGE_TOL_PX &&
+    r.right >= vpW - SCRIM_EDGE_TOL_PX &&
+    r.bottom >= vpH - SCRIM_EDGE_TOL_PX
+  );
+}
+
+function isCoveredByOverlaySurface(doc: Document, button: HTMLElement, x: number, y: number, win: Window | null): boolean {
+  if (typeof doc.querySelectorAll !== 'function') return false;
+  for (const sel of OVERLAY_SURFACE_SELECTORS) {
+    let list: NodeListOf<Element>;
+    try {
+      list = doc.querySelectorAll(sel);
+    } catch {
+      continue;
+    }
+    for (const el of list) {
+      if (el === button || el.contains(button) || button.contains(el)) continue;
+      if (el.hasAttribute('data-imp-toast-region')) continue;
+      const st = el.getAttribute('data-state');
+      if (st === 'exiting' || st === 'closed') continue;
+      if (!isElementVisible(el)) continue;
+      const cs = win?.getComputedStyle?.(el);
+      if (cs?.pointerEvents === 'none') continue;
+      if (isOverlayScrim(el, button, doc, win)) continue;
+      if (pointInRect(el.getBoundingClientRect(), x, y)) return true;
+    }
+  }
+  return false;
+}
+
+function isDirectTriggerTarget(button: HTMLElement, target: EventTarget | null): boolean {
+  if (!target) return false;
+  if (target === button) return true;
+  return typeof button.contains === 'function' && isElementLike(target) && button.contains(target);
+}
+
+/**
+ * Returns true when a pointer event at `(clientX, clientY)` hits the fixed feedback trigger
+ * either directly or strictly through translucent overlay scrims, a modal `<dialog>` `::backdrop`,
+ * or an inert backdrop (never hijacking clicks on a covering surface such as a `side="end"` drawer,
+ * dialog box, popover, menu, or toast).
+ */
+export function isFeedbackTriggerHit(
+  button: HTMLElement,
+  target: EventTarget | null,
+  clientX: number,
+  clientY: number,
+  requireInRect = false,
+): boolean {
+  if (button.hidden || (button as HTMLButtonElement).disabled) return false;
+  const direct = isDirectTriggerTarget(button, target);
+  if (direct && !requireInRect) return true;
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+  if (typeof button.getBoundingClientRect !== 'function') return false;
+  if (isElementLike(button) && !isElementVisible(button)) return false;
+  if (!pointInRect(button.getBoundingClientRect(), clientX, clientY)) return false;
+  if (direct) return true;
+
+  if (!isElementLike(target)) return false;
+  const doc = button.ownerDocument;
+  if (!doc) return false;
+  const win = doc.defaultView ?? null;
+  const btnInert = isElementInert(button);
+  const targetIsModalBd = isModalDialogBackdrop(target, clientX, clientY, win);
+  const targetIsScrim = !targetIsModalBd && isOverlayScrim(target, button, doc, win);
+  const targetIsInertAncestor = !targetIsModalBd && !targetIsScrim && btnInert && target.contains(button);
+  if (!targetIsModalBd && !targetIsScrim && !targetIsInertAncestor) return false;
+
+  if (isCoveredByOverlaySurface(doc, button, clientX, clientY, win)) return false;
+
+  if (typeof doc.elementsFromPoint === 'function') {
+    let sawModalBd = targetIsModalBd;
+    for (const el of doc.elementsFromPoint(clientX, clientY)) {
+      if (el === button || button.contains(el)) return true;
+      if (isModalDialogBackdrop(el, clientX, clientY, win)) {
+        sawModalBd = true;
+        continue;
+      }
+      if (isOverlayScrim(el, button, doc, win)) continue;
+      // Browsers omit inert subtrees from `elementsFromPoint`, exposing only non-inert ancestors.
+      if ((btnInert || sawModalBd) && el.contains(button)) continue;
+      return false;
+    }
+    return btnInert || sawModalBd;
+  }
+  return true;
+}
+
+export interface FeedbackTriggerGuardOptions {
+  readonly button: HTMLElement;
+  readonly isActive: () => boolean;
+  readonly onActivate: (source: 'pointer' | 'keyboard') => void | PromiseLike<unknown>;
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Installs a `window` capture-phase guard around the fixed feedback trigger so tapping/clicking
+ * it (directly or through a translucent drawer/sheet/dialog scrim) neither blurs focused controls,
+ * fires outside-dismiss listeners, nor light-dismisses native `popover="auto"` popovers before
+ * screenshot capture completes — while keeping the button anchored in place with zero reparenting.
+ */
+export function attachFeedbackTriggerGuard(opts: FeedbackTriggerGuardOptions): void {
+  const { button, isActive, onActivate, signal } = opts;
+  if (signal.aborted) return;
+  const doc = button.ownerDocument;
+  const host = doc?.defaultView ?? doc;
+
+  // Always suppress blur on direct button press even in minimal DOMs lacking `window`/`document` events.
+  const preventDirectBlur = (ev: MouseEvent): void => {
+    if (isActive() && !(ev.button > 0)) ev.preventDefault();
+  };
+  button.addEventListener('pointerdown', preventDirectBlur, { signal });
+  button.addEventListener('mousedown', preventDirectBlur, { signal });
+
+  if (!doc || !host || typeof host.addEventListener !== 'function') return;
+
+  interface ArmedPress {
+    readonly pointerId: number;
+    readonly downX: number;
+    readonly downY: number;
+    readonly downTarget: EventTarget | null;
+    readonly direct: boolean;
+    released: boolean;
+    releasedInside: boolean;
+    releaseHold: (() => void) | null;
+    timer: ReturnType<typeof setTimeout> | undefined;
+  }
+
+  let armed: ArmedPress | null = null;
+
+  const disarm = (keepHold = false): (() => void) | null => {
+    if (!armed) return null;
+    const cur = armed;
+    armed = null;
+    if (cur.timer !== undefined) clearTimeout(cur.timer);
+    const hold = cur.releaseHold;
+    cur.releaseHold = null;
+    if (!keepHold) {
+      hold?.();
+      return null;
+    }
+    return hold;
+  };
+
+  const runActivate = (source: 'pointer' | 'keyboard', existingHold: (() => void) | null): void => {
+    const hold = existingHold ?? holdAutoPopovers(doc);
+    let pending: void | PromiseLike<unknown>;
+    try {
+      pending = onActivate(source);
+    } catch (err) {
+      hold();
+      throw err;
+    }
+    if (pending && typeof pending.then === 'function') {
+      void Promise.resolve(pending).then(hold, hold);
+    } else {
+      hold();
+    }
+  };
+
+  const cap = { capture: true, signal } as const;
+
+  host.addEventListener('pointerdown', (raw: Event) => {
+    const ev = raw as PointerEvent;
+    if (ev.isPrimary === false) return;
+    disarm();
+    if (!isActive() || ev.button > 0) return;
+    if (!isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, false)) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    armed = {
+      pointerId: ev.pointerId,
+      downX: ev.clientX,
+      downY: ev.clientY,
+      downTarget: ev.target,
+      direct: isDirectTriggerTarget(button, ev.target),
+      released: false,
+      releasedInside: false,
+      releaseHold: holdAutoPopovers(doc),
+      timer: undefined,
+    };
+  }, cap);
+
+  host.addEventListener('mousedown', (raw: Event) => {
+    const ev = raw as MouseEvent;
+    if (!isActive() || ev.button > 0) return;
+    const fromArmed = Boolean(armed && (!armed.released || ev.target === armed.downTarget));
+    if (!fromArmed && !isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, false)) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+  }, cap);
+
+  host.addEventListener('touchstart', (raw: Event) => {
+    const ev = raw as TouchEvent;
+    if (!isActive() || !ev.touches || ev.touches.length !== 1) return;
+    const t = ev.touches[0]!;
+    if (!isFeedbackTriggerHit(button, ev.target, t.clientX, t.clientY, false)) return;
+    ev.stopImmediatePropagation();
+  }, { capture: true, passive: true, signal });
+
+  host.addEventListener('pointerup', (raw: Event) => {
+    const ev = raw as PointerEvent;
+    if (!armed || ev.pointerId !== armed.pointerId) return;
+    const syntheticZero =
+      armed.direct &&
+      isDirectTriggerTarget(button, ev.target) &&
+      armed.downX === 0 &&
+      armed.downY === 0 &&
+      ev.clientX === 0 &&
+      ev.clientY === 0;
+    armed.released = true;
+    armed.releasedInside =
+      syntheticZero || isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, true);
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    if (armed.timer !== undefined) clearTimeout(armed.timer);
+    armed.timer = setTimeout(() => { disarm(); }, TRIGGER_CLICK_GRACE_MS);
+  }, cap);
+
+  host.addEventListener('pointercancel', (raw: Event) => {
+    const ev = raw as PointerEvent;
+    if (!armed || ev.pointerId !== armed.pointerId) return;
+    disarm();
+  }, cap);
+
+  host.addEventListener('click', (raw: Event) => {
+    const ev = raw as MouseEvent;
+    if (armed) {
+      if (
+        armed.released &&
+        ev.detail === 0 &&
+        ev.target !== armed.downTarget &&
+        !isDirectTriggerTarget(button, ev.target)
+      ) {
+        disarm();
+        return;
+      }
+      const wasInside = armed.released
+        ? armed.releasedInside
+        : isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, true);
+      const hold = disarm(wasInside);
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (wasInside && isActive()) runActivate('pointer', hold);
+      else hold?.();
+      return;
+    }
+    if (!isActive() || ev.button > 0) return;
+    const direct = isDirectTriggerTarget(button, ev.target);
+    if (!direct && (ev.detail <= 0 || !isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, true))) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    runActivate(ev.detail === 0 ? 'keyboard' : 'pointer', null);
+  }, cap);
+
+  host.addEventListener('keydown', () => { if (armed) disarm(); }, cap);
+  host.addEventListener('blur', () => { if (armed) disarm(); }, { signal });
+  signal.addEventListener('abort', () => { disarm(); }, { once: true });
 }
 
 /** Builds the stroked multi-part inline SVG bug icon with grouped hover-animated parts. */

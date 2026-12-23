@@ -1,6 +1,6 @@
 // W2 (task-6135) live headless Chrome CDP verification against a REAL `imp ui` server
 // (`start_server` + real SQLite Store + real sparse commented config.toml + real CLI/env overrides).
-// Verifies every `todo/WORKBENCH.md §6.2` W2 oracle (#1, #2, #3, #4a-g, #5 lazy load/CLS/0 errors,
+// Verifies every `specs/workbench.md §6.2` W2 oracle (#1, #2, #3, #4a-g, #5 lazy load/CLS/0 errors,
 // #6d disabled-plugin resilience + peer-plugin slot auto-mount, #6e legacy `/` untouched) across
 // 3 themes (`default`, `warm-paper`, `terminal`) x light/dark x `contrast: more` x reduced-motion
 // x RTL x 6 responsive viewports (`1440, 1280, 1024, 768, 390, 320 px`) + mobile `repeat(4, 1fr)`
@@ -1165,19 +1165,20 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           window.__impWorkbench.setOnline(false);
           await sendFromOmni('offline-msg-1');
           await sendFromOmni('offline-msg-2');
-          const queuedCountWhileOffline = window.__impWorkbench.outbox.items.value.length;
+          const pendingCount = () => window.__impWorkbench.state.outbox.value.filter((e) => e.status !== 'acked').length;
+          const queuedCountWhileOffline = pendingCount();
 
           // Come back online -> FIFO flush commits exact 2 in order with 0 duplicates!
           tap.offlineReply = false;
           window.__impWorkbench.setOnline(true);
-          await window.__impWorkbench.outbox.flush();
-          for (let i = 0; i < 60 && window.__impWorkbench.outbox.items.value.length > 0; i++) {
+          window.__impWorkbench.state.retryNow();
+          for (let i = 0; i < 60 && pendingCount() > 0; i++) {
             await new Promise((r) => setTimeout(r, 40));
           }
-          const remainingAfterOnline = window.__impWorkbench.outbox.items.value.length;
+          const remainingAfterOnline = pendingCount();
           const replayedPayloads = tap.replies.map((b) => ({
             text: String(b.body ?? b.text ?? ''),
-            clientOpId: String(b.idempotency_key ?? b.clientOpId ?? ''),
+            clientOpId: String(b.client_op_id ?? b.idempotency_key ?? b.clientOpId ?? ''),
           }));
 
           // Verify real server persisted exact 2 messages in order via /api/state!

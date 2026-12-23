@@ -23,6 +23,7 @@ const M3A_CSS = [
   '/components/input.css',
   '/components/checkbox.css',
   '/components/switch.css',
+  '/components/select.css',
   '/components/field.css',
   '/components/form.css',
   '/gallery/harness.css',
@@ -182,11 +183,11 @@ const TIER_A_SPECS: readonly TierAComponentSpec[] = [
       `el.disabled = false; el.reset()`,
     ],
     textSelector: 'imp-field [data-part="label"]',
-    uiSelector: 'select[data-imp-enum]',
+    uiSelector: 'imp-select[data-imp-enum] .imp-select-trigger',
     uiChannel: 'border',
     focusSelector: 'imp-input [data-part="control"]',
     focusRingSelector: 'imp-input',
-    coarseSelector: 'select[data-imp-enum]',
+    coarseSelector: 'imp-select[data-imp-enum] .imp-select-trigger',
   },
 ];
 
@@ -630,7 +631,7 @@ describe('M3-A real-Chromium CDP craft gate + 5 Must-Handle Edge Cases', { skip:
       if (!form.errors.slug) throw new Error('expected pattern failure on AB!');
       form.setValue('slug', 'imp-1');
       await form.requestSubmit();
-      const secondFocusedName = document.activeElement?.getAttribute('name') ?? '';
+      const secondFocusedName = document.activeElement?.closest('[name]')?.getAttribute('name') ?? '';
 
       // 2. Async validation cancellation: rapid edit supersedes slow validator #1 (aborts its AbortSignal & ignores stale result).
       form.setValue('tier', 'prod');
@@ -1138,20 +1139,26 @@ describe('M3-A real-Chromium CDP craft gate + 5 Must-Handle Edge Cases', { skip:
       onceHost.dispatchEvent(new Event('x'));
       const onceDetachOk = onceFired === 0 && tr.listeners === bOnce;
 
-      // R3 regressions: (1) JsonSchema enum <select> + native <input> inside ancestor [data-part="body"],
+      // R3 regressions: (1) JsonSchema enum <imp-select> (0 raw <select>) + native <input> inside ancestor [data-part="body"],
       // (2) <imp-input> padding pointerdown inside [tabindex="-1"] pane + disconnected .type='password' scrub,
       // (3) sync-validate 1-microtask edit cancels #submitValSeq.
       const enumForm = document.createElement('imp-form'); enumForm.validateOn = 'change';
-      enumForm.schema = { type: 'object', properties: { tier: { type: 'string', enum: ['dev', 'prod'] } }, required: ['tier'] };
+      enumForm.schema = { type: 'object', properties: { tier: { type: 'string', description: 'Pick tier', enum: ['dev', 'prod'] } }, required: ['tier'] };
       let enumChanges = 0, enumValCalls = 0;
-      enumForm.addEventListener('imp-change', () => { enumChanges++; });
+      enumForm.addEventListener('imp-change', (e) => { if (e.target === enumForm) enumChanges++; });
       enumForm.validator = () => { enumValCalls++; return {}; };
       stage.appendChild(enumForm);
-      const enumSel = enumForm.querySelector('select[name="tier"]');
-      enumSel.value = 'prod';
-      enumSel.dispatchEvent(new Event('change', { bubbles: true }));
       await Promise.resolve();
-      const enumSelectOk = enumForm.dirty && enumChanges === 1 && enumValCalls === 1 && enumForm.values.tier === 'prod';
+      const enumSel = enumForm.querySelector('imp-select[name="tier"]');
+      const enumField = enumSel.closest('imp-field');
+      enumField.error = 'Required';
+      enumSel.show();
+      const keptFieldAria = enumSel.triggerElement.getAttribute('aria-invalid') === 'true'
+        && (enumSel.triggerElement.getAttribute('aria-describedby') || '').includes(enumField.errorElement.id);
+      enumSel.hide();
+      enumSel.selectValue('prod');
+      await Promise.resolve();
+      const enumSelectOk = !enumForm.querySelector('select') && keptFieldAria && enumForm.dirty && enumChanges === 1 && enumValCalls === 1 && enumForm.values.tier === 'prod';
 
       const bodyWrap = document.createElement('div'); bodyWrap.setAttribute('data-part', 'body');
       const nestedFm = document.createElement('imp-form'); nestedFm.validateOn = 'submit';

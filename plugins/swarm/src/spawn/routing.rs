@@ -2,7 +2,10 @@
 //! remote & external schemes) and escalation handling for `Spawn`.
 
 use super::inproc::caller_principal_from_ctx_ref;
-use super::types::{AgentReloadArgs, EscalationAction, RemoteHandle, RemoteTransport};
+use super::types::{
+    intersect_opt_peers, is_peer_allowed_roles, read_trusted_allowed_peers, AgentReloadArgs,
+    EscalationAction, RemoteHandle, RemoteTransport,
+};
 use super::uri::{
     parse_agent_uri, parse_emit_scheme, parse_target_uri, validate_endpoint_uri, ParsedTargetUri,
 };
@@ -11,6 +14,7 @@ use super::{
     STDIO_SCHEME, UNIX_SCHEME,
 };
 use impromptu_core::{lock_or_recover, Context, Event, EventQueue, Func, Input, Output};
+use impromptu_turn::ContextTurnExt;
 use serde_json::{json, Value};
 use std::io::Write as _;
 use std::path::Path;
@@ -110,8 +114,7 @@ pub(super) fn register_emit_handlers(h: &SpawnHandle, ctx: &mut Context) {
             Func::on(fname, std::iter::empty::<&str>(), move |inp: Input, _| {
                 let hr = hr.clone();
                 async move {
-                    hr.deliver_uri_event_with_ctx(inp.ctx.as_deref(), &inp.name, inp.event)
-                        .await?;
+                    hr.deliver_uri_event_with_ctx(inp.ctx.as_deref(), &inp.name, inp.event).await?;
                     Ok(Output::default())
                 }
             }),
@@ -133,7 +136,16 @@ impl SpawnHandle {
         raw_uri: &str,
         event: Event,
     ) -> Result<(), String> {
-        match parse_target_uri(raw_uri)? {
+        let parsed = parse_target_uri(raw_uri)?;
+        if !matches!(parsed, ParsedTargetUri::Agent { .. }) {
+            let cfg = self.config();
+            let sender = caller_ctx
+                .and_then(caller_principal_from_ctx_ref)
+                .unwrap_or_else(|| cfg.self_principal.clone());
+            let target_p = self.resolve_registered_uri_target(&parsed);
+            self.check_peer_acl_opt(caller_ctx, &sender, target_p.as_deref(), parsed.as_str())?;
+        }
+        match parsed {
             ParsedTargetUri::Agent { principal, .. } => {
                 self.deliver_agent_event_with_ctx(caller_ctx, &principal, event).await
             }
@@ -264,7 +276,8 @@ impl SpawnHandle {
             g.iter().find_map(|(id, e)| match &e.runtime {
                 ActiveRuntime::Remote { scheme: rs, transport, handle, .. }
                     if rs == &scheme
-                        && (handle.endpoint == uri || inferred.as_deref().is_some_and(|p| p == id)) =>
+                        && (handle.endpoint == uri
+                            || inferred.as_deref().is_some_and(|p| p == id)) =>
                 {
                     Some((id.clone(), Arc::clone(transport), handle.clone()))
                 }
@@ -295,10 +308,8 @@ impl SpawnHandle {
         let validated = validate_endpoint_uri(uri)?;
         let scheme = parse_emit_scheme(&validated)
             .ok_or_else(|| format!("invalid external endpoint URI '{validated}'"))?;
-        if matches!(
-            scheme.as_str(),
-            INPROC_SCHEME | PROC_SCHEME | STDIO_SCHEME | AGENT_SCHEME
-        ) || self.remote_for_scheme(&scheme).is_some()
+        if matches!(scheme.as_str(), INPROC_SCHEME | PROC_SCHEME | STDIO_SCHEME | AGENT_SCHEME)
+            || self.remote_for_scheme(&scheme).is_some()
         {
             return Err(format!(
                 "endpoint '{validated}' is a spawn scheme, not an external emit target"
@@ -306,15 +317,11 @@ impl SpawnHandle {
         }
         let route_ctx = match caller_ctx {
             Some(c) if c.emit_router().has_scheme(&scheme) => c.clone(),
-            _ => self
-                .shared
-                .base_ctx
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .ok_or_else(|| {
-                    format!("no registered Context to route external URI '{validated}'")
-                })?,
+            _ => {
+                self.shared.base_ctx.read().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(
+                    || format!("no registered Context to route external URI '{validated}'"),
+                )?
+            }
         };
         if !route_ctx.emit_router().has_scheme(&scheme) {
             return Err(format!("unsupported external URI scheme '{scheme}' in '{validated}'"));
@@ -339,6 +346,8 @@ impl SpawnHandle {
         let sender = caller_ctx
             .and_then(caller_principal_from_ctx_ref)
             .unwrap_or_else(|| cfg.self_principal.clone());
+        let target_uri = format!("{AGENT_SCHEME}://{target}");
+        self.check_peer_acl(caller_ctx, &sender, target, &target_uri)?;
         if target == cfg.self_principal {
             if let Some(ref sink) = cfg.parent_sink {
                 sink.push(event);
@@ -468,6 +477,149 @@ impl SpawnHandle {
                 "detail": detail,
             }),
         )))
+    }
+
+    fn check_peer_acl(
+        &self,
+        caller_ctx: Option<&Context>,
+        sender: &str,
+        target: &str,
+        raw_target: &str,
+    ) -> Result<(), String> {
+        self.check_peer_acl_opt(caller_ctx, sender, Some(target), raw_target)
+    }
+
+    fn check_peer_acl_opt(
+        &self,
+        caller_ctx: Option<&Context>,
+        sender: &str,
+        target: Option<&str>,
+        raw_target: &str,
+    ) -> Result<(), String> {
+        let cfg = self.config();
+        let ctx_peers = match caller_ctx {
+            Some(c) => read_trusted_allowed_peers(&c.trusted())?,
+            None => None,
+        };
+        let active_peers = lock_or_recover(&self.shared.active)
+            .get(sender)
+            .and_then(|e| e.spec.allowed_peers.clone());
+        let base_peers = if sender == cfg.self_principal {
+            let base = self.shared.base_ctx.read().unwrap_or_else(|e| e.into_inner()).clone();
+            match base {
+                Some(ref bc) => read_trusted_allowed_peers(&bc.trusted())?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let eff_peers = intersect_opt_peers(
+            intersect_opt_peers(base_peers.as_deref(), active_peers.as_deref()).as_deref(),
+            ctx_peers.as_deref(),
+        );
+        let Some(peers) = eff_peers else {
+            return Ok(());
+        };
+        let Some(target) = target else {
+            if peers.iter().any(|p| p == "*") {
+                return Ok(());
+            }
+            return Err(format!(
+                "peer ACL denied: '{sender}' is not allowed to message unregistered endpoint '{raw_target}' (allowed_peers={peers:?})"
+            ));
+        };
+        let target_roles = self.resolve_peer_roles(target, &cfg);
+        if !is_peer_allowed_roles(&peers, target, &target_roles) {
+            return Err(format!(
+                "peer ACL denied: '{sender}' is not allowed to message '{raw_target}' (allowed_peers={peers:?})"
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_registered_uri_target(&self, parsed: &ParsedTargetUri) -> Option<String> {
+        match parsed {
+            ParsedTargetUri::Agent { principal, .. }
+            | ParsedTargetUri::Inproc { principal, .. }
+            | ParsedTargetUri::Proc { principal, .. } => Some(principal.clone()),
+            ParsedTargetUri::Stdio { principal, uri, .. } => {
+                {
+                    let g = lock_or_recover(&self.shared.active);
+                    if let Some((id, _)) = g.iter().find(|(id, e)| match &e.runtime {
+                        ActiveRuntime::Process { scheme, endpoint, .. } => {
+                            scheme == STDIO_SCHEME
+                                && (endpoint == uri
+                                    || principal.as_deref().is_some_and(|p| p == *id))
+                        }
+                        _ => false,
+                    }) {
+                        return Some(id.clone());
+                    }
+                }
+                let ex = lock_or_recover(&self.shared.externals);
+                ex.iter().find(|(_, e)| e.endpoint == *uri).map(|(id, _)| id.clone())
+            }
+            ParsedTargetUri::Unix { uri, .. } | ParsedTargetUri::Other { uri, .. } => {
+                {
+                    let ex = lock_or_recover(&self.shared.externals);
+                    if let Some((id, _)) = ex.iter().find(|(_, e)| e.endpoint == *uri) {
+                        return Some(id.clone());
+                    }
+                }
+                let g = lock_or_recover(&self.shared.active);
+                g.iter().find_map(|(id, e)| match &e.runtime {
+                    ActiveRuntime::Process { endpoint, .. } if endpoint == uri => Some(id.clone()),
+                    ActiveRuntime::Remote { handle, .. } if handle.endpoint == *uri => {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                })
+            }
+        }
+    }
+
+    fn resolve_peer_roles(&self, target: &str, cfg: &super::types::SpawnConfig) -> Vec<String> {
+        let mut roles = Vec::new();
+        let mut push_role = |raw: &str| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !roles.iter().any(|r: &String| r.eq_ignore_ascii_case(trimmed))
+            {
+                roles.push(trimmed.to_string());
+            }
+        };
+        if let Some(r) =
+            lock_or_recover(&self.shared.active).get(target).and_then(|e| e.spec.role.clone())
+        {
+            push_role(&r);
+        }
+        if let Some(r) =
+            lock_or_recover(&self.shared.externals).get(target).and_then(|e| e.spec.role.clone())
+        {
+            push_role(&r);
+        }
+        if target == cfg.self_principal {
+            let base = self.shared.base_ctx.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(r) = base.and_then(|bc| {
+                bc.trusted()
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            }) {
+                push_role(&r);
+            }
+            if cfg.is_lead {
+                push_role("lead");
+            }
+        }
+        if let Some(ref ext) = cfg.extension {
+            for r in ext.lookup_actor_roles(target) {
+                push_role(&r);
+            }
+        }
+        roles
     }
 }
 

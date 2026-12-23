@@ -128,25 +128,46 @@ async fn api_state_reads_usage_table_without_scanning_traces_db() {
     .await;
 
     let now_ms = impromptu_store::epoch_now_ms();
-    impromptu_telemetry::ensure_usage_tables(&u.store).unwrap();
-    impromptu_telemetry::append_usage_record(
+    impromptu_telemetry::ensure_usage_events_tables(&u.store).unwrap();
+    let mk_ev = |id: &str, ts_ms: i64, tok_in: u64, tok_out: u64, lat_ms: u64| {
+        impromptu_telemetry::UsageEvent {
+            event_id: id.into(),
+            dedup_key: None,
+            ts_ms,
+            provenance: impromptu_telemetry::ObservationProvenance {
+                source_kind: impromptu_telemetry::SourceKind::LiveTurn,
+                source_id: "live".into(),
+                precedence: impromptu_telemetry::SourceKind::LiveTurn.default_precedence(),
+                host: "local".into(),
+                agent_id: "worker-cache".into(),
+                ..Default::default()
+            },
+            target: impromptu_telemetry::ModelTargetRef {
+                provider: "cloud_a".into(),
+                endpoint: "cloud_a:prod".into(),
+                bucket_key: "cloud_a:prod:3p-units-daily".into(),
+                model: "model-pro-high".into(),
+                ..Default::default()
+            },
+            tokens: Some(impromptu_telemetry::TokenUsage {
+                input_uncached: Some(tok_in),
+                output_visible: Some(tok_out),
+                ..Default::default()
+            }),
+            cost: None,
+            outcome: impromptu_telemetry::CallOutcome {
+                http_attempts: 1,
+                completed_turns: 1,
+                requests_429_tracked: 1,
+                latency_ms: Some(lat_ms),
+                ..Default::default()
+            },
+        }
+    };
+    impromptu_telemetry::ingest_usage(
         &u.store,
         &impromptu_store::human_caller(),
-        impromptu_telemetry::UsageRecord {
-            id: "u-state-1".into(),
-            ts_ms: now_ms - 5_000,
-            agent_id: "worker-cache".into(),
-            provider: "cloud_a".into(),
-            endpoint: "cloud_a:prod".into(),
-            bucket_key: "cloud_a:prod:3p-units-daily".into(),
-            model: "model-pro-high".into(),
-            requests: 1,
-            tokens_in: 1000,
-            tokens_out: 50,
-            latency_ms: Some(40),
-            source: "live".into(),
-            ..Default::default()
-        },
+        &[mk_ev("u-state-1", now_ms - 5_000, 1000, 50, 40)],
     )
     .unwrap();
 
@@ -155,7 +176,7 @@ async fn api_state_reads_usage_table_without_scanning_traces_db() {
     let j1: Value = serde_json::from_str(r1.body()).unwrap();
     assert_eq!(j1["usage_summary"]["tokens_in"].as_u64(), Some(1000));
 
-    // Appending un-backfilled rows to traces.db must NOT affect /api/state or /api/models.
+    // Appending un-backfilled rows to traces.db must NOT affect /api/state or /api/usage/summary.
     let tdb =
         impromptu_tape::TraceDb::open(impromptu_tape::traces_db_path_for_store(&u.db)).unwrap();
     tdb.append(
@@ -172,34 +193,20 @@ async fn api_state_reads_usage_table_without_scanning_traces_db() {
     let j2: Value = serde_json::from_str(r2.body()).unwrap();
     assert_eq!(j2["usage_summary"]["tokens_in"].as_u64(), Some(1000));
 
-    let m2 = u.http("GET", "/api/models", &[], None).await;
+    let m2 = u.http("GET", "/api/usage/summary?window=24h", &[], None).await;
     assert_eq!(m2.status, 200);
     let mj2: Value = serde_json::from_str(m2.body()).unwrap();
     assert_eq!(mj2["usage_summary"]["tokens_in"].as_u64(), Some(1000));
 
-    // Appending a new silent UsageRecord immediately updates /api/usage/history and refreshes
+    // Appending a new silent UsageEvent immediately updates /api/usage/series and refreshes
     // /api/state totals via single-flight SWR without blocking /api/state or scanning traces.db.
-    impromptu_telemetry::append_usage_record(
+    impromptu_telemetry::ingest_usage(
         &u.store,
         &impromptu_store::human_caller(),
-        impromptu_telemetry::UsageRecord {
-            id: "u-state-2".into(),
-            ts_ms: now_ms - 1_000,
-            agent_id: "worker-cache".into(),
-            provider: "cloud_a".into(),
-            endpoint: "cloud_a:prod".into(),
-            bucket_key: "cloud_a:prod:3p-units-daily".into(),
-            model: "model-pro-high".into(),
-            requests: 1,
-            tokens_in: 2500,
-            tokens_out: 75,
-            latency_ms: Some(60),
-            source: "live".into(),
-            ..Default::default()
-        },
+        &[mk_ev("u-state-2", now_ms - 1_000, 2500, 75, 60)],
     )
     .unwrap();
-    let h3 = u.http("GET", "/api/usage/history?window=24h", &[], None).await;
+    let h3 = u.http("GET", "/api/usage/series?window=24h", &[], None).await;
     assert_eq!(h3.status, 200);
     let hj3: Value = serde_json::from_str(h3.body()).unwrap();
     assert_eq!(hj3["usage_summary"]["tokens_in"].as_u64(), Some(3500));

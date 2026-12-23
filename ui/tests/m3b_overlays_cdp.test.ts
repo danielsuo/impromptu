@@ -481,6 +481,152 @@ describe('M3b overlays headless Chrome CDP verification', () => {
     assert.equal(r['ariaExpandedClosed'], 'false');
   });
 
+  it('1b. <imp-select>: preserveDom live sync, Home/End, Escape isolation, label guard, size=sm fit & mobile edge clamping', async (t) => {
+    if (!cdp) { t.skip('no Chrome'); return; }
+    const orig = await cdp.eval<{ w: number; h: number }>(`return { w: window.innerWidth, h: window.innerHeight };`);
+    try {
+      const r = await cdp.eval<Record<string, unknown>>(`
+        await window.__resetStage();
+        const stage = document.getElementById('stage');
+        const roErrs = [];
+        const onErr = (e) => { if (String(e.message || '').includes('ResizeObserver')) roErrs.push(e.message); };
+        window.addEventListener('error', onErr);
+
+        const wrap = document.createElement('div');
+        let parentEsc = 0;
+        wrap.addEventListener('keydown', (e) => { if (e.key === 'Escape') { parentEsc++; e.stopPropagation(); } });
+        const sel = document.createElement('imp-select');
+        sel.size = 'sm';
+        sel.placeholder = 'Status';
+        const baseOpts = [
+          { value: 'todo', label: 'Todo' },
+          { value: 'in_progress', label: 'In progress' },
+          { value: 'needs_decision', label: 'Needs decision' },
+          { value: 'off', label: 'Disabled', disabled: true },
+          { value: 'done', label: 'Done' },
+        ];
+        sel.options = baseOpts;
+        sel.value = 'todo';
+        const changes = [];
+        sel.addEventListener('imp-change', (e) => changes.push(e.detail.value));
+        wrap.append(sel);
+        stage.append(wrap);
+        await window.__raf(2);
+
+        // Closed End opens and focuses last enabled option; size=sm popup does not clip longest label.
+        sel.triggerElement.focus();
+        sel.triggerElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+        await window.__raf(2);
+        const endFocused = document.activeElement?.getAttribute('data-value');
+        const endNode = document.activeElement;
+        const smClipped = [...sel.popupElement.querySelectorAll('.imp-select-opt-label')].some((s) => s.scrollWidth > s.clientWidth + 1);
+
+        // Identical options reassign preserves exact DOM node, open state, focus & emits 0 events.
+        sel.options = baseOpts.map((o) => ({ ...o }));
+        const sameNodeKept = sel.open && document.activeElement === endNode;
+
+        // Programmatic value sync + changed options while open keep menu open, keyboard highlight & 0 spurious events.
+        sel.value = 'in_progress';
+        const afterValKeep = sel.open && document.activeElement?.getAttribute('data-value') === 'done'
+          && document.activeElement?.getAttribute('tabindex') === '0';
+        sel.options = [...baseOpts, { value: 'archived', label: 'Archived' }];
+        await window.__raf(2);
+        const afterOptsKeep = sel.open && document.activeElement?.getAttribute('data-value') === 'done'
+          && sel.triggerElement.getAttribute('aria-activedescendant') === document.activeElement?.id
+          && sel.value === 'in_progress';
+        const spuriousChanges = changes.length;
+
+        // Escape closes popup without triggering ancestor Escape listener.
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await window.__raf(2);
+        const escIsolated = !sel.open && parentEsc === 0 && document.activeElement === sel.triggerElement;
+
+        // Closed Home opens and focuses first enabled option.
+        sel.triggerElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }));
+        await window.__raf(2);
+        const homeFocused = document.activeElement?.getAttribute('data-value');
+        sel.hide();
+
+        // Implicit <label> wrap does not re-open popup when clicking an option.
+        const lbl = document.createElement('label');
+        const lsel = document.createElement('imp-select');
+        lsel.options = [{ value: 'a', label: 'Alpha' }, { value: 'b', label: 'Beta' }];
+        lsel.value = 'a';
+        lbl.append('Pick', lsel);
+        stage.append(lbl);
+        lsel.show();
+        await window.__raf(2);
+        lsel.popupElement.querySelector('[data-value="b"]').click();
+        await window.__raf(2);
+        const labelWrapOk = lsel.value === 'b' && !lsel.open;
+
+        window.removeEventListener('error', onErr);
+        return { endFocused, smClipped, sameNodeKept, afterValKeep, afterOptsKeep, spuriousChanges, escIsolated, homeFocused, labelWrapOk, roErrs };
+      `);
+      assert.equal(r['endFocused'], 'done');
+      assert.equal(r['smClipped'], false, 'size="sm" popup must not clip option labels');
+      assert.equal(r['sameNodeKept'], true);
+      assert.equal(r['afterValKeep'], true);
+      assert.equal(r['afterOptsKeep'], true);
+      assert.equal(r['spuriousChanges'], 0);
+      assert.equal(r['escIsolated'], true);
+      assert.equal(r['homeFocused'], 'todo');
+      assert.equal(r['labelWrapOk'], true);
+      assert.deepEqual(r['roErrs'], []);
+
+      for (const [width, height] of [[375, 812], [443, 862]] as const) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: true });
+        const m = await cdp.eval<Record<string, unknown>>(`
+          await window.__resetStage();
+          const stage = document.getElementById('stage');
+          const roErrs = [];
+          const onErr = (e) => { if (String(e.message || '').includes('ResizeObserver')) roErrs.push(e.message); };
+          window.addEventListener('error', onErr);
+          const sel = document.createElement('imp-select');
+          sel.size = 'sm';
+          sel.style.cssText = 'position:fixed;right:8px;bottom:12px;max-inline-size:160px';
+          sel.options = Array.from({ length: 30 }, (_, i) => ({
+            value: 'v' + i,
+            label: i === 0 ? 'Very long option label that must ellipsize cleanly without overflowing narrow mobile viewports' : 'Option ' + i,
+          }));
+          sel.value = 'v0';
+          stage.append(sel);
+          await window.__raf(2);
+          sel.show();
+          await window.__sleep(200);
+          const pr = sel.popupElement.getBoundingClientRect();
+          const tr = sel.triggerElement.getBoundingClientRect();
+          const cs = getComputedStyle(sel.popupElement);
+          const firstLbl = sel.popupElement.querySelector('.imp-select-opt-label');
+          const res = {
+            inVp: pr.left >= 0 && pr.top >= 0 && pr.right <= window.innerWidth + 0.5 && pr.bottom <= window.innerHeight + 0.5,
+            flipped: pr.bottom <= tr.top + 1,
+            scrollable: sel.popupElement.scrollHeight > sel.popupElement.clientHeight,
+            overscroll: cs.overscrollBehaviorY,
+            ellipsis: getComputedStyle(firstLbl).textOverflow === 'ellipsis' && firstLbl.scrollWidth > firstLbl.clientWidth,
+            noNative: document.querySelectorAll('select').length === 0,
+            noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
+            roErrs,
+          };
+          sel.hide();
+          window.removeEventListener('error', onErr);
+          return res;
+        `);
+        assert.equal(m['inVp'], true, `${width}x${height} popup stays in viewport`);
+        assert.equal(m['flipped'], true, `${width}x${height} bottom-edge popup flips upward`);
+        assert.equal(m['scrollable'], true, `${width}x${height} long list scrolls internally`);
+        assert.equal(m['overscroll'], 'contain');
+        assert.equal(m['ellipsis'], true, `${width}x${height} long option ellipsizes`);
+        assert.equal(m['noNative'], true);
+        assert.equal(m['noOverflow'], true);
+        assert.deepEqual(m['roErrs'], []);
+      }
+    } finally {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: orig.w, height: orig.h, deviceScaleFactor: 1, mobile: false });
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    }
+  });
+
   it('2. <imp-menu>: roving/typeahead, checkbox/radio, shortcut hints, nested submenu, context menu & drivable', async (t) => {
     if (!cdp) { t.skip('no Chrome'); return; }
     const r = await cdp.eval<Record<string, unknown>>(`
@@ -1722,6 +1868,14 @@ describe('M3b overlays headless Chrome CDP verification', () => {
         chk('select-trigger', sel.querySelector('[role="combobox"]'));
         chk('select-option', document.querySelector('[role="option"]'));
         sel.open = false;
+
+        const selSm = document.createElement('imp-select');
+        selSm.size = 'sm';
+        selSm.placeholder = 'P0';
+        selSm.options = [{ value: '0', label: 'P0' }];
+        selSm.value = '0';
+        stage.append(selSm); await window.__raf(1);
+        chk('select-sm-trigger', selSm.querySelector('[role="combobox"]'));
 
         const b = document.createElement('button'); b.textContent = 'M';
         const menu = document.createElement('imp-menu'); menu.anchor = b; menu.items = [{ id: 'x', label: 'Run' }];

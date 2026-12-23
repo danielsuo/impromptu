@@ -4,6 +4,7 @@
 # are automatically audited for internal build/VCS artifacts, monorepo paths,
 # workstation home paths, internal domains, and secrets/credentials.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 ROOT=""
 FAST_MODE=0
@@ -365,19 +366,20 @@ if [[ "${DENYLIST_COUNT}" -gt 0 ]]; then
   fi
 fi
 
-# G1-OSS: Scoped internal-symbol leaks across TODO.md, todo/*.md + OSS tests and release.yml path existence (pure bash).
+# G1-OSS: Scoped internal-symbol leaks across specs/**/*.md + OSS tests and release.yml path existence (pure bash).
 G1_FAIL=0
-PAT_TODO_EXTRA='(^|[^A-Za-z0-9_.-])[g]oogle/|(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
-for todo_file in "${ROOT}/TODO.md" "${ROOT}"/todo/*.md; do
-  [[ -f "${todo_file}" ]] || continue
-  rel_todo="${todo_file#${ROOT}/}"
-  if todo_hits="$(grep -nEi "${PAT_TODO_EXTRA}" "${todo_file}" || true)" && [[ -n "${todo_hits}" ]]; then
-    echo "  ✗ Forbidden internal symbol/reference in ${rel_todo}:" >&2
-    echo "${todo_hits}" | sed "s|^|    ${rel_todo}:|" >&2
-    FAILURES=$((FAILURES + 1))
-    G1_FAIL=1
-  fi
-done
+PAT_SPEC_EXTRA='(^|[^A-Za-z0-9_.-])[g]oogle/|(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
+if [[ -d "${ROOT}/specs" ]]; then
+  while IFS= read -r -d '' spec_file; do
+    rel_spec="${spec_file#${ROOT}/}"
+    if spec_hits="$(grep -nEi "${PAT_SPEC_EXTRA}" "${spec_file}" || true)" && [[ -n "${spec_hits}" ]]; then
+      echo "  ✗ Forbidden internal symbol/reference in ${rel_spec}:" >&2
+      echo "${spec_hits}" | sed "s|^|    ${rel_spec}:|" >&2
+      FAILURES=$((FAILURES + 1))
+      G1_FAIL=1
+    fi
+  done < <(find "${ROOT}/specs" -type f -name '*.md' -print0 | LC_ALL=C sort -z)
+fi
 
 # Ratcheted legacy OSS test files that pre-date the cl/<digits> gate (0 new allowed).
 PAT_TEST_CL='(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
@@ -692,7 +694,7 @@ if [[ -f "${RELEASE_YML}" ]]; then
 fi
 
 if [[ "${G1_FAIL}" -eq 0 ]]; then
-  echo "  ✓ G1-OSS checks passed (TODO.md/OSS test internal-symbol leaks & release.yml paths)"
+  echo "  ✓ G1-OSS checks passed (specs/ & OSS test internal-symbol leaks & release.yml paths)"
 fi
 
 # Architectural invariants for `Agent = core + plugins`, thin `imp` CLI, and `core` trims.
@@ -803,6 +805,8 @@ if [[ -d "${ROOT}/ui" || -d "${ROOT}/plugins" ]]; then
   while IFS= read -r -d '' js_rel; do
     rel_js="${js_rel#./}"
     js_file="${ROOT}/${rel_js}"
+    # Node build wrapper invoked directly as `node ui/tools/build_ui.mjs` (not browser frontend code).
+    [[ "${rel_js}" == "ui/tools/build_ui.mjs" ]] && continue
     if [[ "${rel_js}" == */dist/*.js ]]; then
       first_line=""
       IFS= read -r first_line < "${js_file}" || true
@@ -828,6 +832,207 @@ if [[ -d "${ROOT}/ui" || -d "${ROOT}/plugins" ]]; then
   fi
   if [[ "${FE_FAIL}" -eq 0 ]]; then
     echo "  ✓ Frontend TypeScript invariant passed (ui/ & plugins/*/ui/)"
+  fi
+fi
+
+# Write-protection guard for ui/tests/invariants*.test.ts and unbypassable UI invariant gate
+# for any pending diff touching ui/** or plugins/*/ui/** (including plugin-only and mixed diffs).
+has_ancestor_marker() {
+  local dir="$1"
+  local marker="$2"
+  while true; do
+    [[ -e "${dir}/${marker}" ]] && return 0
+    [[ "${dir}" == "/" ]] && return 1
+    dir="$(dirname "${dir}")"
+  done
+}
+
+collect_audit_changed_files() {
+  {
+    if [[ -n "${IMP_CHANGED_FILES:-}" ]]; then
+      printf '%s\n' "${IMP_CHANGED_FILES}" | tr ',;' '\n\n'
+    fi
+    if [[ "${IS_GIT_REPO}" == "1" ]]; then
+      if git -C "${ROOT}" rev-parse --verify HEAD >/dev/null 2>&1; then
+        git -C "${ROOT}" diff --no-renames --name-only HEAD 2>/dev/null || true
+      else
+        git -C "${ROOT}" diff --no-renames --cached --name-only 2>/dev/null || true
+      fi
+      git -C "${ROOT}" ls-files --others --exclude-standard 2>/dev/null || true
+    elif has_ancestor_marker "${ROOT}" ".jj" && command -v jj >/dev/null 2>&1; then
+      (cd "${ROOT}" && jj --no-pager diff --name-only --from 'heads(::@ & immutable())' --to @ . 2>/dev/null) || true
+      (cd "${ROOT}" && jj --no-pager diff --summary --from 'heads(::@ & immutable())' --to @ ui/tests 2>/dev/null) \
+        | sed -nE 's/^[RCDMA] (.*)\{([^{}]*) => ([^{}]*)\}(.*)$/\1\2\4\n\1\3\4/p; s/^[RCDMA] ([^{}]+)$/\1/p' || true
+    fi
+  } | sed -e 's|^[[:space:]]*||' -e 's|[[:space:]]*$||' -e 's|^\./||' -e '/^$/d' | LC_ALL=C sort -u
+}
+
+resolve_audit_node_bin() {
+  if [[ -n "${NODE_BIN:-}" ]]; then
+    if [[ -x "${NODE_BIN}" ]]; then
+      printf '%s\n' "${NODE_BIN}"
+      return 0
+    fi
+    return 1
+  fi
+  if command -v node >/dev/null 2>&1; then
+    command -v node
+    return 0
+  fi
+  if [[ -n "${HOME:-}" && -x "${HOME}/.linuxbrew/bin/node" ]]; then
+    printf '%s\n' "${HOME}/.linuxbrew/bin/node"
+    return 0
+  fi
+  if [[ -n "${HOME:-}" && -d "${HOME}/.linuxbrew/Cellar/node" ]]; then
+    local cand=""
+    local best=""
+    for cand in "${HOME}"/.linuxbrew/Cellar/node/*/bin/node; do
+      [[ -x "${cand}" ]] && best="${cand}"
+    done
+    if [[ -n "${best}" ]]; then
+      printf '%s\n' "${best}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+select_ui_cdp_invariant_pattern() {
+  local changed_list="$1"
+  local tags=()
+  local f=""
+  add_tag() {
+    local t="$1"
+    local existing=""
+    for existing in "${tags[@]+"${tags[@]}"}"; do
+      [[ "${existing}" == "${t}" ]] && return 0
+    done
+    tags+=("${t}")
+  }
+  while IFS= read -r f; do
+    [[ -z "${f}" ]] && continue
+    case "${f}" in
+      ui/tests/invariants_cdp.test.ts)
+        add_tag "INV-SCROLL-01"; add_tag "INV-FOCUS-02"; add_tag "INV-COMPOSER-03"; add_tag "INV-FEED-04"; add_tag "INV-LAYOUT-05" ;;
+      ui/theme/*|ui/dist/boot.css|ui/dist/theme.css)
+        add_tag "INV-SCROLL-01"; add_tag "INV-LAYOUT-05" ;;
+      ui/core/gesture*|ui/core/dist/gesture*)
+        add_tag "INV-SCROLL-01" ;;
+      ui/core/focus*|ui/core/dist/focus*|\
+      ui/components/nav_stack*|ui/components/dist/nav_stack*|\
+      ui/components/dialog*|ui/components/dist/dialog*|\
+      ui/components/drawer*|ui/components/dist/drawer*|\
+      ui/components/popover*|ui/components/dist/popover*|\
+      ui/components/menu*|ui/components/dist/menu*|\
+      ui/components/sheet*|ui/components/dist/sheet*|\
+      ui/components/select*|ui/components/dist/select*)
+        add_tag "INV-FOCUS-02" ;;
+      ui/components/scroll*|ui/components/dist/scroll*|\
+      ui/components/feed*|ui/components/dist/feed*)
+        add_tag "INV-SCROLL-01"; add_tag "INV-FEED-04" ;;
+      ui/components/shell*|ui/components/dist/shell*|\
+      ui/components/pane*|ui/components/dist/pane*)
+        add_tag "INV-SCROLL-01"; add_tag "INV-LAYOUT-05" ;;
+      ui/components/omnibox*|ui/components/dist/omnibox*|\
+      ui/components/composer*|ui/components/dist/composer*|\
+      plugins/workbench/ui/omnibox*|plugins/workbench/ui/dist/omnibox*)
+        add_tag "INV-COMPOSER-03"; add_tag "INV-FOCUS-02" ;;
+      ui/components/message*|ui/components/dist/message*|\
+      ui/components/chip*|ui/components/dist/chip*|\
+      ui/components/markdown*|ui/components/dist/markdown*)
+        add_tag "INV-FEED-04"; add_tag "INV-LAYOUT-05" ;;
+      plugins/workbench/ui/shell*|plugins/workbench/ui/dist/shell*|\
+      plugins/workbench/ui/topbar*|plugins/workbench/ui/dist/topbar*|\
+      plugins/workbench/ui/bottombar*|plugins/workbench/ui/dist/bottombar*|\
+      plugins/workbench/ui/boot*|plugins/workbench/ui/dist/boot*|\
+      plugins/workbench/ui/index*|plugins/workbench/ui/dist/index*)
+        add_tag "INV-SCROLL-01"; add_tag "INV-FOCUS-02"; add_tag "INV-LAYOUT-05" ;;
+      plugins/swarm/ui/feed*|plugins/swarm/ui/dist/feed*|\
+      plugins/swarm/ui/thread*|plugins/swarm/ui/dist/thread*)
+        add_tag "INV-SCROLL-01"; add_tag "INV-FOCUS-02"; add_tag "INV-FEED-04"; add_tag "INV-LAYOUT-05" ;;
+      plugins/swarm/ui/bus*|plugins/swarm/ui/dist/bus*|\
+      plugins/swarm/ui/channel_crud*|plugins/swarm/ui/dist/channel_crud*|\
+      plugins/swarm/ui/channels*|plugins/swarm/ui/dist/channels*)
+        add_tag "INV-FOCUS-02" ;;
+      plugins/swarm/ui/graph*|plugins/swarm/ui/dist/graph*|\
+      plugins/swarm/ui/tokens*|plugins/swarm/ui/dist/tokens*|\
+      plugins/swarm/ui/message_body*|plugins/swarm/ui/dist/message_body*|\
+      plugins/swarm/ui/message_status*|plugins/swarm/ui/dist/message_status*|\
+      plugins/swarm/ui/reactions*|plugins/swarm/ui/dist/reactions*)
+        add_tag "INV-FEED-04"; add_tag "INV-LAYOUT-05" ;;
+    esac
+  done <<< "${changed_list}"
+  if [[ "${#tags[@]}" -gt 0 ]]; then
+    local IFS='|'
+    printf '%s\n' "${tags[*]}"
+  fi
+}
+
+AUDIT_CHANGED_FILES="$(collect_audit_changed_files)"
+if [[ -n "${AUDIT_CHANGED_FILES}" ]]; then
+  TOUCHED_UI_INVARIANTS=()
+  HAS_UI_DIFF=0
+  while IFS= read -r cf; do
+    [[ -z "${cf}" ]] && continue
+    if [[ "${cf}" =~ ^ui/tests/invariants[^/]*\.test\.ts$ ]]; then
+      TOUCHED_UI_INVARIANTS+=("${cf}")
+    fi
+    if [[ "${cf}" == ui/* || "${cf}" =~ ^plugins/[^/]+/ui/ ]]; then
+      HAS_UI_DIFF=1
+    fi
+  done <<< "${AUDIT_CHANGED_FILES}"
+
+  if [[ "${#TOUCHED_UI_INVARIANTS[@]}" -gt 0 ]]; then
+    INV_REASON_TRIMMED="${IMPROMPTU_UI_INVARIANT_REASON:-}"
+    INV_REASON_TRIMMED="${INV_REASON_TRIMMED#"${INV_REASON_TRIMMED%%[![:space:]]*}"}"
+    INV_REASON_TRIMMED="${INV_REASON_TRIMMED%"${INV_REASON_TRIMMED##*[![:space:]]}"}"
+    if [[ "${IMPROMPTU_UI_INVARIANT_CHANGE:-}" == "1" && -n "${INV_REASON_TRIMMED}" ]]; then
+      echo "  ⚠ UI invariant write-protection unlocked via IMPROMPTU_UI_INVARIANT_CHANGE=1 (${TOUCHED_UI_INVARIANTS[*]}): ${INV_REASON_TRIMMED}"
+    elif [[ "${IMPROMPTU_UI_INVARIANT_CHANGE:-}" == "1" ]]; then
+      report_fail "UI invariant write-protection: ${TOUCHED_UI_INVARIANTS[*]} touched with IMPROMPTU_UI_INVARIANT_CHANGE=1 but empty IMPROMPTU_UI_INVARIANT_REASON. Provide IMPROMPTU_UI_INVARIANT_REASON=\"<feature change or additive invariant justification>\" (always requires 1/1 review)."
+    else
+      report_fail "UI invariant write-protection: unapproved change to ${TOUCHED_UI_INVARIANTS[*]}. Modify ui/tests/invariants*.test.ts ONLY when explicitly changing the feature or appending a new invariant; re-run with IMPROMPTU_UI_INVARIANT_CHANGE=1 IMPROMPTU_UI_INVARIANT_REASON=\"<justification>\" (always requires 1/1 review)."
+    fi
+  fi
+
+  if [[ "${HAS_UI_DIFF}" == "1" ]]; then
+    UI_INV_STATIC="${ROOT}/ui/tests/invariants.test.ts"
+    UI_INV_CDP="${ROOT}/ui/tests/invariants_cdp.test.ts"
+    UI_DOCTOR_SH="${ROOT}/verifiers/doctor.sh"
+    AUDIT_NODE_BIN=""
+    if [[ -f "${UI_INV_STATIC}" || ( "${FAST_MODE}" == "0" && -f "${UI_INV_CDP}" ) ]]; then
+      if ! AUDIT_NODE_BIN="$(resolve_audit_node_bin)"; then
+        report_fail "UI invariant gate: node runtime not found or NODE_BIN is not executable (set NODE_BIN to run ui/tests/invariants.test.ts)"
+      fi
+    fi
+    if [[ -f "${UI_INV_STATIC}" && -n "${AUDIT_NODE_BIN}" ]]; then
+      if (cd "${ROOT}" && "${AUDIT_NODE_BIN}" --experimental-strip-types --no-warnings ui/tests/invariants.test.ts); then
+        echo "  ✓ UI static invariant suite passed (ui/tests/invariants.test.ts)"
+      else
+        report_fail "UI static invariant suite failed (ui/tests/invariants.test.ts)"
+      fi
+    fi
+    if [[ -x "${UI_DOCTOR_SH}" ]]; then
+      DOCTOR_ENV=()
+      if [[ -z "${NODE_BIN:-}" && -n "${AUDIT_NODE_BIN}" ]]; then
+        DOCTOR_ENV=(env "NODE_BIN=${AUDIT_NODE_BIN}")
+      fi
+      if "${DOCTOR_ENV[@]+"${DOCTOR_ENV[@]}"}" "${UI_DOCTOR_SH}" --root "${ROOT}" --ui-only --skip-build-fe --strict; then
+        echo "  ✓ UI doctor gate passed (verifiers/doctor.sh --ui-only --skip-build-fe --strict)"
+      else
+        report_fail "UI doctor gate failed (verifiers/doctor.sh --ui-only --skip-build-fe --strict)"
+      fi
+    fi
+    if [[ "${FAST_MODE}" == "0" && -f "${UI_INV_CDP}" && -n "${AUDIT_NODE_BIN}" ]]; then
+      CDP_INV_PATTERN="$(select_ui_cdp_invariant_pattern "${AUDIT_CHANGED_FILES}")"
+      if [[ -n "${CDP_INV_PATTERN}" ]]; then
+        if (cd "${ROOT}" && "${AUDIT_NODE_BIN}" --experimental-strip-types --no-warnings --test-name-pattern="${CDP_INV_PATTERN}" ui/tests/invariants_cdp.test.ts); then
+          echo "  ✓ UI CDP invariant subtests passed (${CDP_INV_PATTERN})"
+        else
+          report_fail "UI CDP invariant subtests failed (${CDP_INV_PATTERN})"
+        fi
+      fi
+    fi
   fi
 fi
 

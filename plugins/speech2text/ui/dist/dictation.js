@@ -194,16 +194,21 @@ function defaultEnv() {
         isTypeSupported: (m) => typeof mrCtor?.isTypeSupported === 'function' ? mrCtor.isTypeSupported(m) : false,
         getUserMedia,
         createMediaRecorder: mrCtor ? (s, opts) => (opts ? new mrCtor(s, opts) : new mrCtor(s)) : null,
-        fetch: typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : undefined,
+        fetch: undefined,
         setTimer: (fn, ms) => globalThis.setTimeout(fn, ms),
         clearTimer: (id) => globalThis.clearTimeout(id),
     };
 }
 export function createSpeech2TextController(opts) {
     const env = opts.env ? { ...defaultEnv(), ...opts.env } : defaultEnv();
+    const client = opts.client ?? env.client;
+    const doFetch = client
+        ? (path, init) => client.fetch(path, init)
+        : env.fetch;
     let config = opts.initialConfig ?? DEFAULT_SPEECH2TEXT_CONFIG;
     let epoch = 0;
     let active = null;
+    let stoppingSession = null;
     let startingMedia = false;
     let statusCache = null;
     let speechBlocked = false;
@@ -234,7 +239,7 @@ export function createSpeech2TextController(opts) {
         if (!config.enabled) {
             return { phase: 'idle', enabled: false, supported, message: '', errorId };
         }
-        if (transcribing) {
+        if (transcribing || stoppingSession) {
             return { phase: 'transcribing', enabled: true, supported, message: 'Transcribing…', errorId };
         }
         if (active || startingMedia) {
@@ -286,6 +291,20 @@ export function createSpeech2TextController(opts) {
                 uploadAbort.abort();
                 uploadAbort = null;
             }
+            if (stoppingSession) {
+                const pending = stoppingSession;
+                stoppingSession = null;
+                pending.cancelled = true;
+                clearSessionTimer(pending);
+                if (pending.mediaRecorder) {
+                    pending.mediaRecorder.ondataavailable = null;
+                    pending.mediaRecorder.onstop = null;
+                    pending.mediaRecorder.onerror = null;
+                    pending.mediaRecorder = null;
+                }
+                stopMediaTracks(pending.mediaStream);
+                pending.mediaStream = null;
+            }
         }
         startingMedia = false;
         if (!s) {
@@ -321,6 +340,9 @@ export function createSpeech2TextController(opts) {
                 s.mediaRecorder.onstop = null;
                 s.mediaRecorder.onerror = null;
             }
+            else if (keepMediaTranscribe) {
+                stoppingSession = s;
+            }
             let stopThrew = false;
             try {
                 if (s.mediaRecorder.state !== 'inactive') {
@@ -330,8 +352,15 @@ export function createSpeech2TextController(opts) {
             catch {
                 stopThrew = true;
             }
-            if (cancel || stopThrew) {
-                s.mediaRecorder = null;
+            if (cancel || stopThrew || !keepMediaTranscribe) {
+                if (stoppingSession === s)
+                    stoppingSession = null;
+                if (s.mediaRecorder) {
+                    s.mediaRecorder.ondataavailable = null;
+                    s.mediaRecorder.onstop = null;
+                    s.mediaRecorder.onerror = null;
+                    s.mediaRecorder = null;
+                }
                 stopMediaTracks(s.mediaStream);
                 s.mediaStream = null;
             }
@@ -345,10 +374,10 @@ export function createSpeech2TextController(opts) {
     const fetchTranscribeStatus = async () => {
         if (statusCache)
             return statusCache;
-        if (!env.fetch)
+        if (!doFetch)
             return { enabled: false, provider: 'none' };
         try {
-            const resp = await env.fetch('/api/transcribe/status', {
+            const resp = await doFetch('/api/transcribe/status', {
                 headers: { accept: 'application/json' },
             });
             if (!resp.ok)
@@ -489,6 +518,8 @@ export function createSpeech2TextController(opts) {
             clearSessionTimer(s);
             if (active === s)
                 active = null;
+            if (stoppingSession === s)
+                stoppingSession = null;
             setError('Audio recording failed.');
             emitState();
         };
@@ -500,12 +531,14 @@ export function createSpeech2TextController(opts) {
             s.mediaRecorder = null;
             if (active === s)
                 active = null;
+            if (stoppingSession === s)
+                stoppingSession = null;
             if (s.cancelled || myEpoch !== epoch || destroyed) {
                 emitState();
                 return;
             }
             const blob = new Blob(chunks, { type: mimeType });
-            if (!blob.size || !env.fetch) {
+            if (!blob.size || !doFetch) {
                 emitState();
                 return;
             }
@@ -522,8 +555,7 @@ export function createSpeech2TextController(opts) {
             const ac = typeof AbortController === 'function' ? new AbortController() : null;
             uploadAbort = ac;
             emitState();
-            void env
-                .fetch('/api/transcribe', {
+            void doFetch('/api/transcribe', {
                 method: 'POST',
                 headers: { 'content-type': mimeType },
                 body: blob,
@@ -790,7 +822,7 @@ export function createSpeech2TextController(opts) {
     const start = () => {
         if (destroyed || !config.enabled)
             return;
-        if (active || startingMedia || transcribing)
+        if (active || stoppingSession || startingMedia || transcribing)
             return;
         if (env.isSecureContext === false) {
             setError('Dictation requires HTTPS or localhost.');
@@ -819,12 +851,12 @@ export function createSpeech2TextController(opts) {
         if (active || startingMedia) {
             releaseActive(false);
         }
-        else if (!transcribing) {
+        else if (!transcribing && !stoppingSession) {
             start();
         }
     };
     const cancel = () => {
-        if (active || startingMedia || transcribing) {
+        if (active || stoppingSession || startingMedia || transcribing) {
             releaseActive(true);
         }
         else if (lastError) {
@@ -833,14 +865,22 @@ export function createSpeech2TextController(opts) {
         }
     };
     const stopOnSend = () => {
-        if (active || startingMedia || transcribing) {
+        if (active || stoppingSession || startingMedia || transcribing) {
             // Stop synchronously without erasing live text in the surface.
-            releaseActive(active?.mediaRecorder !== null || startingMedia || transcribing);
+            releaseActive(Boolean(active?.mediaRecorder || stoppingSession || startingMedia || transcribing));
         }
     };
-    const syncExternalChange = () => {
+    const syncExternalChange = (force = false) => {
         if (active && !active.stopped) {
-            detectExternalChange(active, opts.surface);
+            if (force) {
+                if (active.applying)
+                    return;
+                const sel = opts.surface.getSelection();
+                detachInterimToSuppressed(active, opts.surface.getValue(), sel.start);
+            }
+            else {
+                detectExternalChange(active, opts.surface);
+            }
         }
         else if (lastError) {
             clearError();
@@ -856,7 +896,8 @@ export function createSpeech2TextController(opts) {
             speechBlocked = false;
         }
         config = next;
-        if ((!next.enabled && wasEnabled) || (providerChanged && (active || startingMedia || transcribing))) {
+        if ((!next.enabled && wasEnabled) ||
+            (providerChanged && (active || stoppingSession || startingMedia || transcribing))) {
             releaseActive(true);
             return;
         }
@@ -867,7 +908,7 @@ export function createSpeech2TextController(opts) {
         destroyed = true;
     };
     return {
-        isActive: () => Boolean(active || startingMedia || transcribing),
+        isActive: () => Boolean(active || stoppingSession || startingMedia || transcribing),
         getState: buildState,
         updateConfig,
         toggle,

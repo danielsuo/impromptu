@@ -1,0 +1,1171 @@
+/* Tasks Plugin stylesheet (100% --imp-* theme tokens, zero hardcoded hex colors, responsive desktop + mobile). */
+@layer widgets {
+  .imp-tasks-shell {
+    display: flex;
+    flex-direction: row;
+    inline-size: 100%;
+    block-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    background: var(--imp-surface-2);
+    color: var(--imp-fg);
+    font-family: var(--imp-font-sans);
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+
+  /* Override @layer components display rules (e.g. imp-button) when hidden inside the board. */
+  .imp-tasks-shell [hidden]:not([hidden='until-found']) {
+    display: none;
+  }
+
+  .imp-tasks-main {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+  }
+
+  .imp-tasks-filter-bar {
+    flex: 0 0 auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: center;
+    gap: var(--imp-space-2);
+    inline-size: 100%;
+    min-inline-size: 0;
+    overflow-y: hidden;
+    scrollbar-gutter: stable;
+    padding: var(--imp-space-2) var(--imp-space-4);
+    border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+    box-sizing: border-box;
+  }
+
+  .imp-tasks-filter {
+    flex: 1 1 12rem;
+    min-inline-size: 0;
+    max-inline-size: calc(52rem - var(--imp-space-8));
+  }
+
+  .imp-tasks-filter [data-part='shortcut'] {
+    max-inline-size: 100%;
+  }
+
+  .imp-tasks-new-btn {
+    flex: 0 0 auto;
+  }
+
+  .imp-tasks-scroll {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-3);
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    overflow-x: clip;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
+    scroll-padding-block-end: calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px));
+    padding: var(--imp-space-3) var(--imp-space-4) calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+    box-sizing: border-box;
+  }
+
+  .imp-tasks-scroll > * {
+    inline-size: 100%;
+    max-inline-size: calc(52rem - var(--imp-space-8));
+    margin-inline: auto;
+    box-sizing: border-box;
+  }
+
+  .imp-tasks-filter-bar[hidden],
+  .imp-tasks-new-btn[hidden],
+  .imp-tasks-banner[hidden],
+  .imp-tasks-error[hidden],
+  .imp-tasks-inline-error[hidden],
+  .imp-tasks-inline-drawer[hidden] {
+    display: none;
+  }
+
+  .imp-tasks-select {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  .imp-tasks-field > .imp-tasks-select {
+    inline-size: 100%;
+  }
+
+  .imp-tasks-input,
+  .imp-tasks-textarea {
+    font-family: inherit;
+    font-size: 0.84rem;
+    color: var(--imp-fg);
+    background: var(--imp-surface-2);
+    border: var(--imp-border-width) solid var(--imp-border);
+    border-radius: var(--imp-radius-sm);
+    padding: 5px 8px;
+    box-sizing: border-box;
+  }
+
+  .imp-tasks-input:focus,
+  .imp-tasks-textarea:focus {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: 1px;
+  }
+
+  .imp-tasks-banner,
+  .imp-tasks-error,
+  .imp-tasks-inline-error {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--imp-space-2);
+    padding: var(--imp-space-2) var(--imp-space-3);
+    background: var(--imp-danger-soft);
+    color: var(--imp-on-danger-soft);
+    border: var(--imp-border-width) solid var(--imp-danger);
+    border-radius: var(--imp-radius-md);
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+  }
+
+  .imp-tasks-banner.is-info {
+    background: var(--imp-info-soft);
+    color: var(--imp-on-info-soft);
+    border-color: var(--imp-info);
+  }
+
+  .imp-tasks-content {
+    flex: 1 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-3);
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .imp-tasks-section-label {
+    margin: 0;
+    font-size: var(--imp-fs-xs);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-control);
+    text-transform: uppercase;
+    letter-spacing: var(--imp-track-caps);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-tasks-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    box-sizing: border-box;
+    padding: var(--imp-space-3);
+    background: var(--imp-surface-1);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-md);
+  }
+
+  .imp-tasks-card:hover {
+    border-color: var(--imp-border-strong);
+  }
+
+  .imp-tasks-card.is-selected {
+    background: var(--imp-state-selected);
+    border-color: var(--imp-accent);
+  }
+
+  .imp-tasks-attention-card {
+    border-color: color-mix(in oklab, var(--imp-warn) 55%, var(--imp-border-subtle));
+  }
+
+  .imp-tasks-proposal-card {
+    border-color: color-mix(in oklab, var(--imp-info) 55%, var(--imp-border-subtle));
+  }
+
+  .imp-tasks-card-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-card-title-wrap,
+  .imp-tasks-proposal-title {
+    flex: 1 1 220px;
+    min-inline-size: 0;
+    font-size: var(--imp-fs-base);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-code);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-card-parent {
+    color: var(--imp-fg-muted);
+    font-weight: var(--imp-fw-medium);
+  }
+
+  /* Override @layer base button inline-flex/gap/min-block-size so inline markdown flows
+     identically inside <button> and <span role="button"> without splitting text runs. */
+  .imp-tasks-card-title-btn,
+  .imp-tasks-link-btn,
+  .imp-tasks-crumb-btn {
+    display: inline;
+    appearance: none;
+    background: none;
+    border: 0;
+    border-radius: var(--imp-radius-xs);
+    padding: 0;
+    margin: 0;
+    min-block-size: 0;
+    min-inline-size: 0;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+    text-align: start;
+    vertical-align: baseline;
+    cursor: pointer;
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-card-title-btn:hover,
+  .imp-tasks-link-btn:hover,
+  .imp-tasks-crumb-btn:hover {
+    color: var(--imp-accent-text);
+    text-decoration: underline;
+  }
+
+  .imp-tasks-principal-ref {
+    color: var(--imp-accent-text);
+    border-radius: var(--imp-radius-xs);
+    text-decoration: none;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-principal-badge,
+  .imp-tasks-waiting-pill {
+    display: inline-block;
+    box-sizing: border-box;
+    min-inline-size: 0;
+    max-inline-size: min(100%, 34ch);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    overflow-wrap: normal;
+    vertical-align: middle;
+    padding-block: 0;
+    padding-inline: var(--imp-space-1);
+    border: var(--imp-border-width) solid color-mix(in oklab, var(--imp-info) 34%, var(--imp-border-subtle));
+    border-radius: var(--imp-radius-full);
+    background-color: var(--imp-info-soft);
+    color: var(--imp-on-info-soft);
+    font-family: var(--imp-font-sans);
+    font-size: var(--imp-fs-2xs);
+    font-weight: var(--imp-fw-medium);
+    line-height: var(--imp-lh-control);
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+
+  .imp-tasks-principal-badge[data-tone='warn'],
+  .imp-tasks-waiting-pill[data-tone='warn'] {
+    background-color: var(--imp-warn-soft);
+    color: var(--imp-on-warn-soft);
+    border-color: color-mix(in oklab, var(--imp-warn) 34%, var(--imp-border-subtle));
+  }
+
+  .imp-tasks-principal-badge[data-variant='outline'] {
+    background-color: transparent;
+    border-color: var(--imp-border-strong);
+    color: var(--imp-on-info-soft);
+  }
+
+  .imp-tasks-waiting-pill .imp-tasks-principal-ref {
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .imp-tasks-waiting-pill .imp-tasks-principal-ref:focus-visible {
+    outline-offset: -1px;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .imp-tasks-principal-ref:hover {
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    .imp-tasks-principal-badge:hover {
+      border-color: var(--imp-accent);
+    }
+  }
+
+  .imp-tasks-badges imp-badge,
+  .imp-tasks-chip-row imp-badge {
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .imp-tasks-badges,
+  .imp-tasks-chip-row,
+  .imp-tasks-deps-row,
+  .imp-tasks-options-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  .imp-tasks-deps-row imp-chip,
+  .imp-tasks-chip-row imp-chip {
+    max-inline-size: 100%;
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-deps-row .imp-chip-btn,
+  .imp-tasks-chip-row .imp-chip-btn {
+    max-inline-size: 100%;
+    white-space: normal;
+    text-align: start;
+    overflow-wrap: anywhere;
+  }
+
+  imp-button.imp-tasks-dep-chip,
+  imp-button.imp-tasks-md-btn {
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    white-space: normal;
+    text-align: start;
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-btn-label {
+    display: inline;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-age,
+  .imp-tasks-rollup-stats {
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-control);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-tasks-card-prompt,
+  .imp-tasks-card-sub,
+  .imp-tasks-prose {
+    margin: 0;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+    color: var(--imp-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-prose + .imp-tasks-prose {
+    margin-block-start: var(--imp-space-1);
+  }
+
+  .imp-tasks-prose-muted,
+  .imp-tasks-card-sub {
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-tasks-card-sub {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .imp-tasks-card-actions {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-2);
+  }
+
+  .imp-tasks-reply-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--imp-space-1);
+  }
+
+  .imp-tasks-reply-form .imp-tasks-input {
+    flex: 1 1 180px;
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-rollup-row {
+    display: flex;
+    align-items: center;
+    gap: var(--imp-space-2);
+  }
+
+  .imp-tasks-progress {
+    flex: 0 0 110px;
+    block-size: 6px;
+    border-radius: 999px;
+    background: var(--imp-surface-4);
+    overflow: hidden;
+  }
+
+  .imp-tasks-progress-fill {
+    block-size: 100%;
+    background: var(--imp-ok);
+    border-radius: 999px;
+  }
+
+  .imp-tasks-frontier {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+    border-inline-start: 2px solid var(--imp-border-subtle);
+    padding-inline-start: var(--imp-space-2);
+  }
+
+  .imp-tasks-frontier-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+  }
+
+  .imp-tasks-frontier-active {
+    min-inline-size: 0;
+    color: var(--imp-fg-muted);
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-breadcrumbs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-tasks-crumb-btn.is-current {
+    color: var(--imp-fg);
+    font-weight: var(--imp-fw-semibold);
+  }
+
+  .imp-tasks-focus-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+    padding: var(--imp-space-3);
+    background: var(--imp-surface-1);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-md);
+  }
+
+  .imp-tasks-focus-banner-meta {
+    flex: 1 1 220px;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-1);
+  }
+
+  .imp-tasks-focus-title {
+    margin: 0;
+    font-size: var(--imp-fs-md);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-code);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-achieved {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-2);
+    padding-block-start: var(--imp-space-2);
+    border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+  }
+
+  .imp-tasks-achieved > summary {
+    cursor: pointer;
+  }
+
+  .imp-tasks-achieved-bucket {
+    font-size: var(--imp-fs-xs);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-control);
+    color: var(--imp-fg-muted);
+    margin-block-start: var(--imp-space-1);
+  }
+
+  .imp-tasks-stub,
+  .imp-tasks-dep-stub {
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-control);
+    color: var(--imp-fg-subtle);
+    padding: var(--imp-space-0h) var(--imp-space-2);
+    border-radius: var(--imp-radius-sm);
+    background: var(--imp-surface-3);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: var(--imp-space-2);
+    margin: auto;
+    max-inline-size: 100%;
+    padding: var(--imp-space-6) var(--imp-space-5);
+    background: var(--imp-surface-1);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-lg);
+    box-sizing: border-box;
+  }
+
+  .imp-tasks-empty-state h2 {
+    margin: 0;
+    font-size: var(--imp-fs-md);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-heading);
+    text-wrap: balance;
+  }
+
+  .imp-tasks-empty-state p {
+    margin: 0;
+    max-inline-size: 46ch;
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+    color: var(--imp-fg-muted);
+    text-wrap: pretty;
+  }
+
+  /* Standalone drawer fallback + Detail pane */
+  .imp-tasks-inline-drawer {
+    display: flex;
+    flex-direction: column;
+    flex: 0 0 380px;
+    max-inline-size: 46%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    border-inline-start: var(--imp-border-width) solid var(--imp-border);
+    background: var(--imp-surface-1);
+    overflow: clip;
+  }
+
+  .imp-tasks-detail {
+    --_detail-card: var(--imp-surface-2);
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-3);
+    inline-size: 100%;
+    block-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    overflow-x: clip;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
+    scroll-padding-block-end: calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px));
+    padding: var(--imp-space-3) var(--imp-space-4) calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+    box-sizing: border-box;
+    color: var(--imp-fg);
+    font-family: var(--imp-font-sans);
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+
+  [data-mobile-task='true'] .imp-tasks-detail {
+    --_detail-card: var(--imp-surface-1);
+  }
+
+  .imp-tasks-scroll:focus-visible,
+  .imp-tasks-detail:focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: -2px;
+  }
+
+  .imp-tasks-detail > * {
+    flex-shrink: 0;
+    inline-size: 100%;
+    max-inline-size: calc(52rem - var(--imp-space-8));
+    margin-inline: auto;
+    min-inline-size: 0;
+    box-sizing: border-box;
+  }
+
+  .imp-tasks-content > imp-state-card,
+  .imp-tasks-detail > imp-state-card {
+    inline-size: auto;
+    max-inline-size: 100%;
+    margin: auto;
+  }
+
+  .imp-tasks-detail :is(
+    .imp-tasks-detail-title,
+    .imp-tasks-prose,
+    .imp-tasks-decision-question,
+    .imp-tasks-origin-title,
+    .imp-tasks-origin-text,
+    .imp-tasks-history-row,
+    .imp-tasks-list-md
+  ) {
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-detail-empty {
+    margin: auto;
+    padding: var(--imp-space-6) var(--imp-space-4);
+    text-align: center;
+    color: var(--imp-fg-muted);
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+  }
+
+  .imp-tasks-detail-head {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-2);
+    padding-block-end: var(--imp-space-2);
+    border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+  }
+
+  .imp-tasks-detail-head-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--imp-space-2);
+  }
+
+  .imp-tasks-id {
+    font-family: var(--imp-font-mono);
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-control);
+    color: var(--imp-fg-muted);
+    background: var(--imp-surface-3);
+    padding: var(--imp-space-0h) var(--imp-space-2);
+    border-radius: var(--imp-radius-sm);
+  }
+
+  .imp-tasks-detail-title {
+    margin: 0;
+    font-size: var(--imp-fs-md);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-code);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-detail-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-detail-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-3);
+  }
+
+  .imp-tasks-detail-decision {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-2);
+    padding: var(--imp-space-3);
+    background: var(--imp-warn-soft);
+    border: var(--imp-border-width) solid var(--imp-warn);
+    border-radius: var(--imp-radius-md);
+  }
+
+  .imp-tasks-decision-question {
+    margin: 0;
+    min-inline-size: 0;
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+    color: var(--imp-on-warn-soft);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-decision-meta {
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-control);
+    color: var(--imp-on-warn-soft);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-detail-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-collapsible > summary {
+    cursor: pointer;
+  }
+
+  .imp-tasks-meta-grid {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+    padding: var(--imp-space-2) var(--imp-space-3);
+    background: var(--_detail-card);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-md);
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+  }
+
+  .imp-tasks-meta-row {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-meta-key {
+    flex: 0 0 auto;
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-tasks-meta-val {
+    min-inline-size: 0;
+    font-weight: var(--imp-fw-medium);
+    text-align: end;
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-sublist {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-link-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+    padding: var(--imp-space-1) var(--imp-space-2);
+    background: var(--_detail-card);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-sm);
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+  }
+
+  .imp-tasks-link-row > .imp-tasks-link-btn {
+    flex: 1 1 160px;
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-origin-row {
+    min-inline-size: 0;
+    padding: var(--imp-space-2);
+    background: var(--_detail-card);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-sm);
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+  }
+
+  .imp-tasks-origin-title {
+    font-weight: var(--imp-fw-semibold);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-origin-author {
+    font-weight: var(--imp-fw-regular);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-tasks-origin-text,
+  .imp-tasks-history-row,
+  .imp-tasks-history-body {
+    min-inline-size: 0;
+    color: var(--imp-fg-muted);
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-origin-text,
+  .imp-tasks-history-body {
+    margin-block-start: var(--imp-space-1);
+  }
+
+  .imp-tasks-list-md {
+    margin: 0;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+    color: var(--imp-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-detail-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--imp-space-2);
+    padding-block-start: var(--imp-space-2);
+    border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+  }
+
+  .imp-tasks-create-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-field > :is(.imp-tasks-input, .imp-tasks-textarea) {
+    inline-size: 100%;
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-field > .imp-tasks-textarea {
+    resize: vertical;
+  }
+
+  .imp-tasks-field-label {
+    font-size: var(--imp-fs-xs);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-control);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-tasks-dialog-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--imp-space-2);
+    margin-block-start: var(--imp-space-2);
+  }
+
+  /* Inline-size containment + unified focus rings (kept separate from detail scroll rules). */
+  .imp-tasks-detail-head,
+  .imp-tasks-detail-body,
+  .imp-tasks-detail-decision,
+  .imp-tasks-achieved {
+    min-inline-size: 0;
+  }
+
+  .imp-tasks-card-title-btn:focus-visible,
+  .imp-tasks-link-btn:focus-visible,
+  .imp-tasks-crumb-btn:focus-visible,
+  .imp-tasks-principal-ref:focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: 1px;
+  }
+
+  .imp-tasks-md-inline {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  /* Single inline markdown contract shared across every Tasks board & detail surface:
+     formatted spans keep exact 1em sizing, zero vertical padding/border, and never inflate line-height. */
+  @scope (.imp-tasks-md-inline, .imp-tasks-md) to ([data-embed], pre, imp-code-block) {
+    :is(strong, em, del, a, .imp-tasks-principal-ref, .imp-tasks-md-link-text) {
+      margin: 0;
+      padding-block: 0;
+      padding-inline: 0;
+      font-size: inherit;
+      line-height: inherit;
+      vertical-align: baseline;
+    }
+
+    strong {
+      font-weight: var(--imp-fw-semibold);
+    }
+
+    del {
+      color: var(--imp-fg-muted);
+      text-decoration-line: line-through;
+    }
+
+    a {
+      color: var(--imp-accent-text);
+      text-decoration-line: underline;
+      text-decoration-color: color-mix(in oklab, var(--imp-accent) 62%, transparent);
+      text-decoration-thickness: var(--imp-border-width);
+      text-underline-offset: 0.18em;
+      border-radius: var(--imp-radius-xs);
+      overflow-wrap: anywhere;
+    }
+
+    .imp-tasks-principal-ref {
+      color: var(--imp-accent-text);
+      text-decoration-line: none;
+      border-radius: var(--imp-radius-xs);
+      cursor: pointer;
+      overflow-wrap: anywhere;
+    }
+
+    .imp-tasks-md-link-text {
+      text-decoration-line: underline;
+      text-decoration-thickness: var(--imp-border-width);
+      text-underline-offset: 0.18em;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      a:hover {
+        color: var(--imp-on-accent-soft);
+        text-decoration-color: currentColor;
+      }
+
+      .imp-tasks-principal-ref:hover {
+        text-decoration-line: underline;
+        text-underline-offset: 0.18em;
+      }
+    }
+
+    a:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 1px;
+    }
+
+    code {
+      display: inline;
+      margin: 0;
+      padding-block: 0;
+      padding-inline: var(--imp-space-0h);
+      border: 0;
+      border-radius: var(--imp-radius-xs);
+      background-color: var(--imp-literal-soft);
+      box-shadow: inset 0 0 0 var(--imp-border-width) color-mix(in oklab, var(--imp-literal) 24%, var(--imp-border-subtle));
+      color: var(--imp-on-literal-soft);
+      font-family: var(--imp-font-mono);
+      font-size: 1em;
+      font-weight: inherit;
+      line-height: 1;
+      vertical-align: baseline;
+      overflow-wrap: anywhere;
+      box-decoration-break: clone;
+      -webkit-box-decoration-break: clone;
+    }
+
+    a > code {
+      color: inherit;
+    }
+
+    @media (forced-colors: active) {
+      a,
+      .imp-tasks-principal-ref {
+        color: LinkText;
+      }
+
+      code {
+        box-shadow: none;
+        outline: var(--imp-border-width) solid CanvasText;
+        outline-offset: calc(-1 * var(--imp-border-width));
+      }
+    }
+  }
+
+  imp-button[variant='primary'] .imp-tasks-btn-label code {
+    color: inherit;
+    background-color: color-mix(in oklab, currentColor 14%, transparent);
+    box-shadow: inset 0 0 0 var(--imp-border-width) color-mix(in oklab, currentColor 28%, transparent);
+  }
+
+  /* Single compact 4px-grid block markdown contract for <imp-markdown class="imp-tasks-md">. */
+  @scope (.imp-tasks-md) to ([data-embed]) {
+    :scope {
+      display: block;
+      min-inline-size: 0;
+      max-inline-size: 100%;
+      color: inherit;
+      font-family: inherit;
+      font-size: inherit;
+      line-height: inherit;
+      overflow-wrap: anywhere;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :is(p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, hr, table) {
+      margin: 0;
+    }
+
+    :scope > :where([data-md-block]) + :where([data-md-block]) {
+      margin-block-start: var(--imp-space-2);
+    }
+
+    :scope > :where([data-md-block]) + :is(h1, h2, h3, h4, h5, h6) {
+      margin-block-start: var(--imp-space-3);
+    }
+
+    :scope > :is(h1, h2, h3, h4, h5, h6) + :where([data-md-block]) {
+      margin-block-start: var(--imp-space-1);
+    }
+
+    :is(h1, h2, h3, h4, h5, h6) {
+      color: var(--imp-fg);
+      font-size: 1em;
+      font-weight: var(--imp-fw-semibold);
+      line-height: inherit;
+      letter-spacing: normal;
+      padding-block-end: 0;
+      border-block-end: 0;
+      text-wrap: balance;
+    }
+
+    :is(h5, h6) {
+      color: var(--imp-fg-muted);
+    }
+
+    :is(ul, ol) {
+      min-inline-size: 0;
+      padding-inline-start: var(--imp-space-4);
+    }
+
+    li + li,
+    :is(ul, ol)[data-loose] > li + li,
+    li > :is(ul, ol, p, blockquote, imp-code-block, .imp-md-table-wrap, hr, h1, h2, h3, h4, h5, h6) {
+      margin-block-start: var(--imp-space-1);
+    }
+
+    li[data-no-lead]:not([data-task]) > :first-child,
+    li[data-task][data-no-lead] > input[type='checkbox'] + * {
+      margin-block-start: 0;
+    }
+
+    blockquote:not(.imp-md-alert) {
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+    }
+
+    blockquote > * + * {
+      margin-block-start: var(--imp-space-1);
+    }
+
+    .imp-md-table-wrap,
+    imp-code-block {
+      min-inline-size: 0;
+      max-inline-size: 100%;
+    }
+
+    table {
+      font-size: inherit;
+      line-height: inherit;
+    }
+
+    :is(th, td) {
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+    }
+
+    .imp-cb-bar {
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-2);
+    }
+
+    .imp-cb-scroll {
+      padding-block: var(--imp-space-2);
+      max-block-size: 16rem;
+    }
+
+    .imp-cb-lines {
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-code);
+    }
+
+    .imp-cb-line {
+      min-block-size: calc(var(--imp-fs-xs) * var(--imp-lh-code));
+      padding-inline: var(--imp-space-2);
+    }
+  }
+
+  .imp-tasks-detail-decision :is(a, .imp-tasks-principal-ref) {
+    color: var(--imp-on-warn-soft);
+    text-decoration-line: underline;
+    text-underline-offset: 0.18em;
+  }
+
+  .imp-tasks-detail-decision .imp-tasks-md :is(h1, h2, h3, h4, h5, h6) {
+    color: inherit;
+  }
+
+  @media (max-width: 900px) {
+    .imp-tasks-shell {
+      flex-direction: column;
+    }
+
+    .imp-tasks-main {
+      flex: 1 1 50%;
+    }
+
+    .imp-tasks-inline-drawer {
+      flex: 1 1 50%;
+      max-inline-size: 100%;
+      border-inline-start: 0;
+      border-block-start: var(--imp-border-width) solid var(--imp-border);
+    }
+  }
+}

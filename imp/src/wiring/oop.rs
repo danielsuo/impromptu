@@ -358,7 +358,11 @@ pub(crate) async fn prepare_oop_plugins(
     let models = exec_models(&oop);
     let has_bg = oop.has_background_sources();
     let reload = oop.reload_handle();
+    let net_mounted = oop.plugin_proxy("net").is_some();
     oop.register(ctx);
+    if net_mounted {
+        crate::builtins::register_net_emit_tool(ctx);
+    }
     ctx.extensions.insert(reload);
     Ok(OopWireState { has_bg, slot, tables, widgets, layouts, models })
 }

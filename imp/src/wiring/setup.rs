@@ -172,9 +172,10 @@ pub(crate) fn init_agent_context(
     let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
     let sess = format!("{bin}-{}-{seq}", std::process::id());
     let headless = is_headless(cmd, o.output_format);
-    let role_tool_policy = impromptu_services::load_role_tool_policy_from_path(cfg, cli.role.as_deref())?;
+    let eff_role = w.resolved_role.as_deref().or(cli.role.as_deref());
+    let role_tool_policy = super::store_swarm::load_effective_tool_policy(cfg, eff_role)?;
     let base_tool_policy = impromptu_services::ToolPolicy::from_role_and_env(
-        cli.role.as_deref(),
+        eff_role,
         role_tool_policy.as_ref(),
         false,
     )
@@ -221,6 +222,15 @@ pub(crate) async fn wire_plugins_and_models(
         headless,
         hooks,
     } = opts;
+    if impromptu_core::config::trace_id(&ctx.trusted()).is_none() {
+        static NEXT_TRACE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let seq = NEXT_TRACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tid = format!("imp-{}-{ts_ms}-{seq}", std::process::id());
+        ctx.set_trusted(impromptu_core::config::TRUSTED_TRACE_ID, serde_json::json!(tid));
+    }
     let bootstrap = build_plugin_bootstrap_and_hello(ctx, cli, bootstrap_opts);
     let has_custom_model_wiring = hooks.model_wiring.is_some();
     let oop_wire = prepare_oop_plugins(
@@ -245,7 +255,6 @@ pub(crate) async fn wire_plugins_and_models(
         retry.register(ctx);
     }
     hooks.reg_plugins.into_iter().for_each(|r| r(ctx));
-    wire_tool_access(ctx, w, get_input)?;
     if let Some(hook) = hooks.model_wiring {
         hook(
             ctx,
@@ -258,5 +267,6 @@ pub(crate) async fn wire_plugins_and_models(
     } else {
         register_oop_models(ctx, &oop_wire, services, w, headless).await;
     }
+    wire_tool_access(ctx, w, get_input)?;
     Ok((oop_wire, err_relay))
 }

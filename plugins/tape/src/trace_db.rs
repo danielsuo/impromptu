@@ -30,7 +30,7 @@ pub const MAX_TRACE_PREVIEW_BYTES: usize = 2048;
 
 const MAX_TELEMETRY_FIELD_PREVIEW_BYTES: usize = 256;
 const SUMMARY_KINDS_SQL: &str =
-    "('step.done', 'model.error', 'turn.done', 'turn.preempted', 'turn.start', 'skills.usage')";
+    "('step.done', 'model.error', 'turn.done', 'turn.preempted', 'turn.start', 'skills.usage', 'compaction.done')";
 const TELEMETRY_TRIGGER_KEYS: [&str; 9] = [
     "usage",
     "tokens_in",
@@ -42,7 +42,7 @@ const TELEMETRY_TRIGGER_KEYS: [&str; 9] = [
     "ttft_ms",
     "stop_reason",
 ];
-const TELEMETRY_PRESERVE_KEYS: [&str; 24] = [
+const TELEMETRY_PRESERVE_KEYS: [&str; 30] = [
     "turn",
     "step",
     "steps",
@@ -53,6 +53,7 @@ const TELEMETRY_PRESERVE_KEYS: [&str; 24] = [
     "tokens_cached",
     "tokens_cache_write_5m",
     "tokens_cache_write_1h",
+    "tokens_cache_write_other",
     "tokens_out",
     "tokens_thought",
     "cost_usd",
@@ -67,11 +68,16 @@ const TELEMETRY_PRESERVE_KEYS: [&str; 24] = [
     "finishReason",
     "truncated",
     "ui_renderer",
+    "trace_id",
+    "session_id",
+    "dedup_key",
+    "provider_request_id",
+    "requests_429_tracked",
 ];
 const TELEMETRY_VERBOSE_KEYS: [&str; 5] = ["text", "thought", "signature", "calls", "reply"];
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
-const EVENTS: &str = "turn.start,step.start,model.thought,model.chunk,step.done,tool.call,tool.done,turn.done,app.shutdown";
+const EVENTS: &str = "turn.start,step.start,model.thought,model.chunk,step.done,tool.call,tool.done,turn.done,compaction.done,app.shutdown";
 const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_traces (seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, turn INTEGER NOT NULL, step INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_agent_traces_agent_seq ON agent_traces(agent_id, seq); CREATE TABLE IF NOT EXISTS skill_usage (seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, turn INTEGER NOT NULL, skill_name TEXT NOT NULL, origin TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', path TEXT, via TEXT, mode TEXT NOT NULL DEFAULT 'injected', trigger TEXT NOT NULL DEFAULT '', matched TEXT, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_skill_usage_agent_turn ON skill_usage(agent_id, turn, seq); CREATE INDEX IF NOT EXISTS idx_skill_usage_skill_agent ON skill_usage(skill_name, agent_id, seq);";
 
 type Res<T> = Result<T, String>;
@@ -331,6 +337,41 @@ impl TraceDb {
         )?;
         r.reverse();
         Ok(r)
+    }
+    /// Queries only trace kinds relevant to skill-read telemetry (`turn.start`, `skills.usage`,
+    /// `tool.call`, `tool.done`) so streaming `model.thought`/`model.chunk` rows do not crowd out
+    /// explicit `read_file` opens within `limit`.
+    pub(crate) fn skill_telemetry_traces(
+        &self,
+        after_seq: i64,
+        agent_id: Option<&str>,
+        limit: usize,
+    ) -> Res<Vec<TraceEntry>> {
+        let mut conds =
+            vec!["kind IN ('turn.start', 'skills.usage', 'tool.call', 'tool.done')".to_string()];
+        let mut args: Vec<Sv> = Vec::new();
+        if let Some(id) = agent_id {
+            let id = req_field("agent_id", id)?;
+            args.push(Sv::Text(id.into()));
+            conds.push(format!("agent_id = ?{}", args.len()));
+        }
+        let ascending = after_seq > 0;
+        if ascending {
+            args.push(Sv::Integer(after_seq));
+            conds.push(format!("seq > ?{}", args.len()));
+        }
+        args.push(Sv::Integer(limit.clamp(1, 5000) as i64));
+        let order = if ascending { "ASC" } else { "DESC" };
+        let sql = format!(
+            "SELECT seq, agent_id, turn, step, kind, payload, created_at FROM agent_traces WHERE {} ORDER BY seq {order} LIMIT ?{}",
+            conds.join(" AND "),
+            args.len()
+        );
+        let mut rows = self.query_sql(&sql, &args)?;
+        if !ascending {
+            rows.reverse();
+        }
+        Ok(rows)
     }
     pub fn record_skill_usage(
         &self,
@@ -639,16 +680,30 @@ fn has_telemetry_keys(obj: &Value) -> bool {
     })
 }
 
+fn json_map_serialized_len(m: &serde_json::Map<String, Value>) -> usize {
+    struct CountWriter(usize);
+    impl std::io::Write for CountWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut w = CountWriter(0);
+    let _ = serde_json::to_writer(&mut w, m);
+    w.0
+}
+
 fn compact_telemetry_object(map: &mut serde_json::Map<String, Value>) {
-    let serialized_len =
-        |m: &serde_json::Map<String, Value>| Value::Object(m.clone()).to_string().len();
     for key in ["user_input", "args", "output", "error", "final_text"] {
         if let Some(trimmed) = map.get(key).and_then(trunc_val) {
             map.insert(key.into(), trimmed);
             map.insert("truncated".into(), json!(true));
         }
     }
-    if serialized_len(map) <= MAX_TRACE_PREVIEW_BYTES {
+    if json_map_serialized_len(map) <= MAX_TRACE_PREVIEW_BYTES {
         return;
     }
     let has_top_reply_fields = ["tokens_in", "text", "thought", "calls", "usage", "ms"]
@@ -672,7 +727,7 @@ fn compact_telemetry_object(map: &mut serde_json::Map<String, Value>) {
         if key == "reply" && map.get("reply").is_some_and(Value::is_object) {
             continue;
         }
-        if serialized_len(map) <= MAX_TRACE_PREVIEW_BYTES {
+        if json_map_serialized_len(map) <= MAX_TRACE_PREVIEW_BYTES {
             return;
         }
         if let Some(trimmed) =
@@ -682,7 +737,7 @@ fn compact_telemetry_object(map: &mut serde_json::Map<String, Value>) {
             map.insert("truncated".into(), json!(true));
         }
     }
-    if serialized_len(map) <= MAX_TRACE_PREVIEW_BYTES {
+    if json_map_serialized_len(map) <= MAX_TRACE_PREVIEW_BYTES {
         return;
     }
     let extra_keys: Vec<String> = map
@@ -695,7 +750,7 @@ fn compact_telemetry_object(map: &mut serde_json::Map<String, Value>) {
         .cloned()
         .collect();
     for key in extra_keys {
-        if serialized_len(map) <= MAX_TRACE_PREVIEW_BYTES {
+        if json_map_serialized_len(map) <= MAX_TRACE_PREVIEW_BYTES {
             break;
         }
         if let Some(trimmed) =
@@ -709,7 +764,7 @@ fn compact_telemetry_object(map: &mut serde_json::Map<String, Value>) {
 
 fn format_payload(kind: &str, payload: &Value) -> Value {
     let mut obj = if kind == "tool.done" {
-        serde_json::from_value::<ToolResult>(payload["result"].clone()).map_or_else(
+        ToolResult::deserialize(&payload["result"]).map_or_else(
             |_| redact_json(payload),
             |r| {
                 let mut v = json!({

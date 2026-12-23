@@ -52,6 +52,25 @@ allow_resources = { type = "array", items = { anyOf = [{ type = "string", minLen
 deny_resources = { type = "array", items = { anyOf = [{ type = "string", minLength = 1 }, { type = "object" }] }, default = [], title = "Denied resources", description = "Blocked resource-scope rules (always wins over allow_resources).", "x-reload" = "hot", "x-advanced" = true }
 one_way_allow = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Pre-approved one-way tools", description = "One-way tools allowed without interactive confirmation.", "x-reload" = "hot", "x-door" = "one-way", "x-env" = ["IMP_TOOL_POLICY_ONE_WAY_ALLOW"] }
 require_one_way_confirmation = { type = ["boolean", "null"], title = "Confirm one-way tools", description = "Require explicit confirmation before executing one-way tools.", "x-reload" = "hot", "x-env" = ["IMP_TOOL_CONFIRM_ONE_WAY"] }
+defer_tools = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Deferred tools", description = "Optional tool names or glob patterns omitted from top-level model schemas and discovered via codemode tool_search/tool_execute (defaults to secondary tools when codemode is authorized; set [] to expose all).", "x-reload" = "hot", "x-advanced" = true }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.tool_policy.auto_mode"
+"x-category" = "general"
+"x-title" = "Auto Mode Judge"
+"x-description" = "Opt-in taint-isolated tool-less judge behind one-way door confirmation (Tier-3 actions remain human/deterministic-gated)."
+"x-order" = 56
+
+[config_schema."x-sections".properties]
+enabled = { type = "boolean", default = false, title = "Enable Auto Mode judge", description = "Route eligible non-Tier-3 one-way tool calls to a tool-less judge before prompting.", "x-reload" = "restart", "x-door" = "one-way" }
+judge_model = { type = ["string", "null"], title = "Judge model", description = "Optional lightweight model identifier for Auto Mode authorization (defaults to active model).", "x-reload" = "restart" }
+timeout_ms = { type = "integer", minimum = 1, default = 15000, title = "Judge timeout (ms)", description = "Fail-closed timeout in milliseconds for each Auto Mode judge evaluation.", "x-reload" = "restart" }
+min_confidence = { type = "number", minimum = 0.0, maximum = 1.0, default = 0.85, title = "Minimum allow confidence", description = "Minimum judge confidence [0.0..1.0] required to allow an untainted one-way call.", "x-reload" = "restart", "x-door" = "one-way" }
+tainted_min_confidence = { type = "number", minimum = 0.0, maximum = 1.0, default = 0.95, title = "Tainted allow confidence", description = "Stricter minimum judge confidence required when session/external taint is present.", "x-reload" = "restart", "x-door" = "one-way" }
+max_output_tokens = { type = "integer", minimum = 1, default = 512, title = "Max judge output tokens", description = "Output token cap for single-shot Auto Mode judge verdicts.", "x-reload" = "restart" }
+never_auto_approve_tools = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Never auto-approve tools", description = "Additional tool name patterns always escalated to human confirmation (never auto-approved).", "x-reload" = "restart", "x-door" = "one-way" }
 
 [[groups]]
 name = "rbac"
@@ -65,6 +84,7 @@ state_reads = ["node:*"]
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.rbac"
 "x-title" = "RBAC"
 "x-description" = "Store-scope multi-tenant role-based access control and channel ACL enforcement."
 
@@ -90,10 +110,12 @@ tools = [
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.elevations"
 
 [groups.config_schema.properties]
 enabled = { type = "boolean", default = true, description = "Enable Access-on-Demand elevation tools and cron.tick expiry sweep." }
 lead_roles = { type = "array", items = { type = "string" }, default = ["lead"], description = "Trusted role names authorized for self_serve_groups and bounded one-shot delegation." }
+self_serve = { type = ["boolean", "null"], description = "Explicit self-serve elevation and bounded one-shot delegation capability override (falls back to lead_roles when null)." }
 self_serve_groups = { type = "array", items = { type = "string" }, default = [], description = "Owner-configured power groups activating immediately for lead_roles." }
 default_ttl_ms = { type = "integer", minimum = 1, maximum = 14400000, default = 1800000, description = "Default elevation TTL in ms (hard ceiling 4h = 14400000)." }
 default_one_shot_ttl_ms = { type = "integer", minimum = 1, maximum = 1800000, default = 600000, description = "Default one-shot delegation TTL in ms (hard ceiling 30m = 1800000)." }

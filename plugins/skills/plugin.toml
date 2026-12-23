@@ -111,6 +111,7 @@ state_writes = ["skills.guard"]
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.skill_guards"
 "x-title" = "Skill Guards"
 "x-description" = "Runtime enforcement of active skill tool allowlists, denylists, argument rules, and verifiers."
 

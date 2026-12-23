@@ -23,6 +23,7 @@ use std::sync::Arc;
 pub const EVENT_KIND_STEER: &str = "steer";
 pub const EVENT_KIND_MESSAGE: &str = "message";
 pub const EVENT_KIND_SHUTDOWN: &str = "shutdown";
+pub const EVENT_TASK_UNBLOCKED: &str = "task.unblocked";
 
 // --- Domain watcher urgency & control policy ---
 
@@ -161,16 +162,60 @@ pub fn with_swarm_watcher_defaults(mut cfg: StoreWatcherConfig) -> StoreWatcherC
     cfg
 }
 
-/// Registers Swarm's pub/sub-isolated provenance and lock edge kinds (`forked_from`, `claims`) and
-/// ensures Swarm's typed reaction tables exist on writable stores.
+/// Registers Swarm's pub/sub-isolated provenance and lock edge kinds (`forked_from`, `claims`,
+/// `derived_from`), marks `waiting:` mutable on the local `protected_writes` hook so targeted
+/// agents and terminal auto-clear hooks can resolve privileged waits, and ensures Swarm's typed
+/// reaction tables exist on writable stores.
 pub fn configure_swarm_store(store: &Store) {
     store.isolate_edge_kind(EDGE_KIND_FORKED_FROM);
     store.isolate_edge_kind(EDGE_KIND_CLAIMS);
+    store.isolate_edge_kind(EDGE_KIND_DERIVED_FROM);
+    store.isolate_edge_kind(crate::waiting::EDGE_KIND_AWAITS);
+    let _ = store.register_graph_schemas(crate::waiting::register_waiting_graph_schemas);
+    let mut pw = store.protected_writes().clone();
+    let mut changed = false;
+    for raw_prefix in [crate::waiting::WAITING_TAG_PREFIX, crate::waiting::ATTENTION_TAG_PREFIX] {
+        let prefix = raw_prefix.to_string();
+        if !pw.mutable_tag_prefixes.contains(&prefix) {
+            pw.mutable_tag_prefixes.push(prefix.clone());
+            changed = true;
+        }
+        if !pw.store_mutable_tag_prefixes.contains(&prefix) {
+            pw.store_mutable_tag_prefixes.push(prefix);
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = store.mutate_hook_context(|ctx| {
+            let is_pw = |f: &impromptu_core::Func| {
+                f.name == impromptu_store::PROTECTED_WRITES_PLUGIN
+                    || f.meta.get("plugin").and_then(Value::as_str)
+                        == Some(impromptu_store::PROTECTED_WRITES_PLUGIN)
+            };
+            if ctx.funcs.iter().any(is_pw) {
+                let mut tmp = impromptu_core::Context::new();
+                tmp.install(&pw)?;
+                ctx.funcs.retain(|f| !is_pw(f));
+                for f in tmp.funcs {
+                    ctx.func(f);
+                }
+            }
+            Ok(())
+        });
+    }
+    let _ = crate::schema::register_swarm_schemas_on_store(store);
     let _ = crate::reactions::ensure_reaction_tables(store);
+    let _ = crate::read_markers::ensure_read_marker_table(store);
 }
 
-// --- Domain edge ontology ---
+// --- Domain node & edge ontology ---
 
+pub const NOTE_TAG: &str = "note";
+pub const STATUS_TODO: &str = "status:todo";
+pub const STATUS_DONE: &str = "status:done";
+
+pub const EDGE_KIND_ABOUT: &str = "about";
+pub const EDGE_KIND_LEADS: &str = "leads";
 pub const EDGE_KIND_DEPENDS_ON: &str = "depends_on";
 pub const EDGE_KIND_BLOCKS: &str = "blocks";
 pub const EDGE_KIND_WORKING_ON: &str = "working_on";
@@ -183,9 +228,12 @@ pub const EDGE_KIND_PROPOSES: &str = "proposes";
 pub const EDGE_KIND_DISMISSES: &str = "dismisses";
 pub const EDGE_KIND_SUBSCRIBES: &str = "subscribes";
 pub const EDGE_KIND_CHILD_OF: &str = "child_of";
+pub const EDGE_KIND_SUBTASK_OF: &str = "subtask_of";
+pub const EDGE_KIND_STEP_OF: &str = "step_of";
 pub const EDGE_KIND_RELATES_TO: &str = "relates_to";
 pub const EDGE_KIND_REPLIES_TO: &str = "replies_to";
 pub const EDGE_KIND_SUPERSEDED_BY: &str = "superseded_by";
+pub const EDGE_KIND_DERIVED_FROM: &str = "derived_from";
 
 pub const ACTOR_SUBJECT_EDGE_KINDS: &[&str] = &[
     EDGE_KIND_APPROVES,
@@ -225,8 +273,30 @@ pub fn swarm_protected_writes_rules() -> ProtectedWritesRules {
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-        mutable_tag_prefixes: host.mutable_tag_prefixes,
-        store_mutable_tag_prefixes: host.store_mutable_tag_prefixes,
+        mutable_tag_prefixes: {
+            let mut p = host.mutable_tag_prefixes;
+            for raw_prefix in
+                [crate::waiting::WAITING_TAG_PREFIX, crate::waiting::ATTENTION_TAG_PREFIX]
+            {
+                let prefix = raw_prefix.to_string();
+                if !p.contains(&prefix) {
+                    p.push(prefix);
+                }
+            }
+            p
+        },
+        store_mutable_tag_prefixes: {
+            let mut p = host.store_mutable_tag_prefixes;
+            for raw_prefix in
+                [crate::waiting::WAITING_TAG_PREFIX, crate::waiting::ATTENTION_TAG_PREFIX]
+            {
+                let prefix = raw_prefix.to_string();
+                if !p.contains(&prefix) {
+                    p.push(prefix);
+                }
+            }
+            p
+        },
         self_target_event_prefixes: vec!["supervisor:".to_string()],
         ..Default::default()
     }
@@ -450,7 +520,79 @@ pub fn blocking_deps(store: &Store, node_id: &str) -> Result<Vec<BlockingDep>, S
 
 pub fn node_readiness(store: &Store, node_id: &str) -> Result<NodeReadiness, String> {
     let id = validate_id("node id", node_id)?.to_string();
-    let blocking = blocking_deps(store, &id)?;
+    let is_task = store
+        .node_get(&id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|n| !n.deleted && n.has_tag(TAG_TASK));
+    if !is_task {
+        let blocking = blocking_deps(store, &id)?;
+        return Ok(NodeReadiness {
+            node_id: id,
+            ready: blocking.is_empty(),
+            blocking,
+        });
+    }
+    // Own + ancestor (`subtask_of`, up to 16 hops) `depends_on` prerequisites plus `blocks`.
+    let mut prereq_ids: Vec<String> = Vec::new();
+    let mut seen_prereq: HashSet<String> = HashSet::new();
+    let mut cur = id.clone();
+    let mut anc_seen: HashSet<String> = HashSet::from([cur.clone()]);
+    for hop in 0..=16 {
+        for e in store
+            .edge_list_kind(Some(&cur), None, Some(EDGE_KIND_DEPENDS_ON))
+            .map_err(|e| e.to_string())?
+        {
+            if let Some(rid) = e.dst.strip_prefix("node:").map(str::trim).filter(|s| !s.is_empty()) {
+                if seen_prereq.insert(rid.to_string()) {
+                    prereq_ids.push(rid.to_string());
+                }
+            }
+        }
+        if hop == 16 {
+            break;
+        }
+        let Some(next_anc) = store
+            .edge_list_kind(Some(&cur), None, Some(crate::goal_sync_tasks::EDGE_KIND_SUBTASK_OF))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find_map(|e| e.dst.strip_prefix("node:").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+        else {
+            break;
+        };
+        if !anc_seen.insert(next_anc.clone()) {
+            break;
+        }
+        cur = next_anc;
+    }
+    let mut blocking: Vec<BlockingDep> = Vec::new();
+    for rid in prereq_ids {
+        match store.node_get(&rid).map_err(|e| e.to_string())? {
+            Some(rn) if !rn.deleted => {
+                if !is_node_resolved_default(&rn) {
+                    blocking.push(BlockingDep {
+                        node_id: rid,
+                        via_edge: EDGE_KIND_DEPENDS_ON.to_string(),
+                        state: BlockingDepState::Unresolved,
+                        node: Some(rn),
+                    });
+                }
+            }
+            maybe => {
+                blocking.push(BlockingDep {
+                    node_id: rid,
+                    via_edge: EDGE_KIND_DEPENDS_ON.to_string(),
+                    state: BlockingDepState::Missing,
+                    node: maybe,
+                });
+            }
+        }
+    }
+    let mut seen_ids: HashSet<String> = blocking.iter().map(|b| b.node_id.clone()).collect();
+    for b in blocking_deps(store, &id)? {
+        if b.via_edge == EDGE_KIND_BLOCKS && seen_ids.insert(b.node_id.clone()) {
+            blocking.push(b);
+        }
+    }
     Ok(NodeReadiness {
         node_id: id,
         ready: blocking.is_empty(),
@@ -459,7 +601,7 @@ pub fn node_readiness(store: &Store, node_id: &str) -> Result<NodeReadiness, Str
 }
 
 pub fn is_node_ready(store: &Store, node_id: &str) -> Result<bool, String> {
-    Ok(blocking_deps(store, node_id)?.is_empty())
+    Ok(node_readiness(store, node_id)?.ready)
 }
 
 // --- Steer helper ---
@@ -491,16 +633,16 @@ pub fn steer_in_store(s: &Store, c: &Caller, req: SteerReq) -> Result<SteerOutco
     let mut pl = json!({ "kind": k, "target": tgt, "message": msg, "node_id": nid });
     let mut ops = vec![CommitOp::PutNode {
         id: Some(n2.clone()),
-        tags: vec!["note".into()],
+        tags: vec![NOTE_TAG.into()],
         owner: act.clone(),
         body: json!({ "target": tgt, "message": msg, "node_id": nid }),
     }];
     if let Some(ref id) = nid {
         ops.push(CommitOp::PutEdge {
             actor: act.clone(),
-            src: id.clone(),
-            dst: Handle::Node(n2.clone()),
-            kind: None,
+            src: n2.clone(),
+            dst: Handle::Node(id.clone()),
+            kind: Some(EDGE_KIND_ABOUT.into()),
         });
     }
     pl["note_id"] = json!(n2);

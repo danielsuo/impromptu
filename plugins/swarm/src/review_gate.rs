@@ -8,9 +8,9 @@ use crate::actors::{
     canonical_actor_id, is_ephemeral_actor, Actor, TAG_ACTOR, TAG_EPHEMERAL, TAG_RETIRED,
 };
 use crate::fast_track::{
-    extract_pending_change_id, inspect_and_evaluate, is_fast_track_invalidated_for,
-    normalize_change_id, DiffInspectRequest, DiffStatProvider, FastTrackReceipt,
-    OptionalDiffProvider, ReviewFastTrackConfig, BODY_FAST_TRACK_APPROVAL,
+    extract_pending_change_id, fast_track_receipt_state_id, is_fast_track_invalidated_for,
+    is_fast_track_receipt_state_id, normalize_change_id, FastTrackReceipt, FastTrackStateCheck,
+    FastTrackStateReceipt, ReviewFastTrackConfig, BODY_FAST_TRACK_APPROVAL,
     BODY_FAST_TRACK_INVALIDATED,
 };
 use crate::store_util::{
@@ -20,7 +20,7 @@ use crate::store_util::{
 use crate::task_dispatch::TaskDispatchConfig;
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::{
-    opt_trimmed_str, CommitOp, Handle, Node, Precondition, StoreAfterCommit, StoreEvent,
+    opt_trimmed_str, CommitOp, Handle, Node, Precondition, Store, StoreAfterCommit, StoreEvent,
     StoreEventKind, EVENT_STORE_COMMIT_AFTER, EVENT_STORE_COMMIT_BEFORE, STORE_PRINCIPAL,
 };
 use schemars::JsonSchema;
@@ -28,19 +28,26 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 pub const REVIEW_GATE_NAME: &str = "review_gate";
 pub const EVENT_TASK_APPROVED: &str = "task.approved";
 pub const EVENT_REVIEW_CHANGES_REQUESTED: &str = "review.changes_requested";
 pub const STATE_REVIEW_RR_CURSOR: &str = "swarm.review.rr_cursor";
 pub const DEFAULT_REVIEWER_ROLE_TAG: &str = "role:reviewer";
+/// Fail-closed default approval quorum when a task omits `body.required_approvals` and
+/// `[plugins.review_gate]` omits `default_required_approvals`.
+pub const DEFAULT_REQUIRED_APPROVALS: usize = 1;
+
+fn default_required_approvals() -> usize {
+    DEFAULT_REQUIRED_APPROVALS
+}
 
 pub const EDGE_APPROVES: &str = "approves";
 pub const EDGE_REQUESTS_CHANGES: &str = "requests_changes";
 pub const EDGE_REVIEW_BY: &str = "review_by";
 pub const EDGE_WORKING_ON: &str = "working_on";
 pub const EDGE_ASSIGNED_TO: &str = "assigned_to";
+pub const EDGE_SUBTASK_OF: &str = "subtask_of";
 
 const STATUS_IN_REVIEW_NAME: &str = "in_review";
 const STATUS_IN_REVIEW_TAG: &str = "status:in_review";
@@ -82,7 +89,7 @@ pub struct RoundRobinCursor {
 pub struct ReviewGate {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_required_approvals")]
     pub default_required_approvals: usize,
     #[serde(default = "default_true")]
     pub block_self_approve: bool,
@@ -100,10 +107,6 @@ pub struct ReviewGate {
     #[serde(skip)]
     #[schemars(skip)]
     pub fast_track: Option<ReviewFastTrackConfig>,
-    /// Optional in-process [`DiffStatProvider`] used instead of `fast_track.diff_cmd`.
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub diff_provider: OptionalDiffProvider,
 }
 
 #[derive(Deserialize)]
@@ -111,7 +114,7 @@ pub struct ReviewGate {
 struct RawReviewGate {
     #[serde(default = "default_true")]
     enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_required_approvals")]
     default_required_approvals: usize,
     #[serde(default = "default_true")]
     block_self_approve: bool,
@@ -132,7 +135,6 @@ impl<'de> Deserialize<'de> for ReviewGate {
             reviewers: raw.reviewers,
             config_path: None,
             fast_track: None,
-            diff_provider: OptionalDiffProvider::default(),
         };
         cfg.validate().map_err(serde::de::Error::custom)?;
         Ok(cfg)
@@ -143,13 +145,12 @@ impl Default for ReviewGate {
     fn default() -> Self {
         Self {
             enabled: true,
-            default_required_approvals: 0,
+            default_required_approvals: DEFAULT_REQUIRED_APPROVALS,
             block_self_approve: true,
             mode: ReviewMode::None,
             reviewers: Vec::new(),
             config_path: None,
             fast_track: None,
-            diff_provider: OptionalDiffProvider::default(),
         }
     }
 }
@@ -177,10 +178,8 @@ impl ReviewGate {
         Ok(self)
     }
 
-    /// Attaches an in-process [`DiffStatProvider`] for server-side fast-track verification.
-    pub fn with_diff_provider(mut self, provider: Arc<dyn DiffStatProvider>) -> Self {
-        self.diff_provider = OptionalDiffProvider(Some(provider));
-        self
+    fn resolve_fast_track_dispatcher(&self) -> Result<String, String> {
+        TaskDispatchConfig::dispatcher_principal_in_config_path(self.config_path.as_deref())
     }
 
     fn resolve_fast_track_config(&self) -> Result<ReviewFastTrackConfig, String> {
@@ -268,7 +267,7 @@ impl Plugin for ReviewGate {
             ),
             "Veto self-approval and unapproved status:approved/status:done transitions; assign reviewers and advance status:in_review on quorum or changes.",
             &[EVENT_TASK_APPROVED, EVENT_REVIEW_CHANGES_REQUESTED],
-            &["node:*", "nodes?*", "edges?*", STATE_REVIEW_RR_CURSOR],
+            &["node:*", "nodes?*", "edges?*", "head_seq", "events?*", STATE_REVIEW_RR_CURSOR],
             &[STATE_REVIEW_RR_CURSOR],
             &["store"],
         ));
@@ -377,7 +376,17 @@ impl ReviewGate {
             return Ok(Output::default());
         }
 
-        // 2. Veto conflicting multi-status tags, fast-track receipt forgery/tampering, and
+        // 2. Guard `state:*:swarm.fast_track_receipt.*` writes (only the configured supervisor/
+        //    dispatcher principal may commit a pure O(1)-verified `FastTrackStateReceipt`, never an
+        //    implementer or arbitrary peer agent).
+        for (node_id, proj) in &projected {
+            if is_fast_track_receipt_state_id(node_id) {
+                self.verify_fast_track_state_write(node_id, proj, &caller, &projected, &ops, sf)
+                    .await?;
+            }
+        }
+
+        // 3. Veto conflicting multi-status tags, fast-track receipt forgery/tampering, and
         //    transitions into `status:approved` or `status:done` when approvals < required or any
         //    `requests_changes` edge remains.
         let is_human = caller.trim().starts_with("human:") || caller.trim() == "human";
@@ -429,6 +438,13 @@ impl ReviewGate {
             }
 
             if gated_status.is_none() && !ft_modified && !ft_guarded_stay {
+                continue;
+            }
+            if !ft_modified
+                && !ft_guarded_stay
+                && gated_status.is_some()
+                && has_live_subtask_children(task_id, &ops, &projected, sf).await?
+            {
                 continue;
             }
             let meta = TaskMeta {
@@ -492,6 +508,9 @@ impl ReviewGate {
                     if self.is_post_submit_canary_unpark(proj, &prev_sts, &tally)
                         && !self.is_fast_track_implementer(&ft_ctx).await?
                     {
+                        if !is_human {
+                            self.verify_fast_track_retained(&ft_ctx).await?;
+                        }
                         continue;
                     }
                     if proj.existed
@@ -637,25 +656,157 @@ impl ReviewGate {
                 "fast-track rejected on '{task_id}': prior fast-track approval for '{next_cl}' was invalidated; requires 1/1 review"
             ));
         }
-        let ft_cfg = self.resolve_fast_track_config()?;
-        let req = DiffInspectRequest::from_task_body(task_id, &proj.body).ok_or_else(|| {
-            format!("fast-track rejected on '{task_id}': invalid pending_cl for diff inspection")
-        })?;
-        let verified = inspect_and_evaluate(
-            &ft_cfg,
-            self.diff_provider.0.as_ref(),
-            &req,
-            claimed.approved_at_ms,
-        )
-        .await
-        .map_err(|e| format!("fast-track rejected on '{task_id}': {e}"))?;
-        if !claimed.matches_verified(&verified) {
+        let base_ft_cfg = self.resolve_fast_track_config()?;
+        let dispatcher = self.resolve_fast_track_dispatcher()?;
+        if norm_actor(caller) != dispatcher {
             return Err(format!(
-                "fast-track rejected on '{task_id}': body.{BODY_FAST_TRACK_APPROVAL} does not match server-verified diff (claimed snapshot {}, verified {})",
-                claimed.snapshot_hash, verified.snapshot_hash
+                "fast-track rejected on '{task_id}': caller '{caller}' is not authorized fast-track dispatcher '{dispatcher}'"
             ));
         }
+        let sid = fast_track_receipt_state_id(&dispatcher, task_id)
+            .map_err(|e| format!("fast-track rejected on '{task_id}': {e}"))?;
+        if batch_touches_node(ctx.ops, &sid) {
+            return Err(format!(
+                "fast-track rejected on '{task_id}': supervisor FastTrackReceipt '{sid}' must be pre-committed before transitioning to status:approved"
+            ));
+        }
+        let task_node = read_node(ctx.sf, task_id)
+            .await?
+            .filter(|n| !n.deleted)
+            .ok_or_else(|| format!("fast-track rejected on '{task_id}': task not found"))?;
+        let state_node = read_node(ctx.sf, &sid)
+            .await?
+            .filter(|n| !n.deleted && has_tag(&n.tags, "state"))
+            .ok_or_else(|| {
+                format!(
+                    "fast-track rejected on '{task_id}': missing pre-committed supervisor FastTrackReceipt '{sid}'"
+                )
+            })?;
+        if norm_actor(&state_node.owner) != dispatcher {
+            return Err(format!(
+                "fast-track rejected on '{task_id}': FastTrackReceipt '{sid}' owner '{}' is not authorized dispatcher '{dispatcher}'",
+                state_node.owner
+            ));
+        }
+        let state_receipt = FastTrackStateReceipt::from_state_body(&state_node.body)
+            .map_err(|e| format!("fast-track rejected on '{task_id}': {e}"))?;
+        state_receipt
+            .verify_entry(
+                &FastTrackStateCheck {
+                    base_cfg: &base_ft_cfg,
+                    task_id,
+                    expected_task_version: task_node.version,
+                    expected_revision: &next_cl,
+                    expected_verifier: &dispatcher,
+                },
+                &claimed,
+            )
+            .map_err(|e| format!("fast-track rejected on '{task_id}': {e}"))?;
         Ok(())
+    }
+
+    async fn verify_fast_track_state_write(
+        &self,
+        node_id: &str,
+        proj: &ProjectedNode,
+        caller: &str,
+        projected: &BTreeMap<String, ProjectedNode>,
+        ops: &[CommitOp],
+        sf: &StateFn,
+    ) -> Result<(), String> {
+        let dispatcher = self.resolve_fast_track_dispatcher()?;
+        if norm_actor(caller) != dispatcher {
+            return Err(format!(
+                "permission denied: '{caller}' cannot modify supervisor FastTrackReceipt '{node_id}' (only '{dispatcher}')"
+            ));
+        }
+        if proj.deleted {
+            return Err(format!(
+                "permission denied: supervisor FastTrackReceipt '{node_id}' cannot be deleted"
+            ));
+        }
+        if proj.anonymous || !has_tag(&proj.tags, "state") || norm_actor(&proj.owner) != dispatcher
+        {
+            return Err(format!(
+                "invalid supervisor FastTrackReceipt '{node_id}': must be a named 'state' node owned by '{dispatcher}'"
+            ));
+        }
+        let state_receipt = FastTrackStateReceipt::from_state_body(&proj.body)?;
+        let expected_id = fast_track_receipt_state_id(&dispatcher, &state_receipt.task_id)?;
+        if node_id != expected_id {
+            return Err(format!(
+                "invalid supervisor FastTrackReceipt id '{node_id}': expected '{expected_id}' for task '{}'",
+                state_receipt.task_id
+            ));
+        }
+        if projected.contains_key(&state_receipt.task_id) {
+            return Err(format!(
+                "supervisor FastTrackReceipt '{node_id}' must be pre-committed separately from task '{}'",
+                state_receipt.task_id
+            ));
+        }
+        let task = read_node(sf, &state_receipt.task_id)
+            .await?
+            .filter(|n| !n.deleted && is_reviewable_task(&n.tags))
+            .ok_or_else(|| {
+                format!(
+                    "supervisor FastTrackReceipt '{node_id}' references missing task '{}'",
+                    state_receipt.task_id
+                )
+            })?;
+        if status_of(&task.tags, &task.body).as_deref() != Some(STATUS_IN_REVIEW_NAME) {
+            return Err(format!(
+                "supervisor FastTrackReceipt '{node_id}' requires task '{}' to be status:in_review",
+                state_receipt.task_id
+            ));
+        }
+        let pending_cl = extract_pending_change_id(&task.body)
+            .ok_or_else(|| {
+                format!(
+                    "supervisor FastTrackReceipt '{node_id}' rejected: task '{}' missing pending_cl",
+                    state_receipt.task_id
+                )
+            })
+            .and_then(|s| normalize_change_id(&s))?;
+        let task_proj = ProjectedNode {
+            id: task.id.clone(),
+            anonymous: false,
+            existed: true,
+            deleted: false,
+            prev_tags: task.tags.clone(),
+            tags: task.tags.clone(),
+            prev_body: task.body.clone(),
+            body: task.body.clone(),
+            owner: task.owner.clone(),
+        };
+        let meta = TaskMeta {
+            tags: task.tags,
+            owner: task.owner,
+            body: task.body.clone(),
+            prev_body: Some(task.body),
+        };
+        let ft_ctx = FastTrackCheckCtx {
+            task_id: &state_receipt.task_id,
+            caller,
+            proj: &task_proj,
+            meta: &meta,
+            ops,
+            sf,
+        };
+        if self.is_fast_track_implementer(&ft_ctx).await? {
+            return Err(format!(
+                "supervisor FastTrackReceipt '{node_id}' rejected: implementer '{caller}' cannot attest its own task '{}'",
+                state_receipt.task_id
+            ));
+        }
+        let base_ft_cfg = self.resolve_fast_track_config()?;
+        state_receipt.verify_binding(&FastTrackStateCheck {
+            base_cfg: &base_ft_cfg,
+            task_id: &state_receipt.task_id,
+            expected_task_version: task.version,
+            expected_revision: &pending_cl,
+            expected_verifier: &dispatcher,
+        })
     }
 
     async fn verify_fast_track_retained(&self, ctx: &FastTrackCheckCtx<'_>) -> Result<(), String> {
@@ -663,12 +814,34 @@ impl ReviewGate {
         let prev_ft = FastTrackReceipt::from_task_body(&proj.prev_body)?.ok_or_else(|| {
             format!("invalid prior body.{BODY_FAST_TRACK_APPROVAL} on '{task_id}'")
         })?;
-        let next_ft_raw = proj.body.get(BODY_FAST_TRACK_APPROVAL).filter(|v| !v.is_null());
-        if next_ft_raw.is_none() {
-            return Err(format!(
+        let next_ft = FastTrackReceipt::from_task_body(&proj.body)?.ok_or_else(|| {
+            format!(
                 "cannot remove body.{BODY_FAST_TRACK_APPROVAL} on '{task_id}' while approved/done without reviewer approval quorum"
+            )
+        })?;
+        if next_ft != prev_ft {
+            return Err(format!(
+                "cannot modify body.{BODY_FAST_TRACK_APPROVAL} on '{task_id}' while approved/done"
             ));
         }
+        let dispatcher = self.resolve_fast_track_dispatcher()?;
+        let sid = fast_track_receipt_state_id(&dispatcher, task_id)?;
+        let state_node = read_node(ctx.sf, &sid)
+            .await?
+            .filter(|n| !n.deleted && has_tag(&n.tags, "state"))
+            .ok_or_else(|| {
+                format!(
+                    "missing supervisor FastTrackReceipt '{sid}' for fast-tracked task '{task_id}'"
+                )
+            })?;
+        if norm_actor(&state_node.owner) != dispatcher {
+            return Err(format!(
+                "supervisor FastTrackReceipt '{sid}' owner '{}' is not authorized dispatcher '{dispatcher}'",
+                state_node.owner
+            ));
+        }
+        let state_receipt = FastTrackStateReceipt::from_state_body(&state_node.body)?;
+        state_receipt.verify_retained(task_id, &dispatcher, &prev_ft)?;
         let next_pending_raw = proj.body.get("pending_cl").filter(|v| !v.is_null());
         let next_pending = match next_pending_raw {
             None => None,
@@ -764,7 +937,7 @@ impl ReviewGate {
         if require_added_tag {
             let added_in_review = ev
                 .payload
-                .get("tags")
+                .get("delta")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
@@ -785,6 +958,9 @@ impl ReviewGate {
             || !is_reviewable_task(&task.tags)
             || status_of(&task.tags, &task.body).as_deref() != Some(STATUS_IN_REVIEW_NAME)
         {
+            return Ok(Output::default());
+        }
+        if has_live_subtask_children(&task.id, &[], &BTreeMap::new(), sf).await? {
             return Ok(Output::default());
         }
         // Preserve any existing reviewer assignment (explicit or from an earlier review round).
@@ -1213,8 +1389,71 @@ fn positive_submitted_cl(body: &Value) -> Option<u64> {
     }
 }
 
+/// Enforces the canonical [`ReviewGate`] self-approval veto directly against `store` (used by
+/// surfaces such as `/api/inbox/:id/respond` that may also operate on a standalone Store without an
+/// in-process `ReviewGate` hook installed).
+pub fn check_not_self_approver(store: &Store, task: &Node, reviewer: &str) -> Result<(), String> {
+    if !is_reviewable_task(&task.tags) {
+        return Ok(());
+    }
+    let meta = TaskMeta {
+        tags: task.tags.clone(),
+        owner: task.owner.clone(),
+        body: task.body.clone(),
+        prev_body: None,
+    };
+    let trimmed = reviewer.trim();
+    let approver = norm_actor(trimmed);
+    if meta.owners().contains(&approver) {
+        return Err(format!(
+            "self-approval forbidden on '{}': '{trimmed}' is the task owner",
+            task.id
+        ));
+    }
+    if meta.creators().contains(&approver) {
+        return Err(format!(
+            "self-approval forbidden on '{}': '{trimmed}' is the task creator",
+            task.id
+        ));
+    }
+    if meta.dispatched_workers().contains(&approver) {
+        return Err(format!(
+            "self-approval forbidden on '{}': '{trimmed}' is a dispatched implementer",
+            task.id
+        ));
+    }
+    let dst = format!("node:{}", task.id);
+    for kind in [EDGE_WORKING_ON, EDGE_ASSIGNED_TO] {
+        let is_impl = store
+            .edge_list_kind(None, Some(&dst), Some(kind))?
+            .iter()
+            .any(|edge| norm_actor(&edge.src) == approver)
+            || store
+                .edge_list_kind(Some(&task.id), None, Some(kind))?
+                .iter()
+                .any(|edge| norm_actor(&edge.dst.to_string()) == approver);
+        if is_impl {
+            return Err(format!(
+                "self-approval forbidden on '{}': '{trimmed}' is an implementer (working_on/assigned_to)",
+                task.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn is_reviewable_task(tags: &[String]) -> bool {
     has_tag(tags, "task")
+}
+
+fn batch_touches_node(ops: &[CommitOp], target_id: &str) -> bool {
+    ops.iter().any(|op| match op {
+        CommitOp::PutNode { id: Some(id), .. }
+        | CommitOp::DeleteNode { id, .. }
+        | CommitOp::AddTags { id, .. }
+        | CommitOp::RemoveTags { id, .. } => id.trim() == target_id,
+        _ => false,
+    })
 }
 
 fn norm_actor(raw: &str) -> String {
@@ -1257,6 +1496,52 @@ async fn read_task_reviewers(task_id: &str, sf: &StateFn) -> Result<BTreeSet<Str
         reviewers.insert(norm_actor(&e.dst));
     }
     Ok(reviewers)
+}
+
+async fn has_live_subtask_children(
+    task_id: &str,
+    ops: &[CommitOp],
+    projected: &BTreeMap<String, ProjectedNode>,
+    sf: &StateFn,
+) -> Result<bool, String> {
+    let mut children: BTreeSet<String> =
+        read_edges(sf, &format!("edges?dst=node:{task_id}&kind={EDGE_SUBTASK_OF}"))
+            .await?
+            .into_iter()
+            .map(|e| e.src.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+    for op in ops {
+        match op {
+            CommitOp::PutEdge { src, dst: Handle::Node(d), kind: Some(k), .. }
+                if k.trim().eq_ignore_ascii_case(EDGE_SUBTASK_OF) && d.trim() == task_id =>
+            {
+                let child = src.trim();
+                if !child.is_empty() {
+                    children.insert(child.to_string());
+                }
+            }
+            CommitOp::DeleteEdge { src, dst: Handle::Node(d), kind: Some(k), .. }
+                if k.trim().eq_ignore_ascii_case(EDGE_SUBTASK_OF) && d.trim() == task_id =>
+            {
+                children.remove(src.trim());
+            }
+            _ => {}
+        }
+    }
+    for child_id in children {
+        let is_live = if let Some(p) = projected.get(&child_id) {
+            !p.deleted && !has_tag(&p.tags, "superseded")
+        } else {
+            read_node(sf, &child_id)
+                .await?
+                .is_some_and(|n| !n.deleted && !has_tag(&n.tags, "superseded"))
+        };
+        if is_live {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn retract_opposite_verdict_ops(
@@ -1471,6 +1756,34 @@ fn append_status_flip_ops(ops: &mut Vec<CommitOp>, task: &Node, next_status: &st
                 tags: vec![next_tag],
                 actor: tag_actor,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod zero_subprocess_tests {
+    use super::ReviewGate;
+
+    #[test]
+    fn review_gate_source_contains_zero_subprocess_or_diff_stat_spawns() {
+        assert_eq!(ReviewGate::default().default_required_approvals, 1);
+        let full = include_str!("review_gate.rs");
+        let prod = full
+            .split_once("#[cfg(test)]\nmod zero_subprocess_tests")
+            .map(|(head, _)| head)
+            .expect("split production source");
+        for banned in [
+            "std::process::Command",
+            "tokio::process::Command",
+            "DiffStatProvider",
+            "OptionalDiffProvider",
+            "inspect_and_evaluate(",
+            "default_diff_provider(",
+        ] {
+            assert!(
+                !prod.contains(banned),
+                "review_gate.rs must remain zero-subprocess pure O(1), found '{banned}'"
+            );
         }
     }
 }

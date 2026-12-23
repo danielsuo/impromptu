@@ -257,7 +257,7 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
     }
 
     const coreCssFiles = ['feed.css', 'thread.css', 'agents_pet.css', 'agents.css'] as const;
-    const cssFiles = [...coreCssFiles, 'reactions.css', 'activity_preview.css'] as const;
+    const cssFiles = [...coreCssFiles, 'reactions.css', 'activity_preview.css', 'provenance.css'] as const;
     const definedTokens = collectDefinedThemeTokens();
     const combinedCoreCss: string[] = [];
     const combinedCss: string[] = [];
@@ -287,7 +287,8 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
       { level: 9 },
     ).byteLength;
     // Note: the 4 untouched base CSS files sit at 4131 B stripped-gz @HEAD after native-scroll rules;
-    // keep per-file reactions.css <= 2.5 KiB, activity_preview.css <= 2 KiB, and combined 6-stylesheet budget <= 7 KiB.
+    // keep per-file reactions.css <= 2.5 KiB, activity_preview.css <= 2 KiB, provenance.css <= 1.5 KiB,
+    // and combined 7-stylesheet budget <= 8 KiB.
     assert.ok(combinedCoreStrippedGz <= 4608, `combined core widget CSS stripped-gz ${combinedCoreStrippedGz} B exceeds 4.5 KiB`);
     const reactionsStrippedGz = gzipSync(
       Buffer.from(stripForGzip(readFileSync(join(SWARM_UI_ROOT, 'reactions.css'), 'utf8'), true), 'utf8'),
@@ -299,11 +300,16 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
       { level: 9 },
     ).byteLength;
     assert.ok(activityStrippedGz <= 2048, `activity_preview.css stripped-gz ${activityStrippedGz} B exceeds 2 KiB`);
+    const provenanceStrippedGz = gzipSync(
+      Buffer.from(stripForGzip(readFileSync(join(SWARM_UI_ROOT, 'provenance.css'), 'utf8'), true), 'utf8'),
+      { level: 9 },
+    ).byteLength;
+    assert.ok(provenanceStrippedGz <= 1536, `provenance.css stripped-gz ${provenanceStrippedGz} B exceeds 1.5 KiB`);
     const combinedStrippedGz = gzipSync(
       Buffer.from(stripForGzip(combinedCss.join('\n'), true), 'utf8'),
       { level: 9 },
     ).byteLength;
-    assert.ok(combinedStrippedGz <= 7 * 1024, `combined widget CSS stripped-gz ${combinedStrippedGz} B exceeds 7 KiB`);
+    assert.ok(combinedStrippedGz <= 8 * 1024, `combined widget CSS stripped-gz ${combinedStrippedGz} B exceeds 8 KiB`);
 
     const tsFiles = readdirSync(SWARM_UI_ROOT).filter((f) => f.endsWith('.ts')).sort();
     for (const tf of tsFiles) {
@@ -2466,6 +2472,72 @@ describe('Viewer username / LDAP principal rendering, initials & commits (task-6
       stateB.dispose();
     }
   });
+
+  it('task-79: isRowLongPressSurface ignores swarm sub-elements and reactions.css scopes selection & desktop hover toolbar', async () => {
+    const { isRowLongPressSurface } = await import('../reactions.ts');
+    type NodeStub = {
+      nodeType: number;
+      tag: string;
+      cls: string;
+      parentElement: NodeStub | null;
+      childNodes: readonly never[];
+      ownerDocument: { createRange: () => { setStart(): void; setEnd(): void; getClientRects(): readonly never[] } };
+      contains(n: unknown): boolean;
+      matches(sel: string): boolean;
+      closest(sel: string): NodeStub | null;
+      getClientRects(): readonly never[];
+    };
+    const fakeDoc = { createRange: () => ({ setStart() {}, setEnd() {}, getClientRects: () => [] as const }) };
+    const mk = (tag: string, cls: string, parent: NodeStub | null): NodeStub => {
+      const self: NodeStub = {
+        nodeType: 1, tag, cls, parentElement: parent, childNodes: [], ownerDocument: fakeDoc,
+        contains(n) {
+          let c = n as NodeStub | null;
+          while (c) { if (c === self) return true; c = c.parentElement; }
+          return false;
+        },
+        matches(sel) {
+          return sel.split(',').some((raw) => {
+            const s = raw.trim();
+            if (s === '.swarm-msg-attachments>*') return self.parentElement?.cls === 'swarm-msg-attachments';
+            if (s.startsWith('.')) return self.cls === s.slice(1);
+            return self.tag === s;
+          });
+        },
+        closest(sel) {
+          let c: NodeStub | null = self;
+          while (c) { if (c.matches(sel)) return c; c = c.parentElement; }
+          return null;
+        },
+        getClientRects: () => [],
+      };
+      return self;
+    };
+    const article = mk('article', 'swarm-entry', null);
+    const header = mk('div', 'imp-message-header', article);
+    const body = mk('div', 'swarm-msg-body', article);
+    const atts = mk('div', 'swarm-msg-attachments', body);
+    const check = (el: NodeStub): boolean => isRowLongPressSurface(article as unknown as Element, el as unknown as EventTarget, 20, 20);
+    assert.equal(check(article), true);
+    assert.equal(check(header), true);
+    assert.equal(check(body), true);
+    for (const cls of [
+      'imp-message-author', 'imp-message-avatar', 'swarm-mention-chip', 'swarm-link-chip', 'swarm-aux-chip',
+      'swarm-att-thumb', 'swarm-embed-frame', 'swarm-rx-chip', 'swarm-rx-trigger', 'swarm-row-actions',
+      'swarm-reply-bar', 'swarm-reply-action', 'swarm-entry-actions', 'swarm-entry-status', 'swarm-fail-bar',
+    ]) {
+      assert.equal(check(mk('span', cls, article)), false, `expected .${cls} to block row long-press`);
+    }
+    assert.equal(check(mk('span', 'custom-att', atts)), false, 'attachment child must block row long-press');
+
+    const css = readFileSync(join(SWARM_UI_ROOT, 'reactions.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.match(css, /:scope\s*\{[^}]*-webkit-user-select:\s*none;[^}]*user-select:\s*none;[^}]*-webkit-touch-callout:\s*none;/);
+    assert.match(css, /:scope:not\(\[data-rx-pressing\]\)\s+imp-markdown\s*\{[^}]*user-select:\s*text;[^}]*-webkit-touch-callout:\s*default;/);
+    assert.match(css, /\.swarm-row-actions\s*\{[^}]*position:\s*absolute;[^}]*opacity:\s*0;[^}]*pointer-events:\s*none;/);
+    assert.match(css, /:scope:is\(:focus-within,\s*\[data-rx-open='true'\]\)\s+\.swarm-row-actions\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/);
+    assert.match(css, /@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?:scope:hover\s+\.swarm-row-actions\s*\{[^}]*opacity:\s*1;/);
+    assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(hover:\s*none\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.swarm-row-actions\s*\{\s*display:\s*none;/);
+  });
 });
 
 describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () => {
@@ -2522,6 +2594,49 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     await new Promise((r) => setTimeout(r, 0));
     assert.deepEqual(calls, ['omnibox.focus']);
     assert.deepEqual(boxCalls, []);
+
+    // Mobile / coarse-pointer / compact (<= 768px) viewports suppress auto-focus, close popup, and blur active omnibox.
+    for (const view of [
+      { innerWidth: 443, matchMedia: () => ({ matches: true }) },
+      { innerWidth: 1024, matchMedia: () => ({ matches: true }) },
+      { innerWidth: 768, matchMedia: () => ({ matches: false }) },
+    ]) {
+      calls.length = 0;
+      boxCalls.length = 0;
+      let blurred = 0;
+      const fakeInput = { blur: () => { blurred += 1; } };
+      const mobileBox = {
+        closeModal: () => { boxCalls.push('closeModal'); },
+        openAndFocus: () => { boxCalls.push('openAndFocus'); },
+        contains: (el: unknown) => el === fakeInput,
+      };
+      const mobileDoc = {
+        defaultView: view,
+        activeElement: fakeInput,
+        querySelector: (sel: string) => (sel === 'imp-omnibox' ? mobileBox : null),
+      } as unknown as Document;
+      msgBody.focusOmniboxInput(makeFocusCtx(async (cmd) => {
+        calls.push(cmd);
+        return { ok: true, value: undefined };
+      }), mobileDoc);
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(calls, []);
+      assert.deepEqual(boxCalls, ['closeModal']);
+      assert.equal(blurred, 1);
+    }
+
+    // Desktop fine-pointer (> 768px) still dispatches omnibox.focus.
+    calls.length = 0;
+    const desktopDoc = {
+      defaultView: { innerWidth: 1440, matchMedia: () => ({ matches: false }) },
+      querySelector: (sel: string) => (sel === 'imp-omnibox' ? fakeBox : null),
+    } as unknown as Document;
+    msgBody.focusOmniboxInput(makeFocusCtx(async (cmd) => {
+      calls.push(cmd);
+      return { ok: true, value: undefined };
+    }), desktopDoc);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(calls, ['omnibox.focus']);
   });
 
   it('navigateSwarm invokes onSettled strictly after workbench.navigate resolves and removes dead stacked reply-row code', async () => {
@@ -2566,7 +2681,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     }
   });
 
-  it('renderStreamRow emits a single thread opener (bubble at 0 replies, count bar at >=1, none in thread) and compact status stays before it', () => {
+  it('renderStreamRow emits a single thread opener (bubble at 0 replies, count bar at >=1, none in thread) and compact status stays before it', async () => {
     class FakeEl {
       readonly tagName: string;
       readonly ownerDocument: FakeDoc;
@@ -2580,7 +2695,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
       parentElement: FakeEl | null = null;
       children: FakeEl[] = [];
       private attrs = new Map<string, string>();
-      private listeners = new Map<string, Array<(ev: { stopPropagation(): void }) => void>>();
+      private listeners = new Map<string, Array<(ev: Record<string, unknown>) => void>>();
       constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
       get childNodes(): FakeEl[] { return this.children; }
       get firstChild(): FakeEl | null { return this.children[0] ?? null; }
@@ -2594,13 +2709,17 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
       getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
       hasAttribute(k: string): boolean { return this.attrs.has(k); }
       removeAttribute(k: string): void { this.attrs.delete(k); }
-      addEventListener(type: string, fn: (ev: { stopPropagation(): void }) => void): void {
+      addEventListener(type: string, fn: (ev: Record<string, unknown>) => void): void {
         const list = this.listeners.get(type) ?? [];
         list.push(fn);
         this.listeners.set(type, list);
       }
-      emit(type: string): void {
-        for (const fn of this.listeners.get(type) ?? []) fn({ stopPropagation() {} });
+      emit(type: string, extra: Record<string, unknown> = {}): { stopped: boolean; prevented: boolean } {
+        let stopped = false;
+        let prevented = false;
+        const ev = { button: 0, ...extra, stopPropagation: () => { stopped = true; }, preventDefault: () => { prevented = true; } };
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+        return { stopped, prevented };
       }
       appendChild(child: FakeEl): FakeEl { return this.insertBefore(child, null); }
       append(...nodes: FakeEl[]): void { for (const n of nodes) this.appendChild(n); }
@@ -2614,6 +2733,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
         else this.children.push(child);
         return child;
       }
+      removeChild(child: FakeEl): FakeEl { child.remove(); return child; }
       remove(): void {
         if (!this.parentElement) return;
         this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
@@ -2715,6 +2835,70 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
           agents: ['lead'],
         });
         assert.deepEqual(actions.children.map((c) => c.className), ['swarm-entry-status', 'swarm-reply-bar']);
+        // Fork branch chip preserves DOM node across phase transitions, isolates events, links to Agents, and clears when done.
+        const openedAgents: string[] = [];
+        const barAc = new AbortController();
+        const linkOpts = { signal: barAc.signal, onOpenProfile: (h: string, kind?: string) => openedAgents.push(`${kind ?? ''}:${h}`) };
+        actPreview.applyEntryActivity(el as unknown as HTMLElement, {
+          phase: 'thinking',
+          agents: ['lead-f-8ef642', 'lead'],
+        }, linkOpts);
+        const slot = actions.children[0]!;
+        const chip = slot.findAll('swarm-agent-ref')[0]!;
+        assert.equal(chip.textContent, '@lead-f-8ef642');
+        assert.equal(chip.getAttribute('href'), '/?view=agents&agent=lead-f-8ef642');
+        assert.equal(chip.getAttribute('aria-label'), 'Open agent @lead-f-8ef642');
+        assert.equal(slot.children.map((c) => c.textContent).join(''), '@lead-f-8ef642 +1 thinking\u2026');
+        assert.equal(slot.getAttribute('aria-label'), '@lead-f-8ef642, @lead thinking\u2026');
+        actPreview.applyEntryActivity(el as unknown as HTMLElement, {
+          phase: 'working',
+          agents: ['lead-f-8ef642', 'lead'],
+        }, linkOpts);
+        assert.equal(slot.findAll('swarm-agent-ref')[0], chip);
+        assert.equal(slot.children.map((c) => c.textContent).join(''), '@lead-f-8ef642 +1 working\u2026');
+        assert.deepEqual(chip.emit('pointerdown'), { stopped: true, prevented: false });
+        assert.deepEqual(chip.emit('dblclick'), { stopped: true, prevented: false });
+        assert.deepEqual(chip.emit('click'), { stopped: true, prevented: true });
+        assert.deepEqual(chip.emit('click', { metaKey: true }), { stopped: true, prevented: false });
+        assert.deepEqual(chip.emit('keydown', { key: 'Enter' }), { stopped: true, prevented: true });
+        assert.deepEqual(chip.emit('keydown', { key: 'Enter', ctrlKey: true }), { stopped: true, prevented: false });
+        assert.deepEqual(chip.emit('keydown', { key: ' ' }), { stopped: true, prevented: true });
+        assert.deepEqual(slot.emit('click'), { stopped: false, prevented: false });
+        assert.deepEqual(openedAgents, ['agent:lead-f-8ef642', 'agent:lead-f-8ef642', 'agent:lead-f-8ef642']);
+        actPreview.applyEntryActivity(el as unknown as HTMLElement, null, linkOpts);
+        assert.equal(slot.hidden, true);
+        assert.equal(slot.children.length, 0);
+
+        // Thread activity bar renders a distinct linked chip per concurrent trunk/fork branch and keeps <a> across phase changes.
+        const bar = actPreview.createThreadActivityBar(doc as unknown as Document, {
+          signal: barAc.signal,
+          now: () => now,
+          onOpenProfile: linkOpts.onOpenProfile,
+        });
+        const mkPreview = (phase: 'thinking' | 'working') => ({
+          activity: { phase, agents: ['lead', 'lead-f-8ef642', 'lead-f-38f265'] },
+          startedMs: 0,
+          metaText: '',
+          previewKind: null,
+          previewText: '',
+          thoughtText: '',
+          steps: [],
+          hasDetails: false,
+        });
+        assert.equal(bar.update('m-1', mkPreview('thinking'), now).changed, true);
+        const barLabel = (bar.el as unknown as FakeEl).findAll('swarm-activity-label')[0]!;
+        const barLinks = barLabel.findAll('swarm-agent-ref');
+        assert.equal(barLabel.children.map((c) => c.textContent).join(''), '@lead, @lead-f-8ef642, @lead-f-38f265 thinking\u2026');
+        assert.deepEqual(
+          barLinks.map((a) => a.getAttribute('href')),
+          ['/?view=agents&agent=lead', '/?view=agents&agent=lead-f-8ef642', '/?view=agents&agent=lead-f-38f265'],
+        );
+        assert.equal(bar.update('m-1', mkPreview('working'), now).changed, true);
+        assert.equal(barLabel.children.map((c) => c.textContent).join(''), '@lead, @lead-f-8ef642, @lead-f-38f265 working\u2026');
+        assert.deepEqual(barLabel.findAll('swarm-agent-ref'), barLinks);
+        bar.clear();
+        assert.equal(barLabel.children.length, 0);
+        barAc.abort();
       }
     }
 
@@ -2749,6 +2933,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
 
     // Compact row patches its <imp-markdown> in place; replyCount swaps the reply control in place; failed-status rebuilds.
     const c1 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: s1, compact: true }, hooks, { nowMs: now }) as unknown as FakeEl;
+    assert.equal(c1.findAll('swarm-msg-body')[0]?.dataset['impSelectScope'], '', 'compact message body opts into scoped Select All');
     const md1 = c1.querySelector('.swarm-msg-md') as unknown as Record<string, unknown>;
     const c2 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: s2, compact: true }, hooks, { nowMs: now, prev: c1 as unknown as HTMLElement }) as unknown as FakeEl;
     assert.equal(c2, c1, 'compact message row should patch in place');
@@ -3449,6 +3634,15 @@ describe('message_status live pre-LLM thread activity (task-6344)', () => {
         count: 4,
       },
     );
+    assert.deepEqual(
+      msgStatus.formatThreadActivity({ phase: 'working', agents: ['agent:lead-f-8ef642', 'lead', 'lead-f-38f265'] }),
+      {
+        text: '@lead-f-8ef642 +2 working\u2026',
+        label: '@lead-f-8ef642, @lead, @lead-f-38f265 working\u2026',
+        phase: 'working',
+        count: 3,
+      },
+    );
     assert.deepEqual(msgStatus.formatThreadActivity({ phase: 'reviewing', agents: ['reviewer'] }), {
       text: '@reviewer reviewing\u2026',
       label: '@reviewer reviewing\u2026',
@@ -3755,7 +3949,7 @@ describe('message_status live pre-LLM thread activity (task-6344)', () => {
     assert.deepEqual(preFork.byThread.get('root-1'), { phase: 'looking', agents: ['lead'] });
     assert.equal(preFork.byMessage.has('root-1'), false);
 
-    // 2. Prefix fork `lead-f-3e4124` picks up reply-unsynced -> merges into `@lead thinking…` (no duplicate `@lead +1`) while keeping raw actorId for trace correlation.
+    // 2. Prefix fork `lead-f-3e4124` picks up reply-unsynced -> shows exact `@lead-f-3e4124 thinking…` and suppresses trunk's claimed pending wake (no duplicate `+1`).
     const forkThinking = mkActor('lead-f-3e4124', {
       tags: ['actor', 'agent', 'ephemeral', 'role:lead', 'fork_of:lead'],
       role: 'lead',
@@ -3773,10 +3967,50 @@ describe('message_status live pre-LLM thread activity (task-6344)', () => {
       },
     });
     const midFork = msgStatus.projectThreadActivity({ actors: [trunk, forkThinking], wakeNodes: [replyWake], messagesById: rootOnly, nowMs: NOW });
-    assert.deepEqual(midFork.byThread.get('root-1'), { phase: 'thinking', agents: ['lead'] });
+    assert.deepEqual(midFork.byThread.get('root-1'), { phase: 'thinking', agents: ['lead-f-3e4124'] });
     assert.equal(midFork.activeTurnsByThread.get('root-1')?.[0]?.actorId, 'lead-f-3e4124');
+    assert.equal(midFork.activeTurnsByThread.get('root-1')?.[0]?.handle, 'lead-f-3e4124');
     assert.equal(midFork.activeTurnsByThread.get('root-1')?.[0]?.exclusiveThread, true);
     assert.deepEqual(midFork.byThread.get('root-2'), { phase: 'working', agents: ['lead'] });
+
+    // 2b. Concurrent trunk + multiple prefix forks on the same thread remain distinct entries, while a newer unclaimed wake is kept.
+    const trunkOnRoot1 = mkActor('lead', {
+      role: 'lead',
+      meta: { active_turn: true, active_phase: 'working', active_thread: 'root-1', active_turn_started_ms: NOW - 600, consumed_wake_seq: 10 },
+    });
+    const forkTwo = mkActor('lead-f-8ef642', {
+      tags: ['actor', 'agent', 'ephemeral', 'role:lead', 'fork_of:lead'],
+      role: 'lead',
+      meta: {
+        fork_of: 'lead', fork_origin_thread: 'root-1', fork_origin_node: 'reply-2',
+        active_turn: true, active_phase: 'working', active_thread: 'root-1', active_node: 'reply-2',
+        active_turn_started_ms: NOW - 100, active_wake_seq: 45,
+      },
+    });
+    const concurrent = msgStatus.projectThreadActivity({
+      actors: [trunkOnRoot1, forkThinking, forkTwo],
+      wakeNodes: [replyWake],
+      messagesById: rootOnly,
+      nowMs: NOW,
+    });
+    assert.deepEqual(concurrent.byThread.get('root-1'), {
+      phase: 'working',
+      agents: ['lead', 'lead-f-3e4124', 'lead-f-8ef642'],
+    });
+    const newerWake = mkWake('agent:lead', [
+      { node_id: 'reply-unsynced', thread_id: 'root-1', source_seq: 42, at_ms: NOW - 400 },
+      { node_id: 'reply-3', thread_id: 'root-1', source_seq: 50, at_ms: NOW - 50 },
+    ]);
+    const withNewer = msgStatus.projectThreadActivity({
+      actors: [trunk, forkThinking],
+      wakeNodes: [newerWake],
+      messagesById: rootOnly,
+      nowMs: NOW,
+    });
+    assert.deepEqual(withNewer.byThread.get('root-1'), {
+      phase: 'thinking',
+      agents: ['lead-f-3e4124', 'lead'],
+    });
 
     // 3. Completed fork clears trunk's pending wake immediately even before trunk bumps consumed_wake_seq.
     const forkDone = mkActor('lead-f-3e4124', {
@@ -3900,7 +4134,7 @@ describe('message_status live pre-LLM thread activity (task-6344)', () => {
       getTrace: store.getTrace,
     });
     assert.equal(working?.activity.phase, 'working');
-    assert.equal(working?.metaText, '· running read_file · 2 steps');
+    assert.equal(working?.metaText, 'running read_file · 2 steps');
     assert.deepEqual(working?.steps, [{ key: 'c1', name: 'read_file', state: 'running' }]);
 
     store.ingestTrace({ seq: 5, agentId: 'lead-f-99', turn: 2, step: 2, kind: 'tool.done', createdAt: NOW - 400, tool: 'read_file', callId: 'c1', ok: false });
@@ -3940,6 +4174,46 @@ describe('message_status live pre-LLM thread activity (task-6344)', () => {
     assert.equal(actPreview.formatElapsed(NOW, NOW + 500), '');
     assert.equal(actPreview.formatElapsed(NOW, NOW + 4_200), '4s');
     assert.equal(actPreview.formatElapsed(NOW, NOW + 72_000), '1m 12s');
+
+    // task-53: markdown-safe tail truncation (line/paragraph snap, open fence & inline backtick rebalance, checklist summary).
+    const shortMd = actPreview.formatPreviewThought('## Plan\n- [x] Read file\n- [~] Edit bar', 200);
+    assert.deepEqual(shortMd, { text: '## Plan\n- [x] Read file\n- [~] Edit bar', truncated: false });
+    assert.equal(actPreview.summarizeThoughtText('## Plan\n- [~] Edit activity bar'), 'Edit activity bar');
+
+    const paraCut = actPreview.formatPreviewThought(`${'a'.repeat(80)}\n\n## Next\nKeep heading intact.`, 36);
+    assert.equal(paraCut.truncated, true);
+    assert.equal(paraCut.text, '## Next\nKeep heading intact.');
+
+    const fenceCut = actPreview.formatPreviewThought(`Intro\n\`\`\`ts\n${'const x = 1;\n'.repeat(8)}return x;\n\`\`\`\nDone.`, 36);
+    assert.equal(fenceCut.truncated, true);
+    assert.ok(fenceCut.text.startsWith('```ts\n'), `expected reopened fence, got ${JSON.stringify(fenceCut.text)}`);
+    assert.ok(fenceCut.text.endsWith('```\nDone.'));
+
+    const closeOnlyCut = actPreview.formatPreviewThought(`\`\`\`ts\n${'const y = 2;\n'.repeat(8)}\`\`\`\nAfter fence.`, 16);
+    assert.equal(closeOnlyCut.truncated, true);
+    assert.equal(closeOnlyCut.text, 'After fence.');
+
+    const tickCut = actPreview.formatPreviewThought(`prefix \`${'token_'.repeat(12)}end\` and \`next_sym\``, 28);
+    assert.equal(tickCut.truncated, true);
+    assert.ok(tickCut.text.startsWith('`…') && tickCut.text.endsWith('end` and `next_sym`'), `got ${JSON.stringify(tickCut.text)}`);
+
+    const wordCut = actPreview.formatPreviewThought(`${'alpha '.repeat(20)}beta gamma delta epsilon`, 28);
+    assert.equal(wordCut.truncated, true);
+    assert.equal(wordCut.text, '…beta gamma delta epsilon');
+
+    // Long step.done thought also keeps fence balance and sets thoughtTruncated + taskForm on resolveThreadPreview.
+    store.ingestTrace({ seq: 8, agentId: 'lead-f-99', turn: 3, step: 1, kind: 'step.done', createdAt: NOW - 100, text: `\`\`\`sh\n${'echo line\n'.repeat(500)}\`\`\`\nFinished.` });
+    const longPrev = actPreview.resolveThreadPreview({
+      rootId: 'root-1',
+      activity: { phase: 'thinking', agents: ['lead'] },
+      turns: [{ ...turnRef, turnStartedMs: NOW - 150 }],
+      optimistic: [],
+      getTrace: store.getTrace,
+      lookupTaskActiveForm: () => 'Formatting details view',
+    });
+    assert.equal(longPrev?.thoughtTruncated, true);
+    assert.ok(longPrev?.thoughtText.startsWith('```sh\n'));
+    assert.equal(longPrev?.taskForm, 'Formatting details view');
     ac.abort();
   });
 
@@ -4169,6 +4443,76 @@ describe('Agents CRUD, plugin model catalog & responsive column planner (task-63
     assert.equal(rolePoolMod.formatAgentType(fork)?.label, 'fork · @lead');
     assert.equal(rolePoolMod.formatAgentWorkLine(fork, null).text, 'Summarizing diff');
 
+    // Active question snippet resolves loaded/hydrated message refs, strips markdown, and falls back cleanly.
+    const { projectAgentDetail } = agentDetailMod;
+    const mkNode = (id: string, tags: string[], owner: string, body: Record<string, unknown>): NodeRecord => ({
+      id, tags, owner, body: body as NodeRecord['body'], version: 1, updated_at: now - 1_000, deleted: false,
+    });
+    const qGraph = projectStoreGraph([
+      mkNode('msg-q1', ['message'], 'human:owner', { author: 'human:alex', body: '## How do **forks** work?\n> with `cache`', created_at: now - 5_000 }),
+      mkNode('msg-q1-r', ['message'], 'human:owner', { author: 'human:alex', body: 'Please add [this tweak](https://example.com)', thread_id: 'msg-q1', reply_to: 'msg-q1', created_at: now - 2_000 }),
+      mkNode('node-audit', ['message', 'audit'], 'system', { author: 'system', kind: 'audit', body: '[task] task-30 created', created_at: now - 3_000 }),
+    ], []);
+    const hydrated = new Map<string, NodeRecord>([
+      ['msg-hyd', mkNode('msg-hyd', ['post'], 'human:owner', { title: 'Hydrated **question**?', thread_id: 'msg-hyd-root' })],
+      ['task-99', mkNode('task-99', ['task'], 'agent:lead', { title: 'Internal task' })],
+    ]);
+    const qActors = [
+      mkActor('lead-f-8ef642', ['role:lead', 'ephemeral', 'fork_of:lead'], {
+        spec: { role: 'lead', model: 'm-a' },
+        meta: { fork_of: 'lead', active_turn: true, active_phase: 'working', active_thread: 'msg-q1', active_node: 'msg-q1-r', fork_origin_thread: 'msg-q1', fork_origin_node: 'msg-q1-r' },
+      }),
+      mkActor('lead-f-unloaded', ['role:lead', 'ephemeral', 'fork_of:lead'], {
+        spec: { role: 'lead', model: 'm-a' },
+        meta: { fork_of: 'lead', active_turn: true, fork_origin_thread: 'msg-missing-1234', fork_origin_node: 'msg-missing-r' },
+      }),
+      mkActor('lead-f-hyd', ['role:lead', 'ephemeral', 'fork_of:lead'], {
+        spec: { role: 'lead', model: 'm-a' },
+        meta: { fork_of: 'lead', active_turn: true, fork_origin_thread: 'msg-hyd-root', fork_origin_node: 'msg-hyd' },
+      }),
+      mkActor('lead-f-audit', ['role:lead', 'ephemeral', 'fork_of:lead'], {
+        spec: { role: 'lead', model: 'm-a' },
+        meta: { fork_of: 'lead', active_turn: true, fork_origin_thread: 'node-audit', fork_origin_node: 'task-99' },
+      }),
+      mkActor('helper', ['role:worker'], {
+        spec: { role: 'worker', model: 'm-a' },
+        meta: { status: 'working', working_on: 'msg-q1' },
+      }),
+      mkActor('lead-idle', ['role:lead'], {
+        spec: { role: 'lead', model: 'm-a' },
+        meta: { status: 'idle', fork_origin_thread: 'msg-q1' },
+      }),
+    ];
+    const qProj = swarm.projectAgents(qActors, [], now, { activityById });
+    const qById = new Map(qProj.map((a) => [a.id, a]));
+    const lookup = (id: string) => hydrated.get(id);
+    const forkAt = pureGraph.resolveAgentActiveThread('working', '', qActors[0], qGraph.messagesById, lookup);
+    assert.deepEqual(forkAt, { text: 'Please add this tweak', target: { threadId: 'msg-q1', focusId: 'msg-q1-r' }, loaded: true });
+    assert.deepEqual(rolePoolMod.formatAgentWorkLine(qById.get('lead-f-8ef642')!, null, forkAt), {
+      text: 'Please add this tweak', title: 'Please add this tweak', idle: false, hasLink: true, attention: false,
+    });
+    const unloadedAt = pureGraph.resolveAgentActiveThread('working', '', qActors[1], qGraph.messagesById, lookup);
+    assert.equal(unloadedAt?.loaded, false);
+    assert.deepEqual(unloadedAt?.target, { threadId: 'msg-missing-1234' });
+    assert.equal(qById.get('lead-f-unloaded')!.activeThreadId, 'msg-missing-1234');
+    assert.match(rolePoolMod.formatAgentWorkLine(qById.get('lead-f-unloaded')!, null, unloadedAt).text, /^Thread #/);
+    assert.deepEqual(
+      pureGraph.resolveAgentActiveThread('working', '', qActors[2], qGraph.messagesById, lookup),
+      { text: 'Hydrated question?', target: { threadId: 'msg-hyd-root', focusId: 'msg-hyd' }, loaded: true },
+    );
+    assert.equal(pureGraph.resolveAgentActiveThread('working', '', qActors[3], qGraph.messagesById, lookup), null);
+    const helperAt = pureGraph.resolveAgentActiveThread('working', 'msg-q1', qActors[4], qGraph.messagesById, lookup);
+    assert.deepEqual(helperAt, { text: 'How do forks work? with cache', target: { threadId: 'msg-q1' }, loaded: true });
+    assert.equal(rolePoolMod.formatAgentWorkLine(qById.get('helper')!, null, helperAt).text, 'How do forks work? with cache');
+    assert.equal(rolePoolMod.formatAgentWorkLine(qById.get('helper')!, null, helperAt).hasLink, true);
+    assert.equal(pureGraph.resolveAgentActiveThread('idle', '', qActors[5], qGraph.messagesById, lookup), null);
+    const forkDetail = projectAgentDetail({
+      requested: 'lead-f-8ef642', agents: qProj, actorNodes: qActors, taskAndReviewNodes: [],
+      messagesById: qGraph.messagesById, edges: [], loading: false, offline: false, lookupNode: lookup,
+    });
+    assert.deepEqual(forkDetail.activeThread, forkAt);
+    assert.deepEqual(forkDetail.activity[0]?.target, { threadId: 'msg-q1', focusId: 'msg-q1-r' });
+
     // Attention agent carries reason in both avatar aria-label and line 2 alongside matched task.
     const wErr = byId.get('w-err')!;
     assert.match(rolePoolMod.formatAgentStatusAria(wErr).ariaLabel, /^@w-err, .+ — Awaiting approval$/);
@@ -4270,6 +4614,262 @@ describe('Agents CRUD, plugin model catalog & responsive column planner (task-63
     assert.ok(del.ok && del.data.cleaned_edges === 2);
     assert.equal(calls[0]!.url, '/api/models/catalog?store_id=alt');
     assert.equal(calls[3]!.url, '/api/agents/w1?force=true&store_id=alt');
+  });
+
+  it('validates AgentTypeId, parses /api/agents agent_types, and wires dynamic Create/Edit modal options (task-145)', async () => {
+    for (const ok of [
+      ...swarm.BUILTIN_AGENT_TYPES,
+      'cos',
+      'release-steward',
+      'rev_01',
+      'cos/workflow-auditor',
+      'cos/owner',
+      'a/b/c/d/e/f/g/h',
+      'a'.repeat(64),
+      `${'a'.repeat(61)}/${'b'.repeat(61)}`,
+    ]) {
+      assert.equal(swarm.isAgentTypeId(ok), true, `expected isAgentTypeId(${JSON.stringify(ok)}) to accept`);
+    }
+    for (const bad of [
+      '', ' cos', 'cos ', 'Cos', 'cos/Bad', '1cos', '-cos', '_cos',
+      '/cos', 'cos/', 'cos//sub', '.', '..', 'cos/..', 'role:cos', 'cos sub', 'cos\n',
+      'a'.repeat(65), `${'a'.repeat(62)}/${'b'.repeat(61)}`, 'a/b/c/d/e/f/g/h/i',
+      'owner', 'admin', 'editor', 'revoked',
+    ]) {
+      assert.equal(swarm.isAgentTypeId(bad), false, `expected isAgentTypeId(${JSON.stringify(bad)}) to reject`);
+    }
+
+    // GET /api/agents parses only root-visible `agent_types` (never scraping `agents` or `roles`),
+    // drops invalid/reserved/duplicate entries, and sorts deterministically by (ui_order, id).
+    const seenUrls: string[] = [];
+    const httpApi = swarm.createHttpAgentsApi({
+      getStoreId: () => 'alt',
+      fetch: (async (input: RequestInfo | URL) => {
+        seenUrls.push(String(input));
+        return new Response(JSON.stringify({
+          store_id: 'alt',
+          agents: [{ id: 'aud-1', tags: ['role:cos/private-sub'], spec: { role: 'cos/private-sub' } }],
+          roles: ['cos', 'cos/private-sub', 'lead'],
+          agent_types: [
+            { id: 'worker', ui_order: 100, supervisor: false, builtin: true },
+            { id: 'cos/exported', ui_order: 50, supervisor: false, builtin: false },
+            { id: 'lead', supervisor: true, builtin: true },
+            { id: 'cos', ui_order: -10, supervisor: true, builtin: false },
+            { id: 'cos', ui_order: 999, supervisor: false, builtin: false },
+            { id: 'owner', ui_order: 0, supervisor: true, builtin: false },
+            { id: 'Bad/Type', ui_order: 0, supervisor: false, builtin: false },
+            { id: ' cos ', ui_order: 0, supervisor: false, builtin: false },
+            { id: 'reviewer', ui_order: 'nan', supervisor: false, builtin: true },
+          ],
+        }), { status: 200 });
+      }) as typeof globalThis.fetch,
+    });
+    const fetched = await httpApi.getAgentTypes!();
+    assert.deepEqual(seenUrls, ['/api/agents?store_id=alt']);
+    assert.ok(fetched.ok);
+    assert.deepEqual(
+      fetched.data.map((t) => [t.id, t.ui_order, t.supervisor, t.builtin]),
+      [
+        ['cos', -10, true, false],
+        ['lead', 0, true, true],
+        ['cos/exported', 50, false, false],
+        ['reviewer', 100, false, true],
+        ['worker', 100, false, true],
+      ],
+    );
+    assert.deepEqual(swarm.parseAgentTypesResponse({ agents: [{ spec: { role: 'cos/private-sub' } }] }), []);
+
+    // Fallback + root Create scoping + Edit preservation.
+    assert.deepEqual(
+      swarm.buildAgentTypeOptions([]).map((o) => o.value),
+      [...swarm.BUILTIN_AGENT_TYPES],
+    );
+    assert.deepEqual(
+      swarm.buildAgentTypeOptions(fetched.data, '').map((o) => o.value),
+      ['cos', 'lead', 'cos/exported', 'reviewer', 'worker'],
+    );
+    assert.deepEqual(
+      swarm.buildAgentTypeOptions(fetched.data, 'cos/workflow-auditor')[0],
+      { value: 'cos/workflow-auditor', label: 'cos/workflow-auditor (current)' },
+    );
+    assert.deepEqual(
+      swarm.buildAgentTypeOptions(fetched.data, 'cos').map((o) => o.label),
+      ['cos', 'lead', 'cos/exported', 'reviewer', 'worker'],
+    );
+
+    const now = 1_000_000;
+    const mkNode = (id: string, role: string): NodeRecord => ({
+      id: `agent:${id}`,
+      tags: ['actor', 'agent', `role:${role}`],
+      owner: 'human:owner',
+      body: { spec: { role, model: 'm-1' }, meta: { role: 'worker' }, heartbeat_ms: now - 1000 },
+      version: 2,
+      updated_at: now - 1000,
+      deleted: false,
+    });
+    const audNode = mkNode('aud-1', 'cos/workflow-auditor');
+    const [audAgent] = swarm.projectAgents([audNode], [], now);
+    assert.equal(swarm.readAgentEditableFields(audAgent!, audNode).role, 'cos/workflow-auditor');
+    assert.equal(swarm.readAgentEditableFields({ ...audAgent!, role: 'worker' }, audNode).role, 'cos/workflow-auditor');
+    assert.equal(swarm.readAgentEditableFields(audAgent!, null).role, 'cos/workflow-auditor');
+    assert.equal(swarm.readAgentEditableFields({ ...audAgent!, role: 'owner' }, null).role, 'worker');
+    assert.equal(swarm.readAgentEditableFields({ ...audAgent!, role: 'Bad Role' }, null).role, 'worker');
+
+    // Controller lifecycle: fallback while loading, mid-flight selection kept, preserveDom no-op,
+    // Create rejects non-exported nested type & accepts `cos`, Edit preserves nested type without leaking,
+    // model-only skips fetch, store switch clears cache & drops stale/aborted responses.
+    const { createAgentCrudController } = await import('../agent_crud.ts');
+    type SelectOpt = { readonly value: string; readonly label: string };
+    class FakeEl {
+      readonly tagName: string;
+      readonly dataset: Record<string, string> = {};
+      readonly children: unknown[] = [];
+      readonly listeners = new Map<string, Array<(ev: Event) => void>>();
+      hidden = false; disabled = false; loading = false; open = false; checked = false;
+      value = ''; textContent = ''; label = ''; hint = ''; error = ''; title = '';
+      description = ''; placeholder = ''; name = ''; size = ''; type = ''; variant = '';
+      tone = ''; noValidate = false; required = false; clearable = false; rows = 0;
+      direction = ''; gap = ''; justify = ''; wrap = false; placement = '';
+      anchor: unknown = null; items: unknown[] = [];
+      optionsWrites = 0;
+      private _options: readonly SelectOpt[] = [];
+      constructor(tag: string) { this.tagName = tag.toUpperCase(); }
+      get options(): readonly SelectOpt[] { return this._options; }
+      set options(v: readonly SelectOpt[]) { this._options = v; this.optionsWrites++; }
+      setAttribute(): void {}
+      appendChild(c: unknown): unknown { this.children.push(c); return c; }
+      append(...cs: unknown[]): void { this.children.push(...cs); }
+      addEventListener(t: string, fn: (ev: Event) => void): void {
+        const list = this.listeners.get(t) ?? [];
+        list.push(fn);
+        this.listeners.set(t, list);
+      }
+      dispatch(t: string): void {
+        const ev = { preventDefault() {}, stopPropagation() {} } as unknown as Event;
+        for (const fn of this.listeners.get(t) ?? []) fn(ev);
+      }
+    }
+    const createdEls: FakeEl[] = [];
+    const fakeDoc = {
+      createElement(tag: string) { const el = new FakeEl(tag); createdEls.push(el); return el; },
+      createTextNode(text: string) { return { text }; },
+    } as unknown as Document;
+
+    type TypesRes = Awaited<ReturnType<NonNullable<typeof httpApi.getAgentTypes>>>;
+    const pending: Array<{ store: string; resolve: (r: TypesRes) => void }> = [];
+    const created: Array<{ id: string; role: string }> = [];
+    const updated: Array<{ id: string; role?: string }> = [];
+    let storeId = 'store-a';
+    const ac = new AbortController();
+    const flush = async () => { for (let i = 0; i < 4; i++) await Promise.resolve(); };
+
+    const ctrl = createAgentCrudController(fakeDoc, ac.signal, {
+      api: {
+        getModelCatalog: async () => ({ ok: true, status: 200, data: swarm.EMPTY_MODEL_CATALOG }),
+        getAgentTypes: () => new Promise<TypesRes>((resolve) => { pending.push({ store: storeId, resolve }); }),
+        createAgent: async (input) => {
+          created.push({ id: input.id, role: input.role });
+          return { ok: true, status: 201, data: { agent: { id: input.id, spec: { role: input.role } } } };
+        },
+        updateAgent: async (id, patch) => {
+          updated.push({ id, ...(patch.role ? { role: patch.role } : {}) });
+          return { ok: true, status: 200, data: { agent: { id, spec: { role: patch.role ?? '' } } } };
+        },
+        setAgentModel: async (id, model) => ({ ok: true, status: 200, data: { agent: { id, spec: { model } } } }),
+        deleteAgent: async () => ({ ok: true, status: 200, data: { deleted: true } }),
+      },
+      getCatalog: () => swarm.EMPTY_MODEL_CATALOG,
+      refreshCatalog: async () => swarm.EMPTY_MODEL_CATALOG,
+      getExistingIds: () => [],
+      getStoreId: () => storeId,
+      onUpserted: () => {},
+      onDeleted: () => {},
+      onInspect: () => {},
+      onMention: () => {},
+      onOpenQuota: () => {},
+    });
+    const form = createdEls.find((e) => e.tagName === 'FORM')!;
+    const idInp = createdEls.find((e) => e.dataset['field'] === 'id')!;
+    const roleSel = createdEls.find((e) => e.dataset['field'] === 'role')!;
+    const errBox = createdEls.find((e) => e.dataset['part'] === 'form-error')!;
+
+    // 1. Create while loading -> built-in fallback; mid-flight pick preserved on resolve.
+    ctrl.openCreate();
+    assert.deepEqual(roleSel.options.map((o) => o.value), [...swarm.BUILTIN_AGENT_TYPES]);
+    assert.equal(roleSel.value, 'worker');
+    assert.equal(roleSel.optionsWrites, 1);
+    roleSel.value = 'reviewer';
+    pending.shift()!.resolve({ ok: true, status: 200, data: fetched.data });
+    await flush();
+    assert.deepEqual(roleSel.options.map((o) => o.value), ['cos', 'lead', 'cos/exported', 'reviewer', 'worker']);
+    assert.equal(roleSel.value, 'reviewer');
+    assert.equal(roleSel.optionsWrites, 2);
+
+    // 2. Re-open Create with identical response -> 0 redundant options writes (preserveDom).
+    ctrl.openCreate();
+    assert.equal(roleSel.value, 'worker');
+    pending.shift()!.resolve({ ok: true, status: 200, data: fetched.data });
+    await flush();
+    assert.equal(roleSel.optionsWrites, 2);
+
+    // 3. Root Create rejects non-exported nested type, accepts custom `cos`.
+    idInp.value = 'cos-1';
+    roleSel.value = 'cos/workflow-auditor';
+    form.dispatch('submit');
+    await flush();
+    assert.equal(errBox.hidden, false);
+    assert.equal(created.length, 0);
+    roleSel.value = 'cos';
+    form.dispatch('submit');
+    await flush();
+    assert.deepEqual(created, [{ id: 'cos-1', role: 'cos' }]);
+
+    // 4. Edit preserves non-exported nested `cos/workflow-auditor` and submits it; next Create does not leak it.
+    ctrl.openEdit(audAgent!, audNode);
+    assert.equal(roleSel.value, 'cos/workflow-auditor');
+    assert.deepEqual(roleSel.options[0], { value: 'cos/workflow-auditor', label: 'cos/workflow-auditor (current)' });
+    pending.shift()!.resolve({ ok: true, status: 200, data: fetched.data });
+    await flush();
+    assert.equal(roleSel.value, 'cos/workflow-auditor');
+    form.dispatch('submit');
+    await flush();
+    assert.deepEqual(updated, [{ id: 'aud-1', role: 'cos/workflow-auditor' }]);
+
+    ctrl.openCreate();
+    assert.equal(roleSel.options.some((o) => o.value === 'cos/workflow-auditor'), false);
+    const staleStoreA = pending.shift()!;
+
+    // 5. Model-only mode skips getAgentTypes.
+    ctrl.openModel(audAgent!, audNode);
+    assert.equal(pending.length, 0);
+
+    // 6. Store switch clears cached types, ignores stale Store A response, and falls back on 500.
+    storeId = 'store-b';
+    const cosNode = mkNode('cos-1', 'cos');
+    const [cosAgent] = swarm.projectAgents([cosNode], [], now);
+    ctrl.openEdit(cosAgent!, cosNode);
+    assert.deepEqual(roleSel.options[0], { value: 'cos', label: 'cos (current)' });
+    assert.equal(roleSel.options.some((o) => o.value === 'cos/exported'), false);
+    staleStoreA.resolve({ ok: true, status: 200, data: fetched.data });
+    pending.shift()!.resolve({ ok: false, status: 500, error: 'boom' });
+    await flush();
+    assert.deepEqual(roleSel.options.map((o) => o.value), ['cos', ...swarm.BUILTIN_AGENT_TYPES]);
+    assert.equal(roleSel.value, 'cos');
+
+    // 7. When `agent_types` resolves with only `cos`, Edit deduplicates to plain `cos` and Create defaults to `cos`.
+    const cosOnly = [{ id: 'cos', ui_order: 0, supervisor: true, builtin: false }];
+    ctrl.openEdit(cosAgent!, cosNode);
+    pending.shift()!.resolve({ ok: true, status: 200, data: cosOnly });
+    await flush();
+    assert.deepEqual(roleSel.options, [{ value: 'cos', label: 'cos' }]);
+    assert.equal(roleSel.value, 'cos');
+    ctrl.openCreate();
+    assert.equal(roleSel.value, 'cos');
+    const abortedReq = pending.shift()!;
+    ac.abort();
+    abortedReq.resolve({ ok: true, status: 200, data: fetched.data });
+    await flush();
+    assert.deepEqual(roleSel.options, [{ value: 'cos', label: 'cos' }]);
   });
 
   it('coalesces mid-flight catalog refreshes, digests table rows, and clamps stale dialog model selections', async () => {
@@ -4879,6 +5479,833 @@ describe('Generic ephemeral role-pool rows, detail & HTTP client (task-6370)', (
   });
 });
 
+describe('Worker Stop & Resume lifecycle actions (task-156)', () => {
+  const mkNode = (id: string, tags: readonly string[], body: Record<string, unknown>, version = 1): NodeRecord => ({
+    id,
+    tags: [...tags],
+    owner: 'agent:lead',
+    body: body as NodeRecord['body'],
+    version,
+    updated_at: 10_000,
+    deleted: false,
+  });
+
+  const mkAgent = (overrides: Record<string, unknown>) => ({
+    id: 'w1',
+    nodeId: 'agent:w1',
+    displayName: 'w1',
+    role: 'worker',
+    model: 'm1',
+    state: 'working',
+    stateLabel: 'Working',
+    activitySummary: 'Working',
+    attention: false,
+    version: 1,
+    updatedAt: 10_000,
+    tags: ['actor', 'agent', 'role:worker'],
+    ...overrides,
+  }) as unknown as Parameters<typeof import('../agent_lifecycle.ts').resolveAgentLifecycle>[0]['agent'];
+
+  it('gates Stop and Resume mutually exclusively across standing, ephemeral, parked, canary, and terminal states', async () => {
+    const lc = await import('../agent_lifecycle.ts');
+
+    // Root supervisor exposes disabled Stop/Resume (cannot self-stop); user-created lead stays controllable;
+    // human and unknown/unloaded pool rows show neither.
+    const rootLead = lc.resolveAgentLifecycle({ id: 'lead', agent: mkAgent({ id: 'lead', role: 'lead' }), taskNodes: [] });
+    assert.equal(rootLead.action, 'stop');
+    assert.match(rootLead.disabledReason ?? '', /cannot stop itself/i);
+    const rootLeadOff = lc.resolveAgentLifecycle({ id: 'lead', agent: mkAgent({ id: 'lead', role: 'lead', state: 'offline' }), taskNodes: [] });
+    assert.equal(rootLeadOff.action, 'resume');
+    assert.match(rootLeadOff.disabledReason ?? '', /host service/i);
+    const userLead = lc.resolveAgentLifecycle({
+      id: 'lead-2',
+      agent: mkAgent({ id: 'lead-2', role: 'lead', state: 'working' }),
+      rawNode: mkNode('agent:lead-2', ['actor', 'agent', 'role:lead', 'standing', 'user_created'], { spec: { role: 'lead' }, meta: {} }),
+      taskNodes: [],
+    });
+    assert.equal(userLead.action, 'stop');
+    assert.equal(userLead.disabledReason, undefined);
+    assert.equal(lc.resolveAgentLifecycle({ id: 'alice', isHuman: true, taskNodes: [] }).action, 'none');
+    assert.equal(lc.resolveAgentLifecycle({ id: 'pool:worker', isPool: true, taskNodes: [] }).action, 'none');
+
+    // Standing worker: running -> stop (midTurn), idle -> stop (!midTurn), stopped/offline -> resume.
+    const stRun = lc.resolveAgentLifecycle({
+      id: 'w1',
+      agent: mkAgent({ id: 'w1', state: 'working', activeForm: 'Running tests' }),
+      rawNode: mkNode('agent:w1', ['actor', 'agent', 'role:worker', 'standing'], { spec: { role: 'worker' }, meta: {} }),
+      taskNodes: [],
+    });
+    assert.equal(stRun.action, 'stop');
+    assert.equal(stRun.midTurn, true);
+    assert.equal(stRun.ephemeral, false);
+
+    const stIdle = lc.resolveAgentLifecycle({
+      id: 'w1',
+      agent: mkAgent({ id: 'w1', state: 'idle', stateLabel: 'Idle' }),
+      rawNode: mkNode('agent:w1', ['actor', 'agent', 'role:worker', 'standing'], { spec: { role: 'worker' }, meta: {} }),
+      taskNodes: [],
+    });
+    assert.equal(stIdle.action, 'stop');
+    assert.equal(stIdle.midTurn, false);
+
+    const stStopped = lc.resolveAgentLifecycle({
+      id: 'w1',
+      agent: mkAgent({ id: 'w1', state: 'offline', stateLabel: 'Offline' }),
+      rawNode: mkNode('agent:w1', ['actor', 'agent', 'role:worker', 'standing', 'offline'], { spec: { role: 'worker' }, meta: { manually_stopped: true } }),
+      taskNodes: [],
+    });
+    assert.equal(stStopped.action, 'resume');
+    assert.equal(stStopped.reason, 'stopped');
+
+    // Terminal & handed-off ephemeral workers show neither.
+    for (const status of ['done', 'cancelled', 'archived', 'in_review', 'approved']) {
+      const task = mkNode(`t-${status}`, ['task', `status:${status}`], {
+        status,
+        auto_dispatched: true,
+        dispatched_worker: `worker-t-${status}`,
+      });
+      const res = lc.resolveAgentLifecycle({ id: `worker-t-${status}`, taskNodes: [task] });
+      assert.equal(res.action, 'none', `expected none for ${status}`);
+    }
+
+    // Stopped, circuit-open parked, and canary-parked (submitted_cl) ephemeral workers show Resume.
+    const stoppedTask = mkNode('t-stop', ['task', 'status:blocked', 'parked'], {
+      title: 'Stopped task',
+      status: 'blocked',
+      parked_stage: 'stopped',
+      parked_reason: 'Stopped by owner',
+      auto_dispatched: true,
+      dispatched_worker: 'worker-t-stop',
+    });
+    const canaryTask = mkNode('t-can', ['task', 'status:blocked', 'parked', 'circuit-open'], {
+      title: 'Canary task',
+      status: 'blocked',
+      parked_stage: 'canary',
+      submitted_cl: 987654,
+      auto_dispatched: true,
+      dispatched_workers: ['worker-t-can'],
+    });
+    const pausedPools = {
+      enabled: true,
+      paused: true,
+      pausedByExternalOverride: true,
+      pauseReason: 'maintenance window',
+      pools: [],
+    } as unknown as Parameters<typeof lc.resolveAgentLifecycle>[0]['rolePools'];
+
+    const epStop = lc.resolveAgentLifecycle({ id: 'worker-t-stop', taskNodes: [stoppedTask], rolePools: pausedPools });
+    assert.equal(epStop.action, 'resume');
+    assert.equal(epStop.reason, 'stopped');
+    assert.equal(epStop.resumeStage, 'dispatch');
+    assert.match(epStop.pauseWarning ?? '', /maintenance window/);
+
+    const epCan = lc.resolveAgentLifecycle({ id: 'worker-t-can', taskNodes: [canaryTask] });
+    assert.equal(epCan.action, 'resume');
+    assert.equal(epCan.reason, 'parked');
+    assert.equal(epCan.resumeStage, 'canary');
+
+    // Superseded worker when a newer attempt is live shows neither.
+    const activeTask = mkNode('t-act', ['task', 'status:in_progress'], {
+      status: 'in_progress',
+      auto_dispatched: true,
+      dispatched_worker: 'worker-t-act-a2',
+      dispatched_workers: ['worker-t-act', 'worker-t-act-a2'],
+    });
+    assert.equal(
+      lc.resolveAgentLifecycle({ id: 'worker-t-act', taskNodes: [activeTask], liveAgentIds: new Set(['worker-t-act-a2']) }).action,
+      'none',
+    );
+
+    // Resumable stopped/parked ephemeral workers are projected into the roster without duplicates.
+    const rows = lc.projectResumableWorkerRows([], [stoppedTask, canaryTask, activeTask], [], new Set(['worker-t-act-a2']));
+    assert.deepEqual(rows.map((r) => r.id).sort(), ['worker-t-can', 'worker-t-stop']);
+    assert.equal(rows.find((r) => r.id === 'worker-t-stop')?.stateLabel, 'Stopped');
+    assert.equal(rows.find((r) => r.id === 'worker-t-can')?.stateLabel, 'Parked');
+  });
+
+  it('encodes HTTP stop/resume, confirms mid-turn stop, deduplicates double-taps, and preserves detail DOM', async () => {
+    const swarm = await import('../index.ts');
+    const calls: Array<{ url: string; method: string; body: string }> = [];
+    const api = swarm.createHttpAgentsApi({
+      getStoreId: () => 'alt',
+      fetch: (async (url: string, init?: RequestInit) => {
+        calls.push({ url: String(url), method: init?.method ?? 'GET', body: String(init?.body ?? '') });
+        const isResume = String(url).includes('/resume');
+        return new Response(JSON.stringify({
+          ok: true,
+          principal: 'worker-t-1',
+          action: isResume ? 'resume' : 'stop',
+          ephemeral: true,
+          already_in_state: false,
+          paused: isResume,
+          paused_by_external_override: isResume,
+          pause_reason: isResume ? 'freeze' : undefined,
+          warning: isResume ? 'Global operator pause is active (freeze).' : undefined,
+        }), { status: 202, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    const sr = await api.stopAgent!('worker-t-1', { reason: 'hold' });
+    assert.equal(sr.ok, true);
+    assert.equal(calls[0]?.method, 'POST');
+    assert.match(calls[0]?.url ?? '', /\/api\/agents\/worker-t-1\/stop\?store_id=alt$/);
+    assert.deepEqual(JSON.parse(calls[0]!.body), { reason: 'hold' });
+    const rr = await api.resumeAgent!('worker-t-1');
+    assert.equal(rr.ok && rr.data.paused, true);
+    assert.match(calls[1]?.url ?? '', /\/api\/agents\/worker-t-1\/resume\?store_id=alt$/);
+
+    class FakeEl {
+      readonly tagName: string;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly children: FakeEl[] = [];
+      readonly listeners = new Map<string, Array<() => void>>();
+      className = '';
+      parentNode: FakeEl | null = null;
+      hidden = false; disabled = false; loading = false; open = false; wrap = false; iconOnly = false;
+      textContent = ''; title = ''; description = ''; size = ''; variant = ''; tone = '';
+      direction = ''; gap = ''; justify = '';
+      constructor(tag: string) { this.tagName = tag.toUpperCase(); }
+      get nextSibling(): FakeEl | null {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.children.indexOf(this);
+        return i >= 0 && i + 1 < this.parentNode.children.length ? this.parentNode.children[i + 1]! : null;
+      }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      appendChild(c: FakeEl): FakeEl { c.parentNode = this; this.children.push(c); return c; }
+      append(...cs: FakeEl[]): void { for (const c of cs) this.appendChild(c); }
+      insertBefore(c: FakeEl, ref: FakeEl | null): FakeEl {
+        c.parentNode = this;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, c);
+        else this.children.push(c);
+        return c;
+      }
+      addEventListener(t: string, fn: () => void): void {
+        const list = this.listeners.get(t) ?? [];
+        list.push(fn);
+        this.listeners.set(t, list);
+      }
+      click(): void {
+        for (const fn of this.listeners.get('click') ?? []) fn();
+        for (const fn of this.listeners.get('imp-action') ?? []) fn();
+      }
+      querySelector(sel: string): FakeEl | null {
+        for (const c of this.children) {
+          if (sel.startsWith('.') && c.className === sel.slice(1)) return c;
+          const m = /^\[data-([a-z-]+)="([^"]+)"\]$/.exec(sel);
+          if (m && c.dataset[m[1]!] === m[2]) return c;
+          const sub = c.querySelector(sel);
+          if (sub) return sub;
+        }
+        return null;
+      }
+    }
+    const created: FakeEl[] = [];
+    const fakeDoc = { createElement(t: string) { const e = new FakeEl(t); created.push(e); return e; } } as unknown as Document;
+
+    let stopCalls = 0;
+    let resolveStop!: (v: unknown) => void;
+    let resumeCalls = 0;
+    let resolveResume!: (v: unknown) => void;
+    const toasts: Array<{ tone: string; message: string }> = [];
+    const ac = new AbortController();
+    const ctrl = swarm.createAgentLifecycleController(fakeDoc, ac.signal, {
+      now: () => 1_000,
+      notify: (tone, message) => { toasts.push({ tone, message }); },
+      api: {
+        stopAgent: () => {
+          stopCalls++;
+          return new Promise((r) => { resolveStop = r; }) as ReturnType<NonNullable<typeof api.stopAgent>>;
+        },
+        resumeAgent: () => {
+          resumeCalls++;
+          return new Promise((r) => { resolveResume = r; }) as ReturnType<NonNullable<typeof api.resumeAgent>>;
+        },
+      },
+    });
+
+    const detail = new FakeEl('section');
+    const head = new FakeEl('header');
+    head.className = 'swarm-agent-detail-head';
+    const editBtn = new FakeEl('imp-button');
+    editBtn.dataset['action'] = 'edit-agent';
+    head.appendChild(editBtn);
+    const attn = new FakeEl('imp-callout');
+    attn.dataset['part'] = 'attention-banner';
+    detail.append(head, attn);
+
+    const bound = ctrl.attachDetail(detail as unknown as HTMLElement);
+    const stopBtn = head.querySelector('[data-action="stop-agent"]')!;
+    const resumeBtn = head.querySelector('[data-action="resume-agent"]')!;
+    const notice = detail.querySelector('[data-part="lifecycle-notice"]')!;
+    const readyModel = { kind: 'ready', id: 'worker-t-1', isHuman: false, isPool: false } as Parameters<typeof bound.sync>[0];
+    const runningState = { id: 'worker-t-1', action: 'stop' as const, reason: 'running' as const, ephemeral: true, midTurn: true, taskId: 't-1', workHint: 'Editing' };
+
+    bound.sync(readyModel, runningState, 1_000);
+    assert.equal(stopBtn.hidden, false);
+    assert.equal(resumeBtn.hidden, true);
+    assert.equal(ctrl.menuItems(runningState)[0]?.label, 'Stop…');
+
+    // Mid-turn stop opens confirmation dialog without firing HTTP until confirmed.
+    stopBtn.click();
+    const dlg = created.find((e) => e.dataset['part'] === 'agent-stop-dialog')!;
+    assert.equal(dlg.open, true);
+    assert.equal(stopCalls, 0);
+    created.find((e) => e.dataset['action'] === 'confirm-stop-agent')!.click();
+    assert.equal(dlg.open, false);
+    assert.equal(stopCalls, 1);
+
+    // 0ms optimistic state + duplicate tap suppressed.
+    bound.sync(readyModel, runningState, 1_000);
+    assert.equal(stopBtn.loading, true);
+    assert.equal(stopBtn.disabled, true);
+    assert.equal(ctrl.menuItems(runningState)[0]?.label, 'Stopping…');
+    void ctrl.execute('worker-t-1', 'stop');
+    assert.equal(stopCalls, 1);
+
+    resolveStop({
+      ok: true,
+      status: 202,
+      data: { principal: 'worker-t-1', action: 'stop', ephemeral: true, already_in_state: false, paused: false, paused_by_external_override: false },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(toasts[0]?.tone, 'ok');
+
+    // SSE catches up to stopped -> reconcile clears pending, swaps to Resume, same DOM nodes preserved.
+    const stoppedState = { id: 'worker-t-1', action: 'resume' as const, reason: 'stopped' as const, ephemeral: true, midTurn: false, taskId: 't-1' };
+    ctrl.reconcile(() => stoppedState, 1_200, false);
+    bound.sync(readyModel, stoppedState, 1_200);
+    assert.equal(stopBtn.hidden, true);
+    assert.equal(resumeBtn.hidden, false);
+    assert.strictEqual(head.querySelector('[data-action="stop-agent"]'), stopBtn);
+    assert.strictEqual(head.querySelector('[data-action="resume-agent"]'), resumeBtn);
+
+    // Double-tap Resume deduplicates; pause warning surfaces inline + toast, clears after pause lifts.
+    resumeBtn.click();
+    resumeBtn.click();
+    assert.equal(resumeCalls, 1);
+    resolveResume({
+      ok: true,
+      status: 202,
+      data: {
+        principal: 'worker-t-1',
+        action: 'resume',
+        ephemeral: true,
+        already_in_state: false,
+        paused: true,
+        paused_by_external_override: true,
+        pause_reason: 'freeze',
+        warning: 'Global operator pause is active (freeze).',
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    bound.sync(readyModel, stoppedState, 1_300);
+    assert.equal(notice.hidden, false);
+    assert.equal(notice.tone, 'warning');
+    assert.match(notice.children[0]?.textContent ?? '', /freeze/);
+    assert.equal(toasts[1]?.tone, 'warn');
+    ctrl.reconcile(() => stoppedState, 1_400, true);
+    ctrl.reconcile(() => stoppedState, 1_500, false);
+    bound.sync(readyModel, stoppedState, 1_500);
+    assert.equal(notice.hidden, true);
+
+    // Mobile touch-target rule uses --imp-touch-min without stretching icon-only buttons.
+    const agentsCss = readFileSync(join(SWARM_UI_ROOT, 'agents.css'), 'utf8');
+    assert.match(agentsCss, /\.swarm-agent-detail header imp-button,\s*imp-dialog\[data-part='agent-stop-dialog'\] imp-button\s*\{[^}]*min-block-size:\s*var\(--imp-touch-min\)/s);
+    assert.doesNotMatch(agentsCss, /\.swarm-agent-detail header >? ?imp-button[^{]*\{[^}]*flex:\s*1\s+1\s+auto/s);
+    assert.match(agentsCss, /imp-dialog\[data-part='agent-stop-dialog'\] imp-button\s*\{[^}]*min-block-size:\s*var\(--imp-touch-min\)/s);
+    ac.abort();
+  });
+
+  it('renders Agent Detail header actions as compact icon-only buttons with labels, tones, and preserveDom (task-192)', () => {
+    class FakeNode {
+      readonly tagName: string;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly children: FakeNode[] = [];
+      readonly listeners = new Map<string, Array<() => void>>();
+      className = '';
+      parentNode: FakeNode | null = null;
+      hidden = false; disabled = false; loading = false; open = false; wrap = false; iconOnly = false;
+      textContent = ''; title = ''; description = ''; size = ''; variant = ''; tone = '';
+      direction = ''; gap = ''; align = ''; justify = ''; axis = ''; name = ''; src = '';
+      status: string | undefined; id = ''; type = ''; tabIndex = 0; scrollTop = 0;
+      constructor(tag: string, text = '') { this.tagName = tag.toUpperCase(); this.textContent = text; }
+      get firstElementChild(): FakeNode | null { return this.children.find((c) => c.tagName !== '#TEXT') ?? null; }
+      get childNodes(): FakeNode[] { return this.children; }
+      get nextSibling(): FakeNode | null {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.children.indexOf(this);
+        return i >= 0 && i + 1 < this.parentNode.children.length ? this.parentNode.children[i + 1]! : null;
+      }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      closest(): FakeNode | null { return null; }
+      appendChild(c: FakeNode): FakeNode { c.parentNode = this; this.children.push(c); return c; }
+      append(...cs: Array<FakeNode | string>): void {
+        for (const c of cs) this.appendChild(typeof c === 'string' ? new FakeNode('#text', c) : c);
+      }
+      replaceChildren(...cs: Array<FakeNode | string>): void { this.children.length = 0; this.append(...cs); }
+      insertBefore(c: FakeNode, ref: FakeNode | null): FakeNode {
+        c.parentNode = this;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, c);
+        else this.children.push(c);
+        return c;
+      }
+      remove(): void {
+        if (!this.parentNode) return;
+        const i = this.parentNode.children.indexOf(this);
+        if (i >= 0) this.parentNode.children.splice(i, 1);
+      }
+      addEventListener(t: string, fn: () => void): void {
+        const list = this.listeners.get(t) ?? [];
+        list.push(fn);
+        this.listeners.set(t, list);
+      }
+      emit(t: string): void { for (const fn of this.listeners.get(t) ?? []) fn(); }
+      querySelector(sel: string): FakeNode | null {
+        for (const c of this.children) {
+          if (sel.startsWith('.') && c.className === sel.slice(1)) return c;
+          const m = /^\[data-([a-z-]+)="([^"]+)"\]$/.exec(sel);
+          if (m && c.dataset[m[1]!] === m[2]) return c;
+          const sub = c.querySelector(sel);
+          if (sub) return sub;
+        }
+        return null;
+      }
+    }
+    const fakeDoc = {
+      createElement: (t: string) => new FakeNode(t),
+      createTextNode: (s: string) => new FakeNode('#text', s),
+    } as unknown as Document;
+
+    const hits: string[] = [];
+    const ac = new AbortController();
+    const view = agentDetailMod.createAgentDetailView(fakeDoc, ac.signal, {
+      onBack: () => {},
+      onMessage: (id) => hits.push(`msg:${id}`),
+      onOpenModel: () => {},
+      onOpenTarget: () => {},
+      onOpenSettings: () => hits.push('settings'),
+      onChangeModel: (id) => hits.push(`model:${id}`),
+      onEdit: (id) => hits.push(`edit:${id}`),
+      onDelete: (id) => hits.push(`del:${id}`),
+    });
+    const noopRes = () => new Promise<never>(() => {});
+    const ctrl = swarm.createAgentLifecycleController(fakeDoc, ac.signal, {
+      now: () => 2_000,
+      api: { stopAgent: noopRes, resumeAgent: noopRes },
+    });
+    const bound = ctrl.attachDetail(view.element);
+    const root = view.element as unknown as FakeNode;
+    const bar = root.querySelector('[data-part="detail-actions"]')!;
+    assert.equal(bar.tagName, 'IMP-STACK');
+    assert.equal(bar.direction, 'row');
+    assert.equal(bar.gap, '1');
+    assert.equal(bar.align, 'center');
+    assert.equal(bar.wrap, false);
+
+    // Every header button is strictly icon-only with an accessible label/title even before first sync.
+    const expectedIcons: Record<string, string> = {
+      'message-agent': 'send',
+      'open-settings': 'settings',
+      'stop-agent': 'square',
+      'resume-agent': 'play',
+      'detail-change-model': 'edit',
+      'edit-agent': 'edit',
+      'delete-agent': 'trash',
+    };
+    assert.deepEqual(bar.children.map((b) => b.dataset['action']), Object.keys(expectedIcons));
+    for (const b of bar.children) {
+      const act = b.dataset['action']!;
+      assert.equal(b.iconOnly, true, `${act} must be iconOnly`);
+      assert.equal(b.size, 'sm', `${act} must be size=sm`);
+      assert.equal(b.textContent, '', `${act} must have no textContent`);
+      assert.equal(b.children.length, 1, `${act} must contain only its icon`);
+      assert.equal(b.children[0]!.tagName, 'IMP-ICON');
+      assert.equal(b.children[0]!.getAttribute('name'), expectedIcons[act]);
+      assert.equal(b.children[0]!.getAttribute('aria-hidden'), 'true');
+      assert.ok(b.getAttribute('aria-label'), `${act} needs initial aria-label`);
+      assert.equal(b.title, b.getAttribute('aria-label'));
+    }
+
+    type DetailModel = Parameters<typeof view.update>[0];
+    const mkModel = (over: Partial<DetailModel> = {}): DetailModel => ({
+      kind: 'ready', key: 'lead', id: 'lead', state: 'working', statusLabel: 'Working', statusText: 'Working',
+      statusTone: 'ok', avatarStatus: 'online', avatar: '', role: 'lead', model: 'm1', host: '',
+      workspace: '', cwd: '', cwdCompact: '', lastSeenMs: null, retired: false, historicalOnly: false,
+      forkOf: '', attentionTone: 'info', attentionText: '', workingOn: [], workingEmptyText: 'Idle',
+      activity: [], ...over,
+    });
+    const visible = () => bar.children.filter((b) => !b.hidden).map((b) => b.dataset['action']);
+    const btn = (act: string) => bar.querySelector(`[data-action="${act}"]`)!;
+
+    const lead = mkModel();
+    const stopState = { id: 'lead', action: 'stop' as const, reason: 'running' as const, ephemeral: false, midTurn: false };
+    view.update(lead, 2_000);
+    bound.sync(lead, stopState, 2_000);
+    assert.equal(bar.hidden, false);
+    assert.deepEqual(visible(), ['message-agent', 'stop-agent', 'edit-agent', 'delete-agent']);
+    assert.equal(btn('message-agent').getAttribute('aria-label'), 'Message @lead');
+    assert.equal(btn('stop-agent').getAttribute('aria-label'), 'Stop @lead');
+    assert.equal(btn('edit-agent').getAttribute('aria-label'), 'Edit @lead');
+    assert.equal(btn('delete-agent').getAttribute('aria-label'), 'Delete @lead');
+    for (const act of visible()) assert.equal(btn(act!).title, btn(act!).getAttribute('aria-label'));
+    assert.equal(btn('stop-agent').tone, 'warn');
+    assert.equal(btn('resume-agent').variant, 'primary');
+    assert.equal(btn('delete-agent').tone, 'danger');
+
+    // Keyboard/pointer imp-action dispatches callbacks; pending Stop updates aria-label/title without adding text.
+    const before = [...bar.children];
+    btn('message-agent').emit('imp-action');
+    btn('edit-agent').emit('imp-action');
+    btn('delete-agent').emit('imp-action');
+    btn('stop-agent').emit('imp-action');
+    assert.deepEqual(hits, ['msg:lead', 'edit:lead', 'del:lead']);
+    view.update(lead, 2_000);
+    bound.sync(lead, stopState, 2_000);
+    assert.equal(btn('stop-agent').loading, true);
+    assert.equal(btn('stop-agent').disabled, true);
+    assert.equal(btn('stop-agent').getAttribute('aria-label'), 'Stopping @lead');
+    assert.equal(btn('stop-agent').title, 'Stopping @lead');
+    assert.equal(btn('stop-agent').children.length, 1);
+    before.forEach((el, i) => assert.strictEqual(bar.children[i], el));
+
+    // Historical/retired hides empty bar; stopped ephemeral shows only Resume.
+    const hist = mkModel({ key: 'worker-t-9', id: 'worker-t-9', retired: true, historicalOnly: true });
+    view.update(hist, 2_000);
+    bound.sync(hist, { id: 'worker-t-9', action: 'none', reason: 'none', ephemeral: true, midTurn: false }, 2_000);
+    assert.deepEqual(visible(), []);
+    assert.equal(bar.hidden, true);
+    bound.sync(hist, { id: 'worker-t-9', action: 'resume', reason: 'stopped', ephemeral: true, midTurn: false }, 2_000);
+    assert.deepEqual(visible(), ['resume-agent']);
+    assert.equal(bar.hidden, false);
+    assert.equal(btn('resume-agent').getAttribute('aria-label'), 'Resume @worker-t-9');
+    assert.equal(btn('resume-agent').title, 'Resume @worker-t-9');
+
+    // Pool profile shows icon-only Stop/Resume + Change model + Delete (without text labels);
+    // read-only pool keeps Delete visible but disabled; human-self shows only Settings.
+    const pool = mkModel({ key: 'pool:reviewer', id: 'reviewer', role: 'reviewer', isPool: true, poolWritable: true });
+    const poolStop = { id: 'pool:reviewer', action: 'stop' as const, reason: 'running' as const, ephemeral: true, isPool: true, midTurn: true, workHint: '1/20 active instance' };
+    view.update(pool, 2_000);
+    bound.sync(pool, poolStop, 2_000);
+    assert.deepEqual(visible(), ['stop-agent', 'detail-change-model', 'delete-agent']);
+    assert.equal(btn('stop-agent').getAttribute('aria-label'), 'Stop @reviewer');
+    assert.equal(btn('stop-agent').title, 'Stop @reviewer');
+    assert.equal(btn('detail-change-model').title, 'Change model');
+    assert.equal(btn('delete-agent').getAttribute('aria-label'), 'Delete @reviewer');
+    assert.equal(btn('delete-agent').disabled, false);
+    btn('delete-agent').emit('imp-action');
+    assert.equal(hits[hits.length - 1], 'del:pool:reviewer');
+    const poolStopped = mkModel({ key: 'pool:reviewer', id: 'reviewer', role: 'reviewer', isPool: true, poolWritable: false, poolModelEditable: false, poolReadonlyReason: 'config file is read-only', state: 'offline', statusText: 'Stopped · 0/20' });
+    const poolResume = { id: 'pool:reviewer', action: 'resume' as const, reason: 'stopped' as const, ephemeral: true, isPool: true, midTurn: false };
+    view.update(poolStopped, 2_000);
+    bound.sync(poolStopped, poolResume, 2_000);
+    assert.deepEqual(visible(), ['resume-agent', 'delete-agent']);
+    assert.equal(btn('resume-agent').getAttribute('aria-label'), 'Resume @reviewer');
+    assert.equal(btn('delete-agent').disabled, true);
+    assert.match(btn('delete-agent').title, /config file is read-only/);
+    const hitsBefore = hits.length;
+    btn('delete-agent').emit('imp-action');
+    assert.equal(hits.length, hitsBefore);
+    // Pool badge stays visible when stopped (unlike retired ephemeral worker badge).
+    assert.equal(root.querySelector('[data-part="retired-badge"]')!.hidden, false);
+    const self = mkModel({ key: 'alice', id: 'alice', isHuman: true, isSelf: true });
+    view.update(self, 2_000);
+    bound.sync(self, null, 2_000);
+    assert.deepEqual(visible(), ['open-settings']);
+    assert.equal(btn('open-settings').title, 'Settings');
+    ac.abort();
+  });
+
+  it('restores pool:*, standing, and stopped ephemeral Stop/Resume/Delete actions with row-menu parity (task-198)', async () => {
+    const lc = await import('../agent_lifecycle.ts');
+    const crudMod = await import('../agent_crud.ts');
+    const rpMod = await import('../role_pool.ts');
+
+    const mkPoolSnap = (over: Record<string, unknown> = {}) => rpMod.parseRolePools({
+      enabled: true,
+      paused: false,
+      paused_by_external_override: false,
+      config_writable: true,
+      pools: [{
+        role: 'reviewer',
+        lifecycle: 'scoped',
+        scope: 'task',
+        binding: 'task_review',
+        active_count: 1,
+        max_concurrent: 20,
+        active_principals: ['reviewer-task-155-a3'],
+        effective_model: 'm-rev',
+        workspace_mode: 'inherit',
+        paused: false,
+        config_writable: true,
+        model_editable: true,
+        ...over,
+      }],
+    });
+
+    // 1. pool:reviewer active -> stop (midTurn); stopped -> resume (with Stopped · 0/20 row & status:paused match);
+    //    same-named standing agent:reviewer stays isolated from pool:reviewer.
+    const activeSnap = mkPoolSnap();
+    const activeRow = swarm.projectRolePoolRows(activeSnap, [], { actorsComplete: false })[0]!;
+    const standingRev = mkAgent({ id: 'reviewer', nodeId: 'agent:reviewer', role: 'reviewer', state: 'idle', stateLabel: 'Idle' })!;
+    const standingRevNode = mkNode('agent:reviewer', ['actor', 'agent', 'role:reviewer', 'standing'], { spec: { role: 'reviewer' }, meta: {} });
+    const poolRunLc = lc.resolveRosterLifecycle('pool:reviewer', {
+      baseAgents: [standingRev], poolRows: [activeRow], actorNodes: [standingRevNode],
+      taskNodes: [], liveAgentIds: new Set(['reviewer']), rolePools: activeSnap,
+    });
+    assert.equal(poolRunLc.id, 'pool:reviewer');
+    assert.equal(poolRunLc.action, 'stop');
+    assert.equal(poolRunLc.isPool, true);
+    assert.equal(poolRunLc.midTurn, true);
+    assert.equal(poolRunLc.workHint, '1/20 active instance');
+    const actorRevLc = lc.resolveRosterLifecycle('reviewer', {
+      baseAgents: [standingRev], poolRows: [activeRow], actorNodes: [standingRevNode],
+      taskNodes: [], liveAgentIds: new Set(['reviewer']), rolePools: activeSnap,
+    });
+    assert.equal(actorRevLc.id, 'reviewer');
+    assert.equal(actorRevLc.isPool, undefined);
+    assert.equal(actorRevLc.action, 'stop');
+    assert.equal(actorRevLc.midTurn, false);
+
+    const stoppedSnap = mkPoolSnap({ stopped: true, paused: true, pause_reason: 'Stopped by operator', active_count: 0, active_principals: [] });
+    const stoppedRow = swarm.projectRolePoolRows(stoppedSnap, [], { actorsComplete: false })[0]!;
+    assert.equal(stoppedRow.state, 'offline');
+    assert.equal(stoppedRow.stateLabel, 'Stopped · 0/20');
+    assert.equal(stoppedRow.attention, false);
+    assert.equal(rpMod.formatAgentWorkLine(stoppedRow).text, 'Stopped · 0/20');
+    assert.deepEqual(swarm.filterAgents([stoppedRow], 'all', 'status:paused').map((r) => r.nodeId), ['pool:reviewer']);
+    const poolStopLc = lc.resolveAgentLifecycle({ id: 'pool:reviewer', agent: stoppedRow, isPool: true, taskNodes: [], rolePools: stoppedSnap });
+    assert.equal(poolStopLc.action, 'resume');
+    assert.equal(poolStopLc.reason, 'stopped');
+    assert.equal(poolStopLc.pauseWarning, undefined);
+
+    // 2. Stopped ephemeral worker & reviewer with persisted actor nodes stay resumable & deletable in detail.
+    const inRevTask = mkNode('t-rev', ['task', 'status:in_review'], { status: 'in_review', dispatched_worker: 'worker-t-rev' });
+    const stoppedRevNode = mkNode('agent:reviewer-t-rev', ['actor', 'agent', 'ephemeral', 'ephemeral_for:t-rev', 'role:reviewer', 'offline'], {
+      spec: { role: 'reviewer', model: 'm-rev' },
+      meta: { ephemeral: true, ephemeral_for: 't-rev', pool_role: 'reviewer', pool_binding: 'task_review', manually_stopped: true },
+    });
+    const stoppedWorkTask = mkNode('t-w', ['task', 'status:blocked', 'parked'], {
+      status: 'blocked', parked_stage: 'stopped', dispatched_worker: 'worker-t-w',
+    });
+    const stoppedWorkNode = mkNode('agent:worker-t-w', ['actor', 'agent', 'ephemeral', 'ephemeral_for:t-w', 'role:worker', 'offline'], {
+      spec: { role: 'worker', model: 'm-w' },
+      meta: { ephemeral: true, ephemeral_for: 't-w', manually_stopped: true },
+    });
+    const resumable = lc.projectResumableWorkerRows([stoppedRevNode, stoppedWorkNode], [inRevTask, stoppedWorkTask], [], new Set());
+    assert.deepEqual(resumable.map((r) => r.id).sort(), ['reviewer-t-rev', 'worker-t-w']);
+    const rawDet = agentDetailMod.projectAgentDetail({
+      requested: 'worker-t-w', agents: [], actorNodes: [stoppedWorkNode], taskAndReviewNodes: [stoppedWorkTask],
+      messagesById: new Map(), edges: [], loading: false, offline: false,
+    });
+    assert.equal(rawDet.retired, true);
+    assert.equal(rawDet.historicalOnly, false);
+    const workLc = lc.resolveAgentLifecycle({ id: 'worker-t-w', rawNode: stoppedWorkNode, taskNodes: [stoppedWorkTask] });
+    const decDet = lc.decorateDetailForLifecycle(rawDet, workLc, undefined, 5_000);
+    assert.equal(decDet.retired, false);
+    assert.equal(decDet.statusText, 'Stopped');
+
+    // 3. HTTP client routes pool:<role> stop/resume/delete to /api/roles/pools/{role}* and parses snapshot.
+    const calls: Array<{ method: string; url: string; body: string }> = [];
+    const rawStopped = {
+      enabled: true, paused: false, paused_by_external_override: false, config_writable: true,
+      pools: [{ role: 'reviewer', lifecycle: 'scoped', scope: 'task', binding: 'task_review', active_count: 0, max_concurrent: 20, stopped: true, paused: true, pause_reason: 'hold', config_writable: true, model_editable: true }],
+    };
+    const rawEmpty = { enabled: true, paused: false, paused_by_external_override: false, config_writable: true, pools: [] };
+    const api = crudMod.createHttpAgentsApi({
+      getStoreId: () => 'alt',
+      fetch: (async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        const u = String(url);
+        calls.push({ method, url: u, body: String(init?.body ?? '') });
+        if (method === 'DELETE') {
+          return new Response(JSON.stringify({ ok: true, deleted: true, was_active: true, snapshot: rawEmpty }), { status: 200 });
+        }
+        const isResume = u.includes('/resume');
+        return new Response(JSON.stringify({
+          ok: true, principal: 'pool:reviewer', action: isResume ? 'resume' : 'stop',
+          ephemeral: true, already_in_state: false, stopped: !isResume, paused: !isResume,
+          paused_by_external_override: false, snapshot: rawStopped,
+        }), { status: isResume ? 200 : 202 });
+      }) as typeof fetch,
+    });
+    const sr = await api.stopAgent!('pool:reviewer', { reason: 'hold' });
+    assert.equal(sr.ok && sr.data.snapshot?.pools[0]?.stopped, true);
+    assert.match(calls[0]!.url, /\/api\/roles\/pools\/reviewer\/stop\?store_id=alt$/);
+    const rr = await api.resumeAgent!('pool:reviewer');
+    assert.equal(rr.ok && rr.data.action, 'resume');
+    assert.match(calls[1]!.url, /\/api\/roles\/pools\/reviewer\/resume\?store_id=alt$/);
+    const dr = await api.deleteAgent('pool:reviewer', { force: true });
+    assert.equal(dr.ok && dr.data.snapshot?.pools.length, 0);
+    assert.match(calls[2]!.url, /\/api\/roles\/pools\/reviewer\?force=true&store_id=alt$/);
+
+    // 4. End-to-end controller: pool stop confirm, snapshot-settled toggle, pool delete force gate,
+    //    row-menu parity, and root-supervisor disabled Stop.
+    class FakeEl {
+      readonly tagName: string;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly children: FakeEl[] = [];
+      readonly listeners = new Map<string, Array<() => void>>();
+      className = ''; parentNode: FakeEl | null = null;
+      hidden = false; disabled = false; loading = false; open = false; checked = false; wrap = false; iconOnly = false;
+      textContent = ''; title = ''; description = ''; size = ''; variant = ''; tone = ''; value = ''; label = ''; hint = ''; error = '';
+      placeholder = ''; placement = ''; direction = ''; gap = ''; align = ''; justify = ''; axis = ''; name = ''; src = '';
+      status: string | undefined; id = ''; type = ''; tabIndex = 0; scrollTop = 0; rows = 0;
+      anchor: unknown = null; items: Array<Record<string, unknown>> = []; options: unknown[] = [];
+      constructor(tag: string, text = '') { this.tagName = tag.toUpperCase(); this.textContent = text; }
+      get firstElementChild(): FakeEl | null { return this.children.find((c) => c.tagName !== '#TEXT') ?? null; }
+      get childNodes(): FakeEl[] { return this.children; }
+      get nextSibling(): FakeEl | null {
+        if (!this.parentNode) return null;
+        return this.parentNode.children[this.parentNode.children.indexOf(this) + 1] ?? null;
+      }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      closest(): null { return null; }
+      show(a: unknown): void { this.anchor = a; this.open = true; }
+      hide(): void { this.open = false; }
+      appendChild(c: FakeEl): FakeEl { c.parentNode = this; this.children.push(c); return c; }
+      append(...cs: Array<FakeEl | string>): void { for (const c of cs) this.appendChild(typeof c === 'string' ? new FakeEl('#text', c) : c); }
+      replaceChildren(...cs: Array<FakeEl | string>): void { this.children.length = 0; this.append(...cs); }
+      insertBefore(c: FakeEl, ref: FakeEl | null): FakeEl {
+        c.parentNode = this;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, c); else this.children.push(c);
+        return c;
+      }
+      remove(): void {
+        if (!this.parentNode) return;
+        const i = this.parentNode.children.indexOf(this);
+        if (i >= 0) this.parentNode.children.splice(i, 1);
+      }
+      addEventListener(t: string, fn: () => void): void {
+        const list = this.listeners.get(t) ?? []; list.push(fn); this.listeners.set(t, list);
+      }
+      emit(t: string): void { for (const fn of this.listeners.get(t) ?? []) fn(); }
+      querySelector(sel: string): FakeEl | null {
+        for (const c of this.children) {
+          if (sel.startsWith('.') && c.className === sel.slice(1)) return c;
+          const m = /^\[data-([a-z-]+)="([^"]+)"\]$/.exec(sel);
+          if (m && c.dataset[m[1]!] === m[2]) return c;
+          const sub = c.querySelector(sel);
+          if (sub) return sub;
+        }
+        return null;
+      }
+    }
+    const created: FakeEl[] = [];
+    const doc = {
+      createElement: (t: string) => { const e = new FakeEl(t); created.push(e); return e; },
+      createTextNode: (s: string) => new FakeEl('#text', s),
+    } as unknown as Document;
+    const ac = new AbortController();
+    const settled: string[] = [];
+    const deleted: string[] = [];
+    const toasts: string[] = [];
+    calls.length = 0;
+    const lcCtrl = lc.createAgentLifecycleController(doc, ac.signal, {
+      api, now: () => 5_000,
+      onSettled: (d) => settled.push(`${d.principal}:${d.action}:${Boolean(d.snapshot)}`),
+      notify: (tone, msg) => toasts.push(`${tone}:${msg}`),
+    });
+    const crud = crudMod.createAgentCrudController(doc, ac.signal, {
+      api,
+      getCatalog: () => crudMod.EMPTY_MODEL_CATALOG,
+      refreshCatalog: async () => crudMod.EMPTY_MODEL_CATALOG,
+      getExistingIds: () => [],
+      onUpserted: () => {},
+      onDeleted: (id, _v, res) => deleted.push(`${id}:${res.snapshot?.pools.length ?? -1}`),
+      onInspect: () => {},
+      onMention: () => {},
+      onOpenQuota: () => {},
+      getLifecycleMenuItems: (ag) => lcCtrl.menuItems(ag.state === 'offline' ? poolStopLc : poolRunLc),
+    });
+    const view = agentDetailMod.createAgentDetailView(doc, ac.signal, {
+      onBack: () => {}, onMessage: () => {}, onOpenModel: () => {}, onOpenTarget: () => {},
+      onChangeModel: () => {}, onEdit: () => {},
+      onDelete: (id) => { if (id === 'pool:reviewer') crud.openDelete(activeRow, null); },
+    });
+    const bound = lcCtrl.attachDetail(view.element);
+    const bar = (view.element as unknown as FakeEl).querySelector('[data-part="detail-actions"]')!;
+    const vis = () => bar.children.filter((b) => !b.hidden).map((b) => b.dataset['action']);
+
+    // Persisted stopped ephemeral worker shows Message, Resume, Edit, Delete.
+    view.update(decDet, 5_000);
+    bound.sync(decDet, workLc, 5_000);
+    assert.deepEqual(vis(), ['message-agent', 'resume-agent', 'edit-agent', 'delete-agent']);
+
+    // Root supervisor shows disabled Stop and does not invoke HTTP on imp-action.
+    const rootLc = lc.resolveAgentLifecycle({ id: 'lead', agent: mkAgent({ id: 'lead', role: 'lead' }), taskNodes: [] });
+    const leadDet = { ...decDet, key: 'lead', id: 'lead', role: 'lead', state: 'working' as const, statusText: 'Working' };
+    view.update(leadDet, 5_000);
+    bound.sync(leadDet, rootLc, 5_000);
+    assert.deepEqual(vis(), ['message-agent', 'stop-agent', 'edit-agent', 'delete-agent']);
+    assert.equal(bar.querySelector('[data-action="stop-agent"]')!.disabled, true);
+    bar.querySelector('[data-action="stop-agent"]')!.emit('imp-action');
+    assert.equal(calls.length, 0);
+    assert.equal((lcCtrl.menuItems(rootLc)[0] as { disabled?: boolean }).disabled, true);
+
+    // Pool stop confirms active instance, sends POST /api/roles/pools/reviewer/stop, clears pending on snapshot.
+    const poolDet = agentDetailMod.projectAgentDetail({
+      requested: 'pool:reviewer', agents: [], actorNodes: [], taskAndReviewNodes: [],
+      messagesById: new Map(), edges: [], loading: false, offline: false, rolePools: activeSnap, actorsComplete: false,
+    });
+    view.update(poolDet, 5_000);
+    bound.sync(poolDet, poolRunLc, 5_000);
+    bar.querySelector('[data-action="stop-agent"]')!.emit('imp-action');
+    const stopDlg = created.find((e) => e.dataset['part'] === 'agent-stop-dialog')!;
+    assert.equal(stopDlg.open, true);
+    assert.equal(stopDlg.title, 'Stop @reviewer pool?');
+    assert.equal(calls.length, 0);
+    created.find((e) => e.dataset['action'] === 'confirm-stop-agent')!.emit('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.length, 1);
+    assert.match(calls[0]!.url, /\/api\/roles\/pools\/reviewer\/stop/);
+    assert.deepEqual(settled, ['pool:reviewer:stop:true']);
+    assert.equal(lcCtrl.overlay.peek().size, 0);
+    assert.match(toasts[0] ?? '', /^ok:Stopped @reviewer pool/);
+
+    // Pool delete requires active-instance force confirmation, then calls DELETE /api/roles/pools/reviewer?force=true.
+    bar.querySelector('[data-action="delete-agent"]')!.emit('imp-action');
+    const delDlg = created.find((e) => e.dataset['part'] === 'agent-delete-dialog')!;
+    const delConfirm = created.find((e) => e.dataset['action'] === 'confirm-delete-agent')!;
+    const delForce = created.find((e) => e.dataset['part'] === 'confirm-active')!;
+    assert.equal(delDlg.open, true);
+    assert.equal(delDlg.title, 'Delete @reviewer pool?');
+    assert.equal(delConfirm.disabled, true);
+    delConfirm.emit('click');
+    assert.equal(calls.length, 1);
+    delForce.checked = true;
+    delForce.emit('imp-change');
+    assert.equal(delConfirm.disabled, false);
+    delConfirm.emit('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]!.method, 'DELETE');
+    assert.match(calls[1]!.url, /\/api\/roles\/pools\/reviewer\?force=true/);
+    assert.deepEqual(deleted, ['pool:reviewer:0']);
+
+    // Pool row menu parity (active writable vs stopped read-only).
+    const menu = created.find((e) => e.dataset['part'] === 'agent-row-menu')!;
+    crud.openRowMenu(new FakeEl('button') as unknown as HTMLElement, activeRow, null);
+    assert.deepEqual(menu.items.map((i) => i['id']).filter(Boolean), ['inspect', 'stop', 'model', 'quota', 'delete']);
+    const roRow = { ...stoppedRow, poolWritable: false, poolModelEditable: false };
+    crud.openRowMenu(new FakeEl('button') as unknown as HTMLElement, roRow, null);
+    assert.deepEqual(menu.items.map((i) => i['id']).filter(Boolean), ['inspect', 'resume', 'quota', 'delete']);
+    assert.equal(menu.items.find((i) => i['id'] === 'delete')?.['disabled'], true);
+    ac.abort();
+  });
+});
+
 describe('Cross-session live sync, optimistic reconciliation & resume (task-9)', () => {
   const flush = async (): Promise<void> => {
     for (let i = 0; i < 6; i++) await Promise.resolve();
@@ -5216,7 +6643,9 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
       let focused = 0;
       return {
         hidden: false,
+        open: false,
         value: '',
+        triggerElement: null as { focus: () => void } | null,
         dataset: {} as Record<string, string>,
         events,
         get focused() { return focused; },
@@ -5244,7 +6673,7 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     const tools = mkEl();
     const addBtn = mkEl();
     addBtn.dataset['action'] = 'add-agent';
-    const filterInput = mkEl();
+    const filterBox = mkEl();
     const triggerBtn = mkEl();
     let currentQ = '';
     const sync = createAgentsTopbarSync({
@@ -5252,7 +6681,7 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
       bar: bar as never,
       tools: tools as never,
       addBtn: addBtn as never,
-      filterInput: filterInput as never,
+      filterBox: filterBox as never,
       signal: ac.signal,
       getQuery: () => currentQ,
       onAdd: () => {},
@@ -5269,7 +6698,9 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     const actions0 = wrap.events[0]!['actions'] as Array<{
       id: string;
       pressed?: boolean;
+      expanded?: boolean;
       indicator?: boolean;
+      onActivate?: () => void;
       onTriggerChange?: (el: unknown) => void;
     }>;
     assert.deepEqual(actions0.map((a) => a.id), ['filter', 'add-agent']);
@@ -5280,73 +6711,347 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     sync.syncRoster('');
     assert.equal(wrap.events.length, 1, 'identical roster state does not re-dispatch');
 
-    // Deep-linked / active query auto-expands the filter row and sets the active indicator without tabs.
+    // Deep-linked / active query keeps the docked box collapsed in shell (page-search omnibox owns UI)
+    // while lighting the active indicator without tabs (task-220).
     currentQ = 'status:attention';
-    filterInput.value = currentQ;
+    filterBox.value = currentQ;
     sync.syncRoster(currentQ);
-    assert.equal(tools.hidden, false);
-    assert.equal(bar.hidden, false);
+    assert.equal(filterBox.open, false);
+    assert.equal(filterBox.hidden, true);
+    assert.equal(filterBox.triggerElement, triggerBtn);
+    assert.equal(tools.hidden, true);
+    assert.equal(bar.hidden, true);
     assert.equal(wrap.events.length, 2);
     assert.equal(wrap.events[1]!['tabs'], null);
-    const actions1 = wrap.events[1]!['actions'] as Array<{ pressed?: boolean; indicator?: boolean }>;
-    assert.equal(actions1[0]!.pressed, true);
+    const actions1 = wrap.events[1]!['actions'] as Array<{ pressed?: boolean; expanded?: boolean; indicator?: boolean }>;
+    assert.equal(actions1[0]!.pressed, false);
+    assert.equal(actions1[0]!.expanded, false);
     assert.equal(actions1[0]!.indicator, true);
 
-    // Clearing an auto-expanded input via imp-input (even without a prior focusin, e.g. unfocused × click
-    // or headless Escape) keeps it open until a second Escape dismisses it back to the toggle.
+    // Tab/detail round-trip and external clear while hidden never pop the docked box open.
+    sync.syncRoster('');
+    sync.syncRoster(currentQ);
+    assert.equal(filterBox.open, false);
+    assert.equal(bar.hidden, true);
+    sync.syncDetail();
+    sync.syncRoster(currentQ);
+    assert.equal(filterBox.open, false);
+    assert.equal(bar.hidden, true);
+    assert.equal((wrap.events.at(-1)!['actions'] as Array<{ indicator?: boolean }>)[0]!.indicator, true);
     currentQ = '';
-    filterInput.value = '';
-    filterInput.fire('imp-input', { detail: { value: '' } });
+    filterBox.value = '';
+    filterBox.fire('imp-clear', { detail: { value: '', reason: 'button' } });
+    filterBox.fire('imp-input', { detail: { value: '' } });
     sync.syncRoster('');
-    assert.equal(tools.hidden, false, 'search stays open after clearing query via imp-input');
-    let stopped = false;
-    filterInput.fire('keydown', { key: 'Escape', stopPropagation: () => { stopped = true; } });
-    assert.equal(stopped, true);
-    assert.equal(triggerBtn.focused, 1, 'Escape on empty search restores focus to topbar trigger');
+    assert.equal(filterBox.open, false, 'external clear on hidden box must not latch it open');
+    assert.equal(tools.hidden, true);
+    assert.equal(bar.hidden, true);
+    assert.equal((wrap.events.at(-1)!['actions'] as Array<{ indicator?: boolean }>)[0]!.indicator, false);
+
+    // Explicit fallback onActivate() opens the box; clearing/focusing while open stays latched until imp-close,
+    // and entering detail resets a manual open latch.
+    currentQ = 'status:working';
+    filterBox.value = currentQ;
+    actions0[0]!.onActivate?.();
+    sync.syncRoster(currentQ);
+    assert.equal(filterBox.open, true);
+    assert.equal(tools.hidden, false);
+    filterBox.fire('focusin');
+    currentQ = '';
+    filterBox.value = '';
+    filterBox.fire('imp-input', { detail: { value: '' } });
     sync.syncRoster('');
+    assert.equal(tools.hidden, false, 'open search stays open after clearing query via imp-input');
+    let prevented = false;
+    filterBox.fire('imp-close', { detail: { reason: 'escape' }, preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, false);
+    sync.syncRoster('');
+    assert.equal(filterBox.open, false);
     assert.equal(tools.hidden, true);
     assert.equal(bar.hidden, true);
 
-    // Focusing an auto-expanded input also latches it open across query clear.
-    currentQ = 'status:working';
-    filterInput.value = currentQ;
-    sync.syncRoster(currentQ);
-    filterInput.fire('focusin');
-    currentQ = '';
-    filterInput.value = '';
+    actions0[0]!.onActivate?.();
     sync.syncRoster('');
-    assert.equal(tools.hidden, false, 'focused search stays open after clearing query');
-    filterInput.fire('keydown', { key: 'Escape', stopPropagation: () => {} });
-    sync.syncRoster('');
-    assert.equal(tools.hidden, true);
-
+    assert.equal(filterBox.open, true);
     sync.syncDetail();
+    assert.equal(filterBox.open, false);
+    assert.equal(filterBox.hidden, true);
     const last = wrap.events[wrap.events.length - 1]!;
     assert.equal(last['tabs'], null);
     assert.deepEqual(last['actions'], []);
+    sync.syncRoster('status:working');
+    assert.equal(filterBox.open, false, 'detail resets manual open latch before roster return');
+    assert.equal(bar.hidden, true);
 
     // Standalone: keeps in-body search filter and add button visible with zero topbar events.
     const sWrap = mkEl(false);
     const sBar = mkEl();
     const sTools = mkEl();
     const sAdd = mkEl();
+    const sBox = mkEl();
     const sSync = createAgentsTopbarSync({
       wrap: sWrap as never,
       bar: sBar as never,
       tools: sTools as never,
       addBtn: sAdd as never,
-      filterInput: mkEl() as never,
+      filterBox: sBox as never,
       signal: ac.signal,
       getQuery: () => '',
       onAdd: () => {},
     });
     sSync.syncRoster('');
     assert.equal(sWrap.dataset['inShell'], 'false');
+    assert.equal(sBox.open, true);
     assert.equal(sTools.hidden, false);
     assert.equal(sBar.hidden, false);
     assert.equal(sAdd.hidden, false);
     assert.equal(sAdd.dataset['action'], 'add-agent');
     assert.equal(sWrap.events.length, 0);
+    let standalonePrevented = false;
+    sBox.fire('imp-close', { detail: { reason: 'escape' }, preventDefault: () => { standalonePrevented = true; } });
+    assert.equal(standalonePrevented, true, 'standalone filter box cannot collapse on Escape');
+    ac.abort();
+  });
+
+  it('composes Chat Unread/Working shortcuts + query, linked task/goal Working detection, and topbar sync (task-70)', async () => {
+    const {
+      buildChatFilterShortcuts,
+      collectWorkingRootIds,
+      createFeedTopbarSync,
+      describeEmptyChatFilter,
+      filterChatMessages,
+      isActiveWorkNode,
+      isRootMessageUnread,
+      parseChatFilter,
+      serializeChatFilter,
+    } = await import('../agent_sync.ts');
+    const { projectStoreGraph } = pureGraph;
+
+    // URL ?filter= parsing & canonical serialization.
+    assert.deepEqual(parseChatFilter(''), { unread: false, working: false, waiting: false });
+    assert.deepEqual(parseChatFilter('working, UNREAD, bogus'), { unread: true, working: true, waiting: false });
+    assert.deepEqual(parseChatFilter('waiting, working, unread'), { unread: true, working: true, waiting: true });
+    assert.equal(serializeChatFilter({ unread: true, working: false, waiting: false }), 'unread');
+    assert.equal(serializeChatFilter({ unread: false, working: true, waiting: false }), 'working');
+    assert.equal(serializeChatFilter({ unread: false, working: false, waiting: true }), 'waiting');
+    assert.equal(serializeChatFilter({ unread: true, working: true, waiting: false }), 'unread,working');
+    assert.equal(serializeChatFilter({ unread: true, working: true, waiting: true }), 'unread,working,waiting');
+    assert.equal(serializeChatFilter({ unread: false, working: false, waiting: false }), '');
+
+    const mkNode = (id: string, tags: string[], body: Record<string, unknown>, seq = 1): NodeRecord => ({
+      id, tags, body: body as never, version: 1, updatedAt: seq * 1000, seq,
+    } as unknown as NodeRecord);
+
+    // Active vs terminal task/goal nodes.
+    const activeTask = mkNode('task-1', ['task', 'status:in_progress'], { status: 'in_progress', thread_id: 'm-task' });
+    const doneTask = mkNode('task-2', ['task', 'status:done'], { status: 'done', thread_id: 'm-done' });
+    const activeGoal = mkNode('goal-1', ['goal', 'status:active'], { status: 'active' });
+    const shippedGoal = mkNode('goal-2', ['goal', 'status:shipped'], { status: 'shipped', origin_message_id: 'm-done' });
+    assert.equal(isActiveWorkNode(activeTask), true);
+    assert.equal(isActiveWorkNode(doneTask), false);
+    assert.equal(isActiveWorkNode(activeGoal), true);
+    assert.equal(isActiveWorkNode(shippedGoal), false);
+
+    const msgNodes: NodeRecord[] = [
+      mkNode('m-read', ['message'], { from: 'agent:lead', text: 'old note @worker', seq: 1, created_at: 1000 }, 1),
+      mkNode('m-unread', ['message'], { from: 'agent:worker', text: 'fresh update', seq: 5, created_at: 5000 }, 5),
+      mkNode('m-self', ['message'], { from: 'human:alice', text: 'my own msg', seq: 6, created_at: 6000 }, 6),
+      mkNode('m-reply-unread', ['message'], { from: 'agent:lead', text: 'thread root', seq: 2, created_at: 2000 }, 2),
+      mkNode('m-live', ['message'], { from: 'human:alice', text: 'ping @worker', seq: 3, created_at: 3000 }, 3),
+      mkNode('m-task', ['message'], { from: 'human:alice', text: 'fix header', seq: 4, created_at: 4000 }, 4),
+      mkNode('m-goal', ['message'], { from: 'human:alice', text: 'ship goals', seq: 4, created_at: 4100 }, 4),
+      mkNode('m-done', ['message'], { from: 'human:alice', text: 'already done', seq: 2, created_at: 2100 }, 2),
+    ];
+    const graph = projectStoreGraph(msgNodes, [], { selfId: 'alice' });
+    const unreadReplies = new Map<string, number>([['m-reply-unread', 2]]);
+    const unreadIds = new Set(
+      graph.omniMessages.filter((m) => isRootMessageUnread(m, 4, 'alice', unreadReplies)).map((m) => m.id),
+    );
+    assert.deepEqual([...unreadIds].sort(), ['m-reply-unread', 'm-unread']);
+
+    const edges: EdgeRecord[] = [{ src: 'goal-1', kind: 'derived_from', dst: 'node:m-goal' } as unknown as EdgeRecord];
+    const workingIds = collectWorkingRootIds({
+      messages: graph.omniMessages,
+      messagesById: graph.messagesById,
+      repliesByRoot: graph.repliesByRoot,
+      activeThreadIds: new Set(['m-live']),
+      workNodes: [activeTask, doneTask, activeGoal, shippedGoal],
+      edges,
+    });
+    assert.deepEqual([...workingIds].sort(), ['m-goal', 'm-live', 'm-task']);
+
+    const idsOf = (q: string, s: { unread: boolean; working: boolean; waiting?: boolean }) =>
+      filterChatMessages(graph.omniMessages, q, { ...s, waiting: Boolean(s.waiting) }, { repliesByRoot: graph.repliesByRoot, unreadIds, workingIds })
+        .map((m) => m.id).sort();
+
+    assert.deepEqual(idsOf('', { unread: true, working: false }), ['m-reply-unread', 'm-unread']);
+    assert.deepEqual(idsOf('', { unread: false, working: true }), ['m-goal', 'm-live', 'm-task']);
+    // Both shortcuts compose as OR (unread || working).
+    assert.deepEqual(idsOf('', { unread: true, working: true }), ['m-goal', 'm-live', 'm-reply-unread', 'm-task', 'm-unread']);
+    // Query alone and shortcut(s) + query compose as AND.
+    assert.deepEqual(idsOf('@worker', { unread: false, working: false }), ['m-live', 'm-read', 'm-unread']);
+    assert.deepEqual(idsOf('@worker', { unread: true, working: true }), ['m-live', 'm-unread']);
+    assert.deepEqual(idsOf('@worker', { unread: false, working: true }), ['m-live']);
+    assert.deepEqual(idsOf('is:working', { unread: false, working: false }), ['m-goal', 'm-live', 'm-task']);
+    assert.deepEqual(idsOf('is:working @worker', { unread: false, working: false }), ['m-live']);
+    assert.deepEqual(idsOf('nonexistent', { unread: true, working: false }), []);
+
+    // Provenance projection (task-74): includes seeded active derived work and respects effectiveDerivedWork
+    // so an un-shipped mirror auto-goal does not keep a completed task's origin message marked Working.
+    const mirrorGoal = mkNode('goal-wrap', ['goal', 'status:active'], {
+      status: 'active', origin_message_id: 'm-done', origin_task_id: 'task-2',
+    });
+    const derivedByThread = new Map([
+      ['m-done', [
+        { id: 'task-2', kind: 'task' as const, title: 'Done', status: 'done', updatedAt: 1 },
+        { id: 'goal-wrap', kind: 'goal' as const, title: 'Done', status: 'active', originTaskId: 'task-2', updatedAt: 1 },
+      ]],
+      ['m-read', [
+        { id: 'task-seeded', kind: 'task' as const, title: 'Seeded', status: 'in_progress', updatedAt: 1 },
+      ]],
+    ]);
+    const provWorking = collectWorkingRootIds({
+      messages: graph.omniMessages,
+      messagesById: graph.messagesById,
+      repliesByRoot: graph.repliesByRoot,
+      workNodes: [doneTask, mirrorGoal],
+      edges: [{ src: 'goal-wrap', kind: 'derived_from', dst: 'node:m-done' } as unknown as EdgeRecord],
+      derivedByThread,
+    });
+    assert.deepEqual([...provWorking].sort(), ['m-read']);
+
+    assert.equal(describeEmptyChatFilter('', { unread: false, working: true, waiting: false }), 'No messages are currently being worked on.');
+    assert.equal(describeEmptyChatFilter('@worker', { unread: true, working: false, waiting: false }), 'No unread messages matched "@worker".');
+    assert.deepEqual(
+      buildChatFilterShortcuts({ unread: true, working: false, waiting: false }, { unread: 2, working: 0, waiting: 0 }),
+      [
+        { id: 'unread', label: 'Unread', icon: 'inbox', active: true, count: 2 },
+        { id: 'working', label: 'Working', icon: 'bot', active: false },
+        { id: 'waiting', label: 'Waiting on me', icon: 'user', active: false },
+      ],
+    );
+
+    // Chat topbar sync: publishes single top-right filter action, hides on mobile thread, resets when leaving Chat.
+    const ac = new AbortController();
+    const events: Array<Record<string, unknown>> = [];
+    const listeners = new Map<string, Array<(ev: unknown) => void>>();
+    const wrap = {
+      dataset: {} as Record<string, string>,
+      closest: (s: string) => (s === '[data-widget="workbench.shell"]' ? {} : null),
+      dispatchEvent: (ev: Event) => { events.push((ev as CustomEvent<Record<string, unknown>>).detail); return true; },
+    };
+    const bar = { hidden: true };
+    const box = {
+      id: 'swarm-feed-filter-test',
+      open: false,
+      hidden: true,
+      addEventListener: (t: string, fn: (ev: unknown) => void) => {
+        listeners.set(t, [...(listeners.get(t) ?? []), fn]);
+      },
+      focus: () => {},
+    };
+    let active = false;
+    const sync = createFeedTopbarSync({
+      wrap: wrap as never, bar: bar as never, filterBox: box as never, signal: ac.signal, isActive: () => active,
+    });
+    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: false, hideTrigger: false }), false);
+    assert.equal(bar.hidden, true);
+    const a0 = (events[0]!['actions'] as Array<Record<string, unknown>>)[0]!;
+    assert.equal(a0['id'], 'filter');
+    assert.equal(a0['action'], 'toggle-chat-filter');
+    assert.equal(a0['icon'], 'search');
+    assert.equal(a0['indicator'], false);
+
+    // In shell, active/hydrated filter keeps the docked box collapsed and lights only the indicator (task-220).
+    active = true;
+    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: true, hideTrigger: false }), false);
+    assert.equal(box.open, false);
+    assert.equal(bar.hidden, true);
+    const a1 = (events[1]!['actions'] as Array<Record<string, unknown>>)[0]!;
+    assert.equal(a1['indicator'], true);
+    assert.equal(a1['expanded'], false);
+    assert.equal(a1['pressed'], false);
+    assert.equal(a1['active'], false);
+
+    // Mobile full-screen thread clears Chat topbar actions while keeping docked bar hidden.
+    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: false, hideTrigger: true }), false);
+    assert.deepEqual(events[2]!['actions'], []);
+
+    // Shortcut toggle dismisses the Chat filter bar while keeping the topbar active-filter indicator lit.
+    const fire = (t: string, detail: Record<string, unknown>): void => {
+      for (const fn of listeners.get(t) ?? []) fn({ detail, preventDefault: () => {} });
+    };
+    active = false;
+    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: false, hideTrigger: false }), false);
+    (a0['onActivate'] as () => void)();
+    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: false, hideTrigger: false }), true);
+    // Simulate async host route update: sync(false) before sync(true) must stay dismissed.
+    fire('imp-toggle', { id: 'unread', active: true, activeShortcuts: ['unread'], hasActive: true, modality: 'touch' });
+    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: false, hideTrigger: false }), false);
+    active = true;
+    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: false, hideTrigger: false }), false);
+    assert.equal(box.open, false);
+    assert.equal(bar.hidden, true);
+    const dismissedAction = (events.at(-1)!['actions'] as Array<Record<string, unknown>>)[0]!;
+    assert.equal(dismissedAction['expanded'], false);
+    assert.equal(dismissedAction['pressed'], false);
+    assert.equal(dismissedAction['active'], false);
+    assert.equal(dismissedAction['indicator'], true);
+
+    // Reopening via topbar trigger shows the box again; toggling the shortcut off dismisses and clears indicator.
+    (dismissedAction['onActivate'] as () => void)();
+    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: false, hideTrigger: false }), true);
+    assert.equal(bar.hidden, false);
+    fire('imp-toggle', { id: 'unread', active: false, activeShortcuts: [], hasActive: false, modality: 'touch' });
+    active = false;
+    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: false, hideTrigger: false }), false);
+    assert.equal(bar.hidden, true);
+    const clearedAction = (events.at(-1)!['actions'] as Array<Record<string, unknown>>)[0]!;
+    assert.equal(clearedAction['expanded'], false);
+    assert.equal(clearedAction['indicator'], false);
+
+    // Leaving Chat with an active dismissed filter and returning never re-opens the docked box (task-220).
+    active = true;
+    fire('imp-toggle', { id: 'unread', active: true, activeShortcuts: ['unread'], hasActive: true, modality: 'touch' });
+    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: true, hideTrigger: false }), false);
+    active = false;
+    assert.equal(sync.sync({ inChat: false, hasFilter: false, hasUnread: true, hideTrigger: false }), false);
+    assert.equal(box.open, false);
+    assert.equal(bar.hidden, true);
+    active = true;
+    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: true, hideTrigger: false }), false);
+    assert.equal(box.open, false);
+    assert.equal(bar.hidden, true);
+    const restoredAction = (events.at(-1)!['actions'] as Array<Record<string, unknown>>)[0]!;
+    assert.equal(restoredAction['expanded'], false);
+    assert.equal(restoredAction['pressed'], false);
+    assert.equal(restoredAction['indicator'], true);
+
+    // External clear from page-search omnibox while hidden never latches the docked box open.
+    active = false;
+    fire('imp-clear', { value: '', reason: 'button' });
+    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: true, hideTrigger: false }), false);
+    assert.equal(box.open, false);
+    assert.equal(bar.hidden, true);
+    assert.equal((events.at(-1)!['actions'] as Array<Record<string, unknown>>)[0]!['indicator'], false);
+
+    // Standalone (outside workbench.shell) still auto-expands on active filter with zero topbar events.
+    const soloEvents: unknown[] = [];
+    const soloBar = { hidden: true };
+    const soloBox = { id: 'solo-feed-filter', open: false, hidden: true, addEventListener: () => {}, focus: () => {} };
+    const soloSync = createFeedTopbarSync({
+      wrap: { dataset: {}, closest: () => null, dispatchEvent: (e: Event) => { soloEvents.push(e); return true; } } as never,
+      bar: soloBar as never,
+      filterBox: soloBox as never,
+      signal: ac.signal,
+      isActive: () => true,
+    });
+    assert.equal(soloSync.sync({ inChat: true, hasFilter: true, hasUnread: false, hideTrigger: false }), true);
+    assert.equal(soloBox.open, true);
+    assert.equal(soloBar.hidden, false);
+    assert.equal(soloEvents.length, 0);
+    // Ensure old inline .swarm-filter-pill CSS is removed.
+    assert.doesNotMatch(readFileSync(join(SWARM_UI_ROOT, 'feed.css'), 'utf8'), /\.swarm-filter-pill\b/);
     ac.abort();
   });
 });
@@ -5458,7 +7163,8 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
     assert.equal(msgStatus.parsePersistedThreadReadState({ v: 1, b: -1 }), null);
   });
 
-  it('locates thread unread divider boundary for partial-unread, all-unread, and fully-read threads', () => {
+  it('locates thread unread divider boundary for partial-unread, all-unread, and fully-read threads', async () => {
+    const { findThreadUnreadBoundary } = await import('../feed_read.ts');
     const now = 1_797_000_000_000;
     const graph = projectStoreGraph([
       msgNode('root', 1, 'human:jdoe', 'Root post', now),
@@ -5470,16 +7176,16 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
 
     // All replies unread -> divider sits right after `divider:root`.
     assert.deepEqual(
-      msgStatus.findThreadUnreadBoundary(rows, { s: 1, f: true }, 'jdoe'),
+      findThreadUnreadBoundary(rows, { s: 1, f: true }, 'jdoe'),
       { unreadAfterKey: 'divider:root', firstUnreadKey: 'r1' },
     );
     // Partial unread (skipping own reply r2) -> divider sits right after `r2`, before `r3`.
     assert.deepEqual(
-      msgStatus.findThreadUnreadBoundary(rows, { s: 2, f: true }, 'jdoe'),
+      findThreadUnreadBoundary(rows, { s: 2, f: true }, 'jdoe'),
       { unreadAfterKey: 'r2', firstUnreadKey: 'r3' },
     );
     // Fully read -> null.
-    assert.equal(msgStatus.findThreadUnreadBoundary(rows, { s: 4, f: true }, 'jdoe'), null);
+    assert.equal(findThreadUnreadBoundary(rows, { s: 4, f: true }, 'jdoe'), null);
   });
 
   it('formats and patches reply-bar unread vs. total in place (preserveDom), suppresses pinned-open thread, and survives channel switches', async () => {
@@ -5513,6 +7219,7 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
         return child;
       }
       append(...nodes: FakeEl[]): void { for (const n of nodes) this.appendChild(n); }
+      removeChild(child: FakeEl): FakeEl { child.remove(); return child; }
       remove(): void {
         if (!this.parentElement) return;
         this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
@@ -5669,6 +7376,569 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
     assert.equal(bar.dataset['hasUnread'], undefined);
     ac.abort();
   });
+
+  it('live-updates Chat Unread/Working filters on read, cross-tab, reply & work status changes without passive mark-read (task-147)', async () => {
+    const [agentSync, distBody, distCh, distHist, distStatus, distGraph, distProv, distBus, reactive] = await Promise.all([
+      import('../dist/agent_sync.js'),
+      import('../dist/message_body.js'),
+      import('../dist/channels.js'),
+      import('../dist/history.js'),
+      import('../dist/message_status.js'),
+      import('../dist/graph.js'),
+      import('../dist/provenance.js'),
+      import('../dist/bus.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+    const { computed, signal } = reactive;
+    const ac = new AbortController();
+
+    const docListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const boxInput = { focus: () => {} };
+    const observedSig = signal(false);
+    let activeEl: unknown = null;
+    const mkBox = () => {
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+      return {
+        id: '',
+        className: '',
+        size: 'sm',
+        placeholder: '',
+        value: '',
+        open: false,
+        hidden: true,
+        get observed() { return observedSig.value; },
+        shortcuts: [] as Array<{ id: string; active: boolean; count?: number }>,
+        activeShortcuts: [] as string[],
+        inputElement: boxInput,
+        setAttribute: () => {},
+        addEventListener: (t: string, fn: (ev: unknown) => void) => {
+          listeners.set(t, [...(listeners.get(t) ?? []), fn]);
+        },
+        focus: () => {},
+      };
+    };
+    const fakeDoc = {
+      defaultView: null,
+      visibilityState: 'visible',
+      get activeElement() { return activeEl; },
+      createElement: (tag: string) => (tag === 'imp-filter-box' ? mkBox() : {
+        dataset: {},
+        style: {},
+        hidden: false,
+        setAttribute: () => {},
+        append: () => {},
+        appendChild: () => {},
+        addEventListener: () => {},
+        querySelector: () => null,
+      }),
+      addEventListener: (t: string, fn: (ev: unknown) => void) => {
+        docListeners.set(t, [...(docListeners.get(t) ?? []), fn]);
+      },
+      emit: (t: string, detail: unknown) => {
+        for (const fn of docListeners.get(t) ?? []) fn({ detail });
+      },
+    };
+    const wrap = {
+      dataset: {} as Record<string, string>,
+      isConnected: true,
+      closest: (s: string) => (s === '[data-widget="workbench.shell"]' ? {} : null),
+      dispatchEvent: () => true,
+    };
+    const bar = { hidden: true };
+    const feedEl = { ownerDocument: fakeDoc, querySelector: () => null };
+
+    const locals = new Map<string, ReturnType<typeof signal<unknown>>>();
+    const localFn = (_scope: string, key: string, fb: unknown) => {
+      let s = locals.get(key);
+      if (!s) { s = signal(fb); locals.set(key, s); }
+      return s;
+    };
+    const mkQr = (items: NodeRecord[]) => ({
+      items, completeness: 'complete' as const, totalKnown: items.length, totalExact: items.length,
+      hasMore: false, asOfSeq: 1, nextCursor: null, loadMore: async () => undefined,
+    });
+    const taskQuery = signal(mkQr([]));
+    const goalQuery = signal(mkQr([]));
+    let goalQueriesStarted = 0;
+    const state = {
+      local: localFn,
+      sync: { value: { storeId: 'default', phase: 'live' }, peek: () => ({ storeId: 'default', phase: 'live' }) },
+      query: (spec: { anyTags?: readonly string[] }) => {
+        if (spec.anyTags?.includes('goal')) { goalQueriesStarted++; return goalQuery; }
+        return taskQuery;
+      },
+    };
+
+    const bus = distBus.acquireSwarmBus(fakeDoc as never, ac.signal);
+    const paramsSig = signal<Record<string, unknown>>({ view: 'chat', q: '', filter: '', thread: '' });
+    const paramSubs = new Set<(next: Record<string, unknown>) => void>();
+    const setParams = (patch: Record<string, unknown>) => {
+      const next = { ...paramsSig.peek(), ...patch };
+      paramsSig.value = next;
+      for (const fn of paramSubs) fn(next);
+    };
+    const ctx = {
+      signal: ac.signal,
+      owner: undefined,
+      state,
+      params: {
+        get value() { return paramsSig.value; },
+        peek: () => paramsSig.peek(),
+        subscribe: (fn: (next: Record<string, unknown>) => void) => {
+          paramSubs.add(fn);
+          return () => { paramSubs.delete(fn); };
+        },
+      },
+      dispatch: async () => ({ ok: true }),
+    };
+
+    const mkNode = (id: string, tags: string[], body: Record<string, unknown>, seq = 1): NodeRecord => ({
+      id, tags, body: body as never, version: 1, updated_at: seq * 1000, owner: 'system',
+    } as unknown as NodeRecord);
+    const baseMsgs = [
+      mkNode('m1', ['message'], { author: 'human:alice', text: 'first @worker', seq: 1, created_at: 1000 }, 1),
+      mkNode('m2', ['message'], { author: 'human:alice', text: 'second', seq: 2, created_at: 2000 }, 2),
+      mkNode('m3', ['message'], { author: 'human:alice', text: 'third @worker', seq: 3, created_at: 3000 }, 3),
+      mkNode('m4', ['message'], { author: 'human:alice', text: 'fourth', seq: 4, created_at: 4000 }, 4),
+    ];
+    const mkGraph = (extra: NodeRecord[]) => distGraph.projectStoreGraph([...baseMsgs, ...extra], [], { selfId: 'alice' });
+    const projection = signal({ graph: mkGraph([]), completeness: 'complete', selfId: 'alice' });
+    const activeChannel = signal('main');
+    const registered = signal<readonly never[]>([]);
+    const inChatSig = computed(() => paramsSig.value['view'] === 'chat');
+    const activeThreadSig = computed(() => String(paramsSig.value['thread'] ?? ''));
+    const derivedSig = signal<ReadonlyMap<string, readonly { id: string; kind: 'task' | 'goal'; title: string; status: string; updatedAt: number }[]>>(new Map());
+    const wmSig = signal<number | null>(null);
+
+    const fc = agentSync.createFeedFilterController({
+      doc: fakeDoc as never,
+      wrap: wrap as never,
+      bar: bar as never,
+      ctx: ctx as never,
+      bus,
+      paramsSig: paramsSig as never,
+      inChatSig,
+      activeThreadSig,
+      taskQuery: taskQuery as never,
+      getDerivedByThread: () => derivedSig.value,
+    });
+    const threadUnread = distBody.attachFeedThreadUnread({
+      ctx: ctx as never,
+      bus,
+      feed: feedEl as never,
+      projection,
+      activeChannel,
+      registered,
+      getSeedWatermark: () => wmSig.peek(),
+      now: () => 10_000,
+      onChange: () => {},
+    });
+
+    const chList = distCh.createChannelListController(fakeDoc as never, wrap as never, {
+      signal: ac.signal,
+      bus,
+      unreadTracker: distCh.createBusUnreadTracker(bus, state as never, ac.signal),
+      onSelect: () => {},
+      onCreate: () => {},
+    });
+    const vis = distCh.buildVisibleChannels([], []);
+    chList.update(vis, 'main', true, false, false, true);
+    chList.syncUnread(projection.peek().graph, true, null, 'alice', [], undefined, false, []);
+
+    const model = computed(() => {
+      const { graph, selfId } = projection.value;
+      return fc.filterMessages({
+        messages: graph.omniMessages,
+        graph,
+        wm: wmSig.value,
+        selfId,
+        activeChannel: activeChannel.value,
+        unreadReplies: threadUnread.counts,
+      });
+    });
+    fc.start(() => {
+      const { graph, selfId } = projection.value;
+      return {
+        messages: graph.omniMessages,
+        graph,
+        wm: wmSig.value,
+        selfId,
+        activeChannel: activeChannel.value,
+        unreadReplies: threadUnread.counts,
+      };
+    });
+    const ids = () => model.value.filtered.map((m: { id: string }) => m.id).sort();
+    const chip = (id: string) => (fc.box.shortcuts as Array<{ id: string; active: boolean; count?: number }>).find((s) => s.id === id)!;
+
+    // 1. Three threads get unread replies; activate /?filter=unread (matches screenshot repro).
+    const r1 = mkNode('r1', ['message'], { author: 'agent:lead', text: 'rep 1', seq: 5, created_at: 5000, reply_to: 'm1' }, 5);
+    const r2 = mkNode('r2', ['message'], { author: 'agent:lead', text: 'rep 2', seq: 6, created_at: 6000, reply_to: 'm2' }, 6);
+    const r3 = mkNode('r3', ['message'], { author: 'agent:lead', text: 'rep 3', seq: 7, created_at: 7000, reply_to: 'm3' }, 7);
+    projection.value = { graph: mkGraph([r1, r2, r3]), completeness: 'complete', selfId: 'alice' };
+    // Idle unfiltered Chat skips counts until externally observed (e.g. page-search omnibox open) or filtered.
+    assert.equal(chip('unread').count, undefined);
+    observedSig.value = true;
+    assert.equal(chip('unread').count, 3);
+    assert.equal(fc.box.open, false);
+    observedSig.value = false;
+    assert.equal(chip('unread').count, undefined);
+    setParams({ filter: 'unread' });
+    const initialKey = model.value.filterKey;
+    assert.deepEqual(ids(), ['m1', 'm2', 'm3']);
+    assert.equal(chip('unread').count, 3);
+    assert.equal(fc.box.open, false, 'in-shell /?filter=unread keeps docked filter box hidden');
+    assert.equal(bar.hidden, true);
+
+    // Keep focused input value untouched across status-driven re-renders.
+    fc.box.value = 'draft';
+    activeEl = boxInput;
+
+    // Open & read m1 (pin -> markThreadRead -> Back): m1 drops immediately without latching.
+    const tStore = distStatus.acquireThreadReadStore(bus);
+    const pinOwner = {};
+    setParams({ thread: 'm1' });
+    tStore.setPinnedOpen(pinOwner, 'm1');
+    tStore.markThreadRead('m1', projection.peek().graph.repliesByRoot.get('m1')!);
+    tStore.setPinnedOpen(pinOwner, '');
+    setParams({ thread: '' });
+    assert.deepEqual(ids(), ['m2', 'm3']);
+    assert.equal(chip('unread').count, 2);
+    assert.equal(model.value.filterKey, initialKey, 'status update must not change filterKey/reset scroll');
+    assert.equal(fc.box.value, 'draft', 'focused filter input preserved');
+
+    // Cross-tab ThreadReadStore update marks m2 read -> only m3 remains (matches Unread 1 chip).
+    locals.get(distStatus.THREAD_READ_STORAGE_KEY)!.value = {
+      v: 1, sid: 'default', b: 4, bf: true, t: { m2: { s: 6, f: true } },
+    };
+    assert.deepEqual(ids(), ['m3']);
+    assert.equal(chip('unread').count, 1);
+
+    // Reading the last unread thread clears to 0-match while keeping the filter active.
+    tStore.markThreadRead('m3', projection.peek().graph.repliesByRoot.get('m3')!);
+    assert.deepEqual(ids(), []);
+    assert.equal(model.value.hasFilter, true);
+    assert.equal(chip('unread').active, true);
+    assert.equal(chip('unread').count, undefined);
+    assert.equal(agentSync.describeEmptyChatFilter('', model.value.shortcuts), 'No unread messages in this channel.');
+
+    // New unread reply on previously-read m1 re-enters immediately.
+    const r4 = mkNode('r4', ['message'], { author: 'agent:worker', text: 'rep 4', seq: 8, created_at: 8000, reply_to: 'm1' }, 8);
+    projection.value = { graph: mkGraph([r1, r2, r3, r4]), completeness: 'complete', selfId: 'alice' };
+    assert.deepEqual(ids(), ['m1']);
+    assert.equal(chip('unread').count, 1);
+
+    // 2. Unread root arrives while scrolled up; activating /?filter=unread + jumpToLatest must NOT passively mark it read.
+    activeEl = null;
+    fc.box.value = '';
+    setParams({ filter: '' });
+    const mRoot = mkNode('m-root', ['message'], { author: 'agent:lead', text: 'new root', seq: 9, created_at: 9000 }, 9);
+    projection.value = { graph: mkGraph([r1, r2, r3, r4, mRoot]), completeness: 'complete', selfId: 'alice' };
+    chList.syncUnread(projection.peek().graph, true, null, 'alice', [], undefined, false, []);
+    assert.equal(chList.getUnread('main'), 2);
+    setParams({ filter: 'unread' });
+    chList.update(vis, 'main', true, false, false, true);
+    chList.syncUnread(projection.peek().graph, true, null, 'alice', [], undefined, false, []);
+    assert.equal(chList.getUnread('main'), 2, 'activating filter must not passively mark unread root read');
+    assert.deepEqual(ids(), ['m-root', 'm1']);
+    assert.equal(chip('unread').count, 2);
+
+    // Explicit channel markRead clears both root and thread immediately.
+    chList.markRead('main');
+    assert.deepEqual(ids(), []);
+    assert.equal(chip('unread').count, undefined);
+
+    // Cross-tab channel-read advance and imp-workbench-mark-read both clear new unread roots.
+    const mRoot2 = mkNode('m-root-2', ['message'], { author: 'agent:lead', text: 'root 2', seq: 10, created_at: 10_000 }, 10);
+    projection.value = { graph: mkGraph([r1, r2, r3, r4, mRoot, mRoot2]), completeness: 'complete', selfId: 'alice' };
+    assert.deepEqual(ids(), ['m-root-2']);
+    locals.get(distHist.CHANNEL_READ_STORAGE_KEY)!.value = {
+      v: 1, sid: 'default', b: 4, bf: true, t: { main: { s: 10, f: true } },
+    };
+    assert.deepEqual(ids(), []);
+    const mRoot3 = mkNode('m-root-3', ['message'], { author: 'agent:lead', text: 'root 3', seq: 11, created_at: 11_000 }, 11);
+    projection.value = { graph: mkGraph([r1, r2, r3, r4, mRoot, mRoot2, mRoot3]), completeness: 'complete', selfId: 'alice' };
+    chList.syncUnread(projection.peek().graph, true, null, 'alice', [], undefined, false, []);
+    assert.deepEqual(ids(), ['m-root-3']);
+    fakeDoc.emit(distCh.CHAT_MARK_READ_EVENT, { view: 'chat' });
+    assert.deepEqual(ids(), []);
+
+    // Watermark advancing ahead of channelCursor also marks a root read; superseded/canceled are terminal.
+    const mRoot3Msg = projection.peek().graph.messagesById.get('m-root-3')!;
+    assert.equal(agentSync.isRootMessageUnread(mRoot3Msg, 11, 'alice', undefined, { s: 10, f: true }), false);
+    assert.equal(agentSync.isRootMessageUnread(mRoot3Msg, 10, 'alice', undefined, { s: 10, f: true }), true);
+    assert.equal(agentSync.isActiveWorkNode(mkNode('t-sup', ['task', 'superseded'], { status: 'in_progress' })), false);
+    assert.equal(agentSync.isActiveWorkNode(mkNode('t-sup2', ['task'], { status: 'in_progress', superseded_by: 't-new' })), false);
+    assert.equal(distProv.isDerivedWorkActive({ status: 'canceled' }), false);
+
+    // 3. Working, combined unread+working, and ?q= (including is:working) react live to turns/tasks/goals/provenance.
+    setParams({ filter: 'working', q: '' });
+    assert.equal(goalQueriesStarted, 1);
+    fc.setActiveThreads(new Map([['m1', true]]));
+    taskQuery.value = mkQr([mkNode('t1', ['task', 'status:in_progress'], { status: 'in_progress', thread_id: 'm2' })]);
+    goalQuery.value = mkQr([mkNode('g1', ['goal', 'status:active'], { status: 'active', origin_message_id: 'm3' })]);
+    derivedSig.value = new Map([['m4', [{ id: 't4', kind: 'task', title: 'T4', status: 'in_progress', updatedAt: 1 }]]]);
+    assert.deepEqual(ids(), ['m1', 'm2', 'm3', 'm4']);
+    assert.equal(chip('working').count, 4);
+
+    // Task done, goal shipped, derived canceled -> only live turn m1 stays.
+    taskQuery.value = mkQr([mkNode('t1', ['task', 'status:done'], { status: 'done', thread_id: 'm2' })]);
+    goalQuery.value = mkQr([mkNode('g1', ['goal', 'status:shipped'], { status: 'shipped', origin_message_id: 'm3' })]);
+    derivedSig.value = new Map([['m4', [{ id: 't4', kind: 'task', title: 'T4', status: 'canceled', updatedAt: 2 }]]]);
+    assert.deepEqual(ids(), ['m1']);
+    assert.equal(chip('working').count, 1);
+
+    // Combined unread,working + ?q=@worker keeps m1 until both turn finishes and unread reply is read.
+    const r5 = mkNode('r5', ['message'], { author: 'agent:lead', text: 'rep 5', seq: 12, created_at: 12_000, reply_to: 'm1' }, 12);
+    const r6 = mkNode('r6', ['message'], { author: 'agent:lead', text: 'rep 6', seq: 13, created_at: 13_000, reply_to: 'm2' }, 13);
+    projection.value = { graph: mkGraph([r1, r2, r3, r4, mRoot, mRoot2, mRoot3, r5, r6]), completeness: 'complete', selfId: 'alice' };
+    setParams({ filter: 'unread,working', q: '@worker' });
+    assert.deepEqual(ids(), ['m1']);
+    fc.setActiveThreads(new Map());
+    assert.deepEqual(ids(), ['m1'], 'still unread after turn ends');
+    assert.equal(chip('working').count, undefined);
+    tStore.markThreadRead('m1', projection.peek().graph.repliesByRoot.get('m1')!);
+    assert.deepEqual(ids(), []);
+    assert.equal(model.value.hasFilter, true);
+
+    // ?q=is:working also updates live on turn start/finish.
+    setParams({ filter: '', q: 'is:working' });
+    assert.deepEqual(ids(), []);
+    fc.setActiveThreads(new Map([['m3', true]]));
+    assert.deepEqual(ids(), ['m3']);
+    fc.setActiveThreads(new Map());
+    assert.deepEqual(ids(), []);
+
+    // 4. Seeded channelRead cursor governs same-seq ties (wm=null), ignores non-chat mark-read, and restores on Undo.
+    setParams({ filter: 'unread', q: '' });
+    wmSig.value = null;
+    const mTieA = mkNode('m-tie-a', ['message'], { author: 'agent:lead', text: 'tie a', seq: 12, created_at: 12_000 }, 12);
+    const mTieB = mkNode('m-tie-b', ['message'], { author: 'agent:lead', text: 'tie b', seq: 12, created_at: 12_000 }, 12);
+    projection.value = { graph: mkGraph([r1, r2, r3, r4, mRoot, mRoot2, mRoot3, mTieA, mTieB]), completeness: 'complete', selfId: 'alice' };
+    chList.syncUnread(projection.peek().graph, true, null, 'alice', [], undefined, false, []);
+    const cStore = distHist.acquireChannelReadStore(bus);
+    cStore.markThreadRead('main', [projection.peek().graph.messagesById.get('m-tie-a')!]);
+    assert.deepEqual(ids(), ['m-tie-b']);
+    assert.equal(chip('unread').count, 1);
+    fakeDoc.emit(distCh.CHAT_MARK_READ_EVENT, { view: 'agents' });
+    assert.deepEqual(ids(), ['m-tie-b']);
+    const beforeMark = cStore.state.peek();
+    fakeDoc.emit(distCh.CHAT_MARK_READ_EVENT, { view: 'chat' });
+    assert.deepEqual(ids(), []);
+    cStore.restore(beforeMark);
+    assert.deepEqual(ids(), ['m-tie-b']);
+
+    // Opening a 0-reply unread root drops only that root from /?filter=unread (task-180).
+    const mOpenRoot = mkNode('m-open-root', ['message'], { author: 'agent:lead', text: 'open me', seq: 13, created_at: 13_000 }, 13);
+    projection.value = { graph: mkGraph([r1, r2, r3, r4, mRoot, mRoot2, mRoot3, mTieA, mTieB, mOpenRoot]), completeness: 'complete', selfId: 'alice' };
+    assert.deepEqual(ids(), ['m-open-root', 'm-tie-b']);
+    assert.equal(chip('unread').count, 2);
+    tStore.markThreadRead('m-open-root', [projection.peek().graph.messagesById.get('m-open-root')!]);
+    assert.deepEqual(ids(), ['m-tie-b']);
+    assert.equal(chip('unread').count, 1);
+    ac.abort();
+  });
+
+  it('aggregates persisted channel + thread unreads without double-counting, survives reload, and publishes while feed is unmounted (task-68)', async () => {
+    const ch = await import('../dist/channels.js');
+    const hist = await import('../dist/history.js');
+    const distStatus = await import('../dist/message_status.js');
+    const { signal } = await import('@imp/core/reactive.js');
+
+    const reg = ch.projectPluginChannels([
+      { id: 'channel:imp::ops', tags: ['channel', 'plugin_channel'], owner: 'system', version: 1, updated_at: 1, body: { name: 'imp::ops', plugin: 'ops', source: 'plugin', enabled: true, show_in_chat: true, visible: true } },
+      { id: 'channel:imp::hid', tags: ['channel', 'plugin_channel'], owner: 'system', version: 1, updated_at: 1, body: { name: 'imp::hid', plugin: 'hid', source: 'plugin', enabled: true, show_in_chat: false, visible: false } },
+    ]);
+    const vis = ch.buildVisibleChannels(reg);
+    const mk = (id: string, seq: number, author: string, extra: Record<string, unknown> = {}) => ({
+      id, seq, author, pending: false, tags: ['message'], about: [], rootId: null, ...extra,
+    });
+    const sum = (m: ReadonlyMap<string, number>) => { let t = 0; for (const n of m.values()) t += n; return t; };
+
+    // Shared backing map simulating `imp.wb.local.v1` across page reloads.
+    const backing = new Map<string, unknown>();
+    const makeLocalState = () => {
+      const sigs = new Map<string, ReturnType<typeof signal<unknown>>>();
+      return {
+        sync: signal({ storeId: 'default' }),
+        local<T>(_scope: 'persisted', key: string, fb: T) {
+          let s = sigs.get(key);
+          if (!s) {
+            s = signal<unknown>(backing.has(key) ? structuredClone(backing.get(key)) : fb);
+            sigs.set(key, s);
+          }
+          return {
+            get value() { return s!.value as T; },
+            peek: () => s!.peek() as T,
+            set value(v: T) {
+              const cp = structuredClone(v);
+              if (cp === null) backing.delete(key); else backing.set(key, cp);
+              s!.value = cp;
+            },
+          };
+        },
+      };
+    };
+
+    const msgs = new Map([
+      ['m1', mk('m1', 1, 'lead', { channel: 'main', tags: ['message', 'channel:main'] })],
+      ['o1', mk('o1', 2, 'lead', { channel: 'imp::ops', tags: ['message', 'channel:imp::ops'] })],
+    ]);
+    const snap = (headSeq: number, complete = true) => ({
+      messagesById: msgs, headSeq, complete, watermark: null, selfId: 'alex', registered: reg,
+    });
+
+    const ac1 = new AbortController();
+    const bus1 = {};
+    const tr1 = ch.createBusUnreadTracker(bus1, makeLocalState() as never, ac1.signal);
+    const thStore1 = distStatus.acquireThreadReadStore(bus1);
+    let subHits = 0;
+    tr1.subscribe?.(() => { subHits++; }, ac1.signal);
+
+    // Incomplete snapshot waits; first complete snapshot seeds baseline without flooding old history.
+    assert.equal(sum(tr1.update(snap(2, false), vis, 'main', true)), 0);
+    assert.equal(sum(tr1.update(snap(2, true), vis, 'main', true)), 0);
+
+    // Live arrivals while pinned on main:
+    // - m2 (main root) -> auto-read
+    // - mr1 (main thread reply) -> unread (1)
+    // - o2 (ops root) -> unread (1)
+    // - or1 (ops thread reply) -> unread (1, NOT double-counted with channel)
+    // - det (ops-tagged reply on main root) -> tracked under ops (1)
+    // - self/owner/pending/failed/hidden -> excluded (0)
+    msgs.set('m2', mk('m2', 3, 'lead', { channel: 'main', tags: ['message', 'channel:main'] }));
+    msgs.set('mr1', mk('mr1', 4, 'lead', { rootId: 'm1', channel: 'main', tags: ['message', 'channel:main'] }));
+    msgs.set('o2', mk('o2', 5, 'worker', { channel: 'imp::ops', tags: ['message', 'channel:imp::ops'] }));
+    msgs.set('or1', mk('or1', 6, 'worker', { rootId: 'o1' }));
+    msgs.set('det', mk('det', 7, 'worker', { rootId: 'm1', channel: 'imp::ops', tags: ['message', 'channel:imp::ops'] }));
+    msgs.set('self1', mk('self1', 8, 'human:alex', { channel: 'imp::ops', tags: ['message', 'channel:imp::ops'] }));
+    msgs.set('self2', mk('self2', 9, 'human:owner', { rootId: 'm1' }));
+    msgs.set('pend', mk('pend', 10, 'worker', { pending: true, channel: 'imp::ops', tags: ['message', 'channel:imp::ops'] }));
+    msgs.set('fail', mk('fail', 11, 'worker', { status: 'failed', channel: 'imp::ops', tags: ['message', 'channel:imp::ops'] }));
+    msgs.set('hid1', mk('hid1', 12, 'worker', { channel: 'imp::hid', tags: ['message', 'channel:imp::hid'] }));
+
+    const c1 = tr1.update(snap(12), vis, 'main', true);
+    assert.equal(c1.get('main'), 1, 'main counts only unread thread reply mr1');
+    assert.equal(c1.get('imp::ops'), 3, 'ops counts o2 + or1 + det once each');
+    assert.equal(sum(c1), 4);
+    assert.equal(sum(tr1.update(snap(12), vis, 'main', true)), 4, 'replay does not double-count');
+
+    // Pinning thread m1 open suppresses mr1 and notifies subscribers; reading it persists.
+    const pin = {};
+    const prevHits = subHits;
+    thStore1.setPinnedOpen(pin, 'm1');
+    assert.ok(subHits > prevHits, 'pinnedThread change notifies subscriber');
+    assert.equal(sum(tr1.update(snap(12), vis, 'main', true)), 3);
+    thStore1.markThreadRead('m1', [msgs.get('mr1')!]);
+    thStore1.setPinnedOpen(pin, '');
+    assert.equal(sum(tr1.update(snap(12), vis, 'main', true)), 3);
+
+    // Away from Chat: new main root increments main to 1 (total 4).
+    msgs.set('m3', mk('m3', 13, 'lead', { channel: 'main', tags: ['message', 'channel:main'] }));
+    assert.equal(sum(tr1.update(snap(13), vis, 'main', false)), 4);
+    ac1.abort();
+
+    // Simulated reload: fresh bus & tracker reading persisted backing map keeps exact unreads (main=1, ops=3).
+    const ac2 = new AbortController();
+    const bus2 = {};
+    const tr2 = ch.createBusUnreadTracker(bus2, makeLocalState() as never, ac2.signal);
+    const cReload = tr2.update(snap(13), vis, 'main', false);
+    assert.equal(cReload.get('main'), 1);
+    assert.equal(cReload.get('imp::ops'), 3);
+    assert.equal(sum(cReload), 4);
+
+    // Visiting ops pinned clears o2 + detached reply det, keeping unread thread reply or1 and main's m3.
+    const cOps = tr2.update(snap(13), vis, 'imp::ops', true);
+    assert.equal(cOps.get('imp::ops'), 1);
+    assert.equal(cOps.get('main'), 1);
+
+    // Explicit markChannelRead clears both roots and thread replies in ops only; markAllRead clears everything.
+    const cMarkOps = tr2.markChannelRead!(snap(13), vis, 'imp::ops');
+    assert.equal(cMarkOps.get('imp::ops') ?? 0, 0);
+    assert.equal(cMarkOps.get('main'), 1);
+    assert.equal(sum(tr2.markAllRead!(snap(13), vis)), 0);
+    assert.equal(sum(tr2.update(snap(13), vis, 'main', false)), 0);
+    ac2.abort();
+
+    // Background publisher in `registerWidgets` emits aggregate unread count on `document` while `swarm.feed` is unmounted.
+    const transport = createMemoryTransport({ storeId: 'default' });
+    const seedAc = new AbortController();
+    await transport.commit({
+      storeId: 'default',
+      clientOpId: 't68-bg-seed',
+      preconditions: [],
+      ops: [
+        { PutNode: { id: 'channel:imp::ops', tags: ['channel', 'plugin_channel'], body: { name: 'imp::ops', plugin: 'ops', source: 'plugin', enabled: true, show_in_chat: true, visible: true } } },
+        { PutNode: { id: 'bg-m1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'old', seq: 1, created_at: 1000, channel: 'main' } } },
+        { PutNode: { id: 'bg-o1', tags: ['message', 'channel:imp::ops'], body: { author: 'agent:w1', text: 'new ops', seq: 2, created_at: 2000, channel: 'imp::ops' } } },
+        { PutNode: { id: 'bg-r1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'new reply', reply_to: 'bg-m1', seq: 3, created_at: 3000, channel: 'main' } } },
+      ],
+    }, seedAc.signal);
+    const savedLocal: Record<string, unknown> = {
+      [`widget:swarm.feed:${hist.CHANNEL_READ_STORAGE_KEY}`]: { v: 1, sid: 'default', b: 1, bf: true, t: {} },
+      [`widget:swarm.feed:${distStatus.THREAD_READ_STORAGE_KEY}`]: { v: 1, sid: 'default', b: 1, bf: true, t: {} },
+    };
+    const bgState = createState({
+      transport,
+      storeId: 'default',
+      storage: {
+        async load() { return { meta: null, nodes: [], rows: [], edges: [], outbox: [], localPersisted: savedLocal as never }; },
+        async saveCheckpoint() {},
+        async saveOutbox() {},
+        async saveLocal(k, v) { if (v === undefined) delete savedLocal[k]; else savedLocal[k] = v; },
+        async clearRemoteCache() {},
+        async purge() {},
+        close() {},
+      },
+      channelFactory: null,
+      url: null,
+      retryBaseMs: 10,
+    });
+    const bgListeners = new Map<string, Set<(ev: Event) => void>>();
+    const emitted: number[] = [];
+    const bgDoc = {
+      defaultView: null,
+      addEventListener(type: string, fn: (ev: Event) => void, opts?: { signal?: AbortSignal }) {
+        let set = bgListeners.get(type);
+        if (!set) { set = new Set(); bgListeners.set(type, set); }
+        set.add(fn);
+        opts?.signal?.addEventListener('abort', () => set!.delete(fn), { once: true });
+      },
+      dispatchEvent(ev: Event) {
+        const d = (ev as CustomEvent<{ view?: string; count?: number }>).detail;
+        if (ev.type === ch.CHAT_VIEW_UNREAD_EVENT && d?.view === 'chat' && typeof d.count === 'number') {
+          emitted.push(d.count);
+        }
+        for (const fn of [...(bgListeners.get(ev.type) ?? [])]) fn(ev);
+        return true;
+      },
+    } as unknown as Document;
+    const bgAc = new AbortController();
+    const bgReg = createWidgetRegistry({ dispatcher: createDispatcher() });
+    swarm.registerWidgets(bgReg, {
+      state: bgState,
+      document: bgDoc,
+      signal: bgAc.signal,
+      getViewerUserName: () => 'alex',
+    });
+    try {
+      for (let i = 0; i < 50 && emitted[emitted.length - 1] !== 2; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(emitted[emitted.length - 1], 2, `cold off-Chat boot publishes ops root + main reply (got ${JSON.stringify(emitted)})`);
+      await transport.commit({
+        storeId: 'default',
+        clientOpId: 't68-bg-live',
+        preconditions: [],
+        ops: [{ PutNode: { id: 'bg-m2', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'live', seq: 4, created_at: 4000, channel: 'main' } } }],
+      }, seedAc.signal);
+      for (let i = 0; i < 50 && emitted[emitted.length - 1] !== 3; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(emitted[emitted.length - 1], 3, 'live SSE arrival off-Chat increments published count');
+      bgDoc.dispatchEvent(new CustomEvent(ch.CHAT_MARK_READ_EVENT, { detail: { view: 'chat' } }));
+      assert.equal(emitted[emitted.length - 1], 0, 'mark-read clears off-Chat published count');
+    } finally {
+      bgAc.abort();
+      seedAc.abort();
+      bgState.dispose();
+    }
+  });
 });
 
 describe('User channel CRUD validation, projection, overlay & HTTP client (task-24)', () => {
@@ -5753,7 +8023,12 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
     ];
     const merged = crud.mergeChannelNodes(stale, ov);
     assert.deepEqual(merged.map((n: NodeRecord) => [n.id, n.version]), [['channel:design', 2]]);
-    assert.equal(crud.reconcileChannelOverlay([up], ov, false).deletes.size, 1);
+    const partialRec = crud.reconcileChannelOverlay([up], ov, false);
+    assert.equal(partialRec.deletes.size, 1);
+    assert.equal(partialRec.upserts.size, 1, 'upsert stays pinned while channel query is incomplete');
+    const bodyless: NodeRecord = { ...up, body: {} };
+    assert.equal(crud.reconcileChannelOverlay([bodyless], ov, true).upserts.size, 1, 'invalid/bodyless node must not prune upsert');
+    assert.equal(crud.mergeChannelNodes([bodyless], ov)[0]?.body['source'], 'user');
     assert.equal(crud.reconcileChannelOverlay([up], ov, true), crud.EMPTY_CHANNEL_OVERLAY);
 
     const calls: Array<{ url: string; method: string; body?: string }> = [];
@@ -5785,6 +8060,507 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
       'PATCH /api/channels/design?store_id=team-a',
       'DELETE /api/channels/design?store_id=team-a',
     ]);
+
+    // Scoped row-menu items & canonical channel links (task-54).
+    const noop = (): void => {};
+    const ids = (items: ReadonlyArray<{ kind?: string; id?: string; disabled?: boolean }>) =>
+      items.map((i) => (i.kind === 'separator' ? '---' : `${i.id}${i.disabled ? ':off' : ''}`));
+    const handlers = { onMarkRead: noop, onCopyLink: noop, onEdit: noop, onDelete: noop };
+    assert.deepEqual(
+      ids(crud.buildChannelRowMenuItems({ id: 'main', label: 'main', description: '', source: 'builtin', order: 0 }, { ...handlers, unread: 0 })),
+      ['mark-read:off', 'copy-link'],
+    );
+    assert.deepEqual(
+      ids(crud.buildChannelRowMenuItems({ id: 'imp::ops', label: 'imp::ops', description: '', source: 'plugin', order: 100 }, { ...handlers, unread: 4 })),
+      ['mark-read', 'copy-link'],
+    );
+    assert.deepEqual(
+      ids(crud.buildChannelRowMenuItems({ id: 'main', label: 'main', description: '', source: 'user', order: 50 }, handlers)),
+      ['mark-read:off', 'copy-link'],
+    );
+    assert.deepEqual(
+      ids(crud.buildChannelRowMenuItems({ id: 'imp::ops', label: 'imp::ops', description: '', source: 'user', order: 50 }, handlers)),
+      ['mark-read:off', 'copy-link'],
+    );
+    assert.deepEqual(
+      ids(crud.buildChannelRowMenuItems({ id: 'design', label: 'design', description: '', source: 'user', order: 50 }, { ...handlers, unread: 120 })),
+      ['mark-read', 'copy-link', '---', 'edit', 'delete'],
+    );
+    assert.equal(crud.buildChannelLink('main', 'http://127.0.0.1:7701/?channel=design&thread=t1#x'), 'http://127.0.0.1:7701/');
+    assert.equal(
+      crud.buildChannelLink('imp::ops', 'http://127.0.0.1:7701/?store_id=team-a&thread=t1'),
+      'http://127.0.0.1:7701/?store_id=team-a&channel=imp%3A%3Aops',
+    );
+    assert.equal(crud.buildChannelLink('design'), '/?channel=design');
+  });
+
+  it('task-188: channel mute/unmute persists across reloads/tabs/stores, excludes muted unreads at 0ms, preserves cursors & cleans up rename/delete', async () => {
+    const [feedRead, ch, crud, hist, distStatus, iconMod, { signal }] = await Promise.all([
+      import('../dist/channel_mute.js'),
+      import('../dist/channels.js'),
+      import('../dist/channel_crud.js'),
+      import('../dist/history.js'),
+      import('../dist/message_status.js'),
+      import('../../../../ui/components/icon.ts'),
+      import('../../../../ui/core/reactive.ts'),
+    ]);
+    assert.equal(iconMod.hasIcon('bell-off'), true, 'bell-off icon glyph registered');
+
+    // 1. Row-menu contract: idempotent Mute/Unmute on main, plugin (imp::flywheel), and user channels.
+    const noop = (): void => {};
+    const menuFor = (item: Parameters<typeof crud.buildChannelRowMenuItems>[0], muted: boolean, onToggleMute = noop) =>
+      crud.buildChannelRowMenuItems(item, { unread: 3, muted, onMarkRead: noop, onToggleMute, onCopyLink: noop, onEdit: noop, onDelete: noop });
+    const mainItem = { id: 'main', label: 'main', description: '', source: 'builtin' as const, order: 0 };
+    const fwItem = { id: 'imp::flywheel', label: 'imp::flywheel', description: 'Flywheel', source: 'plugin' as const, order: 100 };
+    const userItem = { id: 'design', label: 'design', description: 'UI', source: 'user' as const, order: 50 };
+    assert.deepEqual(menuFor(mainItem, false).map((i: { id?: string; label?: string }) => [i.id, i.label]), [
+      ['mark-read', 'Mark as read'],
+      ['toggle-mute', 'Mute channel'],
+      ['copy-link', 'Copy link'],
+    ]);
+    assert.deepEqual(menuFor(fwItem, true).map((i: { id?: string; label?: string }) => [i.id, i.label]), [
+      ['mark-read', 'Mark as read'],
+      ['toggle-mute', 'Unmute channel'],
+      ['copy-link', 'Copy link'],
+    ]);
+    assert.deepEqual(menuFor(userItem, false).map((i: { kind?: string; id?: string }) => i.kind === 'separator' ? '---' : i.id), [
+      'mark-read', 'toggle-mute', 'copy-link', '---', 'edit', 'delete',
+    ]);
+
+    // 2. Malformed/proto-key parsing, normalization, and sumUnmutedUnread (including plugin::* & main).
+    assert.equal(feedRead.parsePersistedChannelMutes(null), null);
+    assert.equal(feedRead.parsePersistedChannelMutes({ v: 2, m: { default: ['main'] } }), null);
+    assert.equal(feedRead.parsePersistedChannelMutes({ v: 1, m: ['main'] }), null);
+    const parsed = feedRead.parsePersistedChannelMutes(JSON.parse(
+      '{"v":1,"m":{"__proto__":["main"],"constructor":["a"],"default":[" #Main ","channel:IMP::Flywheel","plugin::alerts","imp::flywheel","__proto__",42,""],"empty":[]}}',
+    ));
+    assert.deepEqual(parsed, { default: ['imp::flywheel', 'main', 'plugin::alerts'] });
+    assert.equal(Object.hasOwn(parsed!, '__proto__'), false);
+    const sampleCounts = new Map([['main', 2], ['imp::flywheel', 87], ['plugin::alerts', 4], ['design', 5]]);
+    assert.equal(feedRead.sumUnmutedUnread(sampleCounts, new Set(['imp::flywheel', 'plugin::alerts'])), 7);
+    assert.equal(feedRead.sumUnmutedUnread(sampleCounts, new Set(['imp::flywheel', 'plugin::alerts']), 'main'), 5);
+    assert.equal(feedRead.sumUnmutedUnread(sampleCounts, new Set(['main', 'imp::flywheel', 'plugin::alerts', 'design'])), 0);
+
+    // 3. Two-tab createState persistence (no pre-hydration write, reload, BroadcastChannel mute/unmute-to-null, store isolation).
+    const peers = new Map<string, Set<{ onmessage: ((ev: { readonly data: unknown }) => void) | null }>>();
+    const channelFactory = (name: string) => {
+      let set = peers.get(name);
+      if (!set) { set = new Set(); peers.set(name, set); }
+      const self = {
+        onmessage: null as ((ev: { readonly data: unknown }) => void) | null,
+        postMessage(msg: unknown) { for (const p of [...set!]) if (p !== self) p.onmessage?.({ data: structuredClone(msg) }); },
+        close() { set!.delete(self); },
+      };
+      set.add(self);
+      return self;
+    };
+    const backing: Record<string, unknown> = {
+      [feedRead.CHANNEL_MUTE_STORAGE_KEY]: { v: 1, m: { default: ['imp::flywheel'], 'team-b': ['main'] } },
+    };
+    let saves = 0;
+    const mkStorage = () => ({
+      async load() { return { meta: null, nodes: [], rows: [], edges: [], outbox: [], localPersisted: structuredClone(backing) as never }; },
+      async saveCheckpoint() {},
+      async saveOutbox() {},
+      async saveLocal(k: string, v: unknown) { saves++; if (v === undefined) delete backing[k]; else backing[k] = structuredClone(v); },
+      async clearRemoteCache() {},
+      async purge() { for (const k of Object.keys(backing)) delete backing[k]; },
+      close() {},
+    });
+    const tab1 = createState({ transport: createMemoryTransport({ storeId: 'default' }), storeId: 'default', storage: mkStorage(), channelFactory, url: null });
+    const tab2 = createState({ transport: createMemoryTransport({ storeId: 'default' }), storeId: 'default', storage: mkStorage(), channelFactory, url: null });
+    const acTabs = new AbortController();
+    const ms1 = feedRead.createChannelMuteStore();
+    const ms2 = feedRead.createChannelMuteStore();
+    ms1.bind(tab1, acTabs.signal);
+    ms2.bind(tab2, acTabs.signal);
+    assert.equal(saves, 0, 'initial empty bind must not write before async hydration');
+    await Promise.all([tab1.ready, tab2.ready]);
+    assert.equal(saves, 0, 'hydrating valid persisted mutes must not write back');
+    assert.equal(ms1.isMuted('imp::flywheel'), true);
+    assert.equal(ms1.isMuted('main'), false, 'team-b mute stays isolated from default store');
+    assert.equal(ms1.setMuted('imp::flywheel', true), false, 'repeat mute is idempotent');
+    assert.equal(saves, 0);
+    assert.equal(ms1.setMuted('design', true), true);
+    assert.equal(ms2.isMuted('design'), true, 'cross-tab mute propagates');
+    assert.equal(ms2.setMuted('imp::flywheel', false), true);
+    assert.equal(ms1.isMuted('imp::flywheel'), false, 'cross-tab unmute replaces instead of union-merging');
+    assert.equal(ms1.setMuted('design', false), true);
+    assert.equal(ms2.isMuted('design'), false);
+    assert.deepEqual(backing[feedRead.CHANNEL_MUTE_STORAGE_KEY], { v: 1, m: { 'team-b': ['main'] } });
+
+    // Store switch & clearing last store removes persisted entry (null) and propagates across tabs.
+    const tabB = createState({ transport: createMemoryTransport({ storeId: 'team-b' }), storeId: 'team-b', storage: mkStorage(), channelFactory: null, url: null });
+    const msB = feedRead.createChannelMuteStore();
+    msB.bind(tabB, acTabs.signal);
+    await tabB.ready;
+    assert.equal(msB.isMuted('main'), true);
+    assert.equal(msB.setMuted('main', false), true);
+    assert.equal(feedRead.CHANNEL_MUTE_STORAGE_KEY in backing, false, 'empty mute map clears storage key');
+    // Unmuting last channel on tab1 clears tab2 too, even across re-bind after abort.
+    const acRebind = new AbortController();
+    const ms3 = feedRead.createChannelMuteStore();
+    ms3.bind(tab2, acRebind.signal);
+    ms1.setMuted('main', true);
+    assert.equal(ms3.isMuted('main'), true);
+    acRebind.abort();
+    ms1.setMuted('main', false);
+    assert.equal(ms2.isMuted('main'), false);
+    ms3.bind(tab2, acTabs.signal);
+    assert.equal(ms3.isMuted('main'), false, 're-bind adopts null cleared while unbound');
+    acTabs.abort();
+    tab1.dispose();
+    tab2.dispose();
+    tabB.dispose();
+
+    // 4. Rename/delete idempotency & reconcile (preserves main, :: plugin channels, and pre-SSE cross-tab mutes).
+    const msR = feedRead.createChannelMuteStore();
+    for (const id of ['main', 'imp::flywheel', 'plugin::ops', 'design', 'gone', 'fresh-tab']) msR.setMuted(id, true);
+    const prevUsers = new Map([
+      ['design', { id: 'design', label: 'design', description: '', version: 1, createdAt: 100, updatedAt: 100 }],
+      ['gone', { id: 'gone', label: 'gone', description: '', version: 1, createdAt: 100, updatedAt: 100 }],
+    ]);
+    const nextUsers = [{ id: 'ux', label: 'ux', description: '', version: 1, createdAt: 200, updatedAt: 200, renamedFrom: 'design', renamedAt: 200 }];
+    assert.equal(msR.reconcile(nextUsers, (id: string) => ch.resolveRenamedChannelTarget(id, prevUsers, nextUsers), prevUsers), true);
+    assert.deepEqual([...msR.muted.peek()].sort(), ['fresh-tab', 'imp::flywheel', 'main', 'plugin::ops', 'ux']);
+    assert.equal(msR.reconcile(nextUsers, () => null), true, 'initial complete snapshot prunes offline-deleted user channel');
+    assert.deepEqual([...msR.muted.peek()].sort(), ['imp::flywheel', 'main', 'plugin::ops', 'ux']);
+    assert.equal(msR.rename('design', 'ux'), false, 'late onUpdated rename after SSE reconcile is idempotent');
+    assert.equal(msR.rename('ux', 'ux-2'), true);
+    assert.equal(msR.isMuted('ux'), false);
+    assert.equal(msR.isMuted('ux-2'), true);
+    assert.equal(msR.setMuted('ux-2', false), true);
+    assert.equal(msR.setMuted('ux-2', false), false);
+
+    // 5. ChannelListController + ChannelCrudController: 0ms badge & topbar dot exclusion, row DOM/aria,
+    //    click/pointer stopPropagation, idempotent menu onSelect, live SSE arrivals, preserved cursors & Mark as read.
+    class MiniEl {
+      readonly tagName: string;
+      readonly ownerDocument: unknown;
+      className = '';
+      id = '';
+      hidden = false;
+      open = false;
+      textContent = '';
+      title = '';
+      name = '';
+      size = '';
+      tone = '';
+      variant = '';
+      anchor: unknown = null;
+      items: Array<{ id?: string; label?: string; disabled?: boolean; onSelect?: () => void }> = [];
+      parentNode: MiniEl | null = null;
+      readonly children: MiniEl[] = [];
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly style = { translate: '', setProperty() {}, removeProperty() {} };
+      private readonly ls = new Map<string, Array<(ev: Event) => void>>();
+      constructor(tag: string, doc: unknown) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get isConnected(): boolean { return true; }
+      setAttribute(k: string, v: string) { this.attrs.set(k, v); }
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string) { return this.attrs.has(k); }
+      removeAttribute(k: string) { this.attrs.delete(k); }
+      toggleAttribute(k: string, force?: boolean) { const on = force ?? !this.attrs.has(k); if (on) this.attrs.set(k, ''); else this.attrs.delete(k); return on; }
+      appendChild(c: MiniEl) { if (c.parentNode) c.remove(); c.parentNode = this; this.children.push(c); return c; }
+      append(...cs: MiniEl[]) { for (const c of cs) this.appendChild(c); }
+      insertBefore(c: MiniEl, ref: MiniEl | null) {
+        if (!ref) return this.appendChild(c);
+        if (c.parentNode) c.remove();
+        const i = this.children.indexOf(ref);
+        c.parentNode = this;
+        if (i < 0) this.children.push(c); else this.children.splice(i, 0, c);
+        return c;
+      }
+      remove() { if (!this.parentNode) return; const i = this.parentNode.children.indexOf(this); if (i >= 0) this.parentNode.children.splice(i, 1); this.parentNode = null; }
+      contains(other: unknown): boolean { return other === this || this.children.some((c) => c.contains(other)); }
+      closest() { return null; }
+      querySelector() { return null; }
+      querySelectorAll() { return []; }
+      focus() {}
+      show(anc?: unknown) { if (anc !== undefined) this.anchor = anc; this.open = true; }
+      hide() { this.open = false; }
+      close() { this.open = false; }
+      addEventListener(t: string, fn: (ev: Event) => void, o?: { signal?: AbortSignal }) {
+        const arr = this.ls.get(t) ?? [];
+        arr.push(fn);
+        this.ls.set(t, arr);
+        o?.signal?.addEventListener('abort', () => { const i = arr.indexOf(fn); if (i >= 0) arr.splice(i, 1); }, { once: true });
+      }
+      removeEventListener() {}
+      dispatchEvent(ev: Event) {
+        for (const fn of [...(this.ls.get(ev.type) ?? [])]) fn(ev);
+        if (ev.bubbles && !ev.cancelBubble && this.parentNode) this.parentNode.dispatchEvent(ev);
+        return !ev.defaultPrevented;
+      }
+      findAll(pred: (el: MiniEl) => boolean, out: MiniEl[] = []): MiniEl[] {
+        if (pred(this)) out.push(this);
+        for (const c of this.children) c.findAll(pred, out);
+        return out;
+      }
+    }
+    const miniDoc: Record<string, unknown> = {
+      defaultView: null,
+      activeElement: null,
+      visibilityState: 'visible',
+      createElement: (tag: string) => new MiniEl(tag, miniDoc),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const body = new MiniEl('body', miniDoc);
+    miniDoc['body'] = body;
+    miniDoc['documentElement'] = new MiniEl('html', miniDoc);
+    const host = new MiniEl('div', miniDoc);
+    const navCounts: Array<number | null> = [];
+    const actions: Array<Record<string, unknown>> = [];
+    host.addEventListener(ch.CHAT_VIEW_UNREAD_EVENT, (ev) => {
+      navCounts.push((ev as CustomEvent<{ count: number | null }>).detail.count);
+    });
+    host.addEventListener(ch.CHAT_VIEW_ACTION_EVENT, (ev) => {
+      const a = (ev as CustomEvent<{ action: Record<string, unknown> | null }>).detail.action;
+      if (a) actions.push(a);
+    });
+
+    const acUi = new AbortController();
+    const bus = {};
+    const locals = new Map<string, ReturnType<typeof signal<unknown>>>();
+    const fakeState = {
+      sync: signal({ storeId: 'default' }),
+      local<T>(_s: 'persisted', k: string, fb: T) {
+        let s = locals.get(k);
+        if (!s) { s = signal<unknown>(fb); locals.set(k, s); }
+        return s as unknown as ReturnType<typeof signal<T>>;
+      },
+    };
+    const muteStore = feedRead.acquireChannelMuteStore(bus);
+    const reg = [{ id: 'imp::flywheel', label: 'imp::flywheel', description: 'Flywheel', plugin: 'flywheel', enabled: true, showInChat: true, visible: true, routeAboutTags: [], order: 100 }];
+    const users = [{ id: 'design', label: 'design', description: 'UI', version: 1, createdAt: 1, updatedAt: 1 }];
+    const vis = ch.buildVisibleChannels(reg, users);
+    const crudCtrl = crud.createChannelCrudController(miniDoc as unknown as Document, acUi.signal, {
+      api: {} as never,
+      getExistingIds: () => vis.map((c: { id: string }) => c.id),
+      getLocalCounts: () => ({ messageCount: 0, taskCount: 0, subscriptionCount: 0 }),
+      getUnread: (id: string) => list.getUnread(id),
+      isMuted: (id: string) => muteStore.isMuted(id),
+      onMarkRead: (c: { id: string }) => list.markRead(c.id),
+      onSetMuted: (c: { id: string }, m: boolean) => { muteStore.setMuted(c.id, m); },
+      onCreated() {},
+      onUpdated() {},
+      onDeleted() {},
+      portalHost: body as unknown as HTMLElement,
+    });
+    const list = ch.createChannelListController(miniDoc as unknown as Document, host as unknown as HTMLElement, {
+      signal: acUi.signal,
+      bus,
+      unreadTracker: ch.createBusUnreadTracker(bus, fakeState as never, acUi.signal),
+      onSelect() {},
+      onRowMenu: (anc: HTMLElement, item: never) => crudCtrl.openRowMenu(anc, item),
+    });
+    const mkMsg = (id: string, seq: number, channel: string, replyTo?: string) => ({
+      id,
+      tags: ['message', `channel:${channel}`],
+      owner: 'agent:w1',
+      version: 1,
+      updated_at: seq * 1000,
+      body: { author: 'agent:w1', text: id, seq, created_at: seq * 1000, channel, ...(replyTo ? { reply_to: replyTo } : {}) },
+    });
+    const nodes = [
+      mkMsg('m0', 1, 'main'),
+      mkMsg('f0', 1, 'imp::flywheel'),
+      mkMsg('m1', 2, 'main'),
+      mkMsg('mr1', 3, 'main', 'm0'),
+      mkMsg('f1', 4, 'imp::flywheel'),
+      mkMsg('fr1', 5, 'imp::flywheel', 'f0'),
+      mkMsg('d1', 6, 'design'),
+    ];
+    const syncGraph = () => {
+      const g = projectStoreGraph(nodes, [], { selfId: 'alex' });
+      list.syncUnread(g, true, 1, 'alex', reg, undefined, false, users);
+    };
+    list.update(vis, 'main', true, false, false, true);
+    syncGraph();
+    const lastNav = () => navCounts[navCounts.length - 1];
+    const lastAct = () => actions[actions.length - 1]!;
+    assert.equal(lastNav(), 5, 'main(2) + imp::flywheel(2) + design(1)');
+    assert.equal(lastAct()['indicator'], true);
+    assert.equal(lastAct()['indicatorCount'], 3);
+
+    const rowOf = (id: string) => body.findAll((e) => e.className === 'swarm-channel-row' && e.dataset['channel'] === id)[0]!;
+    const moreOf = (id: string) => body.findAll((e) => e.className === 'swarm-channel-more' && e.dataset['channelMenu'] === id)[0]!;
+    const fwRow = rowOf('imp::flywheel');
+    const fwMore = moreOf('imp::flywheel');
+    const fwMuteIcon = fwRow.findAll((e) => e.className === 'swarm-channel-muted')[0]!;
+    const fwBadge = fwRow.findAll((e) => e.className === 'swarm-channel-badge')[0]!;
+    const fwTrail = fwRow.findAll((e) => e.dataset['slot'] === 'trailing')[0]!;
+
+    // Pointer/click/imp-action on `⋯` do not bubble past the trigger.
+    let bubbled = 0;
+    for (const t of ['pointerdown', 'click', 'imp-action']) fwMore.parentNode!.addEventListener(t, () => { bubbled++; });
+    fwMore.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    fwMore.dispatchEvent(new Event('click', { bubbles: true }));
+    fwMore.dispatchEvent(new CustomEvent('imp-action', { bubbles: true }));
+    assert.equal(bubbled, 0, 'row menu trigger isolates pointerdown/click/imp-action');
+
+    const rowMenu = body.findAll((e) => e.dataset['part'] === 'channel-row-menu')[0]!;
+    const muteItem = rowMenu.items.find((i) => i.id === 'toggle-mute')!;
+    assert.equal(muteItem.label, 'Mute channel');
+    // Invoke twice to prove idempotency (captures !muted = true at open time).
+    muteItem.onSelect!();
+    muteItem.onSelect!();
+    assert.equal(muteStore.isMuted('imp::flywheel'), true);
+    assert.equal(lastNav(), 3, '0ms excludes muted plugin root + thread reply');
+    assert.equal(lastAct()['indicator'], true);
+    assert.equal(lastAct()['indicatorCount'], 1, 'only design counts in topbar otherUnread');
+    assert.equal(list.getUnread('imp::flywheel'), 2, 'read cursor untouched');
+    assert.equal(rowOf('imp::flywheel'), fwRow, 'preserveDom keeps row node');
+    assert.equal(fwRow.hasAttribute('data-muted'), true);
+    assert.equal(fwMuteIcon.hidden, false);
+    assert.equal(fwMuteIcon.name, 'bell-off');
+    assert.equal(fwBadge.tone, 'neutral');
+    assert.equal(fwBadge.variant, 'soft');
+    assert.equal(fwBadge.textContent, '2');
+    assert.equal(fwRow.getAttribute('aria-label'), 'imp::flywheel, muted, 2 unread — Flywheel');
+
+    // Live SSE root + reply on muted channel keep badge/dot unchanged while accumulating unread; unmuted bumps.
+    nodes.push(mkMsg('f2', 7, 'imp::flywheel'), mkMsg('fr2', 8, 'imp::flywheel', 'f0'));
+    syncGraph();
+    assert.equal(lastNav(), 3);
+    assert.equal(lastAct()['indicatorCount'], 1);
+    assert.equal(list.getUnread('imp::flywheel'), 4);
+    assert.equal(fwBadge.textContent, '4');
+    assert.equal(rowOf('imp::flywheel'), fwRow);
+    nodes.push(mkMsg('d2', 9, 'design'));
+    syncGraph();
+    assert.equal(lastNav(), 4);
+    assert.equal(lastAct()['indicatorCount'], 2);
+
+    // Muting design clears topbar dot; muting main drops aggregate Chat badge to 0 (hidden in bottombar/rail).
+    muteStore.setMuted('design', true);
+    assert.equal(lastNav(), 2);
+    assert.equal(lastAct()['indicator'], false);
+    assert.equal(lastAct()['indicatorCount'], 0);
+    muteStore.setMuted('main', true);
+    assert.equal(lastNav(), 0);
+    assert.equal(list.getUnread('main'), 2);
+    assert.equal(hist.acquireChannelReadStore(bus).cursorFor('imp::flywheel')?.s, 1, 'channel read cursor preserved');
+    assert.equal(distStatus.acquireThreadReadStore(bus).cursorFor('f0')?.s, 1, 'thread read cursor preserved');
+
+    // Unmuting via menu restores exact accumulated count (including live SSE while muted) at 0ms.
+    rowMenu.hide();
+    fwMore.dispatchEvent(new CustomEvent('imp-action', { bubbles: true }));
+    const unmuteItem = rowMenu.items.find((i) => i.id === 'toggle-mute')!;
+    assert.equal(unmuteItem.label, 'Unmute channel');
+    assert.equal(rowMenu.items.find((i) => i.id === 'mark-read')!.disabled, false, 'Mark as read stays enabled while muted');
+    unmuteItem.onSelect!();
+    unmuteItem.onSelect!();
+    assert.equal(muteStore.isMuted('imp::flywheel'), false);
+    assert.equal(lastNav(), 4);
+    assert.equal(lastAct()['indicator'], true);
+    assert.equal(lastAct()['indicatorCount'], 4);
+    assert.equal(fwRow.hasAttribute('data-muted'), false);
+    assert.equal(fwMuteIcon.hidden, true);
+    assert.equal(fwBadge.tone, 'accent');
+    assert.equal(fwBadge.variant, 'soft');
+
+    // Explicit Mark as read on a muted channel clears badge while keeping subtle mute icon; unmuting hides trailing.
+    list.markRead('design');
+    const dRow = rowOf('design');
+    assert.equal(list.getUnread('design'), 0);
+    assert.equal(dRow.findAll((e) => e.className === 'swarm-channel-badge')[0]!.hidden, true);
+    assert.equal(dRow.findAll((e) => e.className === 'swarm-channel-muted')[0]!.hidden, false);
+    assert.equal(dRow.findAll((e) => e.dataset['slot'] === 'trailing')[0]!.hidden, false);
+    muteStore.setMuted('design', false);
+    assert.equal(dRow.findAll((e) => e.dataset['slot'] === 'trailing')[0]!.hidden, true);
+    assert.equal(fwTrail.hidden, false);
+
+    // Cross-tab update via persisted signal updates count at 0ms; switching store isolates mutes.
+    locals.get(feedRead.CHANNEL_MUTE_STORAGE_KEY)!.value = { v: 1, m: { default: ['imp::flywheel'] } };
+    assert.equal(lastNav(), 2, 'main unmuted, imp::flywheel muted via cross-tab signal');
+    locals.get(feedRead.CHANNEL_MUTE_STORAGE_KEY)!.value = null;
+    assert.equal(lastNav(), 6, 'clearing persisted mutes restores main(2) + imp::flywheel(4)');
+    acUi.abort();
+
+    // 6. Off-Chat background unread publisher excludes persisted muted channels and reacts to live SSE & unmute.
+    const transport = createMemoryTransport({ storeId: 'default' });
+    const bgSeedAc = new AbortController();
+    await transport.commit({
+      storeId: 'default',
+      clientOpId: 't188-bg-seed',
+      preconditions: [],
+      ops: [
+        { PutNode: { id: 'channel:imp::flywheel', tags: ['channel', 'plugin_channel'], body: { name: 'imp::flywheel', plugin: 'flywheel', source: 'plugin', enabled: true, show_in_chat: true, visible: true } } },
+        { PutNode: { id: 'bg-m0', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'old', seq: 1, created_at: 1000, channel: 'main' } } },
+        { PutNode: { id: 'bg-f1', tags: ['message', 'channel:imp::flywheel'], body: { author: 'agent:w1', text: 'fw', seq: 2, created_at: 2000, channel: 'imp::flywheel' } } },
+        { PutNode: { id: 'bg-fr1', tags: ['message', 'channel:imp::flywheel'], body: { author: 'agent:w1', text: 'fwr', reply_to: 'bg-f1', seq: 3, created_at: 3000, channel: 'imp::flywheel' } } },
+      ],
+    }, bgSeedAc.signal);
+    const bgSaved: Record<string, unknown> = {
+      [`widget:swarm.feed:${hist.CHANNEL_READ_STORAGE_KEY}`]: { v: 1, sid: 'default', b: 1, bf: true, t: {} },
+      [`widget:swarm.feed:${distStatus.THREAD_READ_STORAGE_KEY}`]: { v: 1, sid: 'default', b: 1, bf: true, t: {} },
+      [`widget:swarm.feed:${feedRead.CHANNEL_MUTE_STORAGE_KEY}`]: { v: 1, m: { default: ['imp::flywheel'] } },
+    };
+    const bgState = createState({
+      transport,
+      storeId: 'default',
+      storage: {
+        async load() { return { meta: null, nodes: [], rows: [], edges: [], outbox: [], localPersisted: bgSaved as never }; },
+        async saveCheckpoint() {},
+        async saveOutbox() {},
+        async saveLocal(k, v) { if (v === undefined) delete bgSaved[k]; else bgSaved[k] = v; },
+        async clearRemoteCache() {},
+        async purge() {},
+        close() {},
+      },
+      channelFactory: null,
+      url: null,
+      retryBaseMs: 10,
+    });
+    const bgEmitted: number[] = [];
+    const bgMentions: number[] = [];
+    const bgDoc = {
+      defaultView: null,
+      addEventListener() {},
+      dispatchEvent(ev: Event) {
+        const d = (ev as CustomEvent<{ view?: string; count?: number; mentions?: number }>).detail;
+        if (ev.type === ch.CHAT_VIEW_UNREAD_EVENT && d?.view === 'chat' && typeof d.count === 'number') {
+          bgEmitted.push(d.count);
+          bgMentions.push(d.mentions ?? 0);
+        }
+        return true;
+      },
+    } as unknown as Document;
+    const bgAc = new AbortController();
+    const distSwarm = await import('../dist/index.js');
+    distSwarm.registerWidgets(createWidgetRegistry({ dispatcher: createDispatcher() }), {
+      state: bgState,
+      document: bgDoc,
+      signal: bgAc.signal,
+      getViewerUserName: () => 'alex',
+    });
+    try {
+      for (let i = 0; i < 50 && bgEmitted.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(bgEmitted[bgEmitted.length - 1], 0, 'off-Chat boot hides muted-only unreads');
+      assert.equal(bgMentions[bgMentions.length - 1], 0, 'off-Chat boot hides muted-only mentions');
+      await transport.commit({
+        storeId: 'default',
+        clientOpId: 't188-bg-live',
+        preconditions: [],
+        ops: [
+          { PutNode: { id: 'bg-f2', tags: ['message', 'channel:imp::flywheel'], body: { author: 'agent:w1', text: 'fw2 @alex', seq: 4, created_at: 4000, channel: 'imp::flywheel' } } },
+          { PutNode: { id: 'bg-m1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'm1', seq: 5, created_at: 5000, channel: 'main' } } },
+        ],
+      }, bgSeedAc.signal);
+      for (let i = 0; i < 50 && bgEmitted[bgEmitted.length - 1] !== 1; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(bgEmitted[bgEmitted.length - 1], 1, 'live SSE counts only unmuted main');
+      assert.equal(bgMentions[bgMentions.length - 1], 0, 'live SSE excludes direct mention in muted channel');
+      bgState.local('persisted', `widget:swarm.feed:${feedRead.CHANNEL_MUTE_STORAGE_KEY}`, null).value = null;
+      assert.equal(bgEmitted[bgEmitted.length - 1], 4, 'unmuting off-Chat restores all 3 muted + 1 main at 0ms');
+      assert.equal(bgMentions[bgMentions.length - 1], 1, 'unmuting off-Chat restores muted direct mention at 0ms');
+    } finally {
+      bgAc.abort();
+      bgSeedAc.abort();
+      bgState.dispose();
+    }
   });
 
   it('task-47: history pager handles timestamp ties, overlap bridging, live SSE dedup, in-flight dedup, error/retry, scope-switch abort & exhaustion', async () => {
@@ -5962,6 +8738,40 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
     assert.equal(hist.shouldAutoFetchHistory(racePager.state.peek(), true, '50', true, false), false);
     assert.equal(hist.shouldAutoFetchHistory(racePager.state.peek(), true, null, false, false), false);
     assert.equal(hist.shouldAutoFetchHistory(racePager.state.peek(), true, null, true, true), false);
+
+    // 5. seedEmpty skips redundant /api/feed backfill for newly created channels; mismatched channel fallback is ignored.
+    let seededCalls = 0;
+    const seedPager = hist.createHistoryPager({
+      signal: ac.signal,
+      api: {
+        async fetchPage() {
+          seededCalls += 1;
+          return {
+            root: null,
+            items: [mkNode('m-main-leak', 2000, 'from main', 1)],
+            edges: [],
+            hasMore: true,
+            nextCursor: { beforeTs: 2000, beforeId: 'm-main-leak' },
+            channel: 'main',
+          };
+        },
+      },
+    });
+    const freshScope = { kind: 'channel' as const, channel: 'fresh-ch' };
+    seedPager.seedEmpty(freshScope);
+    seedPager.setScope(freshScope);
+    assert.equal(seedPager.state.peek().fetched, true);
+    assert.equal(seedPager.state.peek().hasMore, false);
+    assert.equal(hist.shouldAutoFetchHistory(seedPager.state.peek(), true, null, true, false), false);
+    assert.equal(hist.resolveHistoryHasMore(seedPager.state.peek(), true, null), false);
+    assert.equal(await seedPager.loadMore(), false);
+    assert.equal(seededCalls, 0);
+
+    seedPager.setScope({ kind: 'channel', channel: 'unpropagated-ch' });
+    assert.equal(await seedPager.loadMore(), false);
+    assert.equal(seededCalls, 1);
+    assert.equal(seedPager.state.peek().nodes.length, 0, 'must not ingest main fallback posts into another channel');
+    assert.equal(seedPager.state.peek().hasMore, false);
     ac.abort();
   });
 });
@@ -5997,7 +8807,7 @@ describe('Deep-linked thread hydration outside 100-node window (task-6453)', () 
     assert.equal(pager.state.peek().rootId, 'old-root');
     assert.equal(pager.state.peek().channel, 'impromptu');
     assert.equal(pager.state.peek().hasMore, true);
-    assert.deepEqual(seenUrls, ['/api/feed?store_id=team-a&thread_root_id=r2&limit=50']);
+    assert.deepEqual(seenUrls, ['/api/feed?store_id=team-a&thread_root_id=r2&limit=75']);
 
     const mem = createMemoryTransport({ storeId: 's-6453' });
     const state = createState({ transport: mem, storeId: 's-6453', storage: null, channelFactory: null, url: null });
@@ -6071,5 +8881,4160 @@ describe('Deep-linked thread hydration outside 100-node window (task-6453)', () 
       ac.abort();
       state.dispose();
     }
+  });
+
+  it('task-52: default page size is 75 with fixed-size bridge hops, stable data slice, and accurate replySummaries merge', async () => {
+    const hist = await import('../history.ts');
+    assert.equal(hist.DEFAULT_HISTORY_PAGE_SIZE, 75);
+
+    const mkNode = (id: string, ts: number, body: Record<string, unknown>, version = 1, updatedAt = ts) => ({
+      id,
+      tags: ['message'],
+      owner: 'agent:lead',
+      body: { created_at: ts, ...body },
+      version,
+      updated_at: updatedAt,
+      deleted: false,
+    });
+
+    const live = [mkNode('root-2', 2000, { body: 'live root' })];
+    const seenLimits: number[] = [];
+    let releaseHop1!: () => void;
+    const hop1Gate = new Promise<void>((r) => { releaseHop1 = r; });
+    const ac = new AbortController();
+    const api = hist.createHttpHistoryApi({
+      fetchFn: (async (input: RequestInfo | URL) => {
+        const u = new URL(String(input), 'http://localhost');
+        seenLimits.push(Number(u.searchParams.get('limit')));
+        if (!u.searchParams.has('before_ts')) {
+          await hop1Gate;
+          return new Response(JSON.stringify({
+            ok: true,
+            posts: [mkNode('root-2', 2000, { body: 'live root' })],
+            edges: [],
+            reply_summaries: {
+              'root-2': { count: 10, last_reply_at: 2500, last_reply_id: 'r-10', authors: ['agent:lead', 'agent:w1'] },
+            },
+            has_more: true,
+            next_cursor: { before_ts: 2000, before_id: 'root-2' },
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          posts: [mkNode('root-1', 1000, { body: 'older root' })],
+          edges: [],
+          reply_summaries: {
+            'root-1': { count: 4, last_reply_at: 1500, last_reply_id: 'r-04', authors: ['human:alice', 'agent:w2', 'agent:w3', 'agent:w4'] },
+            'root-zero': { count: 0, last_reply_at: null, authors: [] },
+          },
+          has_more: false,
+          next_cursor: null,
+        }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const pager = hist.createHistoryPager({ api, getKnownNodes: () => live, signal: ac.signal });
+    pager.setScope({ kind: 'channel', channel: 'main' });
+    const beforeSlice = hist.toHistoryDataSlice(pager.state.peek());
+    const pending = pager.loadMore();
+    assert.equal(pager.state.peek().loading, true);
+    assert.equal(
+      hist.sameHistoryDataSlice(beforeSlice, hist.toHistoryDataSlice(pager.state.peek())),
+      true,
+      'loading flag flip must keep HistoryDataSlice equal to skip redundant graph re-projection',
+    );
+    releaseHop1();
+    assert.equal(await pending, true);
+    assert.deepEqual(seenLimits, [75, 75], 'bridge hops must keep fixed page size without inflating limit');
+    const afterSlice = hist.toHistoryDataSlice(pager.state.peek());
+    assert.equal(hist.sameHistoryDataSlice(beforeSlice, afterSlice), false);
+    assert.equal(afterSlice.replySummaries.has('root-zero'), false);
+    assert.equal(afterSlice.replySummaries.get('root-1')?.authors.length, 3);
+
+    // Merge server reply_summaries with live replies:
+    // - r-10 (exact last_reply_id) is NOT double-counted
+    // - r-09 (older, edited to v2 with updated_at=9999) is NOT double-counted
+    // - r-11 (same ts=2500, id > 'r-10') IS counted (+1)
+    // - r-12 (newer ts=2600) IS counted (+1)
+    const nodes = hist.mergeHistoryNodes(afterSlice.nodes, [
+      ...live,
+      mkNode('r-09', 2400, { body: 'edited', reply_to: 'root-2' }, 2, 9999),
+      mkNode('r-10', 2500, { body: 'counted', reply_to: 'root-2' }, 1, 2500),
+      mkNode('r-11', 2500, { body: 'tie newer', reply_to: 'root-2' }, 1, 2500),
+      mkNode('r-12', 2600, { body: 'live newer', reply_to: 'root-2' }, 1, 2600),
+    ]);
+    const graph = swarm.projectStoreGraph(nodes, [], { replySummaries: afterSlice.replySummaries });
+    const g1 = graph.messagesById.get('root-1')!;
+    const g2 = graph.messagesById.get('root-2')!;
+    assert.equal(g1.replyCount, 4);
+    assert.equal(g1.lastReplyAt, 1500);
+    assert.equal(g2.replyCount, 12);
+    assert.equal(g2.lastReplyAt, 2600);
+    ac.abort();
+  });
+
+  it('task-74: bidirectional provenance covers 1:1, 1:N, N:1, deleted origins, live transitions, preserveDom, Working filter & zero raw IDs', async () => {
+    const prov = await import('../provenance.ts');
+    const hist = await import('../history.ts');
+    const rawIdRe = /\b(?:msg|node|post|thread)-[a-z0-9._-]+\b/i;
+
+    const mkMsg = (id: string, body: Record<string, unknown>, ts: number): NodeRecord => ({
+      id,
+      tags: ['message', 'channel:main'],
+      owner: 'human:alice',
+      body: body as NodeRecord['body'],
+      version: 1,
+      updated_at: ts,
+      deleted: false,
+    });
+    const mkWork = (id: string, kind: 'task' | 'goal', status: string, body: Record<string, unknown>, ts = 2000): NodeRecord => ({
+      id,
+      tags: [kind, `status:${status}`, 'channel:imp::flywheel'],
+      owner: 'agent:lead',
+      body: { status, channel: 'imp::flywheel', ...body } as NodeRecord['body'],
+      version: 1,
+      updated_at: ts,
+      deleted: false,
+    });
+    const mkEdge = (src: string, dst: string, kind = 'derived_from', ts = 2000): EdgeRecord => ({
+      src,
+      dst: `node:${dst}` as Handle,
+      kind,
+      created_at: ts,
+    });
+
+    const rootId = 'msg-01a29a82-10df-7fed-9063-0f80513b6c47';
+    const replyId = 'msg-01a29a85-3070-76ac-b35c-44fbcb354997';
+    const plainId = 'msg-01a29a89-0000-7000-8000-000000000001';
+    const auditId = 'node-1797889391025-3';
+    const msgNodes = [
+      mkMsg(rootId, { body: 'How do we know if a message is being worked on?' }, 1000),
+      mkMsg(replyId, { body: 'Let us add first-class provenance', thread_id: rootId, reply_to: rootId }, 1100),
+      mkMsg(plainId, { body: 'Pure conversation' }, 1200),
+      mkMsg(auditId, { body: '[task] task-1 created', node_id: 'task-1', thread_id: auditId, channel: 'imp::flywheel' }, 1300),
+    ];
+    const graph = swarm.projectStoreGraph(msgNodes, []);
+
+    // 1:1 with auto-created mirror goal deduplicated (and surfaced only when waiting_on_human).
+    const t1 = mkWork('task-1', 'task', 'in_progress', {
+      title: 'Add provenance',
+      active_form: 'Wiring feed pill',
+      thread_id: auditId,
+      origin_message_id: replyId,
+      origin_thread_id: rootId,
+    });
+    const autoGoal = mkWork('goal-auto-task-1', 'goal', 'active', {
+      title: 'Add provenance',
+      origin_task_id: 'task-1',
+      origin_message_id: replyId,
+      origin_thread_id: rootId,
+    });
+    const p1 = prov.projectDerivedWork({
+      workNodes: [t1, autoGoal],
+      edges: [mkEdge('task-1', replyId), mkEdge('goal-auto-task-1', replyId)],
+      messagesById: graph.messagesById,
+      repliesByRoot: graph.repliesByRoot,
+    });
+    assert.equal(p1.byMessage.has(plainId), false, 'pure message has zero provenance');
+    assert.equal(p1.byThread.get(rootId)?.length, 2, 'reply provenance rolls up to root thread');
+    const r1 = prov.formatProvenanceRollup(p1.byThread.get(rootId))!;
+    assert.equal(r1.items.length, 1, 'auto-goal mirror must not double-count');
+    assert.equal(r1.allItems.length, 1, 'auto-goal mirror hidden in popover when not waiting_on_human');
+    assert.equal(r1.label, 'Working');
+    assert.equal(r1.detail, 'Wiring feed pill');
+    assert.equal(r1.pulse, true);
+    assert.equal(r1.active, true);
+
+    // Completed task is not masked by an un-shipped active auto-goal, unless goal needs decision.
+    const t1Done = mkWork('task-1', 'task', 'done', {
+      title: 'Add provenance',
+      thread_id: auditId,
+      origin_message_id: replyId,
+      origin_thread_id: rootId,
+    }, 3000);
+    const pDone = prov.projectDerivedWork({ workNodes: [t1Done, autoGoal], edges: [] });
+    assert.equal(prov.hasActiveDerivedWork(pDone.byThread.get(rootId)), false);
+    const autoWait = mkWork('goal-auto-task-1', 'goal', 'waiting_on_human', {
+      title: 'Confirm rollout',
+      origin_task_id: 'task-1',
+      origin_message_id: replyId,
+      origin_thread_id: rootId,
+    }, 3100);
+    const pWait = prov.projectDerivedWork({ workNodes: [t1Done, autoWait], edges: [] });
+    assert.equal(prov.hasActiveDerivedWork(pWait.byThread.get(rootId)), true);
+    const rWait = prov.formatProvenanceRollup(pWait.byThread.get(rootId))!;
+    assert.equal(rWait.bucket, 'needs_decision');
+    assert.equal(rWait.allItems.length, 2);
+
+    // 1:N rollup: 2 working + 1 done.
+    const t2 = mkWork('task-2', 'task', 'in_progress', { title: 'UI strip', thread_id: 'node-2', origin_message_id: rootId });
+    const t3 = mkWork('task-3', 'task', 'done', { title: 'Docs', thread_id: 'node-3', origin_message_id: rootId });
+    const pMulti = prov.projectDerivedWork({
+      workNodes: [t1, t2, t3],
+      edges: [mkEdge('task-1', rootId), mkEdge('task-2', rootId), mkEdge('task-3', rootId)],
+    });
+    const rMulti = prov.formatProvenanceRollup(pMulti.byMessage.get(rootId))!;
+    assert.equal(rMulti.label, '2 working \u00b7 1 done');
+    assert.equal(rMulti.bucket, 'working');
+    assert.equal(rMulti.pulse, true);
+    assert.equal(rMulti.active, true);
+
+    // Chat `Working` filter (`is:working`) includes active linked tasks/goals and drops terminal ones.
+    const workingHits = swarm.filterOmniMessages(graph.omniMessages, 'is:working', graph.repliesByRoot, {
+      isWorking: (m) => prov.isMessageWorking(m.id, new Map(), p1.byThread),
+    });
+    assert.deepEqual(workingHits.map((m) => m.id), [rootId]);
+    const doneHits = swarm.filterOmniMessages(graph.omniMessages, 'is:working', graph.repliesByRoot, {
+      isWorking: (m) => prov.isMessageWorking(m.id, new Map(), pDone.byThread),
+    });
+    assert.deepEqual(doneHits, []);
+
+    // N:1 origin resolution + deleted-origin handling (never leaking raw msg-*/node-* IDs).
+    const origins = prov.resolveThreadOrigins({
+      rootId: auditId,
+      rootNode: msgNodes[3],
+      workNodes: [t1],
+      edges: [mkEdge('task-1', replyId, 'derived_from', 10), mkEdge('task-1', rootId, 'derived_from', 20)],
+      messagesById: graph.messagesById,
+      messagesExhaustive: true,
+    });
+    assert.equal(origins.length, 2);
+    assert.equal(origins[0]!.messageId, replyId);
+    assert.equal(origins[0]!.primary, true);
+    assert.equal(origins[0]!.threadId, rootId);
+    assert.equal(origins[1]!.messageId, rootId);
+    assert.equal(origins[1]!.primary, false);
+
+    const missingOrigins = prov.resolveThreadOrigins({
+      rootId: auditId,
+      rootNode: msgNodes[3],
+      workNodes: [t1],
+      edges: [mkEdge('task-1', replyId)],
+      messagesById: new Map(),
+      messagesExhaustive: true,
+    });
+    assert.equal(missingOrigins[0]!.deleted, true);
+    const delLabel = prov.formatOriginLabel(missingOrigins[0]!);
+    assert.equal(delLabel.label, 'Origin message unavailable');
+    assert.doesNotMatch(delLabel.ariaLabel, rawIdRe);
+
+    // Raw internal IDs (including long IDs exceeding clip limits) in title / activeForm / snippet are suppressed.
+    const longRawId = `msg-${'0123456789abcdef'.repeat(4)}`;
+    const rawWork = prov.summarizeWorkNode(mkWork('node-999-1', 'task', 'in_progress', {
+      title: 'msg-01a29a82-10df',
+      active_form: longRawId,
+    }))!;
+    const rawRollup = prov.formatProvenanceRollup([rawWork])!;
+    assert.equal(rawRollup.detail, 'Task');
+    assert.doesNotMatch(`${rawRollup.label} ${rawRollup.detail} ${rawRollup.ariaLabel} ${rawRollup.tooltip}`, rawIdRe);
+    assert.equal(prov.formatOriginLabel({ messageId: rootId, snippet: longRawId, primary: true, deleted: false }).detail, '');
+
+    // Cold-load N:1 SSE update keeps seeded secondary follow-up when pre-existing edges are unhydrated,
+    // drops a removed primary origin, and drops a removed secondary once live edges are hydrated.
+    const seededT1 = prov.summarizeWorkNode(t1)!;
+    const seededMap = new Map([[replyId, [seededT1]], [rootId, [seededT1]]]);
+    const t1Review = mkWork('task-1', 'task', 'in_review', {
+      title: 'Add provenance', thread_id: auditId, origin_message_id: replyId, origin_thread_id: rootId,
+    }, 2500);
+    const pCold = prov.projectDerivedWork({
+      workNodes: [t1Review], edges: [], seededByMessage: seededMap, scannedMessageIds: new Set([replyId, rootId]),
+    });
+    assert.equal(pCold.byMessage.get(rootId)?.[0]?.status, 'in_review', 'unhydrated secondary stays linked on SSE update');
+    const pHydDrop = prov.projectDerivedWork({
+      workNodes: [t1Review], edges: [mkEdge('task-1', replyId)], seededByMessage: seededMap, scannedMessageIds: new Set([replyId, rootId]),
+    });
+    assert.equal(pHydDrop.byMessage.has(rootId), false, 'hydrated edge removal drops secondary');
+    const t1Promoted = mkWork('task-1', 'task', 'in_review', {
+      title: 'Add provenance', thread_id: auditId, origin_message_id: rootId, origin_thread_id: rootId,
+    }, 2600);
+    const pPromoted = prov.projectDerivedWork({
+      workNodes: [t1Promoted], edges: [], seededByMessage: seededMap, scannedMessageIds: new Set([replyId, rootId]),
+    });
+    assert.equal(pPromoted.byMessage.has(replyId), false, 'removed primary origin drops even before edge hydration');
+    assert.equal(pPromoted.byMessage.get(rootId)?.[0]?.id, 'task-1');
+    const coldOrigins = prov.resolveThreadOrigins({
+      rootId: auditId, rootNode: msgNodes[3], workNodes: [t1Review], edges: [mkEdge('task-1', plainId)],
+      messagesById: graph.messagesById, seededOrigins: origins,
+    });
+    assert.deepEqual(coldOrigins.map((o) => o.messageId).sort(), [plainId, replyId, rootId].sort());
+
+    // Minimal FakeDOM for preserveDom transitions, zero-chrome removal, controller navigation & thread bar.
+    class ProvEl {
+      readonly tagName: string;
+      readonly ownerDocument: ProvDoc;
+      type = '';
+      className = '';
+      textContent = '';
+      hidden = false;
+      open = false;
+      trigger = '';
+      placement = '';
+      anchor: unknown = null;
+      dataset: Record<string, string> = {};
+      parentElement: ProvEl | null = null;
+      children: ProvEl[] = [];
+      private attrs = new Map<string, string>();
+      private listeners = new Map<string, Array<(e: { key?: string; target?: unknown; stopPropagation(): void; preventDefault(): void }) => void>>();
+      constructor(tag: string, doc: ProvDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get firstChild(): ProvEl | null { return this.children[0] ?? null; }
+      get firstElementChild(): ProvEl | null { return this.children[0] ?? null; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      focus(): void { this.ownerDocument.activeElement = this; }
+      addEventListener(ev: string, fn: (e: { key?: string; target?: unknown; stopPropagation(): void; preventDefault(): void }) => void): void {
+        const arr = this.listeners.get(ev) ?? [];
+        arr.push(fn);
+        this.listeners.set(ev, arr);
+      }
+      dispatch(ev: string, key?: string): { stopped: boolean; prevented: boolean } {
+        let stopped = false;
+        let prevented = false;
+        const payload = {
+          ...(key !== undefined ? { key } : {}),
+          target: this,
+          stopPropagation() { stopped = true; },
+          preventDefault() { prevented = true; },
+        };
+        for (let cur: ProvEl | null = this; cur && !stopped; cur = cur.parentElement) {
+          for (const fn of cur.listeners.get(ev) ?? []) fn(payload);
+        }
+        return { stopped, prevented };
+      }
+      click(): void { this.dispatch('click'); }
+      appendChild(c: ProvEl): ProvEl {
+        if (c.parentElement) c.remove();
+        c.parentElement = this;
+        this.children.push(c);
+        return c;
+      }
+      append(...cs: ProvEl[]): void { for (const c of cs) this.appendChild(c); }
+      removeChild(c: ProvEl): ProvEl { c.remove(); return c; }
+      remove(): void {
+        if (!this.parentElement) return;
+        this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+        this.parentElement = null;
+      }
+      hasClass(cls: string): boolean { return this.className.split(/\s+/).includes(cls); }
+      findAll(cls: string): ProvEl[] {
+        const out: ProvEl[] = [];
+        for (const c of this.children) { if (c.hasClass(cls)) out.push(c); out.push(...c.findAll(cls)); }
+        return out;
+      }
+      allText(): string { return [this.textContent, ...this.children.map((c) => c.allText())].join(' '); }
+      querySelector(sel: string): ProvEl | null {
+        const m = /^article\.swarm-entry\[data-message-id="(.+)"\]$/.exec(sel.trim());
+        if (m) return this.findAll('swarm-entry').find((e) => e.dataset['messageId'] === m[1]) ?? null;
+        if (sel.startsWith(':scope > .')) return this.children.find((c) => c.hasClass(sel.slice(10))) ?? null;
+        if (sel.startsWith('.')) return this.findAll(sel.slice(1))[0] ?? null;
+        return null;
+      }
+    }
+    class ProvDoc {
+      activeElement: ProvEl | null = null;
+      createElement(tag: string): ProvEl { return new ProvEl(tag, this); }
+    }
+
+    const doc = new ProvDoc();
+    const host = doc.createElement('div');
+    const art = doc.createElement('article');
+    art.className = 'swarm-entry';
+    art.dataset['messageId'] = rootId;
+    const plainArt = doc.createElement('article');
+    plainArt.className = 'swarm-entry';
+    plainArt.dataset['messageId'] = plainId;
+    host.append(art, plainArt);
+
+    const ac = new AbortController();
+    const navs: Array<{ threadId: string; channel?: string; focusId?: string }> = [];
+    const rowClicks: string[] = [];
+    art.addEventListener('click', () => rowClicks.push('click'));
+    art.addEventListener('keydown', (e) => rowClicks.push(`key:${e.key ?? ''}`));
+    let curThreadId = '';
+    let workById = new Map<string, ReturnType<typeof prov.summarizeWorkNode> & object>();
+    let originsByWork = new Map<string, readonly (typeof origins)[number][]>();
+    const ctrl = prov.createProvenanceController({
+      host: host as unknown as HTMLElement,
+      signal: ac.signal,
+      onNavigate: (t) => navs.push(t),
+      getCurrentThreadId: () => curThreadId,
+      getWorkById: () => workById,
+      getOriginsForWork: (id) => originsByWork.get(id) ?? [],
+    });
+
+    // Live status transitions preserve the exact slot and button DOM nodes.
+    let firstSlot: ProvEl | null = null;
+    let firstBtn: ProvEl | null = null;
+    for (const [status, expectedLabel, expectedBucket, expectedPulse] of [
+      ['todo', 'Queued', 'queued', undefined],
+      ['in_progress', 'Working', 'working', 'true'],
+      ['in_review', 'In review', 'in_review', undefined],
+      ['blocked', 'Blocked', 'blocked', undefined],
+      ['done', 'Done', 'done', undefined],
+    ] as const) {
+      const ref = prov.summarizeWorkNode(mkWork('task-1', 'task', status, {
+        title: 'Add provenance',
+        active_form: status === 'in_progress' ? 'Running tests' : undefined,
+        thread_id: auditId,
+      }))!;
+      ctrl.sync(host as unknown as ParentNode, new Map([[rootId, [ref]]]));
+      const slot = art.querySelector(':scope > .swarm-entry-provenance')!;
+      const btn = slot.querySelector('.swarm-prov-pill')!;
+      if (!firstSlot) { firstSlot = slot; firstBtn = btn; }
+      assert.equal(slot, firstSlot, `preserveDom slot on ${status}`);
+      assert.equal(btn, firstBtn, `preserveDom button on ${status}`);
+      assert.equal(btn.dataset['bucket'], expectedBucket);
+      assert.equal(btn.dataset['pulse'], expectedPulse);
+      assert.equal(btn.getAttribute('aria-haspopup'), 'dialog', `single-item ${status} pill advertises dialog`);
+      assert.equal(btn.getAttribute('aria-expanded'), 'false', `single-item ${status} pill starts collapsed`);
+      assert.equal(btn.querySelector('.swarm-prov-label')!.textContent, expectedLabel);
+      assert.doesNotMatch(btn.allText(), rawIdRe);
+    }
+    assert.equal(plainArt.children.length, 0, 'unlinked message keeps zero extra chrome');
+
+    // Clicking a single-task pill (blocked, working, or done) opens the popover first without bypassing
+    // to detail or bubbling to the message row; tapping the node row closes the popover and navigates.
+    const blockedRef = prov.summarizeWorkNode(mkWork('task-1', 'task', 'blocked', {
+      title: 'Add provenance',
+      parked_reason: 'Waiting on upstream slice',
+      thread_id: auditId,
+    }))!;
+    ctrl.sync(host as unknown as ParentNode, new Map([[rootId, [blockedRef]]]));
+    firstBtn!.click();
+    const pop = host.querySelector('.swarm-prov-popover')!;
+    assert.equal(pop.open, true, 'single-item blocked pill opens popover');
+    assert.equal(firstBtn!.getAttribute('aria-expanded'), 'true');
+    assert.equal(doc.activeElement, firstBtn, 'activating pill is focused before opening for Escape focus restore');
+    assert.deepEqual(navs, [], 'single-item blocked pill must not navigate directly');
+    assert.deepEqual(rowClicks, [], 'pill click must not bubble to parent message row');
+    assert.equal(pop.querySelector('.swarm-prov-pop-head')!.textContent, 'Linked task');
+    const singleRow = pop.querySelector('.swarm-prov-pop-item')!;
+    assert.equal(singleRow.getAttribute('role'), 'button');
+    assert.equal(singleRow.dataset['workId'], 'task-1');
+    assert.match(singleRow.allText(), /Waiting on upstream slice/);
+
+    // Live SSE blocked -> working while open preserves the exact row node and aria-expanded="true".
+    const workingRef = prov.summarizeWorkNode(mkWork('task-1', 'task', 'in_progress', {
+      title: 'Add provenance',
+      active_form: 'Running tests',
+      thread_id: auditId,
+    }))!;
+    ctrl.sync(host as unknown as ParentNode, new Map([[rootId, [workingRef]]]));
+    assert.equal(pop.open, true);
+    assert.equal(firstBtn!.getAttribute('aria-expanded'), 'true');
+    assert.equal(pop.querySelector('.swarm-prov-pop-item'), singleRow, 'preserveDom single-item row across SSE');
+    assert.match(singleRow.allText(), /Running tests/);
+
+    // Re-tapping toggles closed; Enter/Space reopen without bubbling; activating row closes & navigates.
+    firstBtn!.click();
+    assert.equal(pop.open, false, 're-tapping open pill toggles popover closed');
+    assert.equal(firstBtn!.getAttribute('aria-expanded'), 'false');
+    assert.deepEqual(navs, []);
+    const spaceRes = firstBtn!.dispatch('keydown', ' ');
+    assert.deepEqual(spaceRes, { stopped: true, prevented: true });
+    assert.equal(pop.open, true, 'Space opens single-item working popover');
+    assert.equal(ctrl.close(), true);
+    const enterRes = firstBtn!.dispatch('keydown', 'Enter');
+    assert.deepEqual(enterRes, { stopped: true, prevented: true });
+    assert.equal(pop.open, true, 'Enter opens single-item working popover');
+    assert.deepEqual(rowClicks, [], 'pill Enter/Space must not bubble to parent message row');
+    singleRow.dispatch('keydown', 'Enter');
+    assert.equal(pop.open, false, 'activating work row closes popover');
+    assert.equal(firstBtn!.getAttribute('aria-expanded'), 'false');
+    assert.deepEqual(navs, [{ threadId: auditId, channel: 'imp::flywheel' }]);
+
+    // Single-item pill pointing at the current thread stays non-clickable (no redundant self-nav).
+    curThreadId = auditId;
+    firstBtn!.click();
+    assert.equal(pop.open, true);
+    const selfRow = pop.querySelector('.swarm-prov-pop-item')!;
+    assert.equal(selfRow.getAttribute('role'), null);
+    selfRow.click();
+    assert.equal(pop.open, true);
+    assert.equal(navs.length, 1);
+    curThreadId = '';
+    ctrl.close();
+
+    // Threadless goal stays non-clickable while its child step and origin message rows close & navigate.
+    const goalRef = prov.summarizeWorkNode(mkWork('goal-9', 'goal', 'active', { title: 'Ship provenance' }))!;
+    const stepRef = prov.summarizeWorkNode(mkWork('task-9', 'task', 'blocked', {
+      title: 'Step one',
+      goal_id: 'goal-9',
+      thread_id: 'node-step-9',
+    }))!;
+    workById = new Map([['goal-9', goalRef], ['task-9', stepRef]]);
+    originsByWork = new Map([['goal-9', [origins[0]!]]]);
+    ctrl.sync(host as unknown as ParentNode, new Map([[rootId, [goalRef]]]));
+    firstBtn!.click();
+    assert.equal(pop.open, true);
+    const goalItems = pop.findAll('swarm-prov-pop-item');
+    assert.equal(goalItems.length, 3);
+    assert.equal(goalItems[0]!.getAttribute('role'), null, 'threadless goal row is non-clickable');
+    assert.equal(goalItems[1]!.getAttribute('role'), 'button', 'goal step row is clickable');
+    assert.equal(goalItems[2]!.dataset['action'], 'open-origin');
+    goalItems[1]!.click();
+    assert.equal(pop.open, false);
+    assert.deepEqual(navs.pop(), { threadId: 'node-step-9', channel: 'imp::flywheel' });
+    firstBtn!.click();
+    pop.findAll('swarm-prov-pop-item')[2]!.click();
+    assert.equal(pop.open, false);
+    assert.deepEqual(navs.pop(), { threadId: rootId, channel: 'main', focusId: replyId });
+    workById = new Map();
+    originsByWork = new Map();
+
+    // Switching from one open pill to a second single-item pill (done) updates aria-expanded and
+    // focuses the new anchor before reopening without navigating directly.
+    const doneRef = prov.summarizeWorkNode(mkWork('task-10', 'task', 'done', {
+      title: 'Finished task',
+      thread_id: 'node-done-10',
+    }))!;
+    const secondArt = doc.createElement('article');
+    secondArt.className = 'swarm-entry';
+    secondArt.dataset['messageId'] = replyId;
+    host.appendChild(secondArt);
+    const twoMap = new Map(pMulti.byMessage);
+    twoMap.set(replyId, [doneRef]);
+    ctrl.sync(host as unknown as ParentNode, twoMap);
+    const secondBtn = secondArt.querySelector('.swarm-prov-pill')!;
+    firstBtn!.click();
+    assert.equal(pop.open, true);
+    secondBtn.click();
+    assert.equal(pop.open, true, 'single-item done pill opens popover');
+    assert.equal(firstBtn!.getAttribute('aria-expanded'), 'false');
+    assert.equal(secondBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(doc.activeElement, secondBtn, 'switching pills focuses new anchor before reopen');
+    assert.equal(navs.length, 1, 'single-item done pill must not navigate directly');
+    assert.equal(ctrl.close(), true);
+    assert.equal(secondBtn.getAttribute('aria-expanded'), 'false');
+    secondArt.remove();
+
+    ctrl.sync(host as unknown as ParentNode, pMulti.byMessage);
+    firstBtn!.click();
+    assert.equal(pop.open, true);
+    assert.doesNotMatch(pop.allText(), rawIdRe);
+    assert.equal(ctrl.close(), true);
+    assert.equal(pop.open, false);
+
+    // Clearing removes the pill cleanly.
+    ctrl.sync(host as unknown as ParentNode, new Map());
+    assert.equal(art.querySelector(':scope > .swarm-entry-provenance'), null);
+
+    // Thread provenance bar renders origin back-link + "+1 more", opens popover for single-item work pill,
+    // refreshes/closes via resync even when row map is empty, and hides cleanly when empty.
+    const bar = prov.createThreadProvenanceBar(doc as unknown as Document, ctrl);
+    const barEl = bar.el as unknown as ProvEl;
+    assert.equal(barEl.hidden, true);
+    bar.update([blockedRef], origins);
+    assert.equal(barEl.hidden, false);
+    const barPill = barEl.querySelector('.swarm-prov-pill')!;
+    assert.equal(barPill.getAttribute('aria-haspopup'), 'dialog');
+    assert.equal(barPill.getAttribute('aria-expanded'), 'false');
+    barPill.click();
+    assert.equal(pop.open, true, 'thread-bar single-item blocked pill opens popover');
+    assert.equal(navs.length, 1, 'thread-bar single-item pill must not navigate directly');
+    const barRow = pop.querySelector('.swarm-prov-pop-item')!;
+    bar.update([workingRef], origins);
+    ctrl.resync(host as unknown as ParentNode);
+    assert.equal(pop.querySelector('.swarm-prov-pop-item'), barRow, 'resync refreshes thread-bar popover with empty row map');
+    assert.match(barRow.allText(), /Running tests/);
+    barRow.click();
+    assert.equal(pop.open, false);
+    assert.deepEqual(navs.pop(), { threadId: auditId, channel: 'imp::flywheel' });
+    barPill.click();
+    assert.equal(pop.open, true);
+    bar.update([], origins);
+    ctrl.resync(host as unknown as ParentNode);
+    assert.equal(pop.open, false, 'resync closes popover when thread-bar pill hides');
+    const originBtn = barEl.querySelector('.swarm-origin-link')!;
+    const moreBtn = barEl.querySelector('.swarm-origin-more')!;
+    assert.equal(originBtn.hidden, false);
+    assert.equal(moreBtn.hidden, false);
+    assert.equal(moreBtn.textContent, '+1 more');
+    assert.doesNotMatch(barEl.allText(), rawIdRe);
+    originBtn.click();
+    assert.deepEqual(navs[1], { threadId: rootId, channel: 'main', focusId: replyId });
+    bar.update([], missingOrigins);
+    assert.equal(originBtn.hidden, true);
+    assert.equal(barEl.querySelector('.swarm-origin-missing')!.hidden, false);
+    bar.clear();
+    assert.equal(barEl.hidden, true);
+
+    // History HTTP client parses `derived_goals` & `thread_origins` and preserves slice stability.
+    const api = hist.createHttpHistoryApi({
+      fetchFn: (async () => new Response(JSON.stringify({
+        ok: true,
+        channel: 'imp::flywheel',
+        thread_root_id: auditId,
+        root: msgNodes[3],
+        replies: [],
+        edges: [],
+        has_more: false,
+        next_cursor: null,
+        derived_goals: {
+          [rootId]: [{ id: 'task-1', kind: 'task', title: 'Add provenance', status: 'in_progress', updated_at: 2000 }],
+        },
+        thread_origins: [
+          { message_id: replyId, thread_id: rootId, author: 'human:alice', channel: 'main', snippet: 'Let us add first-class provenance', primary: true },
+        ],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch,
+    });
+    const pager = hist.createHistoryPager({ api, signal: ac.signal });
+    pager.setScope({ kind: 'thread', threadRootId: auditId });
+    await pager.loadMore();
+    const s1 = hist.toHistoryDataSlice(pager.state.peek());
+    const s2 = hist.toHistoryDataSlice({ ...pager.state.peek(), loading: true });
+    assert.equal(s1.derivedGoals.get(rootId)?.[0]?.id, 'task-1');
+    assert.equal(s1.threadOrigins[0]?.messageId, replyId);
+    assert.equal(hist.sameHistoryDataSlice(s1, s2), true);
+    ac.abort();
+  });
+
+  it('task-98: rolls up ThreadReadStore + reply_summaries thread unreads into active & inactive channels without double-counting', async () => {
+    const ch = await import('../dist/channels.js');
+    const hist = await import('../dist/history.js');
+    const feedRead = await import('../dist/feed_read.js');
+    const msgStatus = await import('../dist/message_status.js');
+    const swarm = await import('../dist/index.js');
+    const { signal } = await import('@imp/core/reactive.js');
+
+    const reg = [{ id: 'imp::flywheel', label: 'imp::flywheel', description: '', plugin: 'flywheel', enabled: true, showInChat: true, visible: true, order: 10, routeAboutTags: [] }];
+    const vis = ch.buildVisibleChannels(reg, []);
+    const base = 1_797_890_000_000;
+    const mkNode = (id: string, ts: number, owner: string, body: Record<string, unknown>, tags = ['message', 'channel:main'], updatedAt = ts) => ({
+      id, tags, owner, body: { created_at: ts, ...body }, version: 1, updated_at: updatedAt, deleted: false,
+    });
+
+    // 1. Seed persisted ThreadReadStore at `base + 1000` (simulating reload with older watermark).
+    const bus = {};
+    const ac = new AbortController();
+    const store = msgStatus.acquireThreadReadStore(bus);
+    const persisted = signal<unknown>({ v: 1, sid: 'default', b: base + 1000, t: {} });
+    store.bind(persisted, ac.signal);
+    const tracker = ch.createChannelUnreadTracker({ bus });
+
+    // m1 (main, read root) has 1 live unread reply (r1) + 1 own reply (r-self) + 1 detached plugin reply (r-fw-det).
+    // m1 also appears in reply_summaries with r1 (edge commit +5ms skew) -> must NOT double-count r1.
+    // m2 (main, post-cursor root) has 3 replies in reply_summaries from 2 agents, only r2-3 live -> 3 unread total (no double-count).
+    // m3 (main, post-cursor root) has 1 reply in reply_summaries from self only -> 0 unread.
+    // m4 (main, read root) has 1 reply in reply_summaries evicted past live slice -> 1 unread.
+    // fw1 (imp::flywheel, read root) has 1 live untagged reply (fw-r1) -> inherits imp::flywheel.
+    const nodes = [
+      mkNode('m1', base + 100, 'human:alex', { body: 'root 1', channel: 'main' }),
+      mkNode('r1', base + 2000, 'agent:lead', { body: 'reply 1', reply_to: 'm1', channel: 'main' }, ['message', 'channel:main'], base + 2005),
+      mkNode('r-self', base + 2100, 'human:owner', { body: 'own reply', reply_to: 'm1', channel: 'main' }),
+      mkNode('r-fw-det', base + 2200, 'agent:worker', { body: 'routed', reply_to: 'm1', channel: 'imp::flywheel' }, ['message', 'channel:imp::flywheel']),
+      mkNode('m2', base + 3000, 'human:alex', { body: 'root 2', channel: 'main' }),
+      mkNode('r2-3', base + 3300, 'agent:worker', { body: 'reply 2-3', reply_to: 'm2', channel: 'main' }, ['message', 'channel:main'], base + 3304),
+      mkNode('m3', base + 3500, 'agent:lead', { body: 'root 3', channel: 'main' }),
+      mkNode('m4', base + 200, 'human:alex', { body: 'root 4', channel: 'main' }),
+      mkNode('fw1', base + 300, 'agent:lead', { body: 'fw root', channel: 'imp::flywheel' }, ['message', 'channel:imp::flywheel']),
+      mkNode('fw-r1', base + 4000, 'agent:reviewer', { body: 'fw reply', reply_to: 'fw1' }, ['message']),
+    ];
+    const mainSummaries = new Map([
+      ['m1', { count: 2, lastReplyAt: base + 2100, lastReplyId: 'r-self', authors: ['agent:lead', 'human:owner'] }],
+      ['m2', { count: 3, lastReplyAt: base + 3304, lastReplyId: 'r2-3', authors: ['agent:lead', 'agent:worker'] }],
+      ['m3', { count: 1, lastReplyAt: base + 3600, lastReplyId: 'r3-1', authors: ['human:alex'] }],
+      ['m4', { count: 1, lastReplyAt: base + 4500, lastReplyId: 'r4-1', authors: ['agent:lead'] }],
+    ]);
+    const g = swarm.projectStoreGraph(nodes, [], { selfId: 'alex', replySummaries: mainSummaries });
+    store.seed({ storeId: 'default', messagesById: g.messagesById, headSeq: g.headSeq, complete: true, watermark: null });
+
+    // Feed per-thread unread pills on `main` match exact rollup: m1=1, m2=3, m3=0, m4=1 -> sum=5.
+    const feedMap = feedRead.computeFeedThreadUnread(g, store, null, '', 'alex', (r: readonly import('../graph.js').GraphMessage[]) => ch.filterRepliesForRoot('main', r, reg));
+    assert.equal(feedMap.get('m1'), 1);
+    assert.equal(feedMap.get('m2'), 3);
+    assert.equal(feedMap.get('m3') ?? 0, 0);
+    assert.equal(feedMap.get('m4'), 1);
+
+    // Viewing `main` pinned at bottom marks roots read, NEVER thread unreads; imp::flywheel gets r-fw-det + fw-r1 = 2.
+    const snap = { messagesById: g.messagesById, headSeq: g.headSeq, complete: true, watermark: null, selfId: 'alex', registered: reg, replySummaries: g.replySummaries };
+    const u1 = tracker.update(snap, vis, 'main', true);
+    assert.equal(u1.get('main'), 5);
+    assert.equal(u1.get('imp::flywheel'), 2);
+
+    // Unread top-level root arriving while scrolled up adds to rolled-up thread unreads; scrolling to bottom clears only the root.
+    const gRoot = swarm.projectStoreGraph([...nodes, mkNode('m5', base + 5000, 'agent:lead', { body: 'new root', channel: 'main' })], [], { selfId: 'alex', replySummaries: mainSummaries });
+    const snapRoot = { ...snap, messagesById: gRoot.messagesById, headSeq: gRoot.headSeq, replySummaries: gRoot.replySummaries };
+    assert.equal(tracker.update(snapRoot, vis, 'main', false).get('main'), 6);
+    assert.equal(tracker.update(snapRoot, vis, 'main', true).get('main'), 5);
+
+    // Actively open bottom-pinned thread is excluded from rollup; reading m2 with edge-ts skew clears all 3 even after unpin.
+    const pinOwner = {};
+    store.setPinnedOpen(pinOwner, 'm2');
+    assert.equal(tracker.update(snapRoot, vis, 'main', true).get('main'), 2);
+    hist.markThreadReadWithSummary(bus, store, 'm2', [gRoot.messagesById.get('r2-3')!]);
+    store.setPinnedOpen(pinOwner, '');
+    assert.equal(tracker.update(snapRoot, vis, 'main', true).get('main'), 2);
+
+    // Switching to imp::flywheel (without main's replySummaries in scope, even with m4 live & replyCount=0) keeps main's cached m4 unread!
+    const gFw = swarm.projectStoreGraph(nodes.filter((n) => n.id !== 'fw1'), [], { selfId: 'alex' });
+    const snapFw = { ...snap, messagesById: gFw.messagesById, headSeq: gFw.headSeq, replySummaries: gFw.replySummaries };
+    const uFw = tracker.update(snapFw, vis, 'imp::flywheel', true);
+    assert.equal(uFw.get('main'), 2, 'main keeps m1 (1) + cached summary m4 (1) across channel switch');
+    assert.equal(uFw.get('imp::flywheel'), 2, 'visiting imp::flywheel keeps thread unreads & cached root channel for untagged fw-r1');
+
+    // Edge-ts skew without cached summary: cursor.h containing lastReplyId suppresses stale summary unread.
+    assert.equal(
+      hist.countThreadUnread([], { s: base + 4495, h: ['r4-1'] }, 'alex', { count: 1, lastReplyAt: base + 4500, lastReplyId: 'r4-1', authors: ['agent:lead'] }, base + 200),
+      0,
+    );
+    // Live reply newer than summary adds +1 without double-counting summarized replies.
+    const r2New = { id: 'r2-4', seq: base + 3400, createdAt: base + 3400, updatedAt: base + 3400, version: 1, author: 'lead', authorKind: 'agent' as const, pending: false };
+    assert.equal(
+      hist.countThreadUnread([g.messagesById.get('r2-3')!, r2New], { s: base + 1000 }, 'alex', mainSummaries.get('m2'), base + 3000),
+      4,
+    );
+    // Explicit per-channel markChannelRead clears only that channel's roots + threads (including cached summary m4).
+    const uMarked = tracker.markChannelRead!(snapRoot, vis, 'main');
+    assert.equal(uMarked.get('main') ?? 0, 0);
+    assert.equal(uMarked.get('imp::flywheel'), 2);
+
+    // Breadcrumb & view-action badge metadata.
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 5.9), [{ label: 'main', badge: 5 }]);
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 0), [{ label: 'main' }]);
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, { label: 't1' }, 'main', 5), [
+      { label: 'main', patch: { channel: '', thread: '' } },
+      { label: 't1' },
+    ]);
+    assert.equal(ch.buildChannelViewActionMeta({ label: 'main', description: '' }, '', false, 0, 4).badgeCount, 4);
+    assert.equal(ch.buildChannelViewActionMeta({ label: 'main', description: '' }, '', false, 2, 0).badgeCount, undefined);
+
+    // markSummariesRead covers summaries at or above headSeq without bumping base > headSeq.
+    const bus2 = {};
+    const store2 = msgStatus.acquireThreadReadStore(bus2);
+    store2.markAllRead(new Map(), base + 4000, 'default');
+    const tieSums = new Map([
+      ['t-eq', { count: 1, lastReplyAt: base + 4000, lastReplyId: 'eq-1', authors: ['agent:lead'] }],
+      ['t-gt', { count: 1, lastReplyAt: base + 4005, lastReplyId: 'gt-1', authors: ['agent:lead'] }],
+    ]);
+    hist.markSummariesRead(bus2, store2, base + 4000, tieSums);
+    assert.equal(store2.state.peek()?.b, base + 4000);
+    assert.equal(hist.countThreadUnread([], store2.cursorFor('t-eq'), 'alex', tieSums.get('t-eq')), 0);
+    assert.equal(hist.countThreadUnread([], store2.cursorFor('t-gt'), 'alex', tieSums.get('t-gt')), 0);
+
+    // Controller publishes aggregate across channels, emits active channel breadcrumb badge, and reacts to ThreadReadStore changes.
+    const events: Array<{ type: string; detail: Record<string, unknown> }> = [];
+    const fakeDoc = {
+      addEventListener() {},
+      removeEventListener() {},
+    } as unknown as Document;
+    const fakeHost = {
+      dispatchEvent(ev: CustomEvent<Record<string, unknown>>) { events.push({ type: ev.type, detail: ev.detail }); return true; },
+    } as unknown as HTMLElement;
+    const ctrlBus = {};
+    const ctrlStore = msgStatus.acquireThreadReadStore(ctrlBus);
+    ctrlStore.bind(signal<unknown>({ v: 1, sid: 'default', b: base + 1000, t: {} }), ac.signal);
+    const ctrl = ch.createChannelListController(fakeDoc, fakeHost, {
+      signal: ac.signal,
+      bus: ctrlBus,
+      onSelect: () => {},
+      onCreate: () => {},
+    });
+    const soloVis = ch.buildVisibleChannels([], []);
+    ctrl.update(soloVis, 'main', true, true, false);
+    ctrl.syncCrumb('main', soloVis);
+    const soloNodes = [
+      mkNode('sm1', base + 100, 'human:alex', { body: 'root' }),
+      mkNode('sr1', base + 2000, 'agent:lead', { body: 'reply', reply_to: 'sm1' }),
+    ];
+    const sg = swarm.projectStoreGraph(soloNodes, [], { selfId: 'alex' });
+    ctrl.syncUnread(sg, true, null, 'alex', [], undefined, true, []);
+    assert.equal(ctrl.getUnread('main'), 1);
+    assert.equal(hist.getBusChannelUnread(ctrlBus, 'main'), 1);
+    const lastUnreadEv = () => [...events].reverse().find((e) => e.type === ch.CHAT_VIEW_UNREAD_EVENT)?.detail['count'];
+    const lastActionEv = () => [...events].reverse().find((e) => e.type === ch.CHAT_VIEW_ACTION_EVENT)?.detail['action'] as Record<string, unknown> | undefined;
+    assert.equal(lastUnreadEv(), 1);
+    assert.equal(lastActionEv()?.['badgeCount'], 1, 'single-channel root trigger exposes active channel badgeCount');
+    ctrlStore.markThreadRead('sm1', [sg.messagesById.get('sr1')!]);
+    assert.equal(ctrl.getUnread('main'), 0, 'ThreadReadStore update immediately decrements channel count');
+    assert.equal(lastUnreadEv(), 0);
+    assert.equal(lastActionEv()?.['badgeCount'], undefined);
+    ac.abort();
+  });
+
+  it('Offline M1: read-through /api/feed SWR, reply-ID alias, offline uncached flag, and cached-history helpers', async () => {
+    const [hist, waiting] = await Promise.all([
+      import('../history.ts'),
+      import('../waiting.ts'),
+    ]);
+    const pages = new Map<string, { payload: unknown; stale?: boolean }>();
+    const cache = {
+      getPage: async <T,>(k: string) => (pages.get(k) as { payload: T; stale?: boolean } | undefined) ?? null,
+      putPage: async (inp: { key: string; payload: unknown; stale?: boolean }) => { pages.set(inp.key, { payload: inp.payload, ...(inp.stale ? { stale: true } : {}) }); return true; },
+      acquireBlobUrl: async () => { throw Object.assign(new Error('offline'), { code: 'E_OFFLINE_UNCACHED' }); },
+    };
+    let online = true;
+    let fetches = 0;
+    const mkPost = (id: string, text: string, ts: number) => ({
+      id, tags: ['message', 'channel:main'], owner: 'human:alice', body: { text, channel: 'main' }, version: 1, updated_at: ts,
+    });
+    let headPosts = [mkPost('p2', 'two', 200)];
+    let headTs = 200;
+    const api = hist.createHttpHistoryApi({
+      cache,
+      isOnline: () => online,
+      fetchFn: (async (input) => {
+        fetches++;
+        if (!online) throw new TypeError('offline');
+        const u = new URL(String(input), 'https://imp.test');
+        const tr = u.searchParams.get('thread_root_id');
+        if (tr === 'reply-9') {
+          return new Response(JSON.stringify({
+            thread_root_id: 'root-1',
+            channel: 'main',
+            root: {
+              ...mkPost('root-1', 'root', 100),
+              waiting_on: [{ kind: 'human', id: 'alice', wait_target: 'human:alice', since_ms: 100 }],
+            },
+            replies: [mkPost('reply-9', 'hi', 150)],
+            edges: [],
+            has_more: false,
+            next_cursor: null,
+          }), { status: 200 });
+        }
+        if (tr === 'missing-404') return new Response('nope', { status: 404 });
+        if (u.searchParams.get('before_id') === 'p2') {
+          return new Response(JSON.stringify({
+            channel: 'main', posts: [mkPost('p1', 'one', 100)], edges: [], has_more: true, next_cursor: { before_ts: 100, before_id: 'p1' },
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          channel: 'main', posts: headPosts, edges: [], has_more: true, next_cursor: { before_ts: 200, before_id: 'p2' }, head_ts: headTs,
+        }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const ac = new AbortController();
+    // Online fetch populates channel head + page 2, and thread reply-ID alias; 404 is never cached.
+    const p1 = hist.createHistoryPager({ api, cache, isOnline: () => online, pageSize: 75, signal: ac.signal });
+    p1.setScope({ kind: 'channel', channel: 'main' });
+    await p1.loadMore();
+    await p1.loadMore();
+    assert.ok(pages.has('feed:ch:main:l75:chead'));
+    assert.ok(pages.has('feed:ch:main:l75:c200:p2'));
+
+    const th = hist.createHistoryPager({ api, cache, isOnline: () => online, pageSize: 75, signal: ac.signal });
+    th.setScope({ kind: 'thread', threadRootId: 'reply-9' });
+    await th.loadMore();
+    assert.ok(pages.has('feed:th:root-1:l75:chead'));
+    assert.ok(pages.has('alias:th:reply-9'));
+
+    const nf = await api.fetchPage({ scope: { kind: 'thread', threadRootId: 'missing-404' }, cursor: null, limit: 75, signal: ac.signal });
+    assert.equal(nf.notFound, true);
+    assert.equal(pages.has('feed:th:missing-404:l75:chead'), false);
+
+    // Offline: cached channel head + page 2 + reply-ID alias load with 0 network calls; page 3 sets offlineUncached.
+    online = false;
+    const beforeOff = fetches;
+    const pOff = hist.createHistoryPager({ api, cache, isOnline: () => online, pageSize: 75, signal: ac.signal });
+    pOff.setScope({ kind: 'channel', channel: 'main' });
+    assert.equal(hist.shouldAutoFetchHistory(pOff.state.peek(), true, null, false, true), false);
+    assert.equal(hist.shouldAutoReadCachedHistory(pOff.state.peek(), true, pOff.hasCache), true);
+    await pOff.loadMore({ cacheOnly: true });
+    await pOff.loadMore({ cacheOnly: true });
+    assert.deepEqual(pOff.state.peek().nodes.map((n) => n.id).sort(), ['p1', 'p2']);
+    assert.equal(await pOff.loadMore({ cacheOnly: true }), false);
+    assert.equal(pOff.state.peek().offlineUncached, true);
+    assert.equal(pOff.state.peek().error, false);
+
+    const thOff = hist.createHistoryPager({ api, cache, isOnline: () => online, pageSize: 75, signal: ac.signal });
+    thOff.setScope({ kind: 'thread', threadRootId: 'reply-9' });
+    await thOff.loadMore({ cacheOnly: true });
+    assert.equal(thOff.state.peek().rootId, 'root-1');
+    const cachedRoot = thOff.state.peek().nodes.find((n) => n.id === 'root-1')!;
+    assert.equal('waiting_on' in cachedRoot, false);
+    assert.deepEqual(waiting.readNodeWaiting(cachedRoot), [
+      { kind: 'human', id: 'alice', wait_target: 'human:alice', since_ms: 100 },
+    ]);
+    assert.equal(fetches, beforeOff);
+
+    // Uncached scope offline stops auto-probing after first miss.
+    const uOff = hist.createHistoryPager({ api, cache, isOnline: () => online, pageSize: 75, signal: ac.signal });
+    uOff.setScope({ kind: 'channel', channel: 'secret' });
+    await uOff.loadMore({ cacheOnly: true });
+    assert.equal(uOff.state.peek().offlineUncached, true);
+    assert.equal(hist.shouldAutoReadCachedHistory(uOff.state.peek(), true, true), false);
+
+    // Online SWR: returns cached head immediately and merges revalidated head in background.
+    online = true;
+    headPosts = [mkPost('p3', 'three', 300), mkPost('p2', 'two', 200)];
+    const pSwr = hist.createHistoryPager({ api, cache, isOnline: () => online, pageSize: 75, signal: ac.signal });
+    pSwr.setScope({ kind: 'channel', channel: 'main' });
+    await pSwr.loadMore();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(pSwr.state.peek().nodes.some((n) => n.id === 'p3'));
+
+    // probeChannelReadHead bypasses the SWR page cache (fresh head_ts, no stale l1 entry read/written).
+    const [feedRead, distStatus] = await Promise.all([
+      import('../dist/feed_read.js'),
+      import('../dist/message_status.js'),
+    ]);
+    const probeBus = {};
+    pages.set('feed:ch:main:l1:chead', { payload: { channel: 'main', posts: [], edges: [], has_more: false, next_cursor: null, head_ts: 250 } });
+    headTs = 400;
+    assert.equal(p1.api, api);
+    assert.equal(await feedRead.probeChannelReadHead({ bus: probeBus, api: p1.api, channel: 'main', refSeq: 200, signal: ac.signal }), true);
+    assert.deepEqual(distStatus.acquireThreadReadStore(probeBus).channelFloor('main'), { s: 400, f: true });
+    pages.delete('feed:ch:main:l1:chead');
+    headTs = 500;
+    assert.equal(await feedRead.probeChannelReadHead({ bus: probeBus, api, channel: 'main', refSeq: 400, signal: ac.signal }), true);
+    assert.deepEqual(distStatus.acquireThreadReadStore(probeBus).channelFloor('main'), { s: 500, f: true });
+    assert.equal(pages.has('feed:ch:main:l1:chead'), false);
+
+    // Default createHistoryPager (no explicit api) discovers the shared offline cache and honors isOnline.
+    const cacheSym = Symbol.for('imp.offlineCache.v1');
+    const g = globalThis as Record<symbol, unknown>;
+    const prevShared = g[cacheSym];
+    g[cacheSym] = cache;
+    try {
+      const pShared = hist.createHistoryPager({ isOnline: () => false, pageSize: 75, signal: ac.signal });
+      assert.equal(pShared.hasCache, true);
+      assert.equal(typeof pShared.api.fetchPage, 'function');
+      pShared.setScope({ kind: 'channel', channel: 'secret' });
+      assert.equal(await pShared.loadMore(), false);
+      assert.equal(pShared.state.peek().offlineUncached, true);
+    } finally {
+      if (prevShared === undefined) delete g[cacheSym];
+      else g[cacheSym] = prevShared;
+    }
+
+    // setThreadMissingCard toggles offline vs not-found state card copy.
+    const attrs: Record<string, string> = {};
+    const card = { kind: '', icon: '', description: '', setAttribute: (k: string, v: string) => { attrs[k] = v; } };
+    hist.setThreadMissingCard(card, true);
+    assert.equal(card.kind, 'offline');
+    assert.equal(attrs['title'], 'Thread not available offline');
+    hist.setThreadMissingCard(card, false);
+    assert.equal(card.kind, 'empty');
+    assert.equal(attrs['title'], 'Thread not found');
+
+    // markAttachmentOffline disables the thumbnail and appends one offline chip idempotently.
+    const chips: Array<{ className: string; textContent: string }> = [];
+    const btnAttrs: Record<string, string> = {};
+    const fakeDoc = { createElement: () => ({ className: '', textContent: '' }) } as unknown as Document;
+    const fakeBtn = {
+      dataset: {} as Record<string, string>,
+      disabled: false,
+      setAttribute: (k: string, v: string) => { btnAttrs[k] = v; },
+      appendChild: (c: { className: string; textContent: string }) => { chips.push(c); },
+    } as unknown as HTMLButtonElement;
+    const fakeImg = { hidden: false } as unknown as HTMLImageElement;
+    hist.markAttachmentOffline(fakeDoc, fakeBtn, fakeImg, 'shot.png');
+    hist.markAttachmentOffline(fakeDoc, fakeBtn, fakeImg, 'shot.png');
+    assert.equal(fakeBtn.dataset['offline'], '1');
+    assert.equal(fakeBtn.disabled, true);
+    assert.equal(btnAttrs['aria-label'], 'shot.png — Unavailable offline');
+    assert.equal(fakeImg.hidden, true);
+    assert.deepEqual(chips, [{ className: 'swarm-att-offline', textContent: 'Unavailable offline' }]);
+    ac.abort();
+  });
+});
+
+describe('Author/avatar & @mention profile routing + human/ephemeral profiles (task-138)', () => {
+  const mk = (id: string, tags: string[], owner: string, body: Record<string, unknown>, updatedAt = 1_000): NodeRecord => ({
+    id,
+    tags,
+    owner,
+    body: body as NodeRecord['body'],
+    version: 1,
+    updated_at: updatedAt,
+    deleted: false,
+  });
+
+  it('resolves agent, human, alias, bare @mention, and rejects synthetic system/store/role principals', async () => {
+    const { isSyntheticPrincipal, resolveProfileRoute, resolveProfileTarget } = await import('../tokens.ts');
+    const actors = [
+      { id: 'agent:lead', tags: ['actor', 'agent'] },
+      { id: 'human:pat', tags: ['actor', 'human'] },
+    ];
+    const messages = [
+      { author: 'alice', authorKind: 'human' as const },
+      { author: 'worker-task-42', authorKind: 'agent' as const },
+    ];
+    assert.deepEqual(resolveProfileRoute('agent:lead', undefined, 'alex', messages, actors), {
+      view: 'agents', agent: 'lead', human: '', focus: '',
+    });
+    assert.deepEqual(resolveProfileRoute('lead-f-a1b2', 'agent', 'alex', messages, actors), {
+      view: 'agents', agent: 'lead-f-a1b2', human: '', focus: '',
+    });
+    assert.deepEqual(resolveProfileRoute('worker-task-42', undefined, 'alex', messages, actors), {
+      view: 'agents', agent: 'worker-task-42', human: '', focus: '',
+    });
+    assert.deepEqual(resolveProfileRoute('human:owner', undefined, 'alex', messages, actors), {
+      view: 'agents', agent: '', human: 'alex', focus: '',
+    });
+    assert.deepEqual(resolveProfileRoute('human:owner', undefined, undefined, [], []), {
+      view: 'agents', agent: '', human: 'owner', focus: '',
+    });
+    assert.deepEqual(resolveProfileRoute('@alex', undefined, 'alex', messages, actors), {
+      view: 'agents', agent: '', human: 'alex', focus: '',
+    });
+    assert.deepEqual(resolveProfileRoute('pat', undefined, 'alex', messages, actors), {
+      view: 'agents', agent: '', human: 'pat', focus: '',
+    });
+    assert.deepEqual(resolveProfileRoute('alice', undefined, 'alex', messages, actors), {
+      view: 'agents', agent: '', human: 'alice', focus: '',
+    });
+    assert.deepEqual(resolveProfileTarget('human:alice', 'human', { selfId: 'alex' }), { kind: 'human', id: 'alice' });
+    for (const syn of ['', 'system', 'store', 'unknown', 'system:cron', 'store:default', 'role:worker', 'node:task-1']) {
+      assert.equal(isSyntheticPrincipal(syn), true, syn);
+      assert.equal(resolveProfileRoute(syn, undefined, 'alex', messages, actors), null, syn);
+    }
+    assert.equal(resolveProfileRoute('cron', 'system', 'alex', messages, actors), null);
+    assert.equal(resolveProfileRoute('agent:store', 'agent', 'alex', messages, actors), null);
+  });
+
+  it('projects human profiles with owner/author aliases, recent messages, linked tasks/goals, and clean fallbacks', async () => {
+    const { projectHumanDetail } = await import('../role_pool.ts');
+    const { cleanPreviewText } = await import('../agent_detail.ts');
+    const { projectStoreGraph } = await import('../graph.ts');
+    const now = Date.UTC(2026, 11, 22, 3, 0, 0);
+    const msgNodes = [
+      mk('m-root', ['message'], 'human:owner', { author: 'human:alex', body: 'Open profile on tap', created_at: now - 3_000 }, now - 3_000),
+      mk('m-rep', ['message'], 'agent:lead', { author: 'agent:lead', body: 'On it', reply_to: 'm-root', created_at: now - 2_000 }, now - 2_000),
+      mk('m-legacy', ['message'], 'human:owner', { body: 'Earlier owner note', channel: 'ops', created_at: now - 5_000 }, now - 5_000),
+      mk('m-alice', ['message'], 'human:owner', { author: 'human:alice', body: 'From Alice', created_at: now - 1_000 }, now - 1_000),
+      mk('m-audit', ['message', 'audit'], 'human:alex', { author: 'human:alex', body: '[task] task-1 updated', audit: true, created_at: now - 500 }, now - 500),
+    ];
+    const workNodes = [
+      mk('task-1', ['task', 'status:in_progress', 'channel:ops'], 'agent:lead', {
+        title: 'Link author names', status: 'in_progress', thread_id: 't-1', origin_message_id: 'm-root', active_form: 'Editing UI',
+      }, now - 1_500),
+      mk('task-done', ['task', 'status:done'], 'agent:lead', {
+        title: 'Already done', status: 'done', origin_message_id: 'm-root',
+      }, now - 4_000),
+      mk('task-other', ['task', 'status:in_progress'], 'agent:lead', {
+        title: 'Alice task', status: 'in_progress', origin_message_id: 'm-alice',
+      }, now - 1_000),
+      mk('goal-1', ['goal', 'status:waiting_on_human'], 'store', {
+        title: 'Profile UX', status: 'waiting_on_human', origin_message_id: 'm-root', origin_thread_id: 'm-root',
+      }, now - 1_200),
+      mk('goal-edge', ['goal', 'status:active'], 'store', {
+        title: 'Edge-linked goal', status: 'active', origin_task_id: 'task-1',
+      }, now - 900),
+      mk('goal-shipped', ['goal', 'status:shipped'], 'store', {
+        title: 'Old goal', status: 'shipped', origin_message_id: 'm-root',
+      }, now - 9_000),
+    ];
+    const edges: EdgeRecord[] = [
+      { src: 'goal-edge', kind: 'derived_from', dst: 'node:m-legacy', created_at: now - 900, created_by: 'store', meta: null },
+    ];
+    const graph = projectStoreGraph(msgNodes, edges, { selfId: 'alex' });
+
+    const selfByOwner = projectHumanDetail({
+      requested: 'human:owner',
+      actorNodes: [mk('human:alex', ['actor', 'human'], 'human:alex', { display_name: 'Alex Rivera' }, now - 4_000)],
+      messageNodes: msgNodes,
+      messagesById: graph.messagesById,
+      workNodes,
+      edges,
+      loading: false,
+      offline: false,
+      selfId: 'alex',
+      cleanPreview: cleanPreviewText,
+    });
+    assert.equal(selfByOwner.kind, 'ready');
+    assert.equal(selfByOwner.isHuman, true);
+    assert.equal(selfByOwner.isSelf, true);
+    assert.equal(selfByOwner.id, 'alex');
+    assert.equal(selfByOwner.role, 'Alex Rivera · human:alex');
+    assert.equal(selfByOwner.host, 'alias human:owner');
+    assert.deepEqual(selfByOwner.activity.map((a) => a.key), ['msg:m-root', 'msg:m-legacy']);
+    assert.equal(selfByOwner.activity[0]!.subtitle, '1 reply');
+    assert.deepEqual(selfByOwner.activity[0]!.target, { threadId: 'm-root', focusId: 'm-root', channel: '' });
+    assert.deepEqual(selfByOwner.activity[1]!.target, { focusId: 'm-legacy', channel: 'ops' });
+    assert.deepEqual(selfByOwner.workingOn.map((w) => w.taskId), ['goal-1', 'task-1', 'goal-edge']);
+    assert.deepEqual(selfByOwner.workingOn[2]!.target, { threadId: 't-1', channel: 'ops' });
+
+    // Non-self human does not absorb generic human:owner alias or self's messages.
+    const alice = projectHumanDetail({
+      requested: 'alice',
+      actorNodes: [],
+      messageNodes: msgNodes,
+      messagesById: graph.messagesById,
+      workNodes,
+      edges,
+      loading: false,
+      offline: false,
+      selfId: 'alex',
+      cleanPreview: cleanPreviewText,
+    });
+    assert.equal(alice.kind, 'ready');
+    assert.equal(alice.isSelf, false);
+    assert.equal(alice.host, '');
+    assert.deepEqual(alice.activity.map((a) => a.key), ['msg:m-alice']);
+    assert.deepEqual(alice.workingOn.map((w) => w.taskId), ['task-other']);
+
+    // Generic owner without configured viewer falls back to messages owned by human:owner.
+    const bareGraph = projectStoreGraph([msgNodes[0]!], []);
+    const ownerNoViewer = projectHumanDetail({
+      requested: 'owner',
+      actorNodes: [],
+      messageNodes: [msgNodes[0]!],
+      messagesById: bareGraph.messagesById,
+      workNodes: [],
+      edges: [],
+      loading: false,
+      offline: false,
+      cleanPreview: cleanPreviewText,
+    });
+    assert.equal(ownerNoViewer.kind, 'ready');
+    assert.deepEqual(ownerNoViewer.activity.map((a) => a.key), ['msg:m-root']);
+
+    // Unknown human waits while loading, renders calm empty profile once loaded; synthetic returns not-found.
+    assert.equal(projectHumanDetail({
+      requested: 'newcomer', actorNodes: [], messagesById: new Map(), workNodes: [], edges: [],
+      loading: true, offline: false, selfId: 'alex', cleanPreview: cleanPreviewText,
+    }).kind, 'loading');
+    assert.equal(projectHumanDetail({
+      requested: 'newcomer', actorNodes: [], messagesById: new Map(), workNodes: [], edges: [],
+      loading: false, offline: false, selfId: 'alex', cleanPreview: cleanPreviewText,
+    }).kind, 'ready');
+    assert.equal(projectHumanDetail({
+      requested: 'store', actorNodes: [], messagesById: new Map(), workNodes: [], edges: [],
+      loading: false, offline: false, selfId: 'alex', cleanPreview: cleanPreviewText,
+    }).kind, 'not-found');
+  });
+
+  it('renders graceful historical profiles for reaped prefix forks and dispatched ephemeral workers/reviewers', async () => {
+    const { projectAgentDetail } = await import('../agent_detail.ts');
+    const now = Date.UTC(2026, 11, 22, 3, 0, 0);
+    const task = mk('task-77', ['task', 'status:done'], 'agent:lead-f-abc1', {
+      title: 'Prefill omnibox', status: 'done', thread_id: 't-77',
+      dispatched_workers: ['worker-task-77', 'worker-task-77-a2'],
+      dispatched_reviewer: 'reviewer-task-77',
+    }, now - 1_000);
+
+    const worker = projectAgentDetail({
+      requested: 'worker-task-77-a2', agents: [], actorNodes: [], taskAndReviewNodes: [task],
+      messagesById: new Map(), edges: [], loading: false, offline: false,
+    });
+    assert.equal(worker.kind, 'ready');
+    assert.equal(worker.historicalOnly, true);
+    assert.equal(worker.role, 'worker');
+    assert.deepEqual(worker.activity.map((a) => a.key), ['done:task-77']);
+
+    const reapedRev = projectAgentDetail({
+      requested: 'reviewer-task-99', agents: [], actorNodes: [], taskAndReviewNodes: [],
+      messagesById: new Map(), edges: [], loading: false, offline: false,
+    });
+    assert.equal(reapedRev.kind, 'ready');
+    assert.equal(reapedRev.historicalOnly, true);
+    assert.equal(reapedRev.workingEmptyText, 'Retired ephemeral reviewer for task-99.');
+
+    const fork = projectAgentDetail({
+      requested: 'lead-f-a38cc2', agents: [], actorNodes: [], taskAndReviewNodes: [],
+      messagesById: new Map(), edges: [], loading: false, offline: false,
+    });
+    assert.equal(fork.kind, 'ready');
+    assert.equal(fork.historicalOnly, true);
+    assert.equal(fork.forkOf, 'lead');
+    assert.equal(fork.role, 'lead');
+
+    // Truly unknown non-ephemeral handle stays not-found.
+    assert.equal(projectAgentDetail({
+      requested: 'ghost', agents: [], actorNodes: [], taskAndReviewNodes: [],
+      messagesById: new Map(), edges: [], loading: false, offline: false,
+    }).kind, 'not-found');
+  });
+
+  it('wires isolated author profile action on feed/thread rows and keeps system/store authors non-interactive', async () => {
+    const msgBody = await import('../message_body.ts');
+    const { projectStoreGraph } = await import('../graph.ts');
+    class El {
+      readonly tagName: string;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly children: El[] = [];
+      readonly listeners = new Map<string, Array<(ev: Record<string, unknown>) => void>>();
+      parentElement: El | null = null;
+      className = '';
+      textContent = '';
+      authorInteractive?: boolean;
+      authorBadge?: string;
+      body?: string;
+      status?: string;
+      constructor(tag: string) { this.tagName = tag.toUpperCase(); }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      addEventListener(t: string, fn: (ev: Record<string, unknown>) => void): void {
+        const arr = this.listeners.get(t) ?? [];
+        arr.push(fn);
+        this.listeners.set(t, arr);
+      }
+      appendChild(c: El): El { c.parentElement = this; this.children.push(c); return c; }
+      append(...cs: El[]): void { for (const c of cs) this.appendChild(c); }
+      querySelector(sel: string): El | null {
+        if (sel === ':scope > imp-message') return this.children.find((c) => c.tagName === 'IMP-MESSAGE') ?? null;
+        return null;
+      }
+      emit(t: string, detail?: Record<string, unknown>): boolean {
+        let stopped = false;
+        const ev = { detail, stopPropagation() { stopped = true; } };
+        let cur: El | null = this;
+        while (cur && !stopped) {
+          for (const fn of cur.listeners.get(t) ?? []) fn(ev);
+          cur = cur.parentElement;
+        }
+        return stopped;
+      }
+    }
+    const doc = {
+      createElement: (tag: string) => new El(tag),
+      createTextNode: (text: string) => Object.assign(new El('#text'), { textContent: text }),
+    } as unknown as Document;
+    const now = Date.UTC(2026, 11, 22, 3, 0, 0);
+    const g = projectStoreGraph([
+      msgNode('m-a', 1, 'agent:lead', 'Hello', now - 3_000),
+      msgNode('m-h', 2, 'human:alice', 'Hi', now - 2_000),
+      msgNode('m-s', 3, 'store:default', 'System notice', now - 1_000),
+    ], []);
+    const ac = new AbortController();
+    const profiles: string[] = [];
+    const threads: string[] = [];
+    const hooks = {
+      getKnowledge: () => new Map(),
+      onOpenThread: (id: string) => { threads.push(id); },
+      onOpenProfile: (raw: string, kind?: string) => { profiles.push(`${kind ?? ''}:${raw}`); },
+      signal: ac.signal,
+    } as unknown as Parameters<typeof msgBody.renderStreamRow>[2];
+
+    for (const [id, inThread] of [['m-a', false], ['m-h', true]] as const) {
+      const art = msgBody.renderStreamRow(doc, { kind: 'message', key: id, message: g.messagesById.get(id)!, compact: false }, hooks, { inThread, nowMs: now }) as unknown as El;
+      let parentSaw = false;
+      art.addEventListener('imp-action', () => { parentSaw = true; });
+      const im = art.querySelector(':scope > imp-message')!;
+      assert.equal(im.authorInteractive, true);
+      assert.equal(im.emit('imp-action', { id: 'author' }), true);
+      assert.equal(parentSaw, false);
+    }
+    assert.deepEqual(profiles, ['agent:lead', 'human:alice']);
+    assert.deepEqual(threads, []);
+
+    const sysArt = msgBody.renderStreamRow(doc, { kind: 'message', key: 'm-s', message: g.messagesById.get('m-s')!, compact: false }, hooks, { inThread: false, nowMs: now }) as unknown as El;
+    const sysIm = sysArt.querySelector(':scope > imp-message')!;
+    assert.equal(sysIm.authorInteractive, undefined);
+    assert.equal(sysIm.authorBadge, undefined);
+
+    // Agent badge: rendered on non-synthetic agent headers (feed, thread root, thread reply), omitted on human/system/synthetic & compact rows.
+    const bg = projectStoreGraph([
+      msgNode('b-lead', 1, 'agent:lead', 'First note', now - 12_000),
+      msgNode('b-lead-2', 2, 'agent:lead', 'Quick follow-up', now - 11_000),
+      { id: 'b-owner-only', version: 1, updated_at: now - 10_000, owner: 'agent:worker-task-42-a2', deleted: false, tags: ['message'], body: { seq: 3, body: 'Done', created_at: now - 10_000 } },
+      { id: 'b-body-agent', version: 1, updated_at: now - 9_000, owner: 'human:owner', deleted: false, tags: ['message'], body: { seq: 4, author: 'agent:lead-f-1234', body: 'Root', created_at: now - 9_000 } },
+      { id: 'b-flywheel', version: 1, updated_at: now - 8_000, owner: 'human:owner', deleted: false, tags: ['message'], body: { seq: 5, author: 'flywheel', body: 'Status', created_at: now - 8_000 } },
+      msgNode('b-human', 6, 'human:alice', 'Hi', now - 7_000),
+      { id: 'b-generic', version: 1, updated_at: now - 6_000, owner: 'human:owner', deleted: false, tags: ['message'], body: { seq: 7, body: 'Owner msg', created_at: now - 6_000 } },
+      msgNode('b-viewer', 8, 'jdoe', 'Viewer msg', now - 5_000),
+      msgNode('b-sys', 9, 'system', 'Sys', now - 4_000),
+      msgNode('b-unk', 10, 'unknown', 'Unk', now - 3_000),
+      msgNode('b-role', 11, 'role:reviewer', 'Role', now - 2_000),
+      msgNode('b-node', 12, 'node:task-1', 'Node', now - 1_500),
+      msgNode('b-agent-sys', 13, 'agent:system', 'Synth', now - 1_000),
+    ], [], { selfId: 'jdoe' });
+    const plainHooks = { getKnowledge: () => new Map(), signal: ac.signal } as unknown as Parameters<typeof msgBody.renderStreamRow>[2];
+    const badgeOf = (id: string, inThread: boolean, h = hooks): string | undefined => {
+      const art = msgBody.renderStreamRow(doc, { kind: 'message', key: id, message: bg.messagesById.get(id)!, compact: false }, h, { inThread, nowMs: now }) as unknown as El;
+      return art.querySelector(':scope > imp-message')!.authorBadge;
+    };
+    for (const id of ['b-lead', 'b-owner-only', 'b-body-agent', 'b-flywheel']) {
+      assert.equal(badgeOf(id, false), 'Agent', `${id} feed row should carry Agent badge`);
+      assert.equal(badgeOf(id, true, plainHooks), 'Agent', `${id} thread row should carry Agent badge without onOpenProfile`);
+    }
+    for (const id of ['b-human', 'b-generic', 'b-viewer', 'b-sys', 'b-unk', 'b-role', 'b-node', 'b-agent-sys']) {
+      assert.equal(badgeOf(id, false), undefined, `${id} must not carry Agent badge`);
+      assert.equal(badgeOf(id, true), undefined, `${id} thread row must not carry Agent badge`);
+    }
+    const omni = buildOmniRows([bg.messagesById.get('b-lead')!, bg.messagesById.get('b-lead-2')!], { selfId: 'jdoe' }).rows;
+    assert.equal(omni[1]!.kind === 'message' && omni[1]!.compact, true);
+    const compactArt = msgBody.renderStreamRow(doc, omni[1]!, hooks, { inThread: false, nowMs: now }) as unknown as El;
+    assert.equal(compactArt.querySelector(':scope > imp-message'), null, 'compact agent continuation stays headerless');
+    const threadRootRow = buildThreadRows(bg.messagesById.get('b-lead-2')!, [bg.messagesById.get('b-human')!])[0]!;
+    const rootArt = msgBody.renderStreamRow(doc, threadRootRow, hooks, { inThread: true, nowMs: now }) as unknown as El;
+    assert.equal(rootArt.querySelector(':scope > imp-message')!.authorBadge, 'Agent', 'agent message opened as thread root shows Agent badge');
+
+    const leadMsg = bg.messagesById.get('b-lead')!;
+    const a1 = msgBody.renderStreamRow(doc, { kind: 'message', key: 'b-lead', message: leadMsg, compact: false }, hooks, { inThread: false, nowMs: now }) as unknown as El;
+    const a2 = msgBody.renderStreamRow(doc, { kind: 'message', key: 'b-lead', message: { ...leadMsg, body: 'Streamed', status: 'streaming' }, compact: false }, hooks, { inThread: false, nowMs: now, prev: a1 as unknown as HTMLElement }) as unknown as El;
+    assert.equal(a2, a1, 'body/status SSE patch preserves badged agent row');
+    assert.equal(a2.querySelector(':scope > imp-message')!.authorBadge, 'Agent');
+    const a3 = msgBody.renderStreamRow(doc, { kind: 'message', key: 'b-lead', message: { ...leadMsg, authorKind: 'human' }, compact: false }, hooks, { inThread: false, nowMs: now, prev: a2 as unknown as HTMLElement }) as unknown as El;
+    assert.notEqual(a3, a2, 'authorKind flip replaces row');
+    assert.equal(a3.querySelector(':scope > imp-message')!.authorBadge, undefined);
+    ac.abort();
+  });
+});
+
+describe('Smooth loading & zero-CLS hydration (task-146)', () => {
+  it('createLoadingPane skips fast/reduced-motion/repeat fades and reserves attachment geometry (task-146)', () => {
+    class FakeNode {
+      readonly tagName: string;
+      className = '';
+      hidden = false;
+      type = '';
+      src = '';
+      alt = '';
+      width = 0;
+      height = 0;
+      loading = '';
+      decoding = '';
+      readonly dataset: Record<string, string> = {};
+      readonly style: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly children: FakeNode[] = [];
+      readonly childNodes: FakeNode[] = this.children;
+      readonly anims: Array<{ kf: unknown; opts: Record<string, unknown> }> = [];
+      ownerDocument: unknown;
+      constructor(tag: string, owner?: unknown) { this.tagName = tag.toUpperCase(); this.ownerDocument = owner; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      closest(sel: string): FakeNode | null { return sel === '[data-motion]' && this.attrs.has('data-motion') ? this : null; }
+      appendChild<T extends FakeNode>(c: T): T { this.children.push(c); return c; }
+      append(...cs: FakeNode[]): void { this.children.push(...cs); }
+      addEventListener(): void {}
+      animate(kf: unknown, opts: Record<string, unknown>): void { this.anims.push({ kf, opts }); }
+    }
+    const docEl = new FakeNode('html');
+    const fakeDoc = {
+      documentElement: docEl,
+      defaultView: null,
+      createElement: (tag: string) => new FakeNode(tag, fakeDoc),
+      createTextNode: (t: string) => Object.assign(new FakeNode('#text', fakeDoc), { textContent: t }),
+    } as unknown as Document;
+
+    const origNow = performance.now;
+    let clock = 1000;
+    Object.defineProperty(performance, 'now', { value: () => clock, configurable: true });
+    try {
+      const pane = actPreview.createLoadingPane(fakeDoc, 3, true);
+      const el = pane.el as unknown as FakeNode;
+      assert.equal(el.className, 'swarm-loading');
+      assert.equal(el.dataset['part'], 'loading');
+      assert.equal(el.dataset['align'], 'end');
+      assert.equal(el.getAttribute('aria-hidden'), 'true');
+      assert.equal(el.hidden, true);
+      assert.equal(el.children.length, 3);
+      assert.ok(el.children.every((c) => c.tagName === 'IMP-SKELETON' && c.getAttribute('variant') === 'rect'));
+
+      const target = new FakeNode('imp-feed', fakeDoc);
+      // Fast/cached load (< 120ms): zero reveal fade.
+      target.hidden = true;
+      pane.sync(true, target as unknown as HTMLElement);
+      assert.equal(el.hidden, false);
+      clock = 1080;
+      target.hidden = false;
+      pane.sync(false, target as unknown as HTMLElement);
+      assert.equal(el.hidden, true);
+      assert.equal(target.anims.length, 0);
+
+      // Slow load (>= 120ms): single opacity-only fade; repeated sync(false) never replays.
+      target.hidden = true;
+      pane.sync(true, target as unknown as HTMLElement);
+      clock = 1150;
+      pane.sync(true, target as unknown as HTMLElement); // keeps original start timestamp
+      clock = 1220;
+      target.hidden = false;
+      pane.sync(false, target as unknown as HTMLElement);
+      assert.equal(target.anims.length, 1);
+      assert.deepEqual(target.anims[0]!.kf, [{ opacity: 0 }, { opacity: 1 }]);
+      assert.equal(target.anims[0]!.opts['duration'], 150);
+      clock = 1500;
+      pane.sync(false, target as unknown as HTMLElement);
+      assert.equal(target.anims.length, 1, 'incremental updates must not replay reveal fade');
+
+      // Settling into empty/hidden target skips animation and resets timer.
+      target.hidden = true;
+      pane.sync(true, target as unknown as HTMLElement);
+      clock = 1800;
+      pane.sync(false, target as unknown as HTMLElement);
+      assert.equal(target.anims.length, 1);
+
+      // Reduced motion suppresses animation completely while still toggling placeholder.
+      docEl.setAttribute('data-motion', 'reduce');
+      pane.sync(true, target as unknown as HTMLElement);
+      clock = 2100;
+      target.hidden = false;
+      pane.sync(false, target as unknown as HTMLElement);
+      assert.equal(el.hidden, true);
+      assert.equal(target.anims.length, 1, 'reduced motion must not run fade animation');
+    } finally {
+      Object.defineProperty(performance, 'now', { value: origNow, configurable: true });
+    }
+
+    // Attachment thumbnails reserve intrinsic aspect ratio (and cap explicit small widths).
+    const ac = new AbortController();
+    const msg = {
+      id: 'm-att', body: '', status: 'sent', cites: [], about: [], produces: [], mentions: [], tags: [],
+      attachments: [
+        { name: 'a.png', mime: 'image/png', url: '/api/blobs/a', width: 160, height: 100 },
+        { name: 'b.png', mime: 'image/png', url: '/api/blobs/b' },
+      ],
+    } as unknown as Parameters<typeof msgBody.renderRichBody>[1];
+    const body = msgBody.renderRichBody(fakeDoc, msg, {
+      getKnowledge: () => new Map(),
+      onZoomImage: () => {},
+      signal: ac.signal,
+    } as unknown as Parameters<typeof msgBody.renderRichBody>[2]) as unknown as FakeNode;
+    const grid = body.children.find((c) => c.className === 'swarm-msg-attachments')!;
+    assert.equal(grid.children.length, 2);
+    assert.equal(grid.children[0]!.style['aspectRatio'], '160 / 100');
+    assert.equal(grid.children[0]!.style['maxInlineSize'], '160px');
+    assert.equal(grid.children[1]!.style['aspectRatio'], '320 / 200');
+    assert.equal(grid.children[1]!.style['maxInlineSize'], undefined);
+    ac.abort();
+
+    // Structural guards: initial main load starts fresh, loader hides before feed measures, thumb width & agent link fixed.
+    const feedTs = readFileSync(join(SWARM_UI_ROOT, 'feed.ts'), 'utf8');
+    assert.match(feedTs, /let lastRenderedChannel = '';/);
+    assert.ok(
+      feedTs.indexOf('loader.sync(showLoader, feed);') < feedTs.indexOf('applyFeedItemsPreservingFocus(doc, feed, vm.built.rows);'),
+      'loader must hide before feed populates and measures viewport height',
+    );
+    const feedCss = readFileSync(join(SWARM_UI_ROOT, 'feed.css'), 'utf8');
+    assert.match(feedCss, /\.swarm-att-thumb\s*\{[^}]*\binline-size:\s*min\(100%,\s*18rem\);/s);
+    const agentsCss = readFileSync(join(SWARM_UI_ROOT, 'agents.css'), 'utf8');
+    assert.match(agentsCss, /\.swarm-agent-link\s*\{[^}]*min-block-size:\s*0;/s);
+  });
+});
+
+describe('Explicit channel mark-as-read persistence, skew & scope isolation (task-153)', () => {
+  it('persists per-channel read floors across unloaded pages/summaries, reload, v1 skew, scope isolation, Undo & transient channel unready', async () => {
+    const ch = await import('../dist/channels.js');
+    const hist = await import('../dist/history.js');
+    const feedRead = await import('../dist/feed_read.js');
+    const distStatus = await import('../dist/message_status.js');
+    const distBody = await import('../dist/message_body.js');
+    const { signal } = await import('@imp/core/reactive.js');
+
+    const reg = ch.projectPluginChannels([
+      {
+        id: 'channel:imp::flywheel',
+        tags: ['channel', 'plugin_channel'],
+        owner: 'system',
+        version: 1,
+        updated_at: 1,
+        body: { name: 'imp::flywheel', plugin: 'flywheel', source: 'plugin', enabled: true, show_in_chat: true, visible: true },
+      },
+    ]);
+    const vis = ch.buildVisibleChannels(reg);
+    const base = 1_797_900_000_000;
+    const mk = (id: string, seq: number, author: string, extra: Record<string, unknown> = {}) => ({
+      id, seq, createdAt: seq, updatedAt: seq, version: 1, author, pending: false, tags: ['message'], about: [], rootId: null, ...extra,
+    });
+    const mkNode = (id: string, ts: number, owner: string, body: Record<string, unknown>, tags = ['message', 'channel:imp::flywheel'], updatedAt = ts) => ({
+      id, tags, owner, body: body as NodeRecord['body'], version: 1, updated_at: updatedAt, deleted: false,
+    });
+
+    const backing = new Map<string, unknown>();
+    const makeLocalState = () => {
+      const sigs = new Map<string, ReturnType<typeof signal<unknown>>>();
+      return {
+        sync: signal({ storeId: 'default' }),
+        local<T>(_scope: 'persisted', key: string, fb: T) {
+          let s = sigs.get(key);
+          if (!s) {
+            s = signal<unknown>(backing.has(key) ? structuredClone(backing.get(key)) : fb);
+            sigs.set(key, s);
+          }
+          return {
+            get value() { return s!.value as T; },
+            peek() { return s!.peek() as T; },
+            set value(v: T) { backing.set(key, structuredClone(v)); s!.value = v; },
+          };
+        },
+      };
+    };
+
+    // 1. Seed at base + 1000; active channel is main.
+    const ac1 = new AbortController();
+    const bus1 = {};
+    const state1 = makeLocalState();
+    const tr1 = ch.createBusUnreadTracker(bus1, state1 as never, ac1.signal);
+    const th1 = distStatus.acquireThreadReadStore(bus1);
+    const chSt1 = hist.acquireChannelReadStore(bus1);
+    const live = new Map([
+      ['m0', mk('m0', base + 1000, 'lead', { channel: 'main', tags: ['message', 'channel:main'] })],
+    ]);
+    assert.equal(tr1.update({ messagesById: live, headSeq: base + 1000, complete: true, watermark: null, selfId: 'alex', registered: reg }, vis, 'main', true).size, 0);
+    // Serialized v:1 state omits `c` until an explicit channel mark-read.
+    assert.equal('c' in (backing.get(distStatus.THREAD_READ_STORAGE_KEY) as Record<string, unknown>), false);
+
+    // Live window has: unread main reply mr1, 0 live flywheel roots, and a v1-skewed flywheel reply
+    // (body.created_at = base + 5000, server updatedAt = base + 5007).
+    live.set('mr1', mk('mr1', base + 4000, 'lead', { rootId: 'm0', channel: 'main', tags: ['message', 'channel:main'] }));
+    live.set('fw-r-skew', mk('fw-r-skew', base + 5000, 'worker', {
+      rootId: 'fw-live-root', updatedAt: base + 5007, channel: 'imp::flywheel', tags: ['message', 'channel:imp::flywheel'],
+    }));
+    // Also include a main-scoped orphan reply summary (root not in live map) to verify scope isolation.
+    const mainOrphanSums = new Map([
+      ['m-orphan', { count: 1, lastReplyAt: base + 4200, lastReplyId: 'm-orphan-r1', authors: ['agent:lead'] }],
+    ]);
+    const uBefore = tr1.update(
+      { messagesById: live, headSeq: base + 5000, complete: true, watermark: null, selfId: 'alex', registered: reg, replySummaries: mainOrphanSums },
+      vis, 'main', true,
+    );
+    assert.equal(uBefore.get('main'), 2);
+    assert.equal(uBefore.get('imp::flywheel'), 1);
+
+    // Passive visit to imp::flywheel does NOT raise channelFloor or clear fw-r-skew.
+    const uPassive = tr1.update(
+      { messagesById: live, headSeq: base + 5000, complete: true, watermark: null, selfId: 'alex', registered: reg },
+      vis, 'imp::flywheel', true,
+    );
+    assert.equal(uPassive.get('imp::flywheel'), 1);
+    assert.equal(th1.channelFloor('imp::flywheel'), null);
+
+    // Return to main and mark inactive imp::flywheel read while a fresh main-scoped orphan summary is present.
+    const mainSums2 = new Map([
+      ...mainOrphanSums,
+      ['m-orphan-2', { count: 1, lastReplyAt: base + 4300, lastReplyId: 'm-orphan-r2', authors: ['agent:lead'] }],
+    ]);
+    tr1.update(
+      { messagesById: live, headSeq: base + 5000, complete: true, watermark: null, selfId: 'alex', registered: reg, replySummaries: mainOrphanSums },
+      vis, 'main', true,
+    );
+    const uMarked = tr1.markChannelRead!(
+      { messagesById: live, headSeq: base + 5000, complete: true, watermark: null, selfId: 'alex', registered: reg, replySummaries: mainSums2 },
+      vis, 'imp::flywheel',
+    );
+    assert.equal(uMarked.get('imp::flywheel') ?? 0, 0);
+    assert.equal(uMarked.get('main'), 3, 'main orphan summary stays attributed to main and unread');
+    assert.equal(th1.state.peek()?.b, base + 1000, 'base stays <= headSeq (no aheadOnBoot reset)');
+    assert.deepEqual(th1.channelFloor('imp::flywheel'), { s: base + 5007, h: ['fw-r-skew'] });
+    assert.deepEqual(chSt1.cursorFor('imp::flywheel'), { s: base + 5007, h: ['fw-r-skew'] });
+    ac1.abort();
+
+    // 2. Simulated reload + switching to imp::flywheel loads older-page root + older summary + skewed summary
+    // (even after fw-r-skew aged out of the live window): imp::flywheel stays 0, main stays unread.
+    const ac2 = new AbortController();
+    const bus2 = {};
+    const tr2 = ch.createBusUnreadTracker(bus2, makeLocalState() as never, ac2.signal);
+    const th2 = distStatus.acquireThreadReadStore(bus2);
+    const fwNodes = [
+      mkNode('m0', base + 1000, 'agent:lead', { body: 'm0', channel: 'main' }, ['message', 'channel:main']),
+      mkNode('mr1', base + 4000, 'agent:lead', { body: 'mr1', reply_to: 'm0', channel: 'main' }, ['message', 'channel:main']),
+      mkNode('fw-old-root', base + 2000, 'agent:lead', { body: 'old root', channel: 'imp::flywheel' }),
+      mkNode('fw-live-root', base + 3000, 'agent:lead', { body: 'live root', channel: 'imp::flywheel' }),
+    ];
+    const fwSums = new Map([
+      ['fw-old-root', { count: 3, lastReplyAt: base + 2500, lastReplyId: 'fw-old-r3', authors: ['agent:worker'] }],
+      ['fw-live-root', { count: 2, lastReplyAt: base + 5007, lastReplyId: 'fw-r-skew', authors: ['agent:worker'] }],
+    ]);
+    const fwGraph = swarm.projectStoreGraph(fwNodes, [], { selfId: 'alex', replySummaries: fwSums });
+    const uReload = tr2.update(
+      { messagesById: fwGraph.messagesById, headSeq: base + 5000, complete: true, watermark: null, selfId: 'alex', registered: reg, replySummaries: fwSums },
+      vis, 'imp::flywheel', false,
+    );
+    assert.equal(uReload.get('imp::flywheel') ?? 0, 0, 'unloaded older root/summary & v1-skewed summary stay 0 after reload');
+    assert.equal(uReload.get('main'), 1, 'sibling main unread survives reload without aheadOnBoot reset');
+    const fwFeedUnread = feedRead.computeFeedThreadUnread(
+      fwGraph, th2, null, '', 'alex',
+      (r: readonly import('../graph.js').GraphMessage[]) => ch.filterRepliesForRoot('imp::flywheel', r, reg),
+      'imp::flywheel',
+    );
+    assert.equal(fwFeedUnread.get('fw-old-root') ?? 0, 0);
+    assert.equal(fwFeedUnread.get('fw-live-root') ?? 0, 0);
+
+    // Same-ms new ID and strictly newer reply on imp::flywheel increment unread normally.
+    const afterMsgs = new Map<string, ReturnType<typeof mk>>(fwGraph.messagesById as unknown as ReadonlyMap<string, ReturnType<typeof mk>>);
+    afterMsgs.set('fw-same-ms', mk('fw-same-ms', base + 5007, 'worker', { rootId: 'fw-old-root', channel: 'imp::flywheel', tags: ['message', 'channel:imp::flywheel'] }));
+    afterMsgs.set('fw-newer', mk('fw-newer', base + 6000, 'worker', { channel: 'imp::flywheel', tags: ['message', 'channel:imp::flywheel'] }));
+    const uNew = tr2.update(
+      { messagesById: afterMsgs, headSeq: base + 6000, complete: true, watermark: null, selfId: 'alex', registered: reg, replySummaries: fwSums },
+      vis, 'main', true,
+    );
+    assert.equal(uNew.get('imp::flywheel'), 2);
+
+    // 3. markAllRead via attachFeedThreadUnread absorbs v1 skew without bumping b > headSeq, and Undo restores c & counts.
+    const skewNodes = [
+      ...fwNodes,
+      mkNode('m-skew', base + 7000, 'agent:lead', { body: 'skew', created_at: base + 7000, reply_to: 'm0', channel: 'main' }, ['message', 'channel:main'], base + 7006),
+    ];
+    const skewGraph = swarm.projectStoreGraph(skewNodes, [], { selfId: 'alex' });
+    const projSig = signal({ graph: skewGraph, completeness: 'complete', selfId: 'alex' });
+    const actChSig = signal('imp::flywheel');
+    const regSig = signal(reg);
+    const fakeFeed = { querySelector: () => null } as unknown as ParentNode;
+    const handle = distBody.attachFeedThreadUnread({
+      ctx: { state: makeLocalState(), signal: ac2.signal, owner: undefined } as never,
+      bus: bus2,
+      feed: fakeFeed,
+      projection: projSig,
+      activeChannel: actChSig,
+      registered: regSig,
+      getSeedWatermark: () => null,
+      now: () => base + 7010,
+      onChange: () => {},
+    });
+    assert.equal(handle.channelFloor.peek(), base + 5007);
+    actChSig.value = 'main';
+    assert.equal(handle.channelFloor.peek(), null);
+    const { undo, redo } = handle.markAll();
+    assert.equal(th2.state.peek()?.b, base + 7000, 'markAll keeps b at headSeq');
+    assert.equal(th2.channelFloor('imp::flywheel'), null, 'covered channel floor pruned after markAll');
+    assert.equal(
+      hist.countThreadUnread([], th2.cursorFor('m0', null, 'main'), 'alex', { count: 2, lastReplyAt: base + 7006, lastReplyId: 'm-skew', authors: ['agent:lead'] }),
+      0,
+      'v1-skewed reply stays read after markAll even without live node',
+    );
+    undo();
+    assert.equal(th2.state.peek()?.b, base + 1000);
+    assert.deepEqual(th2.channelFloor('imp::flywheel'), { s: base + 5007, h: ['fw-r-skew'] }, 'Undo restores prior channel floor');
+    assert.equal(handle.get('m0'), 2);
+    redo();
+    assert.equal(handle.get('m0'), 0);
+    ac2.abort();
+
+    // 4. Empty-summary markChannelRead on inactive channel keeps its cached summary (scope isolation)
+    // and monotonic seq < 1e11 ignores epoch-ms updatedAt.
+    const ac3 = new AbortController();
+    const bus3 = {};
+    const monoBack = new Map<string, unknown>();
+    const monoState = {
+      sync: signal({ storeId: 'default' }),
+      local<T>(_s: 'persisted', k: string, fb: T) {
+        const sig = signal<unknown>(monoBack.has(k) ? monoBack.get(k) : fb);
+        return { get value() { return sig.value as T; }, peek: () => sig.peek() as T, set value(v: T) { monoBack.set(k, v); sig.value = v; } };
+      },
+    };
+    const tr3 = ch.createBusUnreadTracker(bus3, monoState as never, ac3.signal);
+    const th3 = distStatus.acquireThreadReadStore(bus3);
+    const monoMsgs = new Map([
+      ['a1', mk('a1', 1, 'lead', { updatedAt: base + 999, channel: 'main', tags: ['message', 'channel:main'] })],
+    ]);
+    tr3.update({ messagesById: monoMsgs, headSeq: 1, complete: true, watermark: null, selfId: 'alex', registered: reg }, vis, 'main', true);
+    monoMsgs.set('f1', mk('f1', 5, 'worker', { updatedAt: base + 9999, replyCount: 0, channel: 'imp::flywheel', tags: ['message', 'channel:imp::flywheel'] }));
+    tr3.update({
+      messagesById: monoMsgs, headSeq: 5, complete: true, watermark: null, selfId: 'alex', registered: reg,
+      replySummaries: new Map([['f1', { count: 1, lastReplyAt: 9, lastReplyId: 'fr1', authors: ['agent:worker'] }]]),
+    }, vis, 'imp::flywheel', false);
+    // Switch to main with empty replySummaries, then mark imp::flywheel read: cached f1 summary (seq 9) must NOT be deleted first.
+    tr3.update({ messagesById: monoMsgs, headSeq: 5, complete: true, watermark: null, selfId: 'alex', registered: reg, replySummaries: new Map() }, vis, 'main', true);
+    const uMono = tr3.markChannelRead!(
+      { messagesById: monoMsgs, headSeq: 5, complete: true, watermark: null, selfId: 'alex', registered: reg, replySummaries: new Map() },
+      vis, 'imp::flywheel',
+    );
+    assert.equal(uMono.get('imp::flywheel') ?? 0, 0);
+    assert.deepEqual(th3.channelFloor('imp::flywheel'), { s: 9, h: ['fr1'] }, 'monotonic seq ignores epoch updatedAt and retains cached summary head');
+    monoMsgs.set('f2', mk('f2', 10, 'worker', { updatedAt: base + 10_000, channel: 'imp::flywheel', tags: ['message', 'channel:imp::flywheel'] }));
+    assert.equal(tr3.update({ messagesById: monoMsgs, headSeq: 10, complete: true, watermark: null, selfId: 'alex', registered: reg }, vis, 'main', true).get('imp::flywheel'), 1);
+    ac3.abort();
+
+    // 5. Explicit markRead & CHAT_MARK_READ_EVENT still clear during transient channelsReady=false after unreadPublished,
+    // while passive active-channel reading stays suppressed.
+    const ac4 = new AbortController();
+    const docListeners = new Map<string, Array<(ev: Event) => void>>();
+    const fakeDoc = {
+      visibilityState: 'visible',
+      addEventListener(t: string, fn: (ev: Event) => void) {
+        const list = docListeners.get(t) ?? [];
+        list.push(fn);
+        docListeners.set(t, list);
+      },
+      removeEventListener() {},
+    } as unknown as Document;
+    const emitted: number[] = [];
+    const fakeHost = {
+      dispatchEvent(ev: CustomEvent<Record<string, unknown>>) {
+        if (ev.type === ch.CHAT_VIEW_UNREAD_EVENT && typeof ev.detail['count'] === 'number') emitted.push(ev.detail['count']);
+        return true;
+      },
+    } as unknown as HTMLElement;
+    const ctrl = ch.createChannelListController(fakeDoc, fakeHost, { signal: ac4.signal, onSelect() {} });
+    const g0 = swarm.projectStoreGraph([mkNode('s1', 1, 'agent:lead', { body: 'hi', seq: 1 }, ['message'])], [], { selfId: 'alex' });
+    ctrl.update([{ id: 'main', label: 'main', description: '', source: 'builtin' }], 'main', true, true, false, true);
+    ctrl.syncUnread(g0, true, null, 'alex', [], undefined, true, []);
+    // Flip channelsReady=false (e.g. transient partial-cache/stale-offline); new root stays unread despite atBottom=true.
+    ctrl.update([{ id: 'main', label: 'main', description: '', source: 'builtin' }], 'main', true, true, false, false);
+    const g1 = swarm.projectStoreGraph([
+      mkNode('s1', 1, 'agent:lead', { body: 'hi', seq: 1 }, ['message']),
+      mkNode('s2', 2, 'agent:lead', { body: 'new', seq: 2 }, ['message']),
+    ], [], { selfId: 'alex' });
+    ctrl.syncUnread(g1, false, null, 'alex', [], undefined, true, []);
+    assert.equal(ctrl.getUnread('main'), 1, 'passive read suppressed while channelsReady=false');
+    ctrl.markRead('main');
+    assert.equal(ctrl.getUnread('main'), 0, 'explicit markRead clears during transient channelsReady=false');
+    assert.equal(emitted[emitted.length - 1], 0);
+    const g2 = swarm.projectStoreGraph([
+      mkNode('s1', 1, 'agent:lead', { body: 'hi', seq: 1 }, ['message']),
+      mkNode('s2', 2, 'agent:lead', { body: 'new', seq: 2 }, ['message']),
+      mkNode('s3', 3, 'agent:lead', { body: 'again', seq: 3 }, ['message']),
+    ], [], { selfId: 'alex' });
+    ctrl.syncUnread(g2, false, null, 'alex', [], undefined, true, []);
+    assert.equal(ctrl.getUnread('main'), 1);
+    for (const fn of docListeners.get(ch.CHAT_MARK_READ_EVENT) ?? []) fn(new CustomEvent(ch.CHAT_MARK_READ_EVENT, { detail: { view: 'chat' } }));
+    assert.equal(ctrl.getUnread('main'), 0, 'CHAT_MARK_READ_EVENT clears during transient channelsReady=false');
+    assert.equal(emitted[emitted.length - 1], 0);
+    ac4.abort();
+
+    // 6. Cross-tab merge & proto-key hygiene for persisted `c` map.
+    const parsed = distStatus.parsePersistedThreadReadState(JSON.parse('{"v":1,"sid":"default","b":10,"t":{},"c":{"__proto__":{"s":99},"main":{"s":20},"old":{"s":5}}}'));
+    assert.deepEqual(parsed?.c, { main: { s: 20 } });
+    const ac5 = new AbortController();
+    const s5 = distStatus.createThreadReadStore();
+    const p5 = signal<import('../../../../ui/core/state.ts').JsonValue>({ v: 1, sid: 'default', b: 10, t: {}, c: { main: { s: 20 } } });
+    s5.bind(p5, ac5.signal);
+    p5.value = { v: 1, sid: 'default', b: 10, t: {}, c: { main: { s: 15 }, 'imp::flywheel': { s: 30 } } };
+    assert.deepEqual(s5.channelFloor('main'), { s: 20 });
+    assert.deepEqual(s5.channelFloor('imp::flywheel'), { s: 30 });
+    ac5.abort();
+  });
+});
+
+describe('task-154: decoupled channel-root read state & scroll-past-New-bar gating', () => {
+  type Listener = (ev: unknown) => void;
+  type Row = import('../graph.ts').StreamRow;
+  type SignalFn = typeof import('../../../../ui/core/reactive.ts').signal;
+  type JsonVal = import('../../../../ui/core/state.ts').JsonValue;
+
+  class FakeTarget {
+    private readonly map = new Map<string, Set<Listener>>();
+    addEventListener(type: string, fn: Listener, opts?: { readonly signal?: AbortSignal }): void {
+      if (opts?.signal?.aborted) return;
+      let set = this.map.get(type);
+      if (!set) { set = new Set(); this.map.set(type, set); }
+      set.add(fn);
+      opts?.signal?.addEventListener('abort', () => set!.delete(fn), { once: true });
+    }
+    removeEventListener(type: string, fn: Listener): void {
+      this.map.get(type)?.delete(fn);
+    }
+    dispatchEvent(ev: { readonly type: string } & Record<string, unknown>): boolean {
+      for (const fn of [...(this.map.get(ev.type) ?? [])]) fn(ev);
+      return true;
+    }
+  }
+
+  function makeReadHarness(signal: SignalFn, opts: {
+    readonly viewportH?: number;
+    readonly rowH?: number;
+    readonly dividerH?: number;
+    readonly reserveBottom?: number;
+    readonly persistedChannel?: ReturnType<SignalFn>;
+    readonly persistedThread?: ReturnType<SignalFn>;
+    readonly legacyLastRead?: ReturnType<SignalFn>;
+    readonly paramRead?: number | null;
+    readonly selfId?: string;
+  } = {}) {
+    const rowH = opts.rowH ?? 120;
+    const divH = opts.dividerH ?? 28;
+    const reserve = opts.reserveBottom ?? 0;
+    const selfId = opts.selfId ?? 'alex';
+    const startKey = 'imp:unread-start';
+    const ac = new AbortController();
+    const bus = {};
+    const persistedChannel = opts.persistedChannel ?? signal<JsonVal>(null);
+    const persistedThread = opts.persistedThread ?? signal<JsonVal>(null);
+    const legacyLastRead = opts.legacyLastRead ?? signal<number>(-1);
+    const paramReadSig = signal<number | null>(opts.paramRead ?? null);
+    const inChatSig = signal(true);
+    const pinned = signal(true);
+
+    let items: readonly Row[] = [];
+    let unreadAfterKey: string | null = null;
+    const doc = Object.assign(new FakeTarget(), {
+      visibilityState: 'visible' as 'visible' | 'hidden',
+      defaultView: { getComputedStyle: () => ({ paddingBottom: `${reserve}px` }) },
+    });
+    const wrapEvents: Array<{ type: string; detail: Record<string, unknown> }> = [];
+    const wrap = Object.assign(new FakeTarget(), {
+      hidden: false,
+      isConnected: true,
+      clientHeight: opts.viewportH ?? 400,
+      clientWidth: 600,
+      closest: (sel: string) => (sel === '[hidden]' && wrap.hidden ? wrap : null),
+      dispatchEvent(ev: CustomEvent<Record<string, unknown>>) {
+        wrapEvents.push({ type: ev.type, detail: ev.detail });
+        return true;
+      },
+    });
+    const divIndex = (): number => {
+      if (!unreadAfterKey || items.length === 0) return -1;
+      if (unreadAfterKey === startKey) return 0;
+      const i = items.findIndex((r) => r.key === unreadAfterKey);
+      return i >= 0 && i + 1 < items.length ? i + 1 : -1;
+    };
+    const totalH = (): number => items.length * rowH + (divIndex() >= 0 ? divH : 0) + reserve;
+    const withProps = <T extends object, P extends object>(base: T, props: P): T & P =>
+      Object.defineProperties(base, Object.getOwnPropertyDescriptors(props)) as T & P;
+    const scroller = withProps(new FakeTarget(), {
+      clientHeight: opts.viewportH ?? 400,
+      clientWidth: 600,
+      _top: 0,
+      get scrollHeight() { return totalH(); },
+      get scrollTop() { return this._top; },
+      set scrollTop(v: number) {
+        const max = Math.max(0, this.scrollHeight - this.clientHeight);
+        this._top = Math.max(0, Math.min(max, v));
+      },
+      getBoundingClientRect() {
+        return { top: 0, bottom: this.clientHeight, height: this.clientHeight };
+      },
+    });
+    const rowTop = (idx: number): number => {
+      const di = divIndex();
+      return idx * rowH + (di >= 0 && idx >= di ? divH : 0);
+    };
+    const syncPin = (): void => {
+      const atBot = scroller.clientHeight > 0 && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 24;
+      if (pinned.peek() !== atBot) {
+        pinned.value = atBot;
+        feed.dispatchEvent({ type: 'imp-pin-change', detail: { pinned: atBot } });
+      }
+    };
+    scroller.addEventListener('scroll', () => {
+      if (scroller.clientHeight <= 0) return;
+      const atBot = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 24;
+      if (pinned.peek() !== atBot) pinned.value = atBot;
+    });
+    const logEl = {};
+    const feed = withProps(new FakeTarget(), {
+      hidden: false,
+      pinned,
+      scrollerElement: scroller as unknown as HTMLElement,
+      get unreadAfterKey() { return unreadAfterKey; },
+      set unreadAfterKey(v: string | null) { unreadAfterKey = v; },
+      jumpToLatest() {
+        scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        syncPin();
+        scroller.dispatchEvent({ type: 'scroll' });
+      },
+      scrollToItem(keyOrIdx: string | number) {
+        const idx = typeof keyOrIdx === 'number' ? keyOrIdx : items.findIndex((r) => r.key === keyOrIdx);
+        if (idx < 0 || idx >= items.length) return false;
+        scroller.scrollTop = rowTop(idx);
+        pinned.value = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 24;
+        return true;
+      },
+      querySelector(sel: string) {
+        if (sel === '.imp-feed-log') return logEl;
+        if (sel === '.imp-feed-unread') {
+          const di = divIndex();
+          if (di < 0) return null;
+          const top = di * rowH - scroller.scrollTop;
+          return { getBoundingClientRect: () => ({ top, bottom: top + divH, height: divH }) };
+        }
+        return null;
+      },
+      querySelectorAll(sel: string) {
+        if (sel !== '.imp-feed-item[data-index]') return [];
+        return items.map((_, i) => ({
+          dataset: { index: String(i) },
+          getBoundingClientRect: () => {
+            const top = rowTop(i) - scroller.scrollTop;
+            return { top, bottom: top + rowH, height: rowH };
+          },
+        }));
+      },
+    });
+    const ctx = {
+      signal: ac.signal,
+      owner: undefined,
+      state: {
+        local: (_scope: string, key: string) => (
+          key === 'swarm.channel.read' ? persistedChannel
+            : key === 'swarm.thread.read' ? persistedThread
+            : legacyLastRead
+        ),
+        sync: { value: { storeId: 'default' }, peek: () => ({ storeId: 'default' }) },
+      },
+    };
+    const setItems = (next: readonly Row[]): void => {
+      const stick = pinned.peek();
+      items = next;
+      if (stick) scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    };
+    const userScrollTo = (top: number): void => {
+      scroller.scrollTop = top;
+      scroller.dispatchEvent({ type: 'scroll' });
+    };
+    return {
+      ac, bus, doc, wrap, wrapEvents, scroller, feed, ctx, pinned, inChatSig, paramReadSig,
+      persistedChannel, persistedThread, legacyLastRead, selfId, startKey,
+      setItems, userScrollTo, divIndex,
+    };
+  }
+
+  it('locates New divider (including row 0) and resolves partial vs. bottom scroll-past-New-bar reads', async () => {
+    const [feedRead, { FEED_UNREAD_START_KEY }] = await Promise.all([
+      import('../feed_read.ts'),
+      import('../../../../ui/components/feed.ts'),
+    ]);
+    assert.equal(FEED_UNREAD_START_KEY, 'imp:unread-start');
+    const now = 1_797_000_000_000;
+    const graph = projectStoreGraph([
+      msgNode('m1', 1, 'agent:lead', 'One', now),
+      msgNode('m2', 2, 'agent:lead', 'Two', now + 1000),
+      msgNode('m3', 3, 'agent:w1', 'Three', now + 2000),
+      msgNode('m4', 4, 'agent:w1', 'Four', now + 3000),
+      msgNode('m5', 5, 'human:alex', 'Self', now + 4000),
+    ], [], { selfId: 'alex' });
+    const rows = buildOmniRows(graph.omniMessages, { selfId: 'alex' }).rows;
+
+    // All unread -> start sentinel before row 0.
+    assert.deepEqual(
+      feedRead.findChannelUnreadBoundary(rows, { s: 0, f: true }, 'alex', FEED_UNREAD_START_KEY),
+      { unreadAfterKey: FEED_UNREAD_START_KEY, firstUnreadKey: 'm1', firstUnreadIndex: 0 },
+    );
+    // Partial unread -> immediately after m1.
+    assert.deepEqual(
+      feedRead.findChannelUnreadBoundary(rows, { s: 1, f: true }, 'alex', FEED_UNREAD_START_KEY),
+      { unreadAfterKey: 'm1', firstUnreadKey: 'm2', firstUnreadIndex: 1 },
+    );
+    // Only self message after cursor -> null (no spurious New bar).
+    assert.equal(feedRead.findChannelUnreadBoundary(rows, { s: 4, f: true }, 'alex', FEED_UNREAD_START_KEY), null);
+
+    // Divider still below viewportTop -> nothing marked read yet.
+    assert.deepEqual(feedRead.resolveScrolledReadMessages({
+      rows, dividerIndex: 1, viewportTop: 0, viewportBottom: 300,
+      divider: { top: 12, bottom: 40 },
+      mounted: [
+        { index: 1, top: 40, bottom: 160 },
+        { index: 2, top: 160, bottom: 280 },
+        { index: 3, top: 280, bottom: 400 },
+      ],
+      reachedBottom: false,
+    }), []);
+
+    // Divider scrolled past viewportTop -> marks fully visible m2 & m3, leaves m4 (below fold) unread.
+    assert.deepEqual(feedRead.resolveScrolledReadMessages({
+      rows, dividerIndex: 1, viewportTop: 0, viewportBottom: 300,
+      divider: { top: -30, bottom: -2 },
+      mounted: [
+        { index: 1, top: -2, bottom: 118 },
+        { index: 2, top: 118, bottom: 238 },
+        { index: 3, top: 238, bottom: 358 },
+      ],
+      reachedBottom: false,
+    }).map((m) => m.id), ['m2', 'm3']);
+
+    // Tall single unread message still extending past viewportBottom stays unread until scrolled through.
+    assert.deepEqual(feedRead.resolveScrolledReadMessages({
+      rows, dividerIndex: 1, viewportTop: 0, viewportBottom: 300,
+      divider: { top: -30, bottom: -2 },
+      mounted: [{ index: 1, top: -2, bottom: 600 }],
+      reachedBottom: false,
+    }), []);
+
+    // Virtualized-out divider (null) with first visible row strictly past dividerIndex marks skipped + fully visible rows.
+    assert.deepEqual(feedRead.resolveScrolledReadMessages({
+      rows, dividerIndex: 1, viewportTop: 0, viewportBottom: 300,
+      divider: null,
+      mounted: [{ index: 3, top: 20, bottom: 140 }],
+      reachedBottom: false,
+    }).map((m) => m.id), ['m2', 'm3', 'm4']);
+  });
+
+  it('preserves unread roots & threads on visit, clears only scrolled roots, persists across reload, and clears threads only when opened or explicitly marked read', async () => {
+    const [feedRead, hist, chMod, { signal }] = await Promise.all([
+      import('../feed_read.ts'),
+      import('../history.ts'),
+      import('../channels.ts'),
+      import('../../../../ui/core/reactive.ts'),
+    ]);
+    const now = 1_797_000_000_000;
+    const reg = chMod.projectPluginChannels([{
+      id: 'channel:imp::flywheel', version: 1, updated_at: now, owner: 'system', deleted: false,
+      tags: ['channel', 'plugin_channel', 'plugin:flywheel', 'channel:imp::flywheel'],
+      body: { name: 'imp::flywheel', plugin: 'flywheel', source: 'plugin', enabled: true, show_in_chat: true, visible: true },
+    }]);
+    const vis = chMod.buildVisibleChannels(reg, []);
+    let nodes: NodeRecord[] = [
+      msgNode('m1', 1, 'agent:lead', 'Main 1', now, { channel: 'main' }),
+      msgNode('f1', 2, 'agent:lead', 'FW 1', now + 100, { channel: 'imp::flywheel' }),
+      msgNode('f2', 3, 'agent:lead', 'FW 2', now + 200, { channel: 'imp::flywheel' }),
+      msgNode('f3', 4, 'agent:lead', 'FW 3', now + 300, { channel: 'imp::flywheel' }),
+      msgNode('f4', 5, 'agent:lead', 'FW 4', now + 400, { channel: 'imp::flywheel' }),
+      msgNode('f5', 6, 'agent:lead', 'FW 5', now + 500, { channel: 'imp::flywheel' }),
+    ];
+    const persistedChannel = signal<JsonVal>(null);
+    const persistedThread = signal<JsonVal>(null);
+
+    const mount = (viewportH = 400, rowH = 150) => {
+      const h = makeReadHarness(signal, { viewportH, rowH, persistedChannel, persistedThread });
+      let pillCount = -1;
+      let activeCh = 'main';
+      let lastCh = 'main';
+      let latestGraph = projectStoreGraph(nodes, [], { selfId: h.selfId });
+      let lastCounts: ReadonlyMap<string, number> = new Map();
+      let syncCalls = 0;
+      let tracker!: ReturnType<typeof chMod.createBusUnreadTracker>;
+      const syncChannels = (): void => {
+        syncCalls++;
+        lastCounts = tracker.update({
+          messagesById: latestGraph.messagesById, headSeq: latestGraph.headSeq,
+          complete: true, watermark: ctrl.seedWatermark(), selfId: h.selfId, registered: reg,
+          ...(latestGraph.replySummaries ? { replySummaries: latestGraph.replySummaries } : {}),
+        }, vis, activeCh, false);
+      };
+      const ctrl = feedRead.attachFeedChannelRead({
+        doc: h.doc as unknown as Document,
+        wrap: h.wrap as unknown as HTMLElement,
+        feed: h.feed as unknown as Parameters<typeof feedRead.attachFeedChannelRead>[0]['feed'],
+        ctx: h.ctx as unknown as Parameters<typeof feedRead.attachFeedChannelRead>[0]['ctx'],
+        bus: h.bus,
+        startKey: h.startKey,
+        paramReadSig: h.paramReadSig,
+        inChatSig: h.inChatSig,
+        onUnreadUi: (n) => { pillCount = n; },
+        onSyncChannels: syncChannels,
+        onBump: () => {},
+      });
+      // Shares the single canonical channel-read store from history.ts.
+      assert.equal(ctrl.channelRead, hist.acquireChannelReadStore(h.bus));
+      tracker = chMod.createBusUnreadTracker(h.bus, h.ctx.state as never, h.ac.signal);
+      tracker.subscribe?.(syncChannels, h.ac.signal);
+      let lastFilter = false;
+      const render = (channel = activeCh, opts: { readonly isHydrating?: boolean; readonly hasFilter?: boolean; readonly replySummaries?: ReadonlyMap<string, import('../graph.ts').ReplySummary> } = {}): void => {
+        activeCh = channel;
+        const hasFilter = Boolean(opts.hasFilter);
+        latestGraph = projectStoreGraph(nodes, [], {
+          selfId: h.selfId,
+          ...(opts.replySummaries ? { replySummaries: opts.replySummaries } : {}),
+        });
+        const chMsgs = opts.isHydrating ? [] : chMod.filterMessagesForChannel(latestGraph.omniMessages, channel, reg);
+        const divCur = ctrl.dividerFor(channel, chMsgs, h.selfId);
+        const built = buildOmniRows(chMsgs, {
+          isUnread: !hasFilter && divCur ? (m) => ctrl.isUnread(m, divCur, h.selfId) : null,
+          selfId: h.selfId,
+        });
+        const streamChanged = lastCh !== channel || lastFilter !== hasFilter;
+        if (!opts.isHydrating) { lastCh = channel; lastFilter = hasFilter; }
+        const isEmpty = !opts.isHydrating && built.rows.length === 0;
+        h.feed.hidden = Boolean(opts.isHydrating) || isEmpty;
+        ctrl.syncRender({
+          channel, channelMessages: chMsgs, rows: built.rows, messagesById: latestGraph.messagesById,
+          headSeq: latestGraph.headSeq, complete: true, selfId: h.selfId, hasFilter,
+          isHydrating: Boolean(opts.isHydrating), isEmpty, streamChanged, followSend: false,
+          focusKey: null, usedDivider: divCur, applyItems: () => h.setItems(built.rows),
+        });
+        syncChannels();
+      };
+      return {
+        h, ctrl, tracker, render,
+        getPill: () => pillCount,
+        getCounts: () => lastCounts,
+        getGraph: () => latestGraph,
+        getSyncCalls: () => syncCalls,
+      };
+    };
+
+    const s1 = mount();
+    s1.render('main');
+    assert.equal(s1.getCounts().size, 0, 'initial complete snapshot seeds baseline with 0 unread');
+
+    // Live root arrival while already read & pinned at bottom stays read (no New bar, no flash).
+    nodes = [...nodes, msgNode('m2', 7, 'agent:lead', 'Live pinned', now + 600, { channel: 'main' })];
+    s1.render('main');
+    assert.equal(s1.getPill(), 0);
+    assert.equal(s1.getCounts().get('main') ?? 0, 0);
+    assert.equal(s1.h.feed.unreadAfterKey, null);
+
+    // 4 unread roots + 1 own root + 2 threads with unread replies (1 + 2 = 3 replies) arrive on imp::flywheel.
+    nodes = [
+      ...nodes,
+      msgNode('f6', 8, 'agent:w1', 'Unread root 1', now + 700, { channel: 'imp::flywheel' }),
+      msgNode('f7', 9, 'agent:w1', 'Unread root 2', now + 800, { channel: 'imp::flywheel' }),
+      msgNode('f8', 10, 'agent:w2', 'Unread root 3', now + 900, { channel: 'imp::flywheel' }),
+      msgNode('f9', 11, 'agent:w2', 'Unread root 4', now + 950, { channel: 'imp::flywheel' }),
+      msgNode('f-self', 12, 'human:alex', 'Own root', now + 1000, { channel: 'imp::flywheel' }),
+      msgNode('r1', 13, 'agent:w1', 'Reply on f1', now + 1100, { reply_to: 'f1' }),
+      msgNode('r2', 14, 'agent:w2', 'Reply 1 on f2', now + 1200, { reply_to: 'f2' }),
+      msgNode('r3', 15, 'agent:w2', 'Reply 2 on f2', now + 1300, { reply_to: 'f2' }),
+    ];
+    s1.render('main');
+    assert.equal(s1.getCounts().get('imp::flywheel'), 7, '4 unread roots + 3 unread replies (self excluded)');
+
+    // Visit imp::flywheel through a hydrating gap -> New bar anchored after f5, total unread stays 7, NOT auto-read.
+    s1.render('imp::flywheel', { isHydrating: true });
+    s1.render('imp::flywheel');
+    assert.equal(s1.h.feed.unreadAfterKey, 'f5');
+    assert.equal(s1.getPill(), 4);
+    assert.equal(s1.getCounts().get('imp::flywheel'), 7);
+    assert.ok(s1.h.scroller.scrollHeight - s1.h.scroller.clientHeight - s1.h.scroller.scrollTop > 24, 'positioned above bottom so New bar is visible');
+
+    // Switch away WITHOUT scrolling past New bar -> preserves all 7 unreads and New bar on return.
+    s1.render('main');
+    assert.equal(s1.getCounts().get('imp::flywheel'), 7);
+    s1.render('imp::flywheel');
+    assert.equal(s1.h.feed.unreadAfterKey, 'f5');
+    assert.equal(s1.getPill(), 4);
+    assert.equal(s1.getCounts().get('imp::flywheel'), 7);
+
+    // Tiny scroll that keeps New bar inside viewport does NOT mark any message read.
+    const entryTop = s1.h.scroller.scrollTop;
+    s1.h.userScrollTo(entryTop + 10);
+    assert.equal(s1.getPill(), 4);
+    assert.equal(s1.getCounts().get('imp::flywheel'), 7);
+
+    // Scroll past New bar partially (div ends at 5*150+28=778; top=790 shows f6 [778..928] & f7 [928..1078], f8 [1078..1228] still below 1190).
+    const beforeSync = s1.getSyncCalls();
+    s1.h.userScrollTo(790);
+    assert.equal(s1.getPill(), 2, 'f6 & f7 read, f8 & f9 still below fold');
+    assert.equal(s1.getCounts().get('imp::flywheel'), 5, '2 unread roots + 3 unread thread replies');
+    assert.equal(s1.getSyncCalls() - beforeSync, 1, 'seeded scroll-read triggers a single tracker refresh via subscribe');
+
+    // Leave & return -> New bar advances to f7 (above remaining unread f8 & f9, still taller than viewport).
+    s1.render('main');
+    assert.equal(s1.getCounts().get('imp::flywheel'), 5);
+    s1.render('imp::flywheel');
+    assert.equal(s1.h.feed.unreadAfterKey, 'f7');
+    assert.equal(s1.getPill(), 2);
+    assert.ok(s1.h.scroller.scrollHeight - s1.h.scroller.clientHeight - s1.h.scroller.scrollTop > 24, 'anchored at New bar above bottom');
+
+    // Scroll to bottom -> clears remaining root unreads while ALL 3 thread replies stay unread!
+    s1.h.userScrollTo(s1.h.scroller.scrollHeight);
+    assert.equal(s1.getPill(), 0);
+    assert.equal(s1.getCounts().get('imp::flywheel'), 3, 'both threads remain unread after scrolling channel to bottom');
+    assert.equal(s1.ctrl.channelRead.cursorFor('imp::flywheel')?.s, 11, 'own root f-self does not inflate read cursor');
+    const feedThreadPills = feedRead.computeFeedThreadUnread(
+      s1.getGraph(), s1.ctrl.threadRead, null, '', 'alex',
+      (r) => chMod.filterRepliesForRoot('imp::flywheel', r, reg),
+    );
+    assert.equal(feedThreadPills.get('f1'), 1);
+    assert.equal(feedThreadPills.get('f2'), 2);
+
+    // Scroll mid-feed -> live arrival places New bar and stays unread; view switch preserves mid-feed scroll anchor.
+    s1.h.userScrollTo(120);
+    nodes = [...nodes, msgNode('f10', 16, 'agent:w1', 'While scrolled up', now + 1400, { channel: 'imp::flywheel' })];
+    s1.render('imp::flywheel');
+    assert.equal(s1.getPill(), 1);
+    assert.equal(s1.h.feed.unreadAfterKey, 'f-self');
+    assert.equal(s1.getCounts().get('imp::flywheel'), 4);
+    s1.h.inChatSig.value = false;
+    s1.h.inChatSig.value = true;
+    assert.equal(s1.h.scroller.scrollTop, 120, 'returning to Chat while unpinned preserves mid-feed scroll position');
+    assert.equal(s1.getCounts().get('imp::flywheel'), 4);
+
+    // Simulated reload: single short unread fits in bottom viewport -> stays pinned at bottom while retaining 1 root + 3 thread unreads.
+    s1.h.ac.abort();
+    const s2 = mount();
+    s2.render('imp::flywheel');
+    assert.equal(s2.h.scroller.scrollHeight - s2.h.scroller.clientHeight - s2.h.scroller.scrollTop, 0, 'short unread tail stays pinned at bottom');
+    assert.equal(s2.h.pinned.peek(), true);
+    assert.equal(s2.getPill(), 1);
+    assert.equal(s2.h.feed.unreadAfterKey, 'f-self');
+    assert.equal(s2.getCounts().get('imp::flywheel'), 4);
+
+    // Explicit in-feed markActiveRead clears the active channel's root AND thread unreads and supports Undo/Redo.
+    const mr = s2.ctrl.markActiveRead();
+    assert.equal(s2.getPill(), 0);
+    assert.equal(s2.h.feed.unreadAfterKey, null);
+    assert.equal(s2.getCounts().get('imp::flywheel') ?? 0, 0, 'explicit markActiveRead clears roots and threads');
+    mr.undo();
+    assert.equal(s2.getPill(), 1);
+    assert.equal(s2.h.feed.unreadAfterKey, 'f-self');
+    assert.equal(s2.getCounts().get('imp::flywheel'), 4);
+    mr.redo();
+    assert.equal(s2.getCounts().get('imp::flywheel') ?? 0, 0);
+    // Active Chat filter suppresses passive jumpToLatest/wheel mark-read; fallbackReadSeq is null once seeded.
+    mr.undo();
+    assert.equal(s2.ctrl.fallbackReadSeq('imp::flywheel'), null);
+    s2.render('imp::flywheel', { hasFilter: true });
+    assert.equal(s2.h.feed.unreadAfterKey, null, 'New divider stays hidden while filtered');
+    s2.h.scroller.dispatchEvent({ type: 'wheel', deltaY: 120, ctrlKey: false });
+    assert.equal(s2.getPill(), 1, 'filtered jumpToLatest/wheel must not mark unread root read');
+    assert.equal(s2.getCounts().get('imp::flywheel'), 4);
+    // Clearing the filter restores the New bar; downward wheel at bottom clears only the short pinned unread root.
+    s2.render('imp::flywheel');
+    assert.equal(s2.h.feed.unreadAfterKey, 'f-self');
+    s2.h.scroller.dispatchEvent({ type: 'wheel', deltaY: 120, ctrlKey: false });
+    assert.equal(s2.getPill(), 0);
+    assert.equal(s2.getCounts().get('imp::flywheel'), 3);
+
+    // Opening & reading thread f1 decrements only f1's reply (3 -> 2); f2 stays unread.
+    s2.ctrl.threadRead.markThreadRead('f1', s2.getGraph().repliesByRoot.get('f1')!);
+    assert.equal(s2.getCounts().get('imp::flywheel'), 2);
+    // Explicit channel-menu markChannelRead clears remaining thread replies on that channel only.
+    const afterMenu = s2.tracker.markChannelRead!({
+      messagesById: s2.getGraph().messagesById, headSeq: s2.getGraph().headSeq,
+      complete: true, watermark: null, selfId: 'alex', registered: reg,
+    }, vis, 'imp::flywheel');
+    assert.equal(afterMenu.get('imp::flywheel') ?? 0, 0);
+    s2.h.ac.abort();
+  });
+
+  it('handles non-scrollable 1-message unread channel via downward wheel/touch/key overscroll and keeps ChannelListController badges consistent', async () => {
+    const [feedRead, chMod, { signal }] = await Promise.all([
+      import('../feed_read.ts'),
+      import('../channels.ts'),
+      import('../../../../ui/core/reactive.ts'),
+    ]);
+    const now = 1_797_000_000_000;
+    const vis = chMod.buildVisibleChannels([], []);
+    const runGesture = (gesture: (h: ReturnType<typeof makeReadHarness>) => void, expectCleared: boolean) => {
+      const h = makeReadHarness(signal, { viewportH: 800, rowH: 80 });
+      const nodes: NodeRecord[] = [
+        msgNode('m1', 1, 'agent:lead', 'Seed', now),
+        msgNode('r1', 2, 'agent:w1', 'Unread reply', now + 100, { reply_to: 'm1' }),
+        msgNode('m2', 3, 'agent:w1', 'Single unread root', now + 200),
+      ];
+      h.paramReadSig.value = 1;
+      const graph = projectStoreGraph(nodes, [], { selfId: 'alex' });
+      let pill = -1;
+      let list!: ReturnType<typeof chMod.createChannelListController>;
+      const sync = (): void => {
+        list.syncUnread(graph, true, ctrl.seedWatermark(), 'alex', [], undefined, true, []);
+      };
+      const ctrl = feedRead.attachFeedChannelRead({
+        doc: h.doc as unknown as Document, wrap: h.wrap as unknown as HTMLElement,
+        feed: h.feed as unknown as Parameters<typeof feedRead.attachFeedChannelRead>[0]['feed'],
+        ctx: h.ctx as unknown as Parameters<typeof feedRead.attachFeedChannelRead>[0]['ctx'],
+        bus: h.bus, startKey: h.startKey, paramReadSig: h.paramReadSig, inChatSig: h.inChatSig,
+        onUnreadUi: (n) => { pill = n; }, onSyncChannels: sync, onBump: () => {},
+      });
+      list = chMod.createChannelListController(h.doc as unknown as Document, h.wrap as unknown as HTMLElement, {
+        signal: h.ac.signal,
+        bus: h.bus,
+        unreadTracker: chMod.createBusUnreadTracker(h.bus, h.ctx.state as never, h.ac.signal),
+        onMarkRead: (id) => ctrl.onChannelMarkedRead(id),
+        onSelect: () => {},
+        onCreate: () => {},
+      });
+      list.update(vis, 'main', true, true, false, true);
+      list.syncCrumb('main', vis);
+      const divCur = ctrl.dividerFor('main', graph.omniMessages, 'alex');
+      const built = buildOmniRows(graph.omniMessages, { isUnread: divCur ? (m) => ctrl.isUnread(m, divCur, 'alex') : null, selfId: 'alex' });
+      ctrl.syncRender({
+        channel: 'main', channelMessages: graph.omniMessages, rows: built.rows, messagesById: graph.messagesById,
+        headSeq: graph.headSeq, complete: true, selfId: 'alex', hasFilter: false, isHydrating: false,
+        isEmpty: false, streamChanged: false, followSend: false, focusKey: null, usedDivider: divCur,
+        applyItems: () => h.setItems(built.rows),
+      });
+      sync();
+      const lastNavCount = () => [...h.wrapEvents].reverse().find((e) => e.type === chMod.CHAT_VIEW_UNREAD_EVENT)?.detail['count'];
+      const lastBadge = () => ([...h.wrapEvents].reverse().find((e) => e.type === chMod.CHAT_VIEW_ACTION_EVENT)?.detail['action'] as Record<string, unknown> | undefined)?.['badgeCount'];
+      assert.ok(h.scroller.scrollHeight < h.scroller.clientHeight, 'fits in one viewport');
+      assert.equal(h.feed.unreadAfterKey, 'm1', 'New bar rendered on entry');
+      assert.equal(pill, 1, 'visit does not auto-clear root unread');
+      assert.equal(list.getUnread('main'), 2, '1 root + 1 thread reply even when update/syncUnread called inChat');
+      assert.equal(lastNavCount(), 2);
+      assert.equal(lastBadge(), 2);
+
+      gesture(h);
+      assert.equal(pill, expectCleared ? 0 : 1);
+      assert.equal(list.getUnread('main'), expectCleared ? 1 : 2, 'thread reply remains unread');
+      assert.equal(lastNavCount(), expectCleared ? 1 : 2);
+      assert.equal(lastBadge(), expectCleared ? 1 : 2);
+
+      // Explicit markRead / CHAT_MARK_READ_EVENT clears both remaining unreads and the active New divider.
+      if (!expectCleared) {
+        h.doc.dispatchEvent(new CustomEvent(chMod.CHAT_MARK_READ_EVENT, { detail: { view: 'chat' } }) as unknown as { type: string } & Record<string, unknown>);
+        assert.equal(list.getUnread('main'), 0);
+        assert.equal(h.feed.unreadAfterKey, null);
+        assert.equal(pill, 0);
+      }
+      h.ac.abort();
+    };
+
+    runGesture((h) => h.scroller.dispatchEvent({ type: 'wheel', deltaY: -80, ctrlKey: false }), false);
+    runGesture((h) => h.scroller.dispatchEvent({ type: 'wheel', deltaY: 80, ctrlKey: false }), true);
+    runGesture((h) => {
+      h.scroller.dispatchEvent({ type: 'touchstart', touches: [{ clientX: 100, clientY: 300 }] });
+      h.scroller.dispatchEvent({ type: 'touchmove', touches: [{ clientX: 100, clientY: 260 }] });
+    }, true);
+    runGesture((h) => h.feed.dispatchEvent({ type: 'keydown', key: 'PageDown', target: { tagName: 'DIV' } }), true);
+    runGesture((h) => h.feed.dispatchEvent({ type: 'keydown', key: 'ArrowDown', target: { tagName: 'TEXTAREA' } }), false);
+  });
+
+  it('marks a thread (root, replies, cached summary, v=1 skew) read on open while preserving pre-open divider, sibling roots & live arrivals (task-180)', async () => {
+    const [feedRead, hist, chMod, statusMod, agentSync, { signal }] = await Promise.all([
+      import('../feed_read.ts'),
+      import('../history.ts'),
+      import('../channels.ts'),
+      import('../message_status.ts'),
+      import('../agent_sync.ts'),
+      import('../../../../ui/core/reactive.ts'),
+    ]);
+    const base = 1_797_900_000_000;
+    const mkEpoch = (id: string, ts: number, author: string, text: string, extra: Record<string, unknown> = {}, updatedAt = ts): NodeRecord => ({
+      id,
+      tags: ['message', ...(typeof extra['channel'] === 'string' ? [`channel:${extra['channel']}`] : [])],
+      owner: author,
+      version: 1,
+      updated_at: updatedAt,
+      deleted: false,
+      body: { author, text, created_at: ts, ...extra },
+    });
+    const reg = chMod.projectPluginChannels([{
+      id: 'channel:imp::ops', version: 1, updated_at: base, owner: 'system', deleted: false,
+      tags: ['channel', 'plugin_channel', 'plugin:ops', 'channel:imp::ops'],
+      body: { name: 'imp::ops', plugin: 'ops', source: 'plugin', enabled: true, show_in_chat: true, visible: true },
+    }]);
+    const vis = chMod.buildVisibleChannels(reg, []);
+    const persistedChannel = signal<unknown>({ v: 1, sid: 'default', b: base + 100, bf: true, t: {} });
+    const persistedThread = signal<unknown>({ v: 1, sid: 'default', b: base + 100, bf: true, t: {} });
+
+    const nodes: NodeRecord[] = [
+      mkEpoch('r0', base + 100, 'agent:lead', 'read root', { channel: 'main' }),
+      mkEpoch('ra', base + 200, 'agent:lead', 'unread earlier root', { channel: 'main' }),
+      mkEpoch('rb', base + 300, 'agent:lead', 'unread middle root @alex', { channel: 'main', mentions: ['alex'] }),
+      mkEpoch('rc', base + 400, 'agent:lead', 'unread later root', { channel: 'main' }),
+      mkEpoch('rc-1', base + 450, 'agent:w1', 'unopened reply', { channel: 'main', reply_to: 'rc' }),
+      mkEpoch('rz', base + 500, 'agent:lead', 'unread 0-reply paged root', { channel: 'main' }),
+      mkEpoch('op1', base + 100, 'agent:lead', 'ops root', { channel: 'imp::ops' }),
+    ];
+    const summaries = new Map([
+      ['rb', { count: 3, lastReplyAt: base + 350, lastReplyId: 'rb-3', authors: ['agent:w1'] }],
+      ['op1', { count: 1, lastReplyAt: base + 600, authors: ['agent:w1'] }],
+    ]);
+
+    const mount = () => {
+      const h = makeReadHarness(signal, { viewportH: 400, rowH: 150, persistedChannel, persistedThread });
+      let pill = -1;
+      let feedPill = -1;
+      let counts: ReadonlyMap<string, number> = new Map();
+      const graph = projectStoreGraph(nodes, [], { selfId: h.selfId, replySummaries: summaries });
+      const chMsgs = chMod.filterMessagesForChannel(graph.omniMessages, 'main', reg);
+      let tracker!: ReturnType<typeof chMod.createBusUnreadTracker>;
+      const sync = () => {
+        counts = tracker.update({
+          messagesById: graph.messagesById, headSeq: graph.headSeq, complete: true,
+          watermark: null, selfId: h.selfId, registered: reg, replySummaries: summaries,
+        }, vis, 'main', false);
+        hist.setBusChannelUnread(h.bus, counts);
+      };
+      const ctrl = feedRead.attachFeedChannelRead({
+        doc: h.doc as unknown as Document,
+        wrap: h.wrap as unknown as HTMLElement,
+        feed: h.feed as unknown as Parameters<typeof feedRead.attachFeedChannelRead>[0]['feed'],
+        ctx: h.ctx as unknown as Parameters<typeof feedRead.attachFeedChannelRead>[0]['ctx'],
+        bus: h.bus,
+        startKey: h.startKey,
+        paramReadSig: h.paramReadSig,
+        inChatSig: h.inChatSig,
+        onUnreadUi: (n) => {
+          pill = n;
+          feedPill = feedRead.countFeedChannelUnread(n, chMsgs, undefined, h.bus, 'main');
+        },
+        onSyncChannels: sync,
+        onBump: () => {},
+      });
+      tracker = chMod.createBusUnreadTracker(h.bus, h.ctx.state as never, h.ac.signal);
+      tracker.subscribe?.(sync, h.ac.signal);
+      const divCur = ctrl.dividerFor('main', chMsgs, h.selfId);
+      const built = buildOmniRows(chMsgs, {
+        isUnread: divCur ? (m) => ctrl.isUnread(m, divCur, h.selfId) : null,
+        selfId: h.selfId,
+      });
+      ctrl.syncRender({
+        channel: 'main', channelMessages: chMsgs, rows: built.rows, messagesById: graph.messagesById,
+        headSeq: graph.headSeq, complete: true, selfId: h.selfId, hasFilter: false,
+        isHydrating: false, isEmpty: false, streamChanged: true, followSend: false,
+        focusKey: null, usedDivider: divCur, applyItems: () => { h.feed.items = built.rows; },
+      });
+      sync();
+      return { h, ctrl, graph, getPill: () => pill, getFeedPill: () => feedPill, getCounts: () => counts };
+    };
+
+    const s1 = mount();
+    const memTracker = chMod.createChannelUnreadTracker({ bus: s1.h.bus });
+    const memSnap = {
+      messagesById: s1.graph.messagesById, headSeq: s1.graph.headSeq, complete: true,
+      watermark: base + 100, selfId: 'alex', registered: reg, replySummaries: summaries,
+    };
+    // 4 unread main roots (ra, rb, rc, rz) + 3 rb summary replies + 1 rc-1 reply = 8; ops = 1.
+    assert.equal(s1.getPill(), 4);
+    assert.equal(s1.ctrl.unreadMentionCount(), 1);
+    assert.equal(s1.getCounts().get('main'), 8);
+    assert.equal(s1.getCounts().get('imp::ops'), 1);
+    assert.equal(memTracker.update(memSnap, vis, 'main', false).get('main'), 8);
+    assert.equal(s1.h.feed.unreadAfterKey, 'r0');
+
+    const openRead = feedRead.createThreadOpenRead(s1.h.bus, s1.ctrl.threadRead);
+    const unresolvedReply = { id: 'rb-child', rootId: 'rb', seq: base + 320, author: 'agent:w1', pending: false };
+    assert.equal(openRead.sync({
+      requestedId: 'rb-child', rootId: 'rb-child', rootChannel: 'main', replies: [],
+      messagesById: new Map([['rb-child', unresolvedReply]]), selfId: 'alex', hydrating: true,
+    }, null, true, false), false, 'unresolved nested reply must not write a cursor under reply id');
+    assert.equal(s1.ctrl.threadRead.state.peek()?.t['rb-child'], undefined);
+
+    // Hidden pane does not mark read; visible hydrating open immediately clears rb root + unloaded summary & snapshots pre-open cursor.
+    const rbHydrating = {
+      requestedId: 'rb', rootId: 'rb', rootChannel: 'main', replies: [],
+      messagesById: new Map(), selfId: 'alex', hydrating: true,
+    };
+    assert.equal(openRead.sync(rbHydrating, null, false, false), false);
+    assert.equal(s1.getCounts().get('main'), 8);
+    assert.equal(openRead.sync(rbHydrating, null, true, false), true);
+    assert.equal(openRead.entryCursor(rbHydrating, null)?.s, base + 100, 'pre-open cursor snapshotted before advance');
+    assert.equal(s1.ctrl.channelRead.cursorFor('main')?.s, base + 100, 'channelRead cursor must not jump past ra');
+    assert.equal(s1.getPill(), 3, 'only rb root cleared; ra, rc, rz remain unread');
+    assert.equal(s1.ctrl.unreadMentionCount(), 0);
+    assert.equal(s1.getCounts().get('main'), 4, 'ra + rc + rc-1 + rz remain');
+    assert.equal(memTracker.update(memSnap, vis, 'main', false).get('main'), 4);
+    assert.equal(agentSync.isRootMessageUnread(s1.graph.messagesById.get('rb')!, null, 'alex', undefined, s1.ctrl.channelRead.cursorFor('main'), s1.ctrl.threadRead), false);
+    assert.equal(agentSync.isRootMessageUnread(s1.graph.messagesById.get('ra')!, null, 'alex', undefined, s1.ctrl.channelRead.cursorFor('main'), s1.ctrl.threadRead), true);
+
+    // Initial hydration settles with a newer reply + v=1 epoch-ms updatedAt skew while scrolled up (atBottom=false).
+    const rb4 = { id: 'rb-4', seq: base + 380, updatedAt: base + 386, version: 1, author: 'agent:w1', pending: false };
+    const rbSettled = { ...rbHydrating, replies: [rb4], messagesById: s1.graph.messagesById, hydrating: false };
+    assert.equal(openRead.sync(rbSettled, null, true, false), true);
+    assert.equal(openRead.entryCursor(rbSettled, null)?.s, base + 100, 'entry cursor stays anchored across hydration');
+    assert.equal(s1.ctrl.threadRead.cursorFor('rb')?.s, base + 386, 'absorbs v=1 commit-timestamp skew');
+    assert.equal(hist.countThreadUnread([], s1.ctrl.threadRead.cursorFor('rb'), 'alex', { count: 4, lastReplyAt: base + 386, authors: ['agent:w1'] }, base + 300), 0);
+
+    // Post-open live reply stays unread while scrolled up; clears once at bottom; re-open has no unread entry cursor.
+    const rb5 = { id: 'rb-5', seq: base + 390, updatedAt: base + 390, version: 1, author: 'agent:w1', pending: false };
+    const rbLive = { ...rbSettled, replies: [rb4, rb5] };
+    assert.equal(openRead.sync(rbLive, null, true, false), false);
+    assert.equal(statusMod.countUnreadThreadReplies(rbLive.replies, s1.ctrl.threadRead.cursorFor('rb'), 'alex'), 1);
+    assert.equal(openRead.sync(rbLive, null, true, true), true);
+    assert.equal(statusMod.countUnreadThreadReplies(rbLive.replies, s1.ctrl.threadRead.cursorFor('rb'), 'alex'), 0);
+    openRead.reset();
+    assert.equal(openRead.entryCursor(rbLive, null)?.s, base + 390);
+
+    // Opening a 0-reply paged root (known only via feed's cached messagesById) while hydrating + instant Back marks it read.
+    assert.equal(openRead.sync({
+      requestedId: 'rz', rootId: 'rz', rootChannel: 'main', replies: [],
+      messagesById: new Map(), selfId: 'alex', hydrating: true,
+    }, null, true, false), true);
+    openRead.reset();
+    assert.equal(s1.getPill(), 2);
+    assert.equal(s1.getCounts().get('main'), 3);
+    assert.equal(s1.getFeedPill(), 3, 'bus-floored feed mark-read count refreshes after opening 0-reply unread root');
+
+    // Opening earliest unread root ra moves channel New divider past ra & rb to rc (leaving rc + rc-1 unread).
+    assert.equal(openRead.sync({
+      requestedId: 'ra', rootId: 'ra', rootChannel: 'main', replies: [],
+      messagesById: s1.graph.messagesById, selfId: 'alex', hydrating: false,
+    }, null, true, false), true);
+    assert.equal(s1.getPill(), 1);
+    assert.equal(s1.getCounts().get('main'), 2);
+    assert.equal(s1.h.feed.unreadAfterKey, 'rb');
+
+    // Opening op1 with a summary lacking lastReplyId clears it; unrelated pre-hydration channel floor does not leak into entryCursor.
+    s1.ctrl.threadRead.markChannelRead('main', [{ id: 'mf', seq: base + 999, author: '', pending: false }]);
+    assert.equal(openRead.sync({
+      requestedId: 'op1', rootId: 'op1', rootChannel: 'main', replies: [],
+      messagesById: new Map(), selfId: 'alex', hydrating: true,
+    }, null, true, false), true);
+    assert.equal(openRead.entryCursor({
+      requestedId: 'op1', rootId: 'op1', rootChannel: 'imp::ops', replies: [],
+      messagesById: s1.graph.messagesById, selfId: 'alex', hydrating: false,
+    }, null)?.s, base + 100, 'main channel floor must not leak into resolved imp::ops entry cursor');
+    assert.equal(s1.getCounts().get('imp::ops') ?? 0, 0);
+    // isRootReadByThread ignores threadRead channel floor `c`, so rc root stays unread until opened or channelRead advances.
+    assert.equal(hist.isRootReadByThread(s1.graph.messagesById.get('rc')!, s1.ctrl.threadRead), false);
+    assert.equal(s1.getPill(), 1);
+
+    // Simulated reload preserves ra/rb/rz/op1 read and rc root unread.
+    s1.h.ac.abort();
+    const s2 = mount();
+    assert.equal(s2.getPill(), 1);
+    assert.equal(s2.h.feed.unreadAfterKey, 'rb');
+    assert.equal(s2.getCounts().get('imp::ops') ?? 0, 0);
+    s2.h.ac.abort();
+
+    // Monotonic vs. epoch-ms space isolation & store-ID scoping & unseeded fallbackWm pendingReads.
+    const monoBus = {};
+    const monoStore = statusMod.acquireThreadReadStore(monoBus);
+    const monoTr = chMod.createChannelUnreadTracker({ bus: monoBus });
+    const monoRoot = { id: 'm1', seq: 5, author: 'agent:lead', pending: false, tags: ['message'], channel: 'main', about: [], rootId: null };
+    monoTr.update({
+      messagesById: new Map([['m1', monoRoot]]), headSeq: 5, complete: true, watermark: 1, selfId: 'alex',
+      registered: [], replySummaries: new Map([['m1', { count: 1, lastReplyAt: base + 500, lastReplyId: 'e1', authors: ['agent:w1'] }]]),
+    }, chMod.buildVisibleChannels([], []), 'main', false);
+    assert.equal(feedRead.markThreadOpenRead(monoBus, monoStore, {
+      rootId: 'm1', rootChannel: 'main', replies: [], messagesById: new Map([['m1', monoRoot]]), selfId: 'alex',
+    }, 1, true), true);
+    assert.equal(monoStore.cursorFor('m1')?.s, 5, 'epoch-ms summary must not pollute monotonic cursor');
+    assert.equal(hist.isRootReadByThread(monoRoot, monoStore), true, 'unseeded pendingReads covers opened root');
+    assert.equal(hist.getBusReplySummary(monoBus, 'm1', 'other-store'), undefined);
+  });
+});
+
+describe('task-142: exact agent principal IDs, clickable @agent links & retired ephemeral profiles', () => {
+  type MiniListener = (ev: MiniEvent) => void;
+  interface MiniEvent {
+    readonly type: string;
+    readonly target: MiniNode;
+    readonly key?: string;
+    readonly metaKey?: boolean;
+    readonly ctrlKey?: boolean;
+    readonly shiftKey?: boolean;
+    readonly altKey?: boolean;
+    readonly button?: number;
+    stopped: boolean;
+    prevented: boolean;
+    stopPropagation(): void;
+    preventDefault(): void;
+  }
+  class MiniNode {
+    readonly nodeType: number;
+    readonly tagName: string;
+    readonly ownerDocument: MiniDoc;
+    nodeValue: string | null = null;
+    className = '';
+    title = '';
+    type = '';
+    hidden = false;
+    open = false;
+    tabIndex = -1;
+    isConnected = true;
+    scrollTop = 0;
+    scrollHeight = 0;
+    clientHeight = 0;
+    tone = '';
+    variant = '';
+    size = '';
+    name = '';
+    src = '';
+    status = '';
+    trigger = '';
+    placement = '';
+    anchor: unknown = null;
+    streaming = false;
+    dataset: Record<string, string> = {};
+    parentNode: MiniNode | null = null;
+    childNodes: MiniNode[] = [];
+    private attrs = new Map<string, string>();
+    private listeners = new Map<string, MiniListener[]>();
+    private ownText = '';
+
+    constructor(nodeType: number, tag: string, doc: MiniDoc, value: string | null = null) {
+      this.nodeType = nodeType;
+      this.tagName = tag.toUpperCase();
+      this.ownerDocument = doc;
+      this.nodeValue = value;
+      if (value !== null) this.ownText = value;
+    }
+    get parentElement(): MiniNode | null { return this.parentNode; }
+    get children(): MiniNode[] { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild(): MiniNode | null { return this.childNodes[0] ?? null; }
+    get firstElementChild(): MiniNode | null { return this.children[0] ?? null; }
+    get lastElementChild(): MiniNode | null { const ch = this.children; return ch[ch.length - 1] ?? null; }
+    get nextSibling(): MiniNode | null {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
+    }
+    get nextElementSibling(): MiniNode | null {
+      if (!this.parentNode) return null;
+      const ch = this.parentNode.children;
+      const i = ch.indexOf(this);
+      return i >= 0 ? (ch[i + 1] ?? null) : null;
+    }
+    get textContent(): string {
+      if (this.nodeType === 3) return this.nodeValue ?? '';
+      return this.childNodes.length > 0 ? this.childNodes.map((c) => c.textContent).join('') : this.ownText;
+    }
+    set textContent(v: string) {
+      if (this.nodeType === 3) { this.nodeValue = v; this.ownText = v; return; }
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      this.ownText = v;
+    }
+    setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+    getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+    hasAttribute(k: string): boolean { return this.attrs.has(k); }
+    removeAttribute(k: string): void { this.attrs.delete(k); }
+    toggleAttribute(k: string, force?: boolean): boolean {
+      const on = force ?? !this.attrs.has(k);
+      if (on) this.attrs.set(k, ''); else this.attrs.delete(k);
+      return on;
+    }
+    addEventListener(type: string, fn: MiniListener): void {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    dispatch(type: string, init: Partial<MiniEvent> = {}): MiniEvent {
+      const ev: MiniEvent = {
+        type,
+        target: this,
+        ...init,
+        stopped: false,
+        prevented: false,
+        stopPropagation() { this.stopped = true; },
+        preventDefault() { this.prevented = true; },
+      };
+      let cur: MiniNode | null = this;
+      while (cur) {
+        for (const fn of cur.listeners.get(type) ?? []) fn(ev);
+        if (ev.stopped) break;
+        cur = cur.parentNode;
+      }
+      return ev;
+    }
+    click(): void { this.dispatch('click', { button: 0 }); }
+    insertBefore(child: MiniNode, ref: MiniNode | null): MiniNode {
+      if (child.nodeType === 11) {
+        for (const c of [...child.childNodes]) this.insertBefore(c, ref);
+        return child;
+      }
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.ownText = '';
+      const idx = ref ? this.childNodes.indexOf(ref) : -1;
+      if (idx >= 0) this.childNodes.splice(idx, 0, child);
+      else this.childNodes.push(child);
+      return child;
+    }
+    appendChild(child: MiniNode): MiniNode { return this.insertBefore(child, null); }
+    append(...nodes: Array<MiniNode | string>): void {
+      for (const n of nodes) this.appendChild(typeof n === 'string' ? this.ownerDocument.createTextNode(n) : n);
+    }
+    removeChild(child: MiniNode): MiniNode {
+      this.childNodes = this.childNodes.filter((c) => c !== child);
+      child.parentNode = null;
+      return child;
+    }
+    replaceChild(next: MiniNode, old: MiniNode): MiniNode {
+      this.insertBefore(next, old);
+      return this.removeChild(old);
+    }
+    replaceChildren(...nodes: Array<MiniNode | string>): void {
+      while (this.firstChild) this.removeChild(this.firstChild);
+      this.ownText = '';
+      this.append(...nodes);
+    }
+    remove(): void { this.parentNode?.removeChild(this); }
+    hasClass(cls: string): boolean { return this.className.split(/\s+/).includes(cls); }
+    private matchesSimple(sel: string): boolean {
+      const art = /^article\.swarm-entry\[data-message-id="([^"]+)"\]$/.exec(sel);
+      if (art) return this.tagName === 'ARTICLE' && this.hasClass('swarm-entry') && this.dataset['messageId'] === art[1];
+      if (sel.startsWith('.')) return this.hasClass(sel.slice(1));
+      const openTag = /^([a-z-]+)\[open\]$/i.exec(sel);
+      if (openTag) return this.tagName === openTag[1]!.toUpperCase() && this.open;
+      return this.tagName === sel.toUpperCase();
+    }
+    querySelectorAll(sel: string): MiniNode[] {
+      const out: MiniNode[] = [];
+      const walk = (n: MiniNode): void => {
+        for (const c of n.children) {
+          if (c.matchesSimple(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel: string): MiniNode | null {
+      for (const part of sel.split(',').map((s) => s.trim())) {
+        if (part.startsWith(':scope > ')) {
+          const rest = part.slice(':scope > '.length);
+          const hit = this.children.find((c) => c.matchesSimple(rest));
+          if (hit) return hit;
+        } else {
+          const hit = this.querySelectorAll(part)[0];
+          if (hit) return hit;
+        }
+      }
+      return null;
+    }
+  }
+  class MiniDoc {
+    activeElement: MiniNode | null = null;
+    createElement(tag: string): MiniNode { return new MiniNode(1, tag, this); }
+    createTextNode(text: string): MiniNode { return new MiniNode(3, '#text', this, text); }
+    createDocumentFragment(): MiniNode { return new MiniNode(11, '#fragment', this); }
+  }
+
+  it('preserves exact fork/pm/worker/UUID/dotted principals and skips emails, URLs, and code', async () => {
+    const tok = await import('../tokens.ts');
+    const handles = [
+      'lead',
+      'lead-f-2db5ef',
+      'pm-7c91a0',
+      'pm-task-42',
+      'pm-goal-3',
+      'pm-01a29bbc-c311-728e-82ac-3c5eadad9c14',
+      'worker-task-139',
+      'worker-task-81-a2',
+      'reviewer-task-132',
+      'worker.v2_1-a3',
+    ];
+    for (const h of handles) {
+      assert.equal(tok.formatAgentHandle(`agent:${h}`), `@${h}`);
+      assert.equal(tok.formatAgentHandle(`@${h}`), `@${h}`);
+      assert.equal(tok.agentProfileHref(`agent:${h}`), `/?view=agents&agent=${encodeURIComponent(h)}`);
+    }
+
+    const sample = [
+      'Ping @lead-f-2db5ef, (@pm-01a29bbc-c311-728e-82ac-3c5eadad9c14); @worker-task-81-a2.',
+      'Also @pm-0195... @reviewer-task-132! @worker.v2_1-a3? @pm-task-42: @role:reviewer.',
+      'Ignore foo@bar.com, user+1@example.org, https://example.com/@lead-f-dead, https://example.com/?q=@pm-9, https://example.com/(@skip-1), @@dup, @a@b.com.',
+      'Code `@lead-f-code` and\n```\n@worker-task-999\n```',
+    ].join(' ');
+    const expected = [
+      'lead-f-2db5ef',
+      'pm-01a29bbc-c311-728e-82ac-3c5eadad9c14',
+      'worker-task-81-a2',
+      'pm-0195',
+      'reviewer-task-132',
+      'worker.v2_1-a3',
+      'pm-task-42',
+      'role:reviewer',
+    ];
+    assert.deepEqual(tok.extractMentions(sample), expected);
+    const inlineMentions = tok.tokenizeSwarmInline(sample).filter((t) => t.kind === 'mention').map((t) => t.target);
+    assert.deepEqual(inlineMentions, expected);
+    assert.equal(tok.matchMentionTrigger('hi @pm-01.a2-b')?.query, 'pm-01.a2-b');
+
+    // Dispatched concrete instance beats generic role/owner; in_review prefers dispatched reviewer.
+    const { resolveWorkAssignee } = await import('../graph.ts');
+    assert.equal(resolveWorkAssignee({ owner: 'agent:lead', dispatched_worker: 'worker-task-139' }, 'in_progress'), 'worker-task-139');
+    assert.equal(resolveWorkAssignee({ owner: 'role:worker', dispatched_workers: ['worker-task-81-a1', 'worker-task-81-a2'] }, 'blocked'), 'worker-task-81-a2');
+    assert.equal(resolveWorkAssignee({ owner: 'agent:lead', dispatched_worker: 'worker-task-132', dispatched_reviewer: 'reviewer-task-132' }, 'in_review'), 'reviewer-task-132');
+    assert.equal(resolveWorkAssignee({ owner: 'agent:lead', dispatched_worker: 'worker-task-132', dispatched_reviewer: 'reviewer-task-132' }, 'in_review', { preferReviewer: false }), 'worker-task-132');
+    assert.equal(resolveWorkAssignee({ owner: 'role:pm', dispatched_pm: 'pm-task-42' }, 'active'), 'pm-task-42');
+    assert.equal(resolveWorkAssignee({ owner: 'agent:lead' }, 'in_progress'), 'agent:lead');
+  });
+
+  it('keeps concurrent fork/trunk activity distinct and renders isolated, preserveDom @agent links', async () => {
+    const [tok, prov, rolePoolMod] = await Promise.all([
+      import('../tokens.ts'),
+      import('../provenance.ts'),
+      import('../role_pool.ts'),
+    ]);
+    const now = 1_800_000_000_000;
+    const mkLive = (id: string, startedMs: number, forkOf?: string, phase = 'working'): NodeRecord => ({
+      id: `agent:${id}`,
+      tags: ['actor', 'agent', 'role:lead', ...(forkOf ? ['ephemeral', `fork_of:${forkOf}`] : [])],
+      owner: 'system',
+      version: 1,
+      updated_at: now,
+      body: {
+        role: 'lead',
+        meta: {
+          status: 'working',
+          heartbeat_ms: now,
+          active_turn: true,
+          active_phase: phase,
+          active_thread: 'r1',
+          active_node: 'r1',
+          active_turn_started_ms: startedMs,
+          ...(forkOf ? { fork_of: forkOf, fork_origin_thread: 'r1', fork_origin_node: 'r1' } : {}),
+        },
+      },
+    });
+    const proj = msgStatus.projectThreadActivity({
+      actors: [mkLive('lead-f-2db5ef', now - 3_000, 'lead'), mkLive('lead-f-8ef642', now - 2_000, 'lead', 'thinking'), mkLive('lead', now - 1_000)],
+      wakeNodes: [],
+      messagesById: new Map([['r1', { id: 'r1', rootId: 'r1' }]]),
+      nowMs: now,
+    });
+    const act = proj.byThread.get('r1')!;
+    assert.deepEqual(act.agents, ['lead-f-2db5ef', 'lead-f-8ef642', 'lead']);
+    const fmt = msgStatus.formatThreadActivity(act)!;
+    assert.equal(fmt.text, '@lead-f-2db5ef +2 working…');
+    assert.equal(fmt.label, '@lead-f-2db5ef, @lead-f-8ef642, @lead working…');
+
+    const doc = new MiniDoc();
+    const opened: string[] = [];
+    const filtered: string[] = [];
+    const parentHits: string[] = [];
+    const ctx = tok.collectProfileContext(
+      [{ id: 'human:alex', tags: ['actor', 'human'] }, { id: 'agent:lead-f-2db5ef', tags: ['actor', 'agent'] }],
+      [{ author: 'sam', authorKind: 'human' }],
+      'alex',
+    );
+
+    // Feed entry activity indicator links exact fork handle, preserves DOM on identical SSE tick, and isolates click/Enter/Space.
+    const art = doc.createElement('article');
+    art.className = 'swarm-entry';
+    art.dataset['messageId'] = 'r1';
+    const artActions = doc.createElement('div');
+    artActions.className = 'swarm-entry-actions';
+    art.appendChild(artActions);
+    art.addEventListener('click', () => parentHits.push('click'));
+    art.addEventListener('keydown', () => parentHits.push('keydown'));
+    art.addEventListener('pointerdown', () => parentHits.push('pointerdown'));
+    assert.equal(actPreview.applyEntryActivity(art as unknown as HTMLElement, act, { onOpenAgent: (h) => opened.push(h) }), true);
+    const link = art.querySelector('.swarm-agent-ref')!;
+    assert.equal(link.tagName, 'A');
+    assert.equal(link.textContent, '@lead-f-2db5ef');
+    assert.equal(link.getAttribute('href'), '/?view=agents&agent=lead-f-2db5ef');
+    assert.equal(actPreview.applyEntryActivity(art as unknown as HTMLElement, act, { onOpenAgent: (h) => opened.push(h) }), false);
+    assert.equal(art.querySelector('.swarm-agent-ref'), link, 'preserveDom keeps same anchor node');
+    link.dispatch('pointerdown');
+    assert.equal(link.dispatch('click', { button: 0 }).prevented, true);
+    assert.equal(link.dispatch('keydown', { key: 'Enter' }).prevented, true);
+    assert.equal(link.dispatch('keydown', { key: ' ' }).prevented, true);
+    assert.equal(link.dispatch('click', { button: 0, metaKey: true }).prevented, false, 'Cmd/Meta-click keeps native new-tab');
+    assert.deepEqual(opened, ['lead-f-2db5ef', 'lead-f-2db5ef', 'lead-f-2db5ef']);
+    assert.deepEqual(parentHits, []);
+
+    // Mention chips: agent -> <a>, role/human/system -> filter <button> (no broken agent link), human -> <a> when onOpenHuman supplied.
+    const chipAgent = tok.createMentionChip(doc as unknown as Document, '@pm-7c91a0', 'pm-7c91a0', false, { onOpenAgent: (h) => opened.push(h), getProfileContext: () => ctx }) as unknown as MiniNode;
+    assert.equal(chipAgent.tagName, 'A');
+    assert.equal(chipAgent.getAttribute('href'), '/?view=agents&agent=pm-7c91a0');
+    const chipHuman = tok.createMentionChip(doc as unknown as Document, '@alex', 'alex', false, { onOpenAgent: (h) => opened.push(h), onFilter: (q) => filtered.push(q), getProfileContext: () => ctx }) as unknown as MiniNode;
+    assert.equal(chipHuman.tagName, 'BUTTON');
+    chipHuman.click();
+    const chipRole = tok.createMentionChip(doc as unknown as Document, '@role:reviewer', 'role:reviewer', true, { onOpenAgent: (h) => opened.push(h), onFilter: (q) => filtered.push(q) }) as unknown as MiniNode;
+    assert.equal(chipRole.tagName, 'BUTTON');
+    chipRole.click();
+    assert.deepEqual(filtered, ['@alex', '@role:reviewer']);
+    const chipHumanRouted = tok.createMentionChip(doc as unknown as Document, '@sam', 'sam', false, { onOpenHuman: (h) => opened.push(`human:${h}`), getProfileContext: () => ctx }) as unknown as MiniNode;
+    assert.equal(chipHumanRouted.getAttribute('href'), '/?view=agents&human=sam');
+    const profCalls: string[] = [];
+    const chipProfHuman = tok.createMentionChip(doc as unknown as Document, '@sam', 'sam', false, {
+      onOpenProfile: (raw, kind) => profCalls.push(`${kind ?? ''}:${raw}`),
+      getProfileContext: () => ({ selfId: 'alex', messages: [{ author: 'sam', authorKind: 'human' }] }),
+    }) as unknown as MiniNode;
+    assert.equal(chipProfHuman.tagName, 'A');
+    assert.equal(chipProfHuman.getAttribute('href'), '/?view=agents&human=sam');
+    chipProfHuman.click();
+    const chipProfAgent = tok.createMentionChip(doc as unknown as Document, '@lead-f-2db5ef', 'lead-f-2db5ef', false, {
+      onOpenProfile: (raw, kind) => profCalls.push(`${kind ?? ''}:${raw}`),
+      getProfileContext: () => ctx,
+    }) as unknown as MiniNode;
+    assert.equal(chipProfAgent.getAttribute('href'), '/?view=agents&agent=lead-f-2db5ef');
+    chipProfAgent.click();
+    assert.deepEqual(profCalls, ['human:sam', ':lead-f-2db5ef']);
+
+    // linkifyMarkdownMentions skips <code> and <a> and leaves known humans inert.
+    const md = doc.createElement('div');
+    const code = doc.createElement('code'); code.append('@lead-f-code');
+    const ext = doc.createElement('a'); ext.append('@lead-f-url');
+    md.append('Ask @worker-task-139 or @alex ', code, ' ', ext);
+    tok.linkifyMarkdownMentions(md as unknown as HTMLElement, { onOpenAgent: (h) => opened.push(h), getProfileContext: () => ctx });
+    assert.deepEqual(md.querySelectorAll('.swarm-agent-ref').map((n) => n.getAttribute('href')), ['/?view=agents&agent=worker-task-139']);
+
+    // Provenance popover shows dispatched instance over generic owner, closes popover on @agent click, and does not open parent task thread.
+    const ac = new AbortController();
+    const host = doc.createElement('div');
+    const pArt = doc.createElement('article');
+    pArt.className = 'swarm-entry';
+    pArt.dataset['messageId'] = 'm1';
+    const pActions = doc.createElement('div');
+    pActions.className = 'swarm-entry-actions';
+    pArt.appendChild(pActions);
+    host.appendChild(pArt);
+    const threadNavs: unknown[] = [];
+    const provOpened: string[] = [];
+    const ctrl = prov.createProvenanceController({
+      host: host as unknown as HTMLElement,
+      signal: ac.signal,
+      onNavigate: (t) => threadNavs.push(t),
+      onOpenAgent: (h) => provOpened.push(h),
+      getProfileContext: () => ctx,
+    });
+    const w1 = prov.summarizeWorkNode({
+      id: 'task-139', tags: ['task', 'status:in_progress'], owner: 'agent:lead', version: 1, updated_at: now,
+      body: { title: 'Fix indicator', status: 'in_progress', owner: 'agent:lead', dispatched_worker: 'worker-task-139', thread_id: 't-139' },
+    })!;
+    const w2 = prov.summarizeWorkNode({
+      id: 'task-132', tags: ['task', 'status:in_review'], owner: 'agent:lead', version: 1, updated_at: now,
+      body: { title: 'Check `@skip` with @pm-task-42', status: 'in_review', owner: 'agent:lead', dispatched_worker: 'worker-task-132', dispatched_reviewer: 'reviewer-task-132', thread_id: 't-132' },
+    })!;
+    assert.equal(w1.assignee, 'worker-task-139');
+    assert.equal(w2.assignee, 'reviewer-task-132');
+    ctrl.sync(host as unknown as ParentNode, new Map([['m1', [w1, w2]]]));
+    pArt.querySelector('.swarm-prov-pill')!.click();
+    const pop = host.querySelector('.swarm-prov-popover')!;
+    assert.equal(pop.open, true);
+    const popLinks = pop.querySelectorAll('.swarm-agent-ref');
+    assert.deepEqual(popLinks.map((n) => n.textContent), ['@worker-task-139', '@reviewer-task-132', '@pm-task-42']);
+    popLinks[0]!.click();
+    assert.equal(pop.open, false, 'clicking @agent closes transient popover');
+    assert.deepEqual(provOpened, ['worker-task-139']);
+    assert.deepEqual(threadNavs, [], 'clicking @agent does not trigger parent popover row navigation');
+
+    // Agents roster row links both @lead-f-2db5ef and `fork · @lead` independently without firing parent row click.
+    const [forkAgent] = swarm.projectAgents([mkLive('lead-f-2db5ef', now - 1_000, 'lead')], [], now);
+    const row = rolePoolMod.createAgentRow(doc as unknown as Document, ac.signal, doc.createElement('imp-button') as never, () => parentHits.push('jump'));
+    const rowEl = row.el as unknown as MiniNode;
+    rowEl.addEventListener('click', () => parentHits.push('row'));
+    const rowOpened: string[] = [];
+    rolePoolMod.patchAgentRow(row, forkAgent!, {
+      avatarStatus: { working: 'busy', blocked: 'away', cooldown: 'away', error: 'away', stale: 'away', idle: 'online', offline: 'offline' },
+      interactive: true,
+      catalogKey: '',
+      taskWork: null,
+      signal: ac.signal,
+      onOpenAgent: (h) => rowOpened.push(h),
+      buildModelControls: () => [],
+      onDeferredModelSync: () => {},
+    });
+    const rowLinks = rowEl.querySelectorAll('.swarm-agent-ref');
+    assert.deepEqual(rowLinks.map((n) => n.getAttribute('href')), ['/?view=agents&agent=lead-f-2db5ef', '/?view=agents&agent=lead']);
+    rowLinks[1]!.click();
+    assert.deepEqual(rowOpened, ['lead']);
+    assert.deepEqual(parentHits, []);
+    ac.abort();
+  });
+
+  it('projects clean read-only profiles for retired/reaped ephemeral agents without collapsing to trunk', async () => {
+    const { projectAgentDetail } = await import('../agent_detail.ts');
+    const base = {
+      agents: [],
+      actorNodes: [],
+      messagesById: new Map(),
+      taskAndReviewNodes: [],
+      edges: [],
+      loading: false,
+      offline: false,
+    };
+
+    for (const [id, role, forkOf] of [
+      ['lead-f-8ef642', 'lead', 'lead'],
+      ['pm-7c91a0', 'pm', undefined],
+      ['pm-task-42', 'pm', undefined],
+      ['pm-task-alpha-1a2b3c', 'pm', undefined],
+      ['pm-goal-3', 'pm', undefined],
+      ['pm-01a29bbc-c311-728e-82ac-3c5eadad9c14', 'pm', undefined],
+      ['worker-task-132', 'worker', undefined],
+      ['worker-task-81-a2', 'worker', undefined],
+      ['reviewer-task-132', 'reviewer', undefined],
+    ] as const) {
+      const d = projectAgentDetail({ ...base, requested: id });
+      assert.equal(d.kind, 'ready', id);
+      assert.equal(d.id, id);
+      assert.equal(d.role, role);
+      assert.equal(d.forkOf, forkOf);
+      assert.equal(d.retired, true);
+      assert.equal(d.historicalOnly, true);
+    }
+    assert.equal(
+      projectAgentDetail({ ...base, requested: 'pm-task-42' }).workingEmptyText,
+      'Retired ephemeral pm for task-42.',
+    );
+    const { parseRolePool } = await import('../role_pool.ts');
+    const pmPool = parseRolePool({ role: 'pm', lifecycle: 'scoped', scope: 'goal', binding: 'goal_shepherd', max_concurrent: 8 });
+    assert.equal(pmPool?.scope, 'task');
+    assert.equal(projectAgentDetail({ ...base, requested: 'ghost' }).kind, 'not-found');
+    assert.equal(projectAgentDetail({ ...base, requested: 'lead-f-8ef642', loading: true }).kind, 'loading');
+
+    // Retired actor node preserves exact node.id over generic body.name and retains forkOf.
+    const retiredFork = projectAgentDetail({
+      ...base,
+      requested: 'lead-f-2db5ef',
+      actorNodes: [{
+        id: 'agent:lead-f-2db5ef',
+        tags: ['actor', 'agent', 'retired', 'role:lead', 'fork_of:lead'],
+        owner: 'system',
+        version: 2,
+        updated_at: 1_000,
+        body: { name: 'lead', role: 'lead', meta: { retired: true, fork_of: 'lead' } },
+      }],
+    });
+    assert.equal(retiredFork.id, 'lead-f-2db5ef');
+    assert.equal(retiredFork.forkOf, 'lead');
+    assert.equal(retiredFork.retired, true);
+
+    // Dispatched worker/reviewer tasks attach to reaped ephemeral agents and show exact worker on pending review.
+    const taskNode: NodeRecord = {
+      id: 'task-132',
+      tags: ['task', 'status:in_review'],
+      owner: 'agent:lead',
+      version: 1,
+      updated_at: 2_000,
+      body: {
+        title: 'Verify handles',
+        status: 'in_review',
+        owner: 'agent:lead',
+        dispatched_worker: 'worker-task-132',
+        dispatched_reviewer: 'reviewer-task-132',
+        thread_id: 'th-132',
+      },
+    };
+    const wDetail = projectAgentDetail({ ...base, requested: 'worker-task-132', taskAndReviewNodes: [taskNode] });
+    assert.equal(wDetail.workingOn[0]?.taskId, 'task-132');
+    const rDetail = projectAgentDetail({ ...base, requested: 'reviewer-task-132', taskAndReviewNodes: [taskNode] });
+    assert.equal(rDetail.workingOn[0]?.kind, 'pending-review');
+    assert.match(rDetail.workingOn[0]?.subtitle ?? '', /from @worker-task-132/);
+  });
+});
+
+describe('task-161: full-channel explicit mark-as-read across entry points & unfetched heads', () => {
+  const makeBackingState = (
+    signal: typeof import('@imp/core/reactive.js').signal,
+    backing: Map<string, unknown>,
+    storeId = 'default',
+  ) => {
+    const sync = signal({ storeId });
+    const sigs = new Map<string, ReturnType<typeof signal<unknown>>>();
+    return {
+      sync,
+      local<T>(_scope: 'persisted', key: string, fb: T) {
+        let s = sigs.get(key);
+        if (!s) {
+          s = signal<unknown>(backing.has(key) ? structuredClone(backing.get(key)) : fb);
+          sigs.set(key, s);
+        }
+        return {
+          get value() { return s!.value as T; },
+          peek() { return s!.peek() as T; },
+          set value(v: T) { backing.set(key, structuredClone(v)); s!.value = v; },
+        };
+      },
+    };
+  };
+
+  it('clears active-channel roots, threads, summaries & open-thread hydrated replies with Undo/Redo and probe cancellation', async () => {
+    const [feedRead, ch, hist, distStatus, { signal }] = await Promise.all([
+      import('../dist/feed_read.js'),
+      import('../dist/channels.js'),
+      import('../dist/history.js'),
+      import('../dist/message_status.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+    const base = 1_797_900_000_000;
+    const reg = ch.projectPluginChannels([{
+      id: 'channel:imp::flywheel', tags: ['channel', 'plugin_channel'], owner: 'system', version: 1, updated_at: 1,
+      body: { name: 'imp::flywheel', plugin: 'flywheel', source: 'plugin', enabled: true, show_in_chat: true, visible: true },
+    }]);
+    const vis = ch.buildVisibleChannels(reg);
+    const backing = new Map<string, unknown>([
+      [hist.CHANNEL_READ_STORAGE_KEY, { v: 1, sid: 'default', b: base + 1000, bf: true, t: {} }],
+      [distStatus.THREAD_READ_STORAGE_KEY, { v: 1, sid: 'default', b: base + 1000, bf: true, t: {} }],
+    ]);
+    const ac = new AbortController();
+    const bus = {};
+    const state = makeBackingState(signal, backing);
+    const tracker = ch.createBusUnreadTracker(bus, state as never, ac.signal);
+    const docListeners = new Map<string, Array<(ev: Event) => void>>();
+    const fakeDoc = {
+      visibilityState: 'visible',
+      addEventListener(t: string, fn: (ev: Event) => void) {
+        const arr = docListeners.get(t) ?? [];
+        arr.push(fn);
+        docListeners.set(t, arr);
+      },
+      removeEventListener() {},
+    } as unknown as Document;
+    const fakeWrap = {
+      hidden: false, isConnected: true, clientHeight: 0, clientWidth: 0,
+      closest: () => null, dispatchEvent: () => true,
+    } as unknown as HTMLElement;
+    const fakeFeed = {
+      hidden: false, pinned: signal(false), scrollerElement: null, unreadAfterKey: null as string | null,
+      jumpToLatest() {}, scrollToItem: () => false, querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {},
+    };
+
+    const pendingProbes: Array<{ resolve: (headTs: number) => void; signal: AbortSignal }> = [];
+    const ctrl = feedRead.attachFeedChannelRead({
+      doc: fakeDoc, wrap: fakeWrap, feed: fakeFeed,
+      ctx: { state, signal: ac.signal, owner: undefined } as never,
+      bus, startKey: '__start__', paramReadSig: signal<number | null>(null), inChatSig: signal(true),
+      onUnreadUi: () => {}, onSyncChannels: () => {}, onBump: () => {},
+      probeReadHead: (channel, all, pSig, onApplied) => feedRead.probeChannelReadHead({
+        bus,
+        channel,
+        ...(all ? { targets: vis.map((c) => c.id) } : {}),
+        getStoreId: ctrl.storeId,
+        refSeq: base + 3000,
+        signal: pSig,
+        onApplied,
+        api: {
+          fetchPage: ({ signal: s }) => new Promise((resolve) => {
+            pendingProbes.push({
+              signal: s,
+              resolve: (headTs) => resolve({ root: null, items: [], edges: [], hasMore: true, nextCursor: null, headTs }),
+            });
+          }),
+        },
+      }),
+    });
+
+    const mkN = (id: string, ts: number, body: Record<string, unknown>, tags: string[], version = 1, updatedAt = ts): NodeRecord => ({
+      id, tags, owner: 'agent:worker', body: { body: id, created_at: ts, ...body } as NodeRecord['body'], version, updated_at: updatedAt, deleted: false,
+    });
+    const nodes = [
+      mkN('m-root', base + 2000, { channel: 'main' }, ['message', 'channel:main']),
+      mkN('m-rep', base + 2100, { channel: 'main', reply_to: 'm-root' }, ['message', 'channel:main']),
+      mkN('fw-old', base + 900, { channel: 'imp::flywheel' }, ['message', 'channel:imp::flywheel']),
+      mkN('fw-new', base + 2500, { channel: 'imp::flywheel' }, ['message', 'channel:imp::flywheel']),
+      // Edited v2 reply whose server updated_at exceeds body.created_at.
+      mkN('fw-rep', base + 3000, { channel: 'imp::flywheel', reply_to: 'fw-old' }, ['message', 'channel:imp::flywheel'], 2, base + 3015),
+    ];
+    const fwSums = new Map([
+      ['fw-old', { count: 4, lastReplyAt: base + 3015, lastReplyId: 'fw-rep', authors: ['agent:worker'] }],
+      ['fw-new', { count: 2, lastReplyAt: base + 3200, lastReplyId: 'fw-sum-r2', authors: ['agent:worker'] }],
+    ]);
+    const graph = swarm.projectStoreGraph(nodes, [], { selfId: 'alex', replySummaries: fwSums });
+    const snap = {
+      messagesById: graph.messagesById, headSeq: graph.headSeq, complete: true,
+      watermark: null, selfId: 'alex', registered: reg, replySummaries: fwSums,
+    };
+    const chMsgs = ch.filterMessagesForChannel(graph.omniMessages, 'imp::flywheel', reg);
+    const divCur = ctrl.dividerFor('imp::flywheel', chMsgs, 'alex');
+    const built = swarm.buildOmniRows(chMsgs, { isUnread: divCur ? (m) => ctrl.isUnread(m, divCur, 'alex') : null, selfId: 'alex' });
+    ctrl.syncRender({
+      channel: 'imp::flywheel', channelMessages: chMsgs, rows: built.rows,
+      messagesById: graph.messagesById, replySummaries: fwSums, headSeq: graph.headSeq,
+      complete: true, selfId: 'alex', hasFilter: false, isHydrating: false, isEmpty: false,
+      streamChanged: false, followSend: false, focusKey: null, usedDivider: divCur, applyItems: () => {},
+    });
+    const before = tracker.update(snap, vis, 'imp::flywheel', false);
+    assert.equal(before.get('main'), 2);
+    assert.equal(before.get('imp::flywheel'), 4, '1 root + 1 fw-old + 2 fw-new');
+    assert.equal(fakeFeed.unreadAfterKey, 'fw-old');
+
+    // Simulate an open thread in imp::flywheel holding a hydrated reply ahead of feed head, plus a sibling listener.
+    const hydratedReply = { id: 'fw-hyd-1', seq: base + 3500, author: 'agent:worker', pending: false };
+    let openFwDivider: string | null = 'fw-rep';
+    let openMainDivider: string | null = 'm-root';
+    feedRead.bindThreadMarkRead(
+      bus, ctrl.threadRead, ac.signal,
+      () => ({ open: true, missing: false, hydrating: false, rootId: 'fw-old', rootChannel: 'imp::flywheel', replies: [hydratedReply], selfId: 'alex' }),
+      () => null,
+      () => { openFwDivider = null; },
+    );
+    feedRead.bindThreadMarkRead(
+      bus, ctrl.threadRead, ac.signal,
+      () => ({ open: true, missing: false, hydrating: false, rootId: 'm-root', rootChannel: 'main', replies: [], selfId: 'alex' }),
+      () => null,
+      () => { openMainDivider = null; },
+    );
+    assert.equal(feedRead.countFeedChannelUnread(0, chMsgs, new Map([['fw-old', 1], ['fw-new', 2], ['m-root', 9]])), 3);
+    hist.setBusChannelUnread(bus, new Map([['imp::flywheel', 5]]));
+    assert.equal(feedRead.countFeedChannelUnread(0, chMsgs, new Map([['fw-old', 1]]), bus, 'imp::flywheel'), 5);
+    assert.equal(feedRead.canProbeReadHead({ hasMore: true, nextCursor: null, completeness: 'complete' }, 'live'), true);
+    assert.equal(feedRead.canProbeReadHead({ hasMore: false, nextCursor: null, completeness: 'complete' }, 'live'), false);
+    assert.equal(feedRead.canProbeReadHead({ hasMore: true, nextCursor: 'c1', completeness: 'complete' }, 'live'), false);
+    assert.equal(feedRead.canProbeReadHead({ hasMore: true, nextCursor: null, completeness: 'stale-offline' }, 'live'), false);
+    assert.equal(feedRead.canProbeReadHead({ hasMore: true, nextCursor: null, completeness: 'complete' }, 'offline'), false);
+
+    // 1. Explicit markActiveRead clears imp::flywheel only; Undo aborts the in-flight probe and restores everything.
+    const mr1 = ctrl.markActiveRead();
+    assert.equal(mr1.lastReadSeq, base + 3200);
+    assert.equal(fakeFeed.unreadAfterKey, null);
+    assert.equal(openFwDivider, null);
+    assert.equal(openMainDivider, 'm-root', 'sibling open thread divider untouched');
+    assert.equal(distStatus.countUnreadThreadReplies([hydratedReply], ctrl.threadRead.cursorFor('fw-old', null, 'imp::flywheel'), 'alex'), 0);
+    const after1 = tracker.update(snap, vis, 'imp::flywheel', false);
+    assert.equal(after1.get('imp::flywheel') ?? 0, 0);
+    assert.equal(after1.get('main'), 2, 'sibling channel unreads preserved');
+    assert.equal(pendingProbes.length, 1);
+
+    mr1.undo();
+    assert.equal(pendingProbes[0]!.signal.aborted, true, 'Undo aborts in-flight server head probe');
+    pendingProbes[0]!.resolve(base + 9000);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(ctrl.threadRead.channelFloor('imp::flywheel'), null, 'aborted probe must not re-apply');
+    assert.equal(fakeFeed.unreadAfterKey, 'fw-old');
+    assert.equal(tracker.update(snap, vis, 'imp::flywheel', false).get('imp::flywheel'), 4);
+    assert.equal(distStatus.countUnreadThreadReplies([hydratedReply], ctrl.threadRead.cursorFor('fw-old', null, 'imp::flywheel'), 'alex'), 1);
+
+    // 2. When the probe resolves before Undo, it keeps a post-head_ts open-thread arrival unread;
+    // Undo restores prior state and Redo restores the probed floor.
+    const openReplies = [hydratedReply];
+    let lateDivider: string | null = null;
+    feedRead.bindThreadMarkRead(
+      bus, ctrl.threadRead, ac.signal,
+      () => ({ open: true, missing: false, hydrating: false, rootId: 'fw-old', rootChannel: 'imp::flywheel', replies: openReplies, selfId: 'alex' }),
+      () => null,
+      () => { lateDivider = null; },
+    );
+    const mr2 = ctrl.markActiveRead();
+    const lateReply = { id: 'fw-late', seq: base + 8050, author: 'agent:worker', pending: false };
+    openReplies.push(lateReply);
+    lateDivider = 'fw-hyd-1';
+    pendingProbes[1]!.resolve(base + 8000);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(ctrl.threadRead.channelFloor('imp::flywheel'), { s: base + 8000, f: true });
+    assert.deepEqual(ctrl.channelRead.cursorFor('imp::flywheel'), { s: base + 8000, f: true });
+    assert.equal(ctrl.threadRead.state.peek()?.b, base + 1000, 'probe never bumps b above headSeq');
+    assert.equal(distStatus.countUnreadThreadReplies([lateReply], ctrl.threadRead.cursorFor('fw-old', null, 'imp::flywheel'), 'alex'), 1, 'post-head_ts arrival during probe stays unread');
+    assert.equal(lateDivider, 'fw-hyd-1', 'async probe does not wipe post-mark open-thread divider');
+    openReplies.pop();
+    mr2.undo();
+    assert.equal(ctrl.threadRead.channelFloor('imp::flywheel'), null);
+    assert.equal(tracker.update(snap, vis, 'imp::flywheel', false).get('imp::flywheel'), 4);
+    mr2.redo();
+    assert.deepEqual(ctrl.threadRead.channelFloor('imp::flywheel'), { s: base + 8000, f: true });
+    assert.equal(tracker.update(snap, vis, 'imp::flywheel', false).get('imp::flywheel') ?? 0, 0);
+    assert.equal(tracker.update(snap, vis, 'imp::flywheel', false).get('main'), 2);
+    ac.abort();
+  });
+
+  it('covers unloaded inactive-channel heads, v>1 skew, inclusive floors, reload/pagination, and post-mark arrivals', async () => {
+    const [feedRead, ch, hist, distStatus, { signal }] = await Promise.all([
+      import('../dist/feed_read.js'),
+      import('../dist/channels.js'),
+      import('../dist/history.js'),
+      import('../dist/message_status.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+    const base = 1_797_900_000_000;
+    const reg = ch.projectPluginChannels([{
+      id: 'channel:imp::flywheel', tags: ['channel', 'plugin_channel'], owner: 'system', version: 1, updated_at: 1,
+      body: { name: 'imp::flywheel', plugin: 'flywheel', source: 'plugin', enabled: true, show_in_chat: true, visible: true },
+    }]);
+    const vis = ch.buildVisibleChannels(reg);
+    const mk = (id: string, seq: number, extra: Record<string, unknown> = {}) => ({
+      id, seq, createdAt: seq, updatedAt: seq, version: 1, author: 'worker', pending: false,
+      tags: ['message', 'channel:imp::flywheel'], channel: 'imp::flywheel', about: [], rootId: null, ...extra,
+    });
+
+    // 1. Inactive imp::flywheel has 0 loaded messages and 0 fetched summaries; server head_ts = base + 9000.
+    const backing = new Map<string, unknown>([
+      [hist.CHANNEL_READ_STORAGE_KEY, { v: 1, sid: 'default', b: base + 1000, bf: true, t: {} }],
+      [distStatus.THREAD_READ_STORAGE_KEY, { v: 1, sid: 'default', b: base + 1000, bf: true, t: {} }],
+    ]);
+    const ac1 = new AbortController();
+    const bus1 = {};
+    const st1 = makeBackingState(signal, backing);
+    const tr1 = ch.createBusUnreadTracker(bus1, st1 as never, ac1.signal);
+    const seenUrls: string[] = [];
+    const api = hist.createHttpHistoryApi({
+      fetchFn: (async (input: RequestInfo | URL) => {
+        seenUrls.push(String(input));
+        return new Response(JSON.stringify({
+          ok: true, channel: 'imp::flywheel', posts: [], edges: [], reply_summaries: {},
+          has_more: false, next_cursor: null, head_ts: base + 9000,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    const mainOnly = new Map([
+      ['m1', mk('m1', base + 2000, { channel: 'main', tags: ['message', 'channel:main'], version: 2, updatedAt: base + 2500 })],
+    ]);
+    const mainSums = new Map([
+      ['m1', { count: 1, lastReplyAt: base + 3000, authors: ['agent:lead'] }], // no lastReplyId -> inclusive floor
+    ]);
+    // Works even during partial-cache (complete=false) before first complete snapshot.
+    tr1.markChannelRead!(
+      { messagesById: mainOnly, headSeq: base + 2000, complete: false, watermark: null, selfId: 'alex', registered: reg, replySummaries: mainSums },
+      vis, 'imp::flywheel',
+    );
+    assert.deepEqual(distStatus.acquireThreadReadStore(bus1).channelFloor('imp::flywheel'), { s: base + 3000, f: true });
+    // Probe advances to server head_ts with a single limit=1 fetch.
+    const applied = await feedRead.probeChannelReadHead({
+      bus: bus1, api, channel: 'imp::flywheel', refSeq: base + 2000, signal: ac1.signal,
+      getStoreId: () => st1.sync.peek().storeId,
+    });
+    assert.equal(applied, true);
+    assert.deepEqual(seenUrls, ['/api/feed?channel=imp%3A%3Aflywheel&limit=1']);
+    assert.deepEqual(distStatus.acquireThreadReadStore(bus1).channelFloor('imp::flywheel'), { s: base + 9000, f: true });
+    assert.equal(distStatus.acquireThreadReadStore(bus1).channelFloor('main'), null);
+
+    // Store switch mid-flight and HTTP failure are safe no-ops.
+    let activeSid = 'default';
+    assert.equal(await feedRead.probeChannelReadHead({
+      bus: bus1, channel: 'imp::flywheel', refSeq: base + 2000, signal: ac1.signal,
+      getStoreId: () => activeSid,
+      api: { fetchPage: async () => { activeSid = 'other'; return { root: null, items: [], edges: [], hasMore: false, nextCursor: null, headTs: base + 99_000 }; } },
+    }), false);
+    assert.equal(await feedRead.probeChannelReadHead({
+      bus: bus1, channel: 'imp::flywheel', refSeq: base + 2000, signal: ac1.signal,
+      api: { fetchPage: async () => { throw new Error('503'); } },
+    }), false);
+    assert.deepEqual(distStatus.acquireThreadReadStore(bus1).channelFloor('imp::flywheel'), { s: base + 9000, f: true });
+    ac1.abort();
+
+    // 2. Reload + paginate imp::flywheel: roots/summaries <= base + 9000 stay 0; main stays unread; base + 9001 increments.
+    const ac2 = new AbortController();
+    const bus2 = {};
+    const tr2 = ch.createBusUnreadTracker(bus2, makeBackingState(signal, backing) as never, ac2.signal);
+    const paged = new Map([
+      ['m1', mk('m1', base + 2000, { channel: 'main', tags: ['message', 'channel:main'] })],
+      ['fw-p2-root', mk('fw-p2-root', base + 1500)],
+      ['fw-eq-root', mk('fw-eq-root', base + 9000)],
+    ]);
+    const pagedSums = new Map([
+      ['fw-p2-root', { count: 5, lastReplyAt: base + 9000, lastReplyId: 'fw-p2-r5', authors: ['agent:worker'] }],
+    ]);
+    const uReload = tr2.update(
+      { messagesById: paged, headSeq: base + 9000, complete: true, watermark: null, selfId: 'alex', registered: reg, replySummaries: pagedSums },
+      vis, 'imp::flywheel', false,
+    );
+    assert.equal(uReload.get('imp::flywheel') ?? 0, 0, 'off-page & exact head_ts items stay read across reload');
+    assert.equal(uReload.get('main'), 1, 'sibling main remains unread');
+
+    paged.set('fw-after', mk('fw-after', base + 9001, { rootId: 'fw-p2-root' }));
+    const uAfter = tr2.update(
+      { messagesById: paged, headSeq: base + 9001, complete: true, watermark: null, selfId: 'alex', registered: reg, replySummaries: pagedSums },
+      vis, 'imp::flywheel', false,
+    );
+    assert.equal(uAfter.get('imp::flywheel'), 1, 'post-mark reply at head_ts + 1 counts unread');
+
+    // 3. v>1 updatedAt skew + markAllRead sets per-channel floors without raising b > headSeq,
+    // and ChannelListController emits global '' notification + onMarkRead(active, true).
+    paged.set('fw-v2', mk('fw-v2', base + 9005, { version: 2, updatedAt: base + 9020 }));
+    const docListeners = new Map<string, Array<(ev: Event) => void>>();
+    const fakeDoc = {
+      addEventListener(t: string, fn: (ev: Event) => void) {
+        const arr = docListeners.get(t) ?? [];
+        arr.push(fn);
+        docListeners.set(t, arr);
+      },
+      removeEventListener() {},
+    } as unknown as Document;
+    const onMarkCalls: Array<[string, boolean | undefined]> = [];
+    const busMarks: string[] = [];
+    feedRead.watchChannelMarkedRead(bus2, ac2.signal, (c) => busMarks.push(c));
+    const list = ch.createChannelListController(fakeDoc, { dispatchEvent: () => true } as unknown as HTMLElement, {
+      signal: ac2.signal, bus: bus2, unreadTracker: tr2, onSelect() {},
+      onMarkRead: (id, all) => onMarkCalls.push([id, all]),
+    });
+    list.update([{ id: 'main', label: 'main', description: '', source: 'builtin' }], 'main', true, false, false, true);
+    list.syncUnread({ messagesById: paged, headSeq: base + 9005 }, true, null, 'alex', reg, undefined, false, []);
+    for (const fn of docListeners.get(ch.CHAT_MARK_READ_EVENT) ?? []) {
+      fn(new CustomEvent(ch.CHAT_MARK_READ_EVENT, { detail: { view: 'chat' } }));
+    }
+    const th2 = distStatus.acquireThreadReadStore(bus2);
+    assert.equal(th2.state.peek()?.b, base + 9005, 'markAllRead keeps b <= headSeq');
+    assert.deepEqual(th2.channelFloor('main'), { s: base + 9020, h: ['fw-v2'] }, 'v>1 skew lifts channel floor');
+    assert.deepEqual(busMarks, ['']);
+    assert.deepEqual(onMarkCalls, [['main', true]]);
+    ac2.abort();
+
+    // 4. Monotonic seq stream ignores epoch-ms head_ts; headSeq > max produces an inclusive floor.
+    const ac3 = new AbortController();
+    const bus3 = {};
+    const monoBack = new Map<string, unknown>([
+      [hist.CHANNEL_READ_STORAGE_KEY, { v: 1, sid: 'default', b: 1, bf: true, t: {} }],
+      [distStatus.THREAD_READ_STORAGE_KEY, { v: 1, sid: 'default', b: 1, bf: true, t: {} }],
+    ]);
+    const tr3 = ch.createBusUnreadTracker(bus3, makeBackingState(signal, monoBack) as never, ac3.signal);
+    tr3.markChannelRead!({ messagesById: new Map(), headSeq: 10, complete: true, watermark: null, selfId: 'alex', registered: reg }, vis, 'main');
+    assert.deepEqual(distStatus.acquireThreadReadStore(bus3).channelFloor('main'), { s: 10, f: true });
+    assert.equal(distStatus.isThreadReplyUnread({ id: 'late-10', seq: 10, author: 'lead', pending: false }, distStatus.acquireThreadReadStore(bus3).cursorFor('r', null, 'main'), 'alex'), false);
+    assert.equal(distStatus.isThreadReplyUnread({ id: 'next-11', seq: 11, author: 'lead', pending: false }, distStatus.acquireThreadReadStore(bus3).cursorFor('r', null, 'main'), 'alex'), true);
+    assert.equal(await feedRead.probeChannelReadHead({
+      bus: bus3, api, channel: 'main', refSeq: 10, signal: ac3.signal,
+    }), false, 'epoch-ms head_ts ignored on monotonic seq stream');
+    assert.deepEqual(distStatus.acquireThreadReadStore(bus3).channelFloor('main'), { s: 10, f: true });
+    ac3.abort();
+  });
+
+  it('task-217: buildThreadSearchItems indexes strictly active thread root + replies (code, attachments, metadata, audit clusters)', () => {
+    const base = 1_700_000_000_000;
+    const longBody = `${'padding '.repeat(200)}fn_deep_identifier_9001()`;
+    const nodes: NodeRecord[] = [
+      msgNode('t-root', 1, 'human:alice', 'Root kickoff note', base, {
+        subject: 'Release readiness',
+        tags: ['release'],
+        cites: ['kn-1'],
+      }),
+      msgNode('t-r1', 2, 'agent:scout', longBody, base + 1_000, {
+        reply_to: 't-root',
+        to: ['alice'],
+        about: ['task-217'],
+      }),
+      msgNode('t-att', 3, 'human:bob', '', base + 2_000, {
+        reply_to: 't-root',
+        attachments: [{ blobId: 'blob-trace-1', name: 'trace-dump.json', mime: 'application/json', size: 64 }],
+      }),
+      msgNode('t-a1', 4, 'system', 'Audit first step', base + 3_000, { reply_to: 't-root' }, ['message', 'audit']),
+      msgNode('t-a2', 5, 'system', 'Audit second step', base + 4_000, { reply_to: 't-root' }, ['message', 'audit']),
+      msgNode('other-root', 6, 'human:eve', 'OtherMainSentinel', base + 5_000),
+      msgNode('other-r1', 7, 'human:eve', 'OtherThreadSentinel', base + 6_000, { reply_to: 'other-root' }),
+      {
+        id: 'kn-1',
+        version: 1,
+        updated_at: base,
+        tags: ['knowledge', 'doc'],
+        body: { title: 'Runbook Canary Guide', body: 'details' },
+      },
+    ];
+    const graph = projectStoreGraph(nodes, []);
+    const root = graph.messagesById.get('t-root')!;
+    const replies = graph.repliesByRoot.get('t-root')!;
+    const rows = buildThreadRows(root, replies);
+    const cluster = rows.find((r) => r.kind === 'audit-cluster');
+    assert.ok(cluster, 'consecutive audit replies collapse into audit-cluster');
+
+    const resolved: Array<[string, string, string | undefined]> = [];
+    const items = swarm.buildThreadSearchItems(rows, {
+      rootTitle: 'Release readiness',
+      knowledge: graph.knowledgeById,
+      resolveTarget: (rowKey, messageId, clusterKey) => {
+        resolved.push([rowKey, messageId, clusterKey]);
+        return null;
+      },
+    });
+    assert.deepEqual(items.map((i) => i.id), [
+      'thread:t-a2', 'thread:t-a1', 'thread:t-att', 'thread:t-r1', 'thread:t-root',
+    ]);
+    assert.equal(JSON.stringify(items).includes('OtherMainSentinel'), false);
+    assert.equal(JSON.stringify(items).includes('OtherThreadSentinel'), false);
+
+    const byId = new Map(items.map((i) => [i.id, i]));
+    assert.ok(byId.get('thread:t-root')!.keywords?.includes('Release readiness'));
+    assert.ok(byId.get('thread:t-root')!.keywords?.includes('Runbook Canary Guide'));
+    assert.ok(byId.get('thread:t-root')!.keywords?.includes('release'));
+    assert.ok(byId.get('thread:t-root')!.keywords?.includes('@alice'));
+    assert.ok(byId.get('thread:t-r1')!.keywords?.some((k) => k.includes('fn_deep_identifier_9001()')));
+    assert.ok(byId.get('thread:t-r1')!.keywords?.includes('task-217'));
+    assert.ok(byId.get('thread:t-r1')!.keywords?.includes('@scout'));
+    assert.equal(byId.get('thread:t-att')!.label, 'trace-dump.json');
+    assert.equal(byId.get('thread:t-att')!.icon, 'paperclip');
+    assert.ok(byId.get('thread:t-att')!.keywords?.includes('application/json'));
+    assert.ok(byId.get('thread:t-att')!.keywords?.includes('blob-trace-1'));
+
+    void byId.get('thread:t-a1')!.resolveTarget?.();
+    void byId.get('thread:t-root')!.resolveTarget?.();
+    assert.deepEqual(resolved, [
+      ['t-a1', 't-a1', cluster.key],
+      ['root:t-root', 't-root', undefined],
+    ]);
+
+    // Expanding the audit cluster emits individual audit rows without duplicating search entries.
+    const expandedRows = buildThreadRows(root, replies, undefined, new Set([cluster.key]));
+    assert.equal(expandedRows.filter((r) => r.kind === 'audit').length, 2);
+    const expandedItems = swarm.buildThreadSearchItems(expandedRows);
+    assert.deepEqual(expandedItems.map((i) => i.id), items.map((i) => i.id));
+
+    // Root message stays indexed even when a thread exceeds the 1,000-item cap.
+    const sample = replies[0]!;
+    const manyReplies = Array.from({ length: 1_005 }, (_, i) => ({
+      ...sample,
+      id: `bulk-${i}`,
+      shortId: `b${i}`,
+      seq: 100 + i,
+      body: `bulk reply ${i}`,
+      createdAt: base + 10_000 + i,
+    }));
+    const capped = swarm.buildThreadSearchItems(buildThreadRows(root, manyReplies));
+    assert.equal(capped.length, 1_000);
+    assert.equal(capped[0]!.id, 'thread:bulk-1004');
+    assert.equal(capped.at(-1)!.id, 'thread:t-root');
+
+    // Zero cross-plugin imports from swarm/ui/thread.ts.
+    const threadSrc = readFileSync(join(SWARM_UI_ROOT, 'thread.ts'), 'utf8');
+    assert.equal(/\.\.\/\.\.\/(workbench|tasks|models|flywheel)\b/.test(threadSrc), false);
+  });
+});
+
+describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)', () => {
+  class MiniEl {
+    readonly tagName: string;
+    readonly ownerDocument: MiniDoc;
+    className = '';
+    textContent = '';
+    title = '';
+    tone = '';
+    variant = '';
+    size = '';
+    hidden = false;
+    isConnected = true;
+    dataset: Record<string, string> = {};
+    style: Record<string, string> = {};
+    parentElement: MiniEl | null = null;
+    children: MiniEl[] = [];
+    private attrs = new Map<string, string>();
+    constructor(tag: string, doc: MiniDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+    get parentNode(): MiniEl | null { return this.parentElement; }
+    setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+    getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+    hasAttribute(k: string): boolean { return this.attrs.has(k); }
+    removeAttribute(k: string): void { this.attrs.delete(k); }
+    toggleAttribute(k: string, force?: boolean): boolean {
+      const on = force ?? !this.attrs.has(k);
+      if (on) this.attrs.set(k, ''); else this.attrs.delete(k);
+      return on;
+    }
+    addEventListener(): void {}
+    removeEventListener(): void {}
+    appendChild(child: MiniEl): MiniEl {
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(child: MiniEl, ref: MiniEl | null): MiniEl {
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child); else this.children.push(child);
+      return child;
+    }
+    append(...nodes: MiniEl[]): void { for (const n of nodes) this.appendChild(n); }
+    remove(): void {
+      if (!this.parentElement) return;
+      this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+      this.parentElement = null;
+    }
+    hasClass(cls: string): boolean { return this.className.split(/\s+/).includes(cls); }
+    findAll(cls: string): MiniEl[] {
+      const out: MiniEl[] = [];
+      for (const c of this.children) {
+        if (c.hasClass(cls)) out.push(c);
+        out.push(...c.findAll(cls));
+      }
+      return out;
+    }
+    querySelector(sel: string): MiniEl | null {
+      const m = /^article\.swarm-entry\[data-message-id="(.+)"\]$/.exec(sel.trim());
+      if (m) return this.findAll('swarm-entry').find((e) => e.dataset['messageId'] === m[1]!.replace(/\\(["\\])/g, '$1')) ?? null;
+      if (sel.startsWith(':scope > ')) {
+        const r = sel.slice(9).trim();
+        return this.children.find((c) => r.startsWith('.') ? c.hasClass(r.slice(1)) : c.tagName === r.toUpperCase()) ?? null;
+      }
+      if (sel.startsWith('.')) return this.findAll(sel.slice(1))[0] ?? null;
+      return null;
+    }
+    querySelectorAll(): MiniEl[] { return []; }
+    contains(other: unknown): boolean { return other === this || this.children.some((c) => c.contains(other)); }
+    closest(): null { return null; }
+    focus(): void {}
+    show(): void {}
+    hide(): void {}
+    close(): void {}
+  }
+  class MiniDoc {
+    readonly defaultView = null;
+    readonly activeElement = null;
+    readonly body = new MiniEl('body', this);
+    readonly documentElement = new MiniEl('html', this);
+    private listeners = new Map<string, Array<(ev: unknown) => void>>();
+    createElement(tag: string): MiniEl { return new MiniEl(tag, this); }
+    createTextNode(text: string): MiniEl { const n = new MiniEl('#text', this); n.textContent = text; return n; }
+    addEventListener(t: string, fn: (ev: unknown) => void): void {
+      const list = this.listeners.get(t) ?? [];
+      list.push(fn);
+      this.listeners.set(t, list);
+    }
+    removeEventListener(): void {}
+    emit(t: string, detail: unknown): void {
+      for (const fn of this.listeners.get(t) ?? []) fn({ detail });
+    }
+  }
+
+  it('detects direct viewer @mentions while excluding code, embeds, URLs, emails, roles, audit, pending/failed & self', async () => {
+    const [ment, tok, g] = await Promise.all([
+      import('../dist/mentions.js'),
+      import('../dist/tokens.js'),
+      import('../dist/graph.js'),
+    ]);
+    assert.equal(tok.isSelfMentionTarget('alex', 'alex'), true);
+    assert.equal(tok.isSelfMentionTarget('@ALEX', 'alex'), true);
+    assert.equal(tok.isSelfMentionTarget('human:alex', 'alex'), true);
+    assert.equal(tok.isSelfMentionTarget('human:owner', 'alex'), true);
+    assert.equal(tok.isSelfMentionTarget('human:sam', 'alex'), false);
+    assert.equal(tok.isSelfMentionTarget('agent:alex', 'alex'), false);
+    assert.equal(tok.isSelfMentionTarget('role:alex', 'alex'), false);
+    assert.equal(tok.isSelfMentionTarget('user', 'alex'), false);
+    assert.equal(tok.isSelfMentionTarget('local', 'alex'), false);
+    assert.equal(tok.isSelfMentionTarget('alex@example.com', 'alex'), false);
+    assert.equal(tok.isSelfMentionTarget('human', 'human'), true);
+
+    const t0 = 1_797_100_000_000;
+    const nodes: NodeRecord[] = [
+      msgNode('m-hit', 2, 'agent:lead', 'Hey @alex, ping @alex!', t0 + 1),
+      msgNode('m-to-h', 3, 'agent:lead', 'Direct route', t0 + 2, { to: ['human:alex'] }),
+      msgNode('m-to-own', 4, 'agent:lead', 'Owner route', t0 + 3, { to: ['human:owner'] }),
+      msgNode('m-edge', 5, 'agent:lead', 'Edge route', t0 + 4),
+      msgNode('m-code', 6, 'agent:lead', 'Inline `@alex` and\n```ts\n@alex\n```\n~~~\n@alex\n~~~', t0 + 5),
+      msgNode('m-embed', 7, 'agent:lead', '<html-inline><style>@alex{}</style></html-inline>', t0 + 6),
+      msgNode('m-email', 8, 'agent:lead', 'Email a@alex @alex@example.com https://example.com/@alex', t0 + 7),
+      msgNode('m-other', 9, 'agent:lead', 'Hi @sam @role:alex @user @local', t0 + 8, { to: ['human:sam', 'role:lead'] }),
+      msgNode('m-audit', 10, 'system', 'System @alex', t0 + 9),
+      msgNode('m-self', 11, 'human:alex', 'Self @alex', t0 + 10),
+      msgNode('m-self-own', 12, 'human:owner', 'Owner self @alex', t0 + 11),
+    ];
+    const proj = g.projectStoreGraph(nodes, [edge('m-edge', 'mentions', 'human:owner')], { selfId: 'alex' });
+    const hits = [...proj.messagesById.values()].filter((m) => ment.isDirectSelfMention(m, 'alex')).map((m) => m.id).sort();
+    assert.deepEqual(hits, ['m-edge', 'm-hit', 'm-to-h', 'm-to-own']);
+    assert.equal(ment.isDirectSelfMention({ author: 'agent:lead', pending: true, body: '@alex' }, 'alex'), false);
+    assert.equal(ment.isDirectSelfMention({ author: 'agent:lead', pending: false, status: 'failed', body: '@alex' }, 'alex'), false);
+    assert.equal(ment.countUnreadThreadMentions([...proj.messagesById.values()], { s: 1, f: true }, 'alex'), 4);
+
+    // Inline @mention chip marks only the viewer with data-mention-self and stays clickable for agents & humans.
+    const doc = new MiniDoc() as unknown as Document;
+    const ctx = { selfId: 'alex', knownHumans: new Set(['sam']) };
+    const selfChip = tok.createMentionChip(doc, '@alex', 'alex', false, { onOpenHuman: () => {}, getProfileContext: () => ctx });
+    const otherChip = tok.createMentionChip(doc, '@sam', 'sam', false, { onOpenHuman: () => {}, getProfileContext: () => ctx });
+    const agentChip = tok.createMentionChip(doc, '@lead', 'lead', false, { onOpenAgent: () => {}, getProfileContext: () => ctx });
+    const roleChip = tok.createMentionChip(doc, '@role:alex', 'role:alex', true, { getProfileContext: () => ctx });
+    assert.equal(selfChip.tagName, 'A');
+    assert.equal(selfChip.getAttribute('href'), '/?view=agents&human=alex');
+    assert.equal(selfChip.dataset['mentionSelf'], 'true');
+    assert.equal(otherChip.dataset['mentionSelf'], undefined);
+    assert.equal(agentChip.getAttribute('href'), '/?view=agents&agent=lead');
+    assert.equal(agentChip.dataset['mentionSelf'], undefined);
+    assert.equal(roleChip.dataset['mentionSelf'], undefined);
+
+    // CSS uses distinct semantic tokens for inline @mentions vs accent new pills, with no one-sided bar on self-mention rows.
+    const feedCss = readFileSync(join(SWARM_UI_ROOT, 'feed.css'), 'utf8');
+    const rxCss = readFileSync(join(SWARM_UI_ROOT, 'reactions.css'), 'utf8');
+    assert.match(feedCss, /\.swarm-mention-chip,\s*\.swarm-link-chip\s*\{[^}]*--imp-syntax-soft[^}]*--imp-on-syntax-soft/);
+    assert.match(rxCss, /\.swarm-mention-chip\[data-mention-self\]\s*\{[^}]*--imp-warn-soft[^}]*--imp-on-warn-soft/);
+    assert.match(rxCss, /:scope\[data-has-mention\]\s+\.swarm-entry-actions,\s*\.swarm-mention-chip\[data-mention-self\]\s*\{[^}]*--imp-warn/);
+    assert.match(rxCss, /:scope\[data-mentions-self\]\s*\{[^}]*--imp-warn/);
+    assert.doesNotMatch(rxCss, /:scope\[data-(?:mentions-self|unread-mention)\]\s*\{[^}]*border-inline-start/);
+  });
+
+  it('renders distinct @M vs N new badges with preserveDom across reply pills, thread header, channel rows & posts', async () => {
+    const [ment, msgBody, g, distStatus, reactive] = await Promise.all([
+      import('../dist/mentions.js'),
+      import('../dist/message_body.js'),
+      import('../dist/graph.js'),
+      import('../dist/message_status.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+    const now = 1_797_100_000_000;
+    assert.equal(ment.formatMentionCount(0), '');
+    assert.equal(ment.formatMentionCount(1), '@1');
+    assert.equal(ment.formatMentionCount(105), '@99+');
+    assert.equal(ment.formatUnreadSummary(3, 0), '3 unread');
+    assert.equal(ment.formatUnreadSummary(2, 2), '2 unread mentions');
+    assert.equal(ment.formatUnreadSummary(3, 1), '1 unread mention, 2 other unread');
+
+    const mixed = msgBody.formatReplyBarMeta({ replyCount: 5, replyAuthors: ['lead'], lastReplyAt: null }, 3, now, 1);
+    assert.equal(mixed.mentionBadgeText, '@1');
+    assert.equal(mixed.badgeText, '2 new');
+    assert.equal(mixed.ariaLabel, 'Open thread, 5 replies, 1 unread mention, 2 other unread, from lead');
+    const onlyM = msgBody.formatReplyBarMeta({ replyCount: 2, replyAuthors: [], lastReplyAt: null }, 2, now, 9);
+    assert.equal(onlyM.mentions, 2);
+    assert.equal(onlyM.mentionBadgeText, '@2');
+    assert.equal(onlyM.badgeText, '');
+
+    // Live SSE reply pill: unread-only -> edit adds @alex at constant count -> mixed -> mark-read -> re-mention (preserveDom).
+    const doc = new MiniDoc();
+    const feedEl = doc.createElement('div');
+    const ac = new AbortController();
+    const bus = {};
+    const persisted = reactive.signal<unknown>(null);
+    const mkG = (extra: NodeRecord[]) => g.projectStoreGraph([
+      msgNode('m1', 1, 'agent:lead', 'Root', now, { to: ['human:alex'] }),
+      msgNode('r1', 2, 'agent:lead', 'Old', now + 1, { reply_to: 'm1' }),
+      ...extra,
+    ], [], { selfId: 'alex' });
+    const projection = reactive.signal({ graph: mkG([]), completeness: 'complete', selfId: 'alex' });
+    const handle = msgBody.attachFeedThreadUnread({
+      ctx: {
+        signal: ac.signal,
+        owner: undefined,
+        state: { local: () => persisted, sync: { peek: () => ({ storeId: 'default' }) } },
+      } as never,
+      bus,
+      feed: feedEl as unknown as ParentNode,
+      projection,
+      activeChannel: reactive.signal('main'),
+      registered: reactive.signal([]),
+      getSeedWatermark: () => 2,
+      now: () => now + 10_000,
+      onChange: () => {},
+    });
+    let unreadRoot = true;
+    const hooks = {
+      getKnowledge: () => new Map(),
+      getUnreadReplies: (id: string) => handle.get(id),
+      getUnreadMentions: (id: string) => handle.getMentions(id),
+      isUnreadMention: (id: string) => id === 'm1' && unreadRoot,
+      getProfileContext: () => ({ selfId: 'alex' }),
+      onOpenThread: () => {},
+      signal: ac.signal,
+    } as unknown as Parameters<typeof msgBody.renderStreamRow>[2];
+    const render = (prev?: MiniEl) => msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: 'm1', message: projection.peek().graph.messagesById.get('m1')!, compact: false },
+      hooks,
+      { inThread: false, nowMs: now + 10_000, ...(prev ? { prev: prev as unknown as HTMLElement } : {}) },
+    ) as unknown as MiniEl;
+
+    const art = render();
+    feedEl.appendChild(art);
+    assert.equal(art.dataset['mentionsSelf'], 'true');
+    assert.equal(art.dataset['unreadMention'], 'true');
+    assert.equal(art.getAttribute('aria-label'), 'Unread mention from lead');
+    // Clearing unread root mention keeps calm data-mentions-self and drops unread aria-label.
+    unreadRoot = false;
+    ment.syncMountedUnreadMentions(feedEl as never, new Set(['m1']), new Set());
+    assert.equal(art.dataset['mentionsSelf'], 'true');
+    assert.equal(art.dataset['unreadMention'], undefined);
+    assert.equal(art.getAttribute('aria-label'), null);
+
+    const bar = art.findAll('swarm-reply-bar')[0]!;
+    projection.value = { graph: mkG([msgNode('r2', 3, 'agent:w1', 'Plain', now + 2, { reply_to: 'm1' })]), completeness: 'complete', selfId: 'alex' };
+    assert.equal(render(art), art);
+    const uBadge = bar.findAll('swarm-reply-unread')[0]!;
+    assert.equal(uBadge.tone, 'accent');
+    assert.equal(uBadge.variant, 'soft');
+    assert.equal(uBadge.textContent, '1 new');
+    assert.equal(bar.findAll('swarm-reply-mention').length, 0);
+    assert.equal(art.dataset['hasMention'], undefined);
+
+    // Edit r2 to mention @alex at constant unread=1 -> counts signal & mounted pill flip to @1 in place.
+    const prevCountsRef = handle.counts.peek();
+    projection.value = { graph: mkG([msgNode('r2', 3, 'agent:w1', 'Ping @alex', now + 2, { reply_to: 'm1' })]), completeness: 'complete', selfId: 'alex' };
+    assert.notEqual(handle.counts.peek(), prevCountsRef);
+    assert.equal(handle.getMentions('m1'), 1);
+    const mBadge = bar.findAll('swarm-reply-mention')[0]!;
+    assert.equal(mBadge.tone, 'warn');
+    assert.equal(mBadge.variant, 'solid');
+    assert.equal(mBadge.textContent, '@1');
+    assert.equal(uBadge.hidden, true);
+    assert.equal(art.dataset['hasMention'], 'true');
+    assert.ok(bar.children.indexOf(mBadge) < bar.children.indexOf(uBadge), '@M precedes N new');
+
+    // Add a non-mention reply -> @1 + 1 new.
+    projection.value = {
+      graph: mkG([
+        msgNode('r2', 3, 'agent:w1', 'Ping @alex', now + 2, { reply_to: 'm1' }),
+        msgNode('r3', 4, 'agent:w2', 'FYI', now + 3, { reply_to: 'm1' }),
+      ]),
+      completeness: 'complete',
+      selfId: 'alex',
+    };
+    assert.equal(render(art), art);
+    assert.equal(mBadge.textContent, '@1');
+    assert.equal(uBadge.hidden, false);
+    assert.equal(uBadge.textContent, '1 new');
+
+    // Mark thread read -> both hide; new mention reuses exact same DOM nodes.
+    distStatus.acquireThreadReadStore(bus).markThreadRead('m1', projection.peek().graph.repliesByRoot.get('m1')!);
+    assert.equal(handle.get('m1'), 0);
+    assert.equal(handle.getMentions('m1'), 0);
+    assert.equal(mBadge.hidden, true);
+    assert.equal(uBadge.hidden, true);
+    assert.equal(art.dataset['hasMention'], undefined);
+    projection.value = {
+      graph: mkG([
+        msgNode('r2', 3, 'agent:w1', 'Ping @alex', now + 2, { reply_to: 'm1' }),
+        msgNode('r3', 4, 'agent:w2', 'FYI', now + 3, { reply_to: 'm1' }),
+        msgNode('r4', 5, 'agent:w1', 'Again @alex', now + 4, { reply_to: 'm1' }),
+      ]),
+      completeness: 'complete',
+      selfId: 'alex',
+    };
+    assert.equal(bar.findAll('swarm-reply-mention')[0], mBadge);
+    assert.equal(mBadge.hidden, false);
+    assert.equal(mBadge.textContent, '@1');
+    doc.emit('imp-workbench-mark-read', { view: 'chat' });
+    assert.equal(mBadge.hidden, true);
+
+    // Thread header & channel drawer row sync preserve DOM identity and announce distinct counts.
+    const hdr = doc.createElement('header');
+    const wrap = doc.createElement('section');
+    const tBadge = doc.createElement('imp-badge');
+    hdr.appendChild(tBadge);
+    const fmt = (n: number) => (n > 99 ? '99+' : String(n));
+    ment.syncThreadUnreadBadge(tBadge as never, wrap as never, 3, fmt, 1);
+    const tMent = hdr.children[0]!;
+    assert.equal(tMent.className, 'swarm-thread-mention');
+    assert.equal(tMent.tone, 'warn');
+    assert.equal(tMent.variant, 'solid');
+    assert.equal(tMent.textContent, '@1');
+    assert.equal(tMent.getAttribute('aria-label'), '1 unread mention');
+    assert.equal(tBadge.textContent, '2 new');
+    assert.equal(tBadge.getAttribute('aria-label'), '2 other unread replies');
+    assert.equal(wrap.dataset['mentionCount'], '1');
+    ment.syncThreadUnreadBadge(tBadge as never, wrap as never, 0, fmt, 0);
+    assert.equal(tMent.hidden, true);
+    assert.equal(tBadge.hidden, true);
+    assert.equal(wrap.dataset['mentionCount'], '0');
+
+    const row = doc.createElement('imp-row');
+    const trailing = doc.createElement('span');
+    const muteIcon = doc.createElement('imp-icon');
+    muteIcon.hidden = true;
+    const cBadge = doc.createElement('imp-badge');
+    trailing.append(muteIcon, cBadge);
+    const entry = {
+      row: row as never, trailing: trailing as never, muteIcon: muteIcon as never, badge: cBadge as never,
+      unread: -1, muted: false, ariaLabel: '',
+    };
+    ment.syncChannelRowBadges(entry, 'main', 'Direct chat.', 4, 1, fmt);
+    const cMent = trailing.children[1]!;
+    assert.equal(trailing.children[0], muteIcon);
+    assert.equal(muteIcon.hidden, true);
+    assert.equal(cMent.className, 'swarm-channel-mention');
+    assert.equal(cMent.tone, 'warn');
+    assert.equal(cMent.variant, 'solid');
+    assert.equal(cMent.textContent, '@1');
+    assert.equal(cBadge.tone, 'accent');
+    assert.equal(cBadge.variant, 'soft');
+    assert.equal(cBadge.textContent, '3');
+    assert.equal(row.hasAttribute('data-has-mention'), true);
+    assert.equal(row.getAttribute('aria-label'), 'main, 1 unread mention, 3 other unread — Direct chat.');
+    ment.syncChannelRowBadges(entry, 'main', 'Direct chat.', 4, 1, fmt, true);
+    assert.equal(trailing.children[1], cMent);
+    assert.equal(row.hasAttribute('data-muted'), true);
+    assert.equal(muteIcon.hidden, false);
+    assert.equal(cMent.tone, 'warn');
+    assert.equal(cMent.variant, 'soft');
+    assert.equal(cBadge.tone, 'neutral');
+    assert.equal(cBadge.variant, 'soft');
+    assert.equal(row.getAttribute('aria-label'), 'main, muted, 1 unread mention, 3 other unread — Direct chat.');
+    ment.syncChannelRowBadges(entry, 'main', 'Direct chat.', 1, 1, fmt, false);
+    assert.equal(trailing.children[1], cMent);
+    assert.equal(muteIcon.hidden, true);
+    assert.equal(cMent.variant, 'solid');
+    assert.equal(cBadge.hidden, true);
+    assert.equal(row.getAttribute('aria-label'), 'main, 1 unread mention — Direct chat.');
+    ment.syncChannelRowBadges(entry, 'main', 'Direct chat.', 0, 0, fmt, true);
+    assert.equal(trailing.hidden, false);
+    assert.equal(muteIcon.hidden, false);
+    assert.equal(cMent.hidden, true);
+    assert.equal(row.hasAttribute('data-has-mention'), false);
+    ment.syncChannelRowBadges(entry, 'main', 'Direct chat.', 0, 0, fmt, false);
+    assert.equal(trailing.hidden, true);
+    assert.equal(row.hasAttribute('data-muted'), false);
+    ac.abort();
+  });
+
+  it('rolls up per-channel unread mentions across trackers, view-action/crumb, controller & mark-read (task-180/161)', async () => {
+    const [ch, chMute, hist, ment, feedRead, distStatus, g, reactive] = await Promise.all([
+      import('../dist/channels.js'),
+      import('../dist/channel_mute.js'),
+      import('../dist/history.js'),
+      import('../dist/mentions.js'),
+      import('../dist/feed_read.js'),
+      import('../dist/message_status.js'),
+      import('../dist/graph.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+    const base = 1_797_100_000_000;
+    const reg = ch.projectPluginChannels([{
+      id: 'channel:imp::ops', version: 1, updated_at: base, owner: 'system', deleted: false,
+      tags: ['channel', 'plugin_channel', 'plugin:ops', 'channel:imp::ops'],
+      body: { name: 'imp::ops', plugin: 'ops', source: 'plugin', enabled: true, show_in_chat: true, visible: true },
+    }]);
+    const vis = ch.buildVisibleChannels(reg, []);
+    const ac = new AbortController();
+    const bus = {};
+    const chSig = reactive.signal<unknown>({ v: 1, sid: 'default', b: base + 100, bf: true, t: {} });
+    const thSig = reactive.signal<unknown>({ v: 1, sid: 'default', b: base + 100, bf: true, t: {} });
+    const muteSig = reactive.signal<unknown>(null);
+    const state = {
+      sync: { value: { storeId: 'default' }, peek: () => ({ storeId: 'default' }) },
+      local: (_s: string, k: string) => (
+        k === hist.CHANNEL_READ_STORAGE_KEY ? chSig
+          : k === chMute.CHANNEL_MUTE_STORAGE_KEY ? muteSig
+            : thSig
+      ),
+    };
+    const tracker = ch.createBusUnreadTracker(bus, state as never, ac.signal);
+    const nodes: NodeRecord[] = [
+      msgNode('r0', base + 100, 'human:alex', 'old root', base + 100, { channel: 'main' }),
+      msgNode('r1', base + 200, 'agent:lead', 'hey @alex', base + 200, { channel: 'main' }),
+      msgNode('r2', base + 250, 'agent:lead', 'routine', base + 250, { channel: 'main' }),
+      msgNode('rp1', base + 300, 'agent:w1', 'reply @alex', base + 300, { channel: 'main', reply_to: 'r0' }),
+      msgNode('rp2', base + 310, 'agent:w1', 'code `@alex`', base + 310, { channel: 'main', reply_to: 'r0' }),
+      msgNode('op1', base + 320, 'agent:w2', 'ops @alex', base + 320, { channel: 'imp::ops' }),
+      msgNode('op2', base + 330, 'agent:w2', 'ops fyi', base + 330, { channel: 'imp::ops' }),
+    ];
+    const proj = g.projectStoreGraph(nodes, [], { selfId: 'alex' });
+    const snap = { messagesById: proj.messagesById, headSeq: proj.headSeq, complete: true, watermark: null, selfId: 'alex', registered: reg };
+    const u1 = tracker.update(snap, vis, 'main', false);
+    const m1 = ment.getUnreadMentions(u1);
+    assert.equal(u1.get('main'), 4);
+    assert.equal(m1.get('main'), 2);
+    assert.equal(u1.get('imp::ops'), 2);
+    assert.equal(m1.get('imp::ops'), 1);
+
+    // In-memory tracker matches.
+    const mem = ch.createChannelUnreadTracker();
+    const mu = mem.update({ ...snap, watermark: base + 100 }, vis, 'main', false);
+    assert.equal(ment.getUnreadMentions(mu).get('main'), 2);
+    assert.equal(ment.getUnreadMentions(mu).get('imp::ops'), 1);
+
+    // View-action & breadcrumb metadata include mention fields only when > 0.
+    const meta = ch.buildChannelViewActionMeta({ label: 'main', description: '' }, 'd1', false, 2, 4, 1, 2);
+    assert.equal(meta.indicatorMentions, 1);
+    assert.equal(meta.mentionBadgeCount, 2);
+    assert.equal(meta.ariaLabel, 'Chat, channel main, 1 unread mention, 1 other unread in other channels, open channels');
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 4, 2), [{ label: 'main', badge: 4, mentionBadge: 2 }]);
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, { label: 't1', meta: '2 replies', mentionBadge: 1 }, 'main'), [
+      { label: 'main', patch: { channel: '', thread: '' } },
+      { label: 't1', meta: '2 replies', mentionBadge: 1 },
+    ]);
+
+    // task-180 open-thread clears r0's reply mention (and opening r1 clears its root mention); task-161 markChannelRead clears ops.
+    const thStore = distStatus.acquireThreadReadStore(bus);
+    feedRead.markThreadOpenRead(bus, thStore, {
+      rootId: 'r0', rootChannel: 'main', replies: proj.repliesByRoot.get('r0')!, messagesById: proj.messagesById, selfId: 'alex',
+    });
+    const u2 = tracker.update(snap, vis, 'main', false);
+    assert.equal(u2.get('main'), 2);
+    assert.equal(ment.getUnreadMentions(u2).get('main'), 1);
+    feedRead.markThreadOpenRead(bus, thStore, {
+      rootId: 'r1', rootChannel: 'main', replies: [], messagesById: proj.messagesById, selfId: 'alex',
+    });
+    const u3 = tracker.update(snap, vis, 'main', false);
+    assert.equal(u3.get('main'), 1);
+    assert.equal(ment.getUnreadMentions(u3).get('main') ?? 0, 0);
+    const u4 = tracker.markChannelRead!(snap, vis, 'imp::ops');
+    assert.equal(u4.get('imp::ops') ?? 0, 0);
+    assert.equal(ment.getUnreadMentions(u4).get('imp::ops') ?? 0, 0);
+
+    // Controller re-publishes when mentions flip at constant unread count, respects channel mute (task-188), and clears on markRead.
+    const events: Array<{ type: string; detail: Record<string, unknown> }> = [];
+    const cBus = {};
+    const cMutes = chMute.acquireChannelMuteStore(cBus);
+    const ctrl = ch.createChannelListController(
+      new MiniDoc() as unknown as Document,
+      { dispatchEvent: (ev: CustomEvent<Record<string, unknown>>) => { events.push({ type: ev.type, detail: ev.detail }); return true; } } as unknown as HTMLElement,
+      { signal: ac.signal, bus: cBus, onSelect: () => {}, onCreate: () => {} },
+    );
+    const lastAction = () => events.filter((e) => e.type === ch.CHAT_VIEW_ACTION_EVENT && e.detail['action']).at(-1)!.detail['action'] as Record<string, unknown>;
+    ctrl.update(vis, 'main', true, true, false);
+    const gPlain = g.projectStoreGraph([msgNode('c1', 2, 'agent:lead', 'plain', base + 2)], [], { selfId: 'alex' });
+    ctrl.syncUnread(gPlain, true, 1, 'alex', reg);
+    const gMent = g.projectStoreGraph([msgNode('c1', 2, 'agent:lead', 'hi @alex', base + 2)], [], { selfId: 'alex' });
+    ctrl.syncUnread(gMent, true, 1, 'alex', reg);
+    assert.equal(ctrl.getMentions('main'), 1);
+    assert.equal(hist.getBusChannelMentions(cBus, 'main'), 1);
+    const gBoth = g.projectStoreGraph([
+      msgNode('c1', 2, 'agent:lead', 'hi @alex', base + 2),
+      msgNode('c2', 3, 'agent:w2', 'ops @alex', base + 3, { channel: 'imp::ops' }),
+    ], [], { selfId: 'alex' });
+    ctrl.syncUnread(gBoth, true, 1, 'alex', reg);
+    assert.equal(lastAction()['indicatorCount'], 1);
+    assert.equal(lastAction()['indicatorMentions'], 1);
+    cMutes.setMuted('imp::ops', true);
+    assert.equal(lastAction()['indicatorCount'], 0);
+    assert.equal(lastAction()['indicatorMentions'], undefined);
+    assert.equal(ctrl.getMentions('imp::ops'), 1, 'muting preserves per-channel mention count');
+    cMutes.setMuted('imp::ops', false);
+    assert.equal(lastAction()['indicatorMentions'], 1);
+    ctrl.markRead('main');
+    ctrl.markRead('imp::ops');
+    const unreadEvs = events.filter((e) => e.type === ch.CHAT_VIEW_UNREAD_EVENT).map((e) => [e.detail['count'], e.detail['mentions']]);
+    assert.deepEqual(unreadEvs, [[1, 0], [1, 1], [2, 2], [1, 1], [2, 2], [1, 1], [0, 0]]);
+    ac.abort();
+  });
+
+  it('publishes channel-leaf unread toggle action and restores it on thread close (task-233)', async () => {
+    const [ch, hist, ment] = await Promise.all([
+      import('../dist/channels.js'),
+      import('../dist/history.js'),
+      import('../dist/mentions.js'),
+    ]);
+    const reg = ch.projectPluginChannels([{
+      id: 'channel:imp::flywheel', version: 1, updated_at: 1, owner: 'system', deleted: false,
+      tags: ['channel', 'plugin_channel', 'plugin:flywheel', 'channel:imp::flywheel'],
+      body: { name: 'imp::flywheel', plugin: 'flywheel', source: 'plugin', enabled: true, show_in_chat: true, visible: true },
+    }]);
+    const vis = ch.buildVisibleChannels(reg, []);
+    let active = false;
+    let toggles = 0;
+    const toggle = { isActive: () => active, onToggle: () => { toggles++; active = !active; } };
+    const offAct = ment.buildChannelUnreadAction('main', toggle)!;
+    assert.equal(offAct.pressed, false);
+    assert.equal(offAct.ariaLabel, 'main, filter unread');
+    assert.equal(offAct.title, 'main · Filter unread');
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 1, null, 'main', 0, 0, offAct), []);
+    assert.equal(ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 3, 1, offAct)[0]!.action, offAct);
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, { label: 'T1' }, 'main', 3, 1, offAct), [
+      { label: 'main', patch: { channel: '', thread: '' } },
+      { label: 'T1' },
+    ]);
+
+    const bus = {};
+    const ac = new AbortController();
+    const details: Array<{ keys: readonly string[]; segments: ReadonlyArray<Record<string, unknown>> }> = [];
+    const host = {
+      dispatchEvent: (ev: CustomEvent<Record<string, unknown>>) => {
+        if (ev.type === 'imp-workbench-detail') {
+          details.push(ev.detail as { keys: readonly string[]; segments: ReadonlyArray<Record<string, unknown>> });
+        }
+        return true;
+      },
+    } as unknown as HTMLElement;
+    const ctrl = ch.createChannelListController(new MiniDoc() as unknown as Document, host, {
+      signal: ac.signal, bus, onSelect: () => {}, unreadToggle: toggle,
+    });
+    ctrl.syncCrumb('main', vis);
+    ctrl.syncCrumb('main', vis);
+    assert.equal(details.length, 1, 'deduplicates identical crumb + pressed state');
+    const act1 = details[0]!.segments[0]!['action'] as { pressed: boolean; onActivate: () => void; title: string };
+    assert.equal(act1.pressed, false);
+    act1.onActivate();
+    assert.equal(toggles, 1);
+    ctrl.syncCrumb('main', vis);
+    assert.equal(details.length, 2, 're-emits when unread filter flips');
+    const act2 = details[1]!.segments[0]!['action'] as { pressed: boolean; onActivate: () => void; title: string };
+    assert.equal(act2.pressed, true);
+    assert.equal(act2.title, 'main · Unread filter on');
+    assert.equal(act2.onActivate, act1.onActivate, 'keeps stable onActivate identity');
+
+    // Thread open omits action; thread close restores channel leaf with live bus toggle and unread badge.
+    hist.setBusChannelUnread(bus, new Map([['imp::flywheel', 4]]));
+    const emitThread = ch.createThreadCrumbEmitter(host, bus, () => vis);
+    emitThread([], 'imp::flywheel', 2, '', '');
+    assert.equal(details.length, 2, 'initial empty close is a no-op');
+    emitThread(['t-1'], 'imp::flywheel', 2, 'Thread 1', '2 replies');
+    emitThread(['t-1'], 'imp::flywheel', 2, 'Thread 1', '2 replies');
+    assert.equal(details.length, 3);
+    assert.equal(details[2]!.segments[0]!['action'], undefined);
+    assert.equal(details[2]!.segments[1]!['action'], undefined);
+    emitThread([], 'imp::flywheel', 2, '', '');
+    assert.equal(details.length, 4);
+    assert.deepEqual(details[3]!.keys, ['channel:imp::flywheel']);
+    assert.equal(details[3]!.segments[0]!['badge'], 4);
+    const restored = details[3]!.segments[0]!['action'] as { pressed: boolean; onActivate: () => void; ariaLabel: string };
+    assert.equal(restored.pressed, true);
+    assert.equal(restored.ariaLabel, 'imp::flywheel, filter unread');
+    assert.equal(restored.onActivate, act1.onActivate);
+
+    // Abort clears bus toggle (only when matching) and turns stale callback into a no-op.
+    ac.abort();
+    act1.onActivate();
+    assert.equal(toggles, 1);
+    assert.equal(ment.getBusChannelUnreadAction(bus, 'main'), undefined);
+    const acA = new AbortController();
+    const acB = new AbortController();
+    const toggleB = { isActive: () => false, onToggle: () => {} };
+    ch.createChannelListController(new MiniDoc() as unknown as Document, host, {
+      signal: acA.signal, bus, onSelect: () => {}, unreadToggle: toggle,
+    });
+    ch.createChannelListController(new MiniDoc() as unknown as Document, host, {
+      signal: acB.signal, bus, onSelect: () => {}, unreadToggle: toggleB,
+    });
+    acA.abort();
+    assert.equal(ment.getBusChannelUnreadAction(bus, 'main')?.pressed, false, 'older abort preserves newer toggle');
+    acB.abort();
+    assert.equal(ment.getBusChannelUnreadAction(bus, 'main'), undefined);
+  });
+});
+
+describe('Page-scoped # tag search & filtering across Chat, thread, and Agents (task-222)', () => {
+  it('unifies real + derived + typed-waiting tags, excludes secret/internal/raw-waiting tags, and AND-filters Chat, thread, and Agents', async () => {
+    const [searchTags, agentSync, waitingMod, helpers, { signal }] = await Promise.all([
+      import('../search_tags.ts'),
+      import('../agent_sync.ts'),
+      import('../waiting.ts'),
+      import('@imp/components/omnibox_helpers.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+
+    const t0 = Date.UTC(2026, 11, 22, 17, 0, 0);
+    const m1 = waitingMod.attachNodeWaiting(
+      {
+        id: 'm1', version: 1,
+        tags: ['message', 'channel:main', 'ui', 'bug', 'wl:lock', '_priv', 'secret:k', 'swarm_wake', 'waiting:human:bogus'],
+        body: {
+          text: 'Fix layout @alice', author: 'agent:lead', created_at: t0, seq: 1,
+          attachments: [{ blob_id: 'abcd1234', name: 'shot.png', mime: 'image/png' }],
+        },
+      },
+      [
+        { kind: 'human', id: 'alice', wait_target: 'human:alice' },
+        { kind: 'role', id: 'eng/reviewer', wait_target: 'role:eng/reviewer' },
+      ],
+    );
+    const m2: NodeRecord = {
+      id: 'm2', version: 1,
+      tags: ['message', 'channel:main', 'ui', 'waiting:human:alice', 'token:xyz'],
+      body: { text: 'Discuss unread layout', author: 'human:alice', created_at: t0 + 1000, seq: 2 },
+    };
+    const r1: NodeRecord = {
+      id: 'r1', version: 1,
+      tags: ['message', 'channel:main', 'perf'],
+      body: { text: 'Reply ping @alice', author: 'agent:worker1', thread_id: 'm1', reply_to: 'm1', created_at: t0 + 2000, seq: 3 },
+    };
+    const r2: NodeRecord = {
+      id: 'r2', version: 1,
+      tags: ['message', 'channel:main', 'docs'],
+      body: { text: 'Older note', author: 'agent:worker2', thread_id: 'm1', reply_to: 'm1', created_at: t0 + 3000, seq: 4 },
+    };
+    const graph = projectStoreGraph([m1, m2, r1, r2], [], { selfId: 'alice' });
+    const waits = waitingMod.projectWaiting({
+      messagesById: graph.messagesById,
+      workNodes: [],
+      seededNodes: [m1, m2, r1, r2],
+      storeState: { snapshotLoaded: false, snapshotSeq: 0, byNode: new Map(), overrides: new Map(), pendingClears: new Set() },
+      selfId: 'alice',
+    });
+    const unreadIds = new Set(['m1']);
+    const workingIds = new Set(['m2']);
+
+    const feedItems = searchTags.buildFeedSearchItems(graph.omniMessages, {
+      selfId: 'alice',
+      repliesByRoot: graph.repliesByRoot,
+      unreadIds,
+      workingIds,
+      waitingByThread: waits.byThread,
+    });
+    const fi1 = feedItems.find((i) => i.id === 'feed:0:m1')!;
+    const fi2 = feedItems.find((i) => i.id === 'feed:0:m2')!;
+    for (const want of ['unread', 'waiting', 'waiting:me', 'waiting:human:alice', 'waiting:role:eng/reviewer', 'mention', 'attachment', 'ui', 'bug', 'perf', 'docs']) {
+      assert.equal(fi1.tags?.includes(want), true, `m1 missing ${want}`);
+    }
+    for (const banned of ['message', 'channel:main', 'wl:lock', '_priv', 'secret:k', 'swarm_wake', 'waiting:human:bogus']) {
+      assert.equal(fi1.tags?.includes(banned), false, `m1 leaked ${banned}`);
+    }
+    assert.equal(fi1.keywords?.includes('unread'), false, 'derived unread stays out of literal keywords');
+    assert.equal(fi2.tags?.some((t) => t.startsWith('waiting')), false, 'raw waiting:* tag excluded on m2');
+    assert.equal(fi2.tags?.includes('token:xyz'), false);
+
+    // Chat AND composition: #unread #working is empty (unlike OR shortcuts), #unread #ui layout -> m1.
+    const sc0 = { unread: false, working: false, waiting: false };
+    const runChat = (q: string) => agentSync.filterChatMessages(graph.omniMessages, q, sc0, {
+      repliesByRoot: graph.repliesByRoot, unreadIds, workingIds, waitingByThread: waits.byThread, selfId: 'alice',
+    }).map((m) => m.id);
+    assert.deepEqual(runChat('#unread #ui layout'), ['m1']);
+    assert.deepEqual(runChat('#unread #working'), []);
+    assert.deepEqual(runChat('#waiting:me #attachment #mention'), ['m1']);
+    assert.deepEqual(runChat('#waiting:human:alice'), ['m1']);
+    assert.deepEqual(runChat('#waiting:human:bogus'), []);
+    assert.deepEqual(runChat('#working #ui'), ['m2']);
+
+    // Thread search: strict active-thread scope, persisted per-thread filter, empty-state + clear round-trip.
+    const ac = new AbortController();
+    const attrs = new Map<string, string>();
+    const makeEl = () => ({
+      className: '', hidden: false, textContent: '', kind: '', icon: '', description: '', variant: '', size: '',
+      dataset: {} as Record<string, string>,
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      removeAttribute: (k: string) => { attrs.delete(k); },
+      appendChild: () => {},
+      addEventListener: () => {},
+      parentNode: { insertBefore: () => {} },
+    });
+    const wrap = makeEl();
+    const feed = makeEl();
+    const rootMsg = graph.messagesById.get('m1')!;
+    const replies = graph.repliesByRoot.get('m1')!;
+    const localStore = signal<Record<string, string>>({});
+    const vmSig = signal({
+      open: true, missing: false, hydrating: false, rootId: 'm1', rootChannel: 'main',
+      rows: buildThreadRows(rootMsg, replies), replies, selfId: 'alice',
+      knowledge: graph.knowledgeById, messagesById: graph.messagesById,
+    });
+    const ts = searchTags.createThreadSearch({
+      doc: { createElement: makeEl } as never,
+      wrap: wrap as never,
+      feed: feed as never,
+      ctx: { signal: ac.signal, state: { local: () => localStore } } as never,
+      bus: { readOverride: signal(null) } as never,
+      readStore: { state: signal({}), cursorFor: () => ({ s: 3, f: true }) } as never,
+      viewModel: vmSig,
+      getDivider: () => null,
+      getActivity: () => new Map([['r1', true]]),
+    });
+    const tSrc = helpers.findPageSearch(wrap as never)!;
+    assert.equal(tSrc.id, 'swarm.thread');
+    const tItems = tSrc.getItems();
+    assert.deepEqual(tItems.map((i) => i.id), ['thread:r2', 'thread:r1', 'thread:m1']);
+    assert.equal(tItems.find((i) => i.id === 'thread:r2')?.tags?.includes('unread'), true);
+    assert.equal(tItems.find((i) => i.id === 'thread:r1')?.tags?.includes('working'), true);
+    assert.equal(tItems.find((i) => i.id === 'thread:r1')?.tags?.includes('mention'), true);
+    assert.equal(tItems.find((i) => i.id === 'thread:m1')?.tags?.includes('root'), true);
+    tSrc.applyFilter!('#unread');
+    assert.equal(localStore.peek()['m1'], '#unread');
+    assert.equal(tSrc.filterActive?.peek(), true);
+    assert.deepEqual(ts.filterRows(vmSig.peek()).map((r) => r.key), ['root:m1', 'divider:m1', 'r2']);
+    assert.equal(wrap.dataset['filterActive'], 'true');
+    tSrc.applyFilter!('#nonexistent');
+    assert.deepEqual(ts.filterRows(vmSig.peek()), []);
+    assert.equal(feed.hidden, true);
+    tSrc.clearFilter!();
+    assert.equal(localStore.peek()['m1'], undefined);
+    assert.equal(tSrc.filterActive?.peek(), false);
+    assert.equal(ts.filterRows(vmSig.peek()), vmSig.peek().rows);
+    ac.abort();
+
+    // Agents: derived state/role/pool/model + sanitized tags, description parity, AND filtering.
+    const now = t0 + 5000;
+    const agents = projectAgents([
+      { id: 'agent:alpha', version: 1, tags: ['actor', 'agent', 'role:lead', 'rust', 'secret:x', 'wl:1'], body: { name: 'alpha', spec: { role: 'lead', model: 'model-alpha' }, meta: { status: 'idle', heartbeat_ms: now } } },
+      { id: 'agent:beta', version: 1, tags: ['actor', 'agent', 'role:worker', 'rust'], body: { name: 'beta', spec: { role: 'worker', model: 'model-beta' }, meta: { status: 'blocked', heartbeat_ms: now } } },
+    ], [], now);
+    const aItems = searchTags.buildAgentSearchItems(agents);
+    const alphaItem = aItems.find((i) => i.label === '@alpha')!;
+    assert.equal(alphaItem.description, 'model-alpha · Idle');
+    for (const want of ['idle', 'status:idle', 'role:lead', 'model:model-alpha', 'rust']) {
+      assert.equal(alphaItem.tags?.includes(want), true, `alpha missing ${want}`);
+    }
+    for (const banned of ['actor', 'agent', 'secret:x', 'wl:1']) {
+      assert.equal(alphaItem.tags?.includes(banned), false, `alpha leaked ${banned}`);
+    }
+    assert.deepEqual(searchTags.filterAgentsWithTags(agents, 'all', '#attention #rust').map((a) => a.id), ['beta']);
+    assert.deepEqual(searchTags.filterAgentsWithTags(agents, 'all', '#idle #role:lead').map((a) => a.id), ['alpha']);
+    assert.deepEqual(searchTags.filterAgentsWithTags(agents, 'all', '#secret:x'), []);
   });
 });

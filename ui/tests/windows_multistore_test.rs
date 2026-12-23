@@ -135,7 +135,7 @@ async fn multistore_federated_state_and_write_routing() {
         .req(
             "POST",
             "/api/edge",
-            Some(r#"{"store_id":"secondary","src":"task-s2","dst":"agent:worker2"}"#),
+            Some(r#"{"store_id":"secondary","src":"task-s2","dst":"agent:worker2","kind":"assigned_to"}"#),
             201,
         )
         .await;
@@ -144,7 +144,7 @@ async fn multistore_federated_state_and_write_routing() {
         .req(
             "DELETE",
             "/api/edge",
-            Some(r#"{"store_id":"secondary","src":"task-s2","dst":"agent:worker2"}"#),
+            Some(r#"{"store_id":"secondary","src":"task-s2","dst":"agent:worker2","kind":"assigned_to"}"#),
             200,
         )
         .await;
@@ -166,7 +166,7 @@ async fn multistore_sse_forwards_events_tagged_with_store_id() {
     let db1 = dir.path().join("primary.db");
     let db2 = dir.path().join("secondary.db");
     let s1 = impromptu_store::open_store_path(&db1).unwrap();
-    let _s2 = impromptu_store::open_store_path(&db2).unwrap();
+    let s2 = impromptu_store::open_store_path(&db2).unwrap();
 
     let mut cfg = ServerConfig::new(&db1).with_store("secondary", &db2);
     cfg.port = 0;
@@ -195,11 +195,70 @@ async fn multistore_sse_forwards_events_tagged_with_store_id() {
     u.req("POST", "/api/node", Some(r#"{"id":"sse-pri-1","body":{"title":"Primary SSE"}}"#), 201)
         .await;
 
+    // Multi-store SSE frames emit a sorted `<store_id>.<store_uid>.<seq>@<schema_version>,...`
+    // cursor vector in `id:` that resumes cleanly via `Last-Event-ID` with zero duplicates.
+    // Wait until both stores drain through their post-write `head_seq` (`POST /api/node` emits
+    // both `node.put` and `edge.put`, so matching only the node ID stops on `seq` 1 of 2).
+    let m1 = u.store.sync_meta().unwrap();
+    let m2 = s2.sync_meta().unwrap();
+    let expected_id = format!(
+        "default.{}.{}@{},secondary.{}.{}@{}",
+        m1.store_uid, m1.head_seq, m1.schema_version, m2.store_uid, m2.head_seq, m2.schema_version
+    );
+    let has_head = |buf: &str, store_id: &str, seq: u64| {
+        let seq_tok = format!("\"seq\":{seq},");
+        let sid_tok = format!("\"store_id\":\"{store_id}\"");
+        buf.lines().any(|l| l.starts_with("data: ") && l.contains(&seq_tok) && l.contains(&sid_tok))
+    };
     let stream = sse
-        .until(3, |b| b.contains("sse-sec-1") && b.contains("sse-pri-1"), "multistore sse events")
+        .until(
+            3,
+            |b| {
+                b.contains("sse-sec-1")
+                    && b.contains("sse-pri-1")
+                    && has_head(b, "default", m1.head_seq)
+                    && has_head(b, "secondary", m2.head_seq)
+                    && b.ends_with("\n\n")
+            },
+            "multistore sse events",
+        )
         .await;
     assert!(stream.contains("\"store_id\":\"secondary\""));
     assert!(stream.contains("\"store_id\":\"default\""));
+
+    let last_id = stream
+        .lines()
+        .filter_map(|l| l.strip_prefix("id: ").or_else(|| l.strip_prefix("id:")))
+        .next_back()
+        .map(str::to_string)
+        .expect("expected SSE id line on multistore stream");
+    assert_eq!(last_id, expected_id, "stream={stream}");
+    drop(sse);
+
+    u.req(
+        "POST",
+        "/api/node",
+        Some(r#"{"id":"sse-sec-2","store_id":"secondary","body":{"title":"Secondary SSE 2"}}"#),
+        201,
+    )
+    .await;
+    u.req("POST", "/api/node", Some(r#"{"id":"sse-pri-2","body":{"title":"Primary SSE 2"}}"#), 201)
+        .await;
+
+    let stale_url = format!(
+        "/api/events?stores=default,secondary&cursors=default.{}.0@{},secondary.{}.0@{}",
+        m1.store_uid, m1.schema_version, m2.store_uid, m2.schema_version
+    );
+    let mut resumed =
+        SseConn::connect_with_headers(u.addr, &stale_url, &[("Last-Event-ID", &last_id)])
+            .await
+            .unwrap();
+    let replayed = resumed
+        .until(3, |b| b.contains("sse-sec-2") && b.contains("sse-pri-2"), "resumed multistore sse")
+        .await;
+    assert!(!replayed.contains("event: resync"), "unexpected resync on resume: {replayed}");
+    assert!(!replayed.contains("sse-sec-1"), "duplicate secondary replay: {replayed}");
+    assert!(!replayed.contains("sse-pri-1"), "duplicate primary replay: {replayed}");
 
     u.end().await;
 }

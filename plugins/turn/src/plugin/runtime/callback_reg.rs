@@ -1,7 +1,7 @@
 use super::state_view::build_event_params;
 use super::tool_proxy::{
     extract_forwarded_trusted, invoke_blocking_callback, invoke_blocking_callback_trusted,
-    invoke_tool_call, BlockingCallbackOpts,
+    invoke_tool_call, BlockingCallbackOpts, TurnStartSystemCache,
 };
 use impromptu_core::plugin::PreparedSpec;
 use super::super::emit::{apply_callback_result_scoped, validate_emit_allowed, validate_patch_namespace};
@@ -16,7 +16,7 @@ use super::super::{
 use impromptu_core::rpc::Request;
 use crate::{
     lock_or_recover, matches_event_pattern, Context, ContextTurnExt, Func, FuncToolExt, Input,
-    InputTurnExt, Output, StateFn, StatePatch, TurnState as State,
+    InputTurnExt, Output, StateFn, StatePatch, TurnState as State, TURN_START_EVENT,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -32,6 +32,7 @@ pub struct PluginProxy {
     spec: PluginSpec,
     tools: Vec<ToolDecl>,
     callbacks: Vec<CallbackDecl>,
+    turn_start_cache: Arc<TurnStartSystemCache>,
 }
 
 impl PluginProxy {
@@ -41,6 +42,7 @@ impl PluginProxy {
             spec: p.spec.clone(),
             tools: p.tools.clone(),
             callbacks: p.callbacks.clone(),
+            turn_start_cache: Arc::new(TurnStartSystemCache::default()),
         })
     }
 
@@ -138,9 +140,12 @@ impl PluginProxy {
             &self.spec,
             params,
             state,
-            timeout,
-            on_timeout,
-            cancel,
+            BlockingCallbackOpts {
+                timeout,
+                on_timeout,
+                cancel,
+                turn_start_cache: Some(&self.turn_start_cache),
+            },
         )
         .await
     }
@@ -172,8 +177,19 @@ impl PluginProxy {
             state_meta: None,
         };
         let _state_guard = self.handle.enter_state(state, allow_foreign);
-        invoke_blocking_callback(&self.handle, &self.spec, params, None, timeout, on_timeout, cancel)
-            .await
+        invoke_blocking_callback(
+            &self.handle,
+            &self.spec,
+            params,
+            None,
+            BlockingCallbackOpts {
+                timeout,
+                on_timeout,
+                cancel,
+                turn_start_cache: Some(&self.turn_start_cache),
+            },
+        )
+        .await
     }
 }
 
@@ -369,13 +385,19 @@ pub(crate) fn register_callback(ctx: &mut Context, p: &PreparedSpec, cb: &Callba
         && (matches_event_pattern(&pattern, "model.chunk")
             || matches_event_pattern(&pattern, "model.thought"));
 
+    let turn_start_cache = (cb.mode == CallbackMode::Blocking
+        && cb.on_timeout == OnTimeout::FailOpen
+        && matches_event_pattern(&pattern, TURN_START_EVENT))
+    .then(|| Arc::new(TurnStartSystemCache::default()));
+
     let func = Func::on(fname, [pattern], move |inp, state| {
-        let (cb, spec, handle, inbox, live_groups) = (
+        let (cb, spec, handle, inbox, live_groups, turn_start_cache) = (
             cb.clone(),
             spec.clone(),
             handle.clone(),
             inbox.clone(),
             live_groups.clone(),
+            turn_start_cache.clone(),
         );
         async move {
             if !spec.allow_in_subagent
@@ -386,6 +408,11 @@ pub(crate) fn register_callback(ctx: &mut Context, p: &PreparedSpec, cb: &Callba
             if !spec.groups.is_empty()
                 && !spec.is_callback_enabled_with(&cb.pattern, &lock_or_recover(&live_groups))
             {
+                if inp.kind() == TURN_START_EVENT {
+                    if let Some(ref cache) = turn_start_cache {
+                        cache.clear_for(&extract_forwarded_trusted(inp.ctx()));
+                    }
+                }
                 return Ok(Output::default());
             }
             let app = inp.turn_state_arc();
@@ -447,7 +474,12 @@ pub(crate) fn register_callback(ctx: &mut Context, p: &PreparedSpec, cb: &Callba
                         params,
                         trusted,
                         Some(&app),
-                        BlockingCallbackOpts { timeout, on_timeout: cb.on_timeout, cancel },
+                        BlockingCallbackOpts {
+                            timeout,
+                            on_timeout: cb.on_timeout,
+                            cancel,
+                            turn_start_cache: turn_start_cache.as_deref(),
+                        },
                     )
                     .await
                 }

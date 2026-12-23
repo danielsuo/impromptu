@@ -12,8 +12,8 @@ Decompose rich entity views into clean, scannable views and drawers (as in
 and `plugins/models/ui/quota_drawer.ts`):
 
 1.  **Overview & Running Config (`*-detail`)**: Identity header, status badge,
-    running endpoints/targets, `<imp-kv>` configuration/provenance pairs, and
-    progressive `<details>` drawers for local/monitoring source links
+    running endpoints/targets, `<dl>` / `<imp-row>` configuration/provenance
+    pairs, and progressive `<details>` drawers for local/monitoring source links
     (`renderSourceLinks`).
 2.  **Usage & Telemetry (`*-usage`)**: Window pills (`15m`, `1h`, `6h`, `24h`,
     `All`), side-by-side aligned comparisons (`Mine` vs `All Users`), KPI
@@ -27,10 +27,10 @@ and `plugins/models/ui/quota_drawer.ts`):
 -   **Sibling navigation & drawer fallback**: Keep list/drawer navigation
     predictable via `ui/core/layout.ts` and `plugins/workbench/ui/shell.ts`
     (such as `plugins/models/ui/quota_drawer.ts` or `<imp-drawer>`).
--   **Standalone & `<imp-popup>` tab fallback**: When a detail view is triggered
-    from another window (e.g., clicking a model or agent link inside `Channels` or
-    `Nodes`) where the 3 tiled panes are not mounted, open the detail widget
-    inside `<imp-popup>` with a top `<imp-tabs>` switcher
+-   **Standalone & `<imp-dialog>` tab fallback**: When a detail view is
+    triggered from another window (e.g., clicking a model or agent link inside
+    `Channels` or `Nodes`) where the 3 tiled panes are not mounted, open the
+    detail widget inside `<imp-dialog>` with a top `<imp-tabs>` switcher
     (`Overview | Usage | Agents`) hosting the same section renderers.
 -   **Bidirectional `pane.select` sync**: When the user selects an entity in the
     primary list (or switches the model `<select>` inside `*-detail`), emit
@@ -41,9 +41,9 @@ and `plugins/models/ui/quota_drawer.ts`):
 
 -   **Parse and normalize once**: Share a single normalization module (like
     `models_data.ts` -> `__IMP_MODELS_DATA` and `quota_panel.ts` helpers) and
-    backend rollup endpoint (`/api/quota/history`, `/api/models`) across all
-    three detail panes. Never duplicate JSON parsing or rate calculations across
-    pane files.
+    backend rollup endpoints (`/api/quota/summary`, `/api/usage/series`,
+    `/api/models/catalog`) across all three detail panes. Never duplicate JSON
+    parsing or rate calculations across pane files.
 -   **Responsive sticky header**: Pin the entity title, status dot, and primary
     `<select>`/`Refresh` controls only when both vertical and horizontal room
     exist (`@media (min-height: 540px) and (min-width: 769px)`), so short phone

@@ -5,466 +5,195 @@
  * Sustains 100k+ items with O(n) build, O(log n) point resize, O(log n) prefix offset, single-pass
  * O(log n) binary-lifting offset search, anchor-stable dynamic measurement, and pinned focused/editing rows.
  */
-const DEFAULT_OVERSCAN = 4;
-const EMPTY_RANGE = Object.freeze({
-    startIndex: 0,
-    endIndex: 0,
-    totalSize: 0,
-    offsetBefore: 0,
-    offsetAfter: 0,
-    items: Object.freeze([]),
-});
-function highestPowerOfTwo(n) {
-    if (n <= 0)
-        return 0;
-    return 1 << (31 - Math.clz32(n));
-}
-function sanitizeCount(count) {
-    if (!Number.isFinite(count) || count <= 0)
-        return 0;
-    return Math.floor(count);
-}
-function sanitizeEstimate(size) {
-    if (!Number.isFinite(size) || size <= 0)
-        return 1;
-    return size;
-}
-export function createVirtualizer(opts) {
-    let count = sanitizeCount(opts.count);
-    let estimate = sanitizeEstimate(opts.estimateSize);
-    let customKeyFor = opts.keyFor ?? null;
-    const overscan = Math.max(0, Math.floor(opts.overscan ?? DEFAULT_OVERSCAN));
-    let pinnedKey = opts.pinnedKey ?? null;
-    let scrollOffset = 0;
-    let viewportSize = 0;
-    let total = 0;
-    let highBit = 0;
-    let sizes = new Float64Array(0);
-    let bit = new Float64Array(1); // 1-indexed Fenwick tree of length `count + 1`
-    let uniform = true;
-    // Measured extents keyed by item key so insertions/reorders keep prior measurements.
-    const measuredByKey = new Map();
-    let keyIndexCache = null;
-    // Optional bound DOM scroller sync.
-    let boundScroller = null;
-    let detachBound = null;
-    const keyAt = (index) => (customKeyFor !== null ? customKeyFor(index) : index);
-    const rebuildTree = (preserveMeasured) => {
-        keyIndexCache = null;
-        highBit = highestPowerOfTwo(count);
-        if (count === 0) {
-            sizes = new Float64Array(0);
-            bit = new Float64Array(1);
-            total = 0;
-            uniform = true;
-            if (!preserveMeasured)
-                measuredByKey.clear();
+const F = Number.isFinite, mx = Math.max, mn = Math.min, fl = Math.floor, Z0 = new Float64Array(0), Z1 = new Float64Array(1), EMPTY = Object.freeze({ startIndex: 0, endIndex: 0, totalSize: 0, offsetBefore: 0, offsetAfter: 0, items: Object.freeze([]) }), hp2 = (n) => n > 0 ? 1 << (31 - Math.clz32(n)) : 0, sCnt = (n) => F(n) && n > 0 ? fl(n) : 0, sEst = (s) => F(s) && s > 0 ? s : 1;
+export function createVirtualizer(o) {
+    let n = sCnt(o.count), est = sEst(o.estimateSize), kf = o.keyFor ?? null, ov = mx(0, fl(o.overscan ?? 4)), pk = o.pinnedKey ?? null, so = 0, vp = 0, tot = 0, hb = 0, sz = Z0, bit = Z1, uni = !0, ms = new Map(), kc = null, bs = null, det = null, kAt = (i) => kf ? kf(i) : i, setUni = () => { sz = Z0; bit = Z1; tot = n * est; uni = !0; }, addB = (b, i, v) => { let a = b[i] = b[i] + v, p = i + (i & -i); if (p <= n)
+        b[p] = b[p] + a; }, build = (keep) => {
+        kc = null;
+        hb = hp2(n);
+        if (!n) {
+            setUni();
+            if (!keep)
+                ms.clear();
             return;
         }
-        if (!preserveMeasured || measuredByKey.size === 0) {
-            // O(1) uniform fast path; allocates Fenwick buffers lazily only on first non-uniform measurement.
-            sizes = new Float64Array(0);
-            bit = new Float64Array(1);
-            total = count * estimate;
-            uniform = true;
-            return;
-        }
-        const nextSizes = new Float64Array(count);
-        const nextBit = new Float64Array(count + 1);
-        const retained = new Map();
-        let sum = 0;
-        let hasCustom = false;
-        for (let i = 0; i < count; i++) {
-            const k = keyAt(i);
-            const measured = measuredByKey.get(k);
-            let s = estimate;
-            if (measured !== undefined) {
-                retained.set(k, measured);
-                s = measured;
-                if (s !== estimate)
-                    hasCustom = true;
+        if (!keep || !ms.size)
+            return setUni();
+        let ns = new Float64Array(n), nb = new Float64Array(n + 1), rt = new Map(), sum = 0, hc = !1;
+        for (let i = 0; i < n; i++) {
+            let k = kAt(i), m = ms.get(k), s = est;
+            if (m !== undefined) {
+                rt.set(k, s = m);
+                if (s !== est)
+                    hc = !0;
             }
-            nextSizes[i] = s;
+            ns[i] = s;
             sum += s;
-            const idx1 = i + 1;
-            const acc = nextBit[idx1] + s;
-            nextBit[idx1] = acc;
-            const parent = idx1 + (idx1 & -idx1);
-            if (parent <= count) {
-                nextBit[parent] = nextBit[parent] + acc;
-            }
+            addB(nb, i + 1, s);
         }
-        measuredByKey.clear();
-        for (const [k, v] of retained)
-            measuredByKey.set(k, v);
-        if (!hasCustom) {
-            sizes = new Float64Array(0);
-            bit = new Float64Array(1);
-            total = count * estimate;
-            uniform = true;
-            return;
-        }
-        sizes = nextSizes;
-        bit = nextBit;
-        total = sum;
-        uniform = false;
-    };
-    /** Materializes the Fenwick tree in linear O(n) time upon the first variable-height measurement. */
-    const materializeFenwick = () => {
-        if (!uniform || count === 0)
-            return;
-        const nextSizes = new Float64Array(count);
-        nextSizes.fill(estimate);
-        const nextBit = new Float64Array(count + 1);
-        for (let i = 1; i <= count; i++) {
-            const acc = nextBit[i] + estimate;
-            nextBit[i] = acc;
-            const parent = i + (i & -i);
-            if (parent <= count) {
-                nextBit[parent] = nextBit[parent] + acc;
-            }
-        }
-        sizes = nextSizes;
-        bit = nextBit;
-        highBit = highestPowerOfTwo(count);
-        uniform = false;
-    };
-    /** Prefix sum over `[0, endExclusive)` in O(1) (uniform) or O(log n) (Fenwick). */
-    const offsetOf = (index) => {
-        if (count === 0 || Number.isNaN(index) || index <= 0)
+        ms = rt;
+        if (!hc)
+            return setUni();
+        sz = ns;
+        bit = nb;
+        tot = sum;
+        uni = !1;
+    }, offsetOf = (idx) => {
+        if (!n || Number.isNaN(idx) || idx <= 0)
             return 0;
-        const clamped = index >= count ? count : Math.floor(index);
-        if (clamped === count)
-            return total;
-        if (uniform)
-            return clamped * estimate;
-        let sum = 0;
-        for (let i = clamped; i > 0; i -= i & -i) {
-            sum += bit[i];
-        }
-        return sum;
-    };
-    const sizeOf = (index) => {
-        if (!Number.isFinite(index) || index < 0 || index >= count)
-            return 0;
-        const i = Math.floor(index);
-        return uniform ? estimate : sizes[i];
-    };
-    /** Largest index in `[0, count - 1]` with `offsetOf(index) <= offset` via O(log n) binary lifting. */
-    const indexAtOffset = (offset) => {
-        if (count === 0)
+        let c = idx >= n ? n : fl(idx);
+        if (c === n)
+            return tot;
+        if (uni)
+            return c * est;
+        let s = 0;
+        for (let i = c; i > 0; i -= i & -i)
+            s += bit[i];
+        return s;
+    }, sizeOf = (idx) => !F(idx) || idx < 0 || idx >= n ? 0 : uni ? est : sz[fl(idx)], indexAtOffset = (off) => {
+        if (!n)
             return -1;
-        if (!Number.isFinite(offset) || offset <= 0)
+        if (!F(off) || off <= 0)
             return 0;
-        if (offset >= total)
-            return count - 1;
-        if (uniform) {
-            return Math.min(count - 1, Math.floor(offset / estimate));
-        }
-        let pos = 0;
-        let acc = 0;
-        for (let step = highBit; step > 0; step >>= 1) {
-            const next = pos + step;
-            if (next <= count && acc + bit[next] <= offset) {
-                pos = next;
-                acc += bit[next];
+        if (off >= tot)
+            return n - 1;
+        if (uni)
+            return mn(n - 1, fl(off / est));
+        let p = 0, a = 0;
+        for (let st = hb; st > 0; st >>= 1) {
+            let nx = p + st;
+            if (nx <= n && a + bit[nx] <= off) {
+                p = nx;
+                a += bit[nx];
             }
         }
-        return pos >= count ? count - 1 : pos;
-    };
-    const indexOfKey = (key) => {
-        if (count === 0)
+        return p >= n ? n - 1 : p;
+    }, indexOfKey = (k) => {
+        if (!n)
             return -1;
-        if (customKeyFor === null) {
-            return typeof key === 'number' && Number.isInteger(key) && key >= 0 && key < count ? key : -1;
-        }
-        if (keyIndexCache === null) {
-            const map = new Map();
-            for (let i = 0; i < count; i++) {
-                const k = customKeyFor(i);
-                if (!map.has(k))
-                    map.set(k, i);
-            }
-            keyIndexCache = map;
-        }
-        return keyIndexCache.get(key) ?? -1;
-    };
-    const measureIndex = (index, rawSize) => {
-        if (!Number.isFinite(index) || index < 0 || index >= count || !Number.isFinite(rawSize))
-            return 0;
-        const i = Math.floor(index);
-        const nextSize = Math.max(0, rawSize);
-        const prevSize = uniform ? estimate : sizes[i];
-        const key = keyAt(i);
-        measuredByKey.set(key, nextSize);
-        const delta = nextSize - prevSize;
-        if (delta === 0)
-            return 0;
-        // Anchor check before mutation: only items strictly above the top visible anchor shift scrollOffset.
-        const anchorIndex = scrollOffset > 0 ? indexAtOffset(scrollOffset) : 0;
-        const adjustScroll = scrollOffset > 0 && i < anchorIndex;
-        materializeFenwick();
-        sizes[i] = nextSize;
-        total = Math.max(0, total + delta);
-        for (let b = i + 1; b <= count; b += b & -b) {
-            bit[b] = bit[b] + delta;
-        }
-        if (!adjustScroll)
-            return 0;
-        const prevScroll = scrollOffset;
-        scrollOffset = Math.max(0, scrollOffset + delta);
-        const appliedDelta = scrollOffset - prevScroll;
-        if (appliedDelta !== 0 && boundScroller !== null) {
-            // Update spacer via onChange before setting scrollTop when growing so near-bottom resize is never clamped.
-            if (appliedDelta > 0) {
-                boundScroller.notify();
-                boundScroller.setScroll(scrollOffset);
-            }
-            else {
-                boundScroller.setScroll(scrollOffset);
-                boundScroller.notify();
+        if (!kf)
+            return typeof k === 'number' && Number.isInteger(k) && k >= 0 && k < n ? k : -1;
+        if (!kc) {
+            kc = new Map();
+            for (let i = 0; i < n; i++) {
+                let v = kf(i);
+                if (!kc.has(v))
+                    kc.set(v, i);
             }
         }
-        return appliedDelta === 0 ? 0 : appliedDelta;
-    };
-    const measureKey = (key, size) => {
-        const idx = indexOfKey(key);
-        if (idx === -1)
+        return kc.get(k) ?? -1;
+    }, measureIndex = (idx, raw) => {
+        if (!F(idx) || idx < 0 || idx >= n || !F(raw))
             return 0;
-        return measureIndex(idx, size);
-    };
-    const setViewport = (nextOffset, nextViewportSize) => {
-        if (Number.isFinite(nextOffset)) {
-            scrollOffset = Math.max(0, nextOffset);
+        let i = fl(idx), ns = mx(0, raw), d = ns - (uni ? est : sz[i]);
+        ms.set(kAt(i), ns);
+        if (!d)
+            return 0;
+        let adj = so > 0 && i < indexAtOffset(so);
+        if (uni) {
+            sz = new Float64Array(n).fill(est);
+            bit = new Float64Array(n + 1);
+            for (let j = 1; j <= n; j++)
+                addB(bit, j, est);
+            hb = hp2(n);
+            uni = !1;
         }
-        if (Number.isFinite(nextViewportSize)) {
-            viewportSize = Math.max(0, nextViewportSize);
-        }
-    };
-    const setPinnedKey = (key) => {
-        if (pinnedKey === key)
-            return;
-        pinnedKey = key;
-        boundScroller?.notify();
-    };
-    const setItems = (next) => {
-        count = sanitizeCount(next.count);
-        if (next.keyFor !== undefined) {
-            customKeyFor = next.keyFor;
-        }
-        if (next.estimateSize !== undefined) {
-            estimate = sanitizeEstimate(next.estimateSize);
-        }
-        rebuildTree(true);
-        const maxScroll = Math.max(0, total - viewportSize);
-        if (scrollOffset > maxScroll) {
-            scrollOffset = maxScroll;
-            boundScroller?.setScroll(scrollOffset);
-        }
-        boundScroller?.notify();
-    };
-    const makeItem = (index, start, size, pinned) => ({
-        index,
-        key: keyAt(index),
-        start,
-        size,
-        end: start + size,
-        pinned,
-    });
-    const range = () => {
-        if (count === 0)
-            return EMPTY_RANGE;
-        const clampedScroll = Math.max(0, Math.min(scrollOffset, Math.max(0, total - viewportSize)));
-        const firstVisible = indexAtOffset(clampedScroll);
-        const endEdge = clampedScroll + viewportSize;
-        // Pixel `endEdge` is exclusive when `viewportSize > 0` so an item starting exactly at `endEdge` is outside.
-        const probeEnd = endEdge - Math.max(1e-7, endEdge * Number.EPSILON * 2);
-        const lastVisible = viewportSize > 0 ? (probeEnd <= 0 ? 0 : indexAtOffset(probeEnd)) : firstVisible;
-        const startIndex = Math.max(0, firstVisible - overscan);
-        const endIndex = Math.min(count, Math.max(firstVisible, lastVisible) + 1 + overscan);
-        const pinnedIndex = pinnedKey !== null ? indexOfKey(pinnedKey) : -1;
-        const pinBefore = pinnedIndex >= 0 && pinnedIndex < startIndex;
-        const pinAfter = pinnedIndex >= 0 && pinnedIndex >= endIndex;
-        const offsetBefore = offsetOf(startIndex);
-        const windowLen = endIndex - startIndex;
-        const items = new Array(windowLen + (pinBefore || pinAfter ? 1 : 0));
-        let writeIdx = 0;
-        if (pinBefore) {
-            items[writeIdx++] = makeItem(pinnedIndex, offsetOf(pinnedIndex), sizeOf(pinnedIndex), true);
-        }
-        let cursor = offsetBefore;
+        sz[i] = ns;
+        tot = mx(0, tot + d);
+        for (let b = i + 1; b <= n; b += b & -b)
+            bit[b] = bit[b] + d;
+        if (!adj)
+            return 0;
+        let ps = so, ad = (so = mx(0, so + d)) - ps;
+        if (ad && bs)
+            ad > 0 ? (bs.notify(), bs.set(so)) : (bs.set(so), bs.notify());
+        return ad === 0 ? 0 : ad;
+    }, setViewport = (no, nv) => { if (F(no))
+        so = mx(0, no); if (F(nv))
+        vp = mx(0, nv); }, mk = (index, start, size, pinned) => ({ index, key: kAt(index), start, size, end: start + size, pinned }), range = () => {
+        if (!n)
+            return EMPTY;
+        let cs = mx(0, mn(so, mx(0, tot - vp))), fv = indexAtOffset(cs), ee = cs + vp, pe = ee - mx(1e-7, ee * Number.EPSILON * 2), lv = vp > 0 ? (pe <= 0 ? 0 : indexAtOffset(pe)) : fv, startIndex = mx(0, fv - ov), endIndex = mn(n, mx(fv, lv) + 1 + ov), pi = pk !== null ? indexOfKey(pk) : -1, pb = pi >= 0 && pi < startIndex, pa = pi >= 0 && pi >= endIndex, offsetBefore = offsetOf(startIndex), items = new Array(endIndex - startIndex + +(pb || pa)), w = 0, cur = offsetBefore;
+        if (pb)
+            items[w++] = mk(pi, offsetOf(pi), sizeOf(pi), !0);
         for (let i = startIndex; i < endIndex; i++) {
-            const sz = uniform ? estimate : sizes[i];
-            items[writeIdx++] = makeItem(i, cursor, sz, i === pinnedIndex);
-            cursor += sz;
+            let s = uni ? est : sz[i];
+            items[w++] = mk(i, cur, s, i === pi);
+            cur += s;
         }
-        if (pinAfter) {
-            items[writeIdx++] = makeItem(pinnedIndex, offsetOf(pinnedIndex), sizeOf(pinnedIndex), true);
+        if (pa)
+            items[w++] = mk(pi, offsetOf(pi), sizeOf(pi), !0);
+        return { startIndex, endIndex, totalSize: tot, offsetBefore, offsetAfter: mx(0, tot - cur), items };
+    }, scrollToIndex = (idx, ao) => {
+        if (!n || !F(idx))
+            return so;
+        let c = mx(0, mn(n - 1, fl(idx))), al = ao?.align ?? 'nearest', st = offsetOf(c), s = sizeOf(c), en = st + s, tg = al === 'start' ? st : al === 'end' ? en - vp : al === 'center' ? st - (vp - s) * 0.5 : st < so ? st : en > so + vp ? (s >= vp ? st : en - vp) : so;
+        so = mx(0, mn(mx(0, tot - vp), tg));
+        if (bs) {
+            bs.set(so);
+            bs.notify();
         }
-        const offsetAfter = Math.max(0, total - cursor);
-        return {
-            startIndex,
-            endIndex,
-            totalSize: total,
-            offsetBefore,
-            offsetAfter,
-            items,
-        };
+        return so;
     };
-    const scrollToIndex = (index, scrollOpts) => {
-        if (count === 0 || !Number.isFinite(index))
-            return scrollOffset;
-        const clamped = Math.max(0, Math.min(count - 1, Math.floor(index)));
-        const align = scrollOpts?.align ?? 'nearest';
-        const start = offsetOf(clamped);
-        const size = sizeOf(clamped);
-        const end = start + size;
-        const maxScroll = Math.max(0, total - viewportSize);
-        let target;
-        switch (align) {
-            case 'start':
-                target = start;
-                break;
-            case 'end':
-                target = end - viewportSize;
-                break;
-            case 'center':
-                target = start - (viewportSize - size) * 0.5;
-                break;
-            case 'nearest':
-                if (start < scrollOffset) {
-                    target = start;
-                }
-                else if (end > scrollOffset + viewportSize) {
-                    target = size >= viewportSize ? start : end - viewportSize;
-                }
-                else {
-                    target = scrollOffset;
-                }
-                break;
-        }
-        const resolved = Math.max(0, Math.min(maxScroll, target));
-        scrollOffset = resolved;
-        if (boundScroller !== null) {
-            boundScroller.setScroll(resolved);
-            boundScroller.notify();
-        }
-        return resolved;
-    };
-    const scrollToKey = (key, scrollOpts) => {
-        const idx = indexOfKey(key);
-        if (idx === -1)
-            return null;
-        return scrollToIndex(idx, scrollOpts);
-    };
-    const attach = (scroller, attachOpts) => {
-        detachBound?.();
-        if (attachOpts.signal.aborted || opts.signal?.aborted) {
-            return () => { };
-        }
-        const axis = attachOpts.axis ?? 'y';
-        const ctrl = new AbortController();
-        let expectedScroll = null;
-        const currentScroll = () => (axis === 'x' ? Math.abs(scroller.scrollLeft) : scroller.scrollTop);
-        const readScroller = () => {
-            setViewport(currentScroll(), axis === 'x' ? scroller.clientWidth : scroller.clientHeight);
-        };
-        const notify = () => {
-            if (ctrl.signal.aborted)
-                return;
-            attachOpts.onChange(range());
-        };
-        const setScroll = (next) => {
-            expectedScroll = next;
-            if (axis === 'x') {
-                const rtl = scroller.ownerDocument.defaultView?.getComputedStyle(scroller).direction === 'rtl';
-                scroller.scrollLeft = rtl ? -next : next;
-            }
-            else {
-                scroller.scrollTop = next;
-            }
-        };
-        let observer = null;
-        if (typeof ResizeObserver === 'function') {
-            observer = new ResizeObserver(() => {
-                if (ctrl.signal.aborted)
-                    return;
-                readScroller();
-                notify();
-            });
-            observer.observe(scroller);
-        }
-        scroller.addEventListener('scroll', () => {
-            if (ctrl.signal.aborted)
-                return;
-            if (expectedScroll !== null) {
-                const target = expectedScroll;
-                expectedScroll = null;
-                if (Math.abs(currentScroll() - target) < 1)
-                    return;
-            }
-            readScroller();
-            notify();
-        }, { passive: true, signal: ctrl.signal });
-        const binding = { el: scroller, axis, notify, setScroll };
-        boundScroller = binding;
-        const detach = () => {
-            if (ctrl.signal.aborted)
-                return;
-            ctrl.abort();
-            if (observer !== null) {
-                observer.disconnect();
-                observer = null;
-            }
-            if (boundScroller === binding) {
-                boundScroller = null;
-            }
-            if (detachBound === detach) {
-                detachBound = null;
-            }
-        };
-        detachBound = detach;
-        attachOpts.signal.addEventListener('abort', detach, { once: true, signal: ctrl.signal });
-        readScroller();
-        notify();
-        return detach;
-    };
-    rebuildTree(false);
-    if (opts.signal && !opts.signal.aborted) {
-        opts.signal.addEventListener('abort', () => {
-            detachBound?.();
-            measuredByKey.clear();
-            keyIndexCache = null;
-        }, { once: true });
-    }
+    build(!1);
+    if (o.signal && !o.signal.aborted)
+        o.signal.addEventListener('abort', () => { det?.(); ms.clear(); kc = null; }, { once: !0 });
     return {
-        get count() {
-            return count;
+        get count() { return n; }, get totalSize() { return tot; }, get scrollOffset() { return so; }, get viewportSize() { return vp; }, get pinnedKey() { return pk; },
+        range, setViewport, measureIndex,
+        measureKey: (k, s) => { let i = indexOfKey(k); return i < 0 ? 0 : measureIndex(i, s); },
+        setPinnedKey: (k) => { if (pk !== k) {
+            pk = k;
+            bs?.notify();
+        } },
+        setItems: (nx) => {
+            n = sCnt(nx.count);
+            if (nx.keyFor !== undefined)
+                kf = nx.keyFor;
+            if (nx.estimateSize !== undefined)
+                est = sEst(nx.estimateSize);
+            build(!0);
+            let m = mx(0, tot - vp);
+            if (so > m) {
+                so = m;
+                bs?.set(so);
+            }
+            bs?.notify();
         },
-        get totalSize() {
-            return total;
+        indexOfKey, offsetOf, sizeOf, indexAtOffset, scrollToIndex,
+        scrollToKey: (k, ao) => { let i = indexOfKey(k); return i < 0 ? null : scrollToIndex(i, ao); },
+        attach: (el, ao) => {
+            det?.();
+            if (ao.signal.aborted || o.signal?.aborted)
+                return () => { };
+            let isX = ao.axis === 'x', c = new AbortController(), sig = c.signal, exp = null, cur = () => isX ? Math.abs(el.scrollLeft) : el.scrollTop, rd = () => setViewport(cur(), isX ? el.clientWidth : el.clientHeight), notify = () => { if (!sig.aborted)
+                ao.onChange(range()); }, set = (v) => { exp = v; if (isX)
+                el.scrollLeft = el.ownerDocument.defaultView?.getComputedStyle(el).direction === 'rtl' ? -v : v;
+            else
+                el.scrollTop = v; }, ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { if (!sig.aborted) {
+                rd();
+                notify();
+            } }) : null, bd = bs = { notify, set }, off = det = () => { if (sig.aborted)
+                return; c.abort(); ro?.disconnect(); ro = null; if (bs === bd)
+                bs = null; if (det === off)
+                det = null; };
+            ro?.observe(el);
+            el.addEventListener('scroll', () => {
+                if (sig.aborted)
+                    return;
+                if (exp !== null) {
+                    let t = exp;
+                    exp = null;
+                    if (Math.abs(cur() - t) < 1)
+                        return;
+                }
+                rd();
+                notify();
+            }, { passive: !0, signal: sig });
+            ao.signal.addEventListener('abort', off, { once: !0, signal: sig });
+            rd();
+            notify();
+            return off;
         },
-        get scrollOffset() {
-            return scrollOffset;
-        },
-        get viewportSize() {
-            return viewportSize;
-        },
-        get pinnedKey() {
-            return pinnedKey;
-        },
-        range,
-        setViewport,
-        measureIndex,
-        measureKey,
-        setPinnedKey,
-        setItems,
-        indexOfKey,
-        offsetOf,
-        sizeOf,
-        indexAtOffset,
-        scrollToIndex,
-        scrollToKey,
-        attach,
     };
 }

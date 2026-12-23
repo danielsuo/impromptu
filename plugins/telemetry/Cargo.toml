@@ -20,10 +20,6 @@ name = "usage_test"
 path = "tests/usage_test.rs"
 
 [[test]]
-name = "backfill_test"
-path = "tests/backfill_test.rs"
-
-[[test]]
 name = "rollups_test"
 path = "tests/rollups_test.rs"
 
@@ -35,20 +31,25 @@ path = "tests/views_test.rs"
 name = "rpc_contract_test"
 path = "tests/rpc_contract_test.rs"
 
+[[test]]
+name = "events_ingest_test"
+path = "tests/events_ingest_test.rs"
+
 [dependencies]
 impromptu_turn.workspace = true
 chrono.workspace = true
+hex.workspace = true
 impromptu_core.workspace = true
 impromptu_store.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-impromptu_models.workspace = true
 impromptu_services.workspace = true
 impromptu_turn.workspace = true
 rusqlite.workspace = true

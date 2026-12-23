@@ -2,15 +2,17 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use impromptu_eval::{
-    build_capability_routing_report, build_report, build_throughput_quality_report, compare_grid,
-    enrich_eval_records, filter_grid_records, format_capability_matrix_csv,
-    format_capability_matrix_markdown, format_compaction_scorecard, format_compare_report,
-    format_grid_report, format_report, format_telemetry_report_csv,
-    format_telemetry_report_markdown, load_candidates, load_eval_grid, load_tasks,
-    parse_utc_timestamp, read_records, resolve_grid_candidates, run_compaction_eval, run_eval,
-    run_eval_grid, slice_grid, write_atomic_file, write_compaction_eval_artifacts,
-    CompactionEvalConfig, GridFilterArgs, GridRunConfig, GridSliceQuery, RunConfig, Task,
-    TaskCategory, TaskFilterArgs,
+    build_capability_routing_report, build_report, build_throughput_quality_report,
+    check_instruction_budgets, compare_grid, enrich_eval_records, filter_grid_records,
+    format_budget_check_report, format_capability_matrix_csv, format_capability_matrix_markdown,
+    format_compaction_scorecard, format_compare_report, format_grid_report, format_report,
+    format_skill_ablation_report, format_telemetry_report_csv, format_telemetry_report_markdown,
+    load_candidates, load_eval_grid, load_tasks, parse_utc_timestamp, read_records,
+    resolve_grid_candidates, run_compaction_eval, run_eval, run_eval_grid, run_skill_ablation,
+    score_skill_ablation, slice_grid, write_atomic_file, write_compaction_eval_artifacts,
+    AblationGatePolicy, CompactionEvalConfig, GridFilterArgs, GridRunConfig, GridSliceQuery,
+    InstructionBudgets, RunConfig, SkillAblationConfig, Task, TaskCategory, TaskFilterArgs,
+    ABLATION_BASELINE_ID, ABLATION_CANDIDATE_ID,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -52,6 +54,80 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run or score paired baseline vs candidate SKILL.md/AGENT.md overlay ablations.
+    AblateSkills(AblateSkillsArgs),
+    /// Check YAML frontmatter and line/byte budgets across all SKILL.md and AGENT.md roots.
+    CheckSkillBudgets {
+        /// Repository root directory to scan.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Additional skill/agent root directories (relative to --repo or absolute).
+        #[arg(long = "extra-root")]
+        extra_roots: Vec<PathBuf>,
+        /// Scan only canonical OSS roots (skip downstream `<layer>/` directories).
+        #[arg(long)]
+        oss_only: bool,
+        /// Emit machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+struct AblateSkillsArgs {
+    /// Score an existing paired results.jsonl instead of running trials.
+    #[arg(long)]
+    results: Option<PathBuf>,
+    #[arg(long, default_value = ABLATION_BASELINE_ID)]
+    baseline_id: String,
+    #[arg(long, default_value = ABLATION_CANDIDATE_ID)]
+    candidate_id: String,
+    /// Repository root containing instruction roots (skills/, ui/skills/, plugins/*/skills/, agents/).
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    #[command(flatten)]
+    tf: TaskFilterArgs,
+    /// Task IDs to exclude from the held-out pack (e.g. the triggering bug task).
+    #[arg(long = "exclude-task", value_delimiter = ',')]
+    exclude_tasks: Vec<String>,
+    /// Candidate shell command invoked identically for baseline and candidate arms.
+    #[arg(long)]
+    cmd: Option<String>,
+    /// Optional overlay directory mirrored onto the baseline instruction tree.
+    #[arg(long)]
+    baseline_overlay: Option<PathBuf>,
+    /// Optional overlay directory mirrored onto the candidate instruction tree.
+    #[arg(long)]
+    candidate_overlay: Option<PathBuf>,
+    /// Repo-relative instruction path(s) to remove from the candidate arm (subtraction ablation).
+    #[arg(long = "remove")]
+    remove: Vec<PathBuf>,
+    /// Additional repo-relative skill/agent root directories.
+    #[arg(long = "extra-root")]
+    extra_roots: Vec<PathBuf>,
+    /// Scan only canonical OSS roots (skip downstream `<layer>/` directories).
+    #[arg(long)]
+    oss_only: bool,
+    #[arg(long, default_value_t = 1)]
+    trials: u32,
+    #[arg(long, default_value_t = 1)]
+    jobs: usize,
+    #[arg(long, default_value = "skill_ablation_out")]
+    out_dir: PathBuf,
+    #[arg(long)]
+    resume: bool,
+    #[arg(long, value_name = "SECS")]
+    timeout_secs: Option<u64>,
+    #[arg(long, default_value_t = 0)]
+    max_regressed_tasks: usize,
+    #[arg(long)]
+    max_token_overhead_pct: Option<f64>,
+    #[arg(long)]
+    max_step_overhead_pct: Option<f64>,
+    #[arg(long)]
+    no_enforce_budgets: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -290,6 +366,80 @@ async fn main() -> Result<(), String> {
                 write_compaction_eval_artifacts(&dir, "compaction-bench", &scorecard)?;
             }
             emit!(json, scorecard, format_compaction_scorecard)
+        }
+        Command::AblateSkills(a) => {
+            let gate = AblationGatePolicy {
+                max_regressed_tasks: a.max_regressed_tasks,
+                max_token_overhead_pct: a.max_token_overhead_pct,
+                max_step_overhead_pct: a.max_step_overhead_pct,
+                enforce_budgets: !a.no_enforce_budgets,
+                ..AblationGatePolicy::default()
+            };
+            let rep = if let Some(results) = a.results {
+                let mut recs = read_records(&results)?;
+                if !a.exclude_tasks.is_empty() {
+                    recs.retain(|r| !a.exclude_tasks.contains(&r.task_id));
+                }
+                score_skill_ablation(&recs, &a.baseline_id, &a.candidate_id, &gate)?
+            } else {
+                let cfg = SkillAblationConfig {
+                    repo_root: a.repo,
+                    tasks_dir: a.tf.tasks.ok_or("--tasks is required unless --results is set")?,
+                    cmd: a.cmd.ok_or("--cmd is required unless --results is set")?,
+                    baseline_overlay: a.baseline_overlay,
+                    candidate_overlay: a.candidate_overlay,
+                    candidate_remove: a.remove,
+                    extra_roots: a.extra_roots,
+                    include_downstream_layers: !a.oss_only,
+                    gate,
+                    trials: a.trials,
+                    jobs: a.jobs,
+                    out_dir: a.out_dir,
+                    resume: a.resume,
+                    filter: a.tf.filter,
+                    task_ids: a.tf.task_ids,
+                    exclude_task_ids: a.exclude_tasks,
+                    tags: a.tf.tags,
+                    kind: a.tf.kind,
+                    timeout_secs: a.timeout_secs,
+                    ..SkillAblationConfig::default()
+                };
+                run_skill_ablation(&cfg).await?
+            };
+            let rendered = if a.json {
+                format!("{}\n", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?)
+            } else {
+                format_skill_ablation_report(&rep)
+            };
+            write_stdout(&rendered)?;
+            if !rep.gate_passed {
+                return Err(format!(
+                    "skill ablation gate rejected: {}",
+                    rep.gate_reasons.join("; ")
+                ));
+            }
+            Ok(())
+        }
+        Command::CheckSkillBudgets { repo, extra_roots, oss_only, json } => {
+            let rep = check_instruction_budgets(
+                &repo,
+                &extra_roots,
+                !oss_only,
+                &InstructionBudgets::default(),
+            )?;
+            let rendered = if json {
+                format!("{}\n", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?)
+            } else {
+                format_budget_check_report(&rep)
+            };
+            write_stdout(&rendered)?;
+            if !rep.passed {
+                return Err(format!(
+                    "skill/agent budget check failed with {} error(s)",
+                    rep.error_count
+                ));
+            }
+            Ok(())
         }
         cmd => {
             let cmp = matches!(cmd, Command::Compare(_));

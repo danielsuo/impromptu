@@ -15,9 +15,14 @@ pub mod rpc {
         TapeSkillUsageResult, METHOD_TAPE_LATEST_SEQ, METHOD_TAPE_LOAD, METHOD_TAPE_SINCE_SEQ,
         METHOD_TAPE_SKILL_USAGE,
     };
+    pub use crate::skill_telemetry::{
+        SkillPruneAuditInput, SkillPruneAuditReport, SkillTelemetryInput, SkillTelemetryReport,
+        METHOD_TAPE_SKILL_PRUNE_AUDIT, METHOD_TAPE_SKILL_TELEMETRY,
+    };
 }
 mod replay;
 mod retention;
+pub mod skill_telemetry;
 pub mod stdio_plugin;
 pub mod trace_db;
 
@@ -29,9 +34,11 @@ pub use branch_state::{
 };
 
 pub use friction::{
-    diagnose_events, diagnose_friction, diagnose_friction_with_db, format_friction_report,
-    ContextualTip, FrictionDiagnosisInput, FrictionDiagnosisReport, FrictionSignal,
-    LearningSuggestion, SignalKind, SuggestionKind, TipCategory, METHOD_TAPE_DIAGNOSE_FRICTION,
+    diagnose_events, diagnose_friction, diagnose_friction_with_db, distill_dream_observations,
+    distill_tape_log_observations, format_friction_report, ContextualTip,
+    DistilledTapeObservation, DreamDistillInput, DreamDistillReport, FrictionDiagnosisInput,
+    FrictionDiagnosisReport, FrictionSignal, LearningSuggestion, SignalKind, SuggestionKind,
+    TipCategory, METHOD_TAPE_DIAGNOSE_FRICTION, METHOD_TAPE_DISTILL_DREAM,
 };
 pub use lightbulb::{
     idea_node_id, normalize_fingerprint, stable_idea_key, IdeaProposal, Lightbulb, LightbulbEval,
@@ -48,6 +55,20 @@ pub use branch_ops::{
 };
 pub use replay::{replay, run_replay, CallbackRerun, ReplayReport};
 pub use retention::{prune_tapes, prune_tapes_on_startup, PruneReport, TapeRetentionConfig};
+pub use skill_telemetry::{
+    build_skill_prune_audit, collect_skill_telemetry, collect_skill_telemetry_with_db,
+    format_skill_prune_audit_report, format_skill_telemetry_report, run_skill_prune_audit,
+    run_skill_prune_audit_at, MalformedSkillDoc, PruneAuditTrigger, SkillPruneAudit,
+    SkillPruneAuditEval, SkillPruneAuditInput, SkillPruneAuditReport, SkillPruneAuditState,
+    SkillPruneCandidate, SkillPruneReason, SkillReadStat, SkillReadStatus, SkillTelemetryInput,
+    SkillTelemetryReport, DEFAULT_AUDIT_INTERVAL_SECS, DEFAULT_AUDIT_LOW_READ_THROUGH_PCT,
+    DEFAULT_AUDIT_MAX_CANDIDATES, DEFAULT_AUDIT_MIN_HINTS_FOR_LOW_READ, DEFAULT_AUDIT_MIN_SESSIONS,
+    EVENT_CRON_TICK, EVENT_TRACE_MODEL_GENERATION_CHANGED, EVENT_TRACE_SKILL_PRUNE_AUDIT,
+    EVENT_TRACE_SKILL_PRUNE_AUDIT_REQUEST, EVENT_TRACE_SPARE_QUOTA_DISPATCH,
+    METHOD_TAPE_SKILL_PRUNE_AUDIT, METHOD_TAPE_SKILL_TELEMETRY, SKILL_PRUNE_AUDIT_EVENTS,
+    SKILL_PRUNE_AUDIT_NAME, SKILL_PRUNE_AUDIT_PRINCIPAL, SPARE_QUOTA_AUDIT_PRIORITY,
+    SPARE_QUOTA_AUDIT_TAGS, STATE_SKILL_PRUNE_AUDIT,
+};
 pub use stdio_plugin::{
     build_tape_plugin, methods, tape_host_methods, tape_plugin_methods, TapeBranchSummaryParams,
     TapeBranchSummaryResult, TapeEnvConfig, TapeHelloConfig, TapePluginRuntime, TapeRewindParams,

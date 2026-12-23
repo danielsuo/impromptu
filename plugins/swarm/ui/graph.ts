@@ -12,6 +12,9 @@ import {
   formatHumanPrincipal,
   humanizeAuxFallback,
   isGenericHumanHandle,
+  isSelfMentionTarget,
+  isSyntheticPrincipal,
+  maskCodeSpans,
   normalizePrincipal,
   normalizeUserHandle,
   resolveViewerHandle,
@@ -28,6 +31,7 @@ export const EDGE_ABOUT = 'about';
 export const EDGE_CITES = 'cites';
 export const EDGE_PRODUCES = 'produces';
 export const EDGE_WORKING_ON = 'working_on';
+export const EDGE_DERIVED_FROM = 'derived_from';
 
 export const AUTHOR_GROUP_WINDOW_MS = 5 * 60_000;
 /** Max trimmed character length (~1 desktop measure line) eligible to drop the author header in a grouped non-human run. */
@@ -100,6 +104,7 @@ export interface StoreGraphProjection {
   readonly knowledgeById: ReadonlyMap<string, KnowledgeDoc>;
   readonly agentActivityById: ReadonlyMap<string, AgentGraphActivity>;
   readonly headSeq: number;
+  readonly replySummaries?: ReadonlyMap<string, ReplySummary>;
 }
 
 export type StreamRow =
@@ -110,6 +115,7 @@ export type StreamRow =
 
 export interface OmniRowBuildOptions {
   readonly unreadWatermarkSeq?: number | null;
+  readonly isUnread?: ((msg: GraphMessage) => boolean) | null;
   readonly selfId?: string;
   readonly groupWindowMs?: number;
   readonly expandedAuditKeys?: ReadonlySet<string>;
@@ -122,9 +128,17 @@ export interface OmniRowBuildResult {
   readonly unreadMentionCount: number;
 }
 
+export interface ReplySummary {
+  readonly count: number;
+  readonly lastReplyAt: number | null;
+  readonly lastReplyId?: string;
+  readonly authors: readonly string[];
+}
+
 export interface ProjectGraphOptions {
   readonly outbox?: readonly OutboxEntry[];
   readonly selfId?: string;
+  readonly replySummaries?: ReadonlyMap<string, ReplySummary>;
 }
 
 export interface SendMessageInput {
@@ -612,7 +626,7 @@ export function projectStoreGraph(
       if (k === EDGE_REPLY_TO || k === EDGE_REPLIES_TO) {
         if (dst.id && dst.id !== d.id) d.replyTo = dst.id;
       } else if (k === EDGE_MENTIONS) {
-        addUniq(d.mentions, dst.prefix === 'role' ? `role:${dst.id}` : dst.id);
+        addUniq(d.mentions, dst.prefix === 'role' || dst.prefix === 'human' ? `${dst.prefix}:${dst.id}` : dst.id);
       } else if (k === EDGE_ABOUT) {
         addUniq(d.about, dst.id);
         if (dst.prefix === 'agent') {
@@ -676,11 +690,37 @@ export function projectStoreGraph(
     if (!d.isOptimisticOnly && d.seq > headSeq) headSeq = d.seq;
   }
 
+  const replySummaries = opts.replySummaries;
   const toGraphMsg = (d: RawMsgDraft, rootId: string | null, replies: readonly RawMsgDraft[] | undefined): GraphMessage => {
-    const replyCount = replies?.length ?? 0;
-    let lastReplyAt: number | null = null;
+    const localCount = replies?.length ?? 0;
+    const summary = rootId === null ? replySummaries?.get(d.id) : undefined;
+    let replyCount = localCount;
+    let lastReplyAt: number | null = summary?.lastReplyAt ?? null;
     const replyAuthors: string[] = [];
-    if (replies && replyCount > 0) {
+    if (summary && summary.count > 0) {
+      for (const raw of summary.authors) {
+        if (replyAuthors.length >= 3) break;
+        const normId = normalizePrincipal(raw, selfId).id;
+        if (normId && !replyAuthors.includes(normId)) replyAuthors.push(normId);
+      }
+      let newerLive = 0;
+      if (replies && localCount > 0) {
+        const sTs = summary.lastReplyAt;
+        const sId = summary.lastReplyId;
+        for (const r of replies) {
+          if (r.isOptimisticOnly) {
+            newerLive += 1;
+          } else if (sTs !== null && r.id !== sId) {
+            // `version === 1` `updatedAt` matches the server commit timestamp stored on the reply
+            // edge; edited replies fall back to `createdAt` so edits never inflate `replyCount`.
+            const rTs = r.version === 1 && r.updatedAt > 0 ? r.updatedAt : r.createdAt;
+            if (rTs > sTs || (rTs === sTs && sId !== undefined && r.id > sId)) newerLive += 1;
+          }
+        }
+      }
+      replyCount = Math.max(localCount, summary.count + newerLive);
+    }
+    if (replies && localCount > 0) {
       for (const r of replies) {
         if (lastReplyAt === null || r.createdAt > lastReplyAt) lastReplyAt = r.createdAt;
         if (replyAuthors.length < 3 && !replyAuthors.includes(r.author)) replyAuthors.push(r.author);
@@ -786,7 +826,10 @@ export function projectStoreGraph(
     });
   }
 
-  return { messagesById, omniMessages, repliesByRoot, knowledgeById, agentActivityById, headSeq };
+  return {
+    messagesById, omniMessages, repliesByRoot, knowledgeById, agentActivityById, headSeq,
+    ...(replySummaries && replySummaries.size > 0 ? { replySummaries } : {}),
+  };
 }
 
 /** Returns `msg.about` refs eligible for trailing entity chips, hiding self, parent/thread, raw message/node IDs, and inline `about:` duplicates. */
@@ -840,18 +883,28 @@ function messageMatchesToken(msg: GraphMessage, tok: string): boolean {
     || msg.tags.some((t) => t !== 'message' && t.toLowerCase().includes(tok));
 }
 
-/** Instant projection filter over the single Omni-Chat stream (`?q=` text, `@agent`, `about:`, `cites:`, `tag:`). */
+export interface FilterOmniOptions {
+  /** Optional predicate for `is:working` (live agent turn or active linked task/goal). */
+  readonly isWorking?: (msg: GraphMessage) => boolean;
+}
+
+/** Instant projection filter over the single Omni-Chat stream (`?q=` text, `@agent`, `about:`, `cites:`, `tag:`, `is:working`). */
 export function filterOmniMessages(
   omniMessages: readonly GraphMessage[],
   rawQuery: string,
   repliesByRoot?: ReadonlyMap<string, readonly GraphMessage[]>,
+  opts?: FilterOmniOptions,
 ): readonly GraphMessage[] {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return omniMessages;
-  const tokens = q.split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return omniMessages;
+  const rawTokens = q.split(/\s+/).filter(Boolean);
+  if (rawTokens.length === 0) return omniMessages;
+  const wantWorking = Boolean(opts?.isWorking) && rawTokens.includes('is:working');
+  const tokens = wantWorking ? rawTokens.filter((t) => t !== 'is:working') : rawTokens;
   const out: GraphMessage[] = [];
   for (const msg of omniMessages) {
+    if (wantWorking && !opts!.isWorking!(msg)) continue;
+    if (tokens.length === 0) { out.push(msg); continue; }
     const rootHit = tokens.every((t) => messageMatchesToken(msg, t));
     if (rootHit) { out.push(msg); continue; }
     const replies = repliesByRoot?.get(msg.id);
@@ -885,17 +938,20 @@ export function buildOmniRows(messages: readonly GraphMessage[], opts: OmniRowBu
   let prevDay = 0;
   let prevWasRead = false;
 
+  const checkUnread = opts.isUnread ?? null;
+  const msgUnread = (m: GraphMessage): boolean => checkUnread
+    ? checkUnread(m)
+    : (watermark !== null && !m.pending && m.status !== 'failed' && m.author.toLowerCase() !== selfLower && m.seq > watermark);
+
   for (let i = 0; i < n; i++) {
     const msg = messages[i]!;
-    const isSelf = msg.author.toLowerCase() === selfLower;
-    const isUnread = watermark !== null && !msg.pending && msg.status !== 'failed' && !isSelf && msg.seq > watermark;
+    const isUnread = msgUnread(msg);
 
     if (msg.isAudit) {
       // Cluster consecutive audit events that stay on the same side of the unread watermark.
       let j = i + 1;
       while (j < n && messages[j]!.isAudit) {
-        const nextUnread = watermark !== null && messages[j]!.seq > watermark;
-        if (nextUnread !== isUnread) break;
+        if (msgUnread(messages[j]!) !== isUnread) break;
         j++;
       }
       if (j - i >= 2) {
@@ -922,7 +978,7 @@ export function buildOmniRows(messages: readonly GraphMessage[], opts: OmniRowBu
 
     if (isUnread) {
       unreadCount++;
-      if (selfLower && msg.mentions.some((m) => m.toLowerCase() === selfLower)) unreadMentionCount++;
+      if (selfLower && msg.mentions.some((m) => isSelfMentionTarget(m, selfLower))) unreadMentionCount++;
     } else {
       sawRead = true;
       if (unreadCount === 0) lastReadRowKey = msg.id;
@@ -949,17 +1005,22 @@ export function buildOmniRows(messages: readonly GraphMessage[], opts: OmniRowBu
     prevWasRead = !isUnread;
   }
 
-  const unreadAfterKey = watermark !== null && sawRead && unreadCount > 0 ? lastReadRowKey : null;
+  const unreadAfterKey = (checkUnread !== null || watermark !== null) && sawRead && unreadCount > 0 ? lastReadRowKey : null;
   return { rows, unreadAfterKey, unreadCount, unreadMentionCount };
 }
 
 /** Builds chronological rows for `swarm.thread`: root anchor + `N replies` divider + compact-grouped replies. */
-export function buildThreadRows(root: GraphMessage, replies: readonly GraphMessage[], groupWindowMs = AUTHOR_GROUP_WINDOW_MS): readonly StreamRow[] {
+export function buildThreadRows(
+  root: GraphMessage,
+  replies: readonly GraphMessage[],
+  groupWindowMs = AUTHOR_GROUP_WINDOW_MS,
+  expandedAuditKeys?: ReadonlySet<string>,
+): readonly StreamRow[] {
   const rows: StreamRow[] = [
     { kind: 'message', key: `root:${root.id}`, message: root, compact: false, isRoot: true },
     { kind: 'replies-divider', key: `divider:${root.id}`, count: replies.length },
   ];
-  const sub = buildOmniRows(replies, { groupWindowMs });
+  const sub = buildOmniRows(replies, { groupWindowMs, ...(expandedAuditKeys ? { expandedAuditKeys } : {}) });
   for (const r of sub.rows) rows.push(r);
   return rows;
 }
@@ -1042,5 +1103,58 @@ export function buildSendMessageOps(input: SendMessageInput): readonly CommitOp[
     },
   });
   return ops;
+}
+
+/** Pre-rewrites `[label](aux://id)` links into bare `aux://id` outside fenced/inline code so `<imp-markdown>` passes them cleanly to chip hydration. */
+export function normalizeMarkdownAuxLinks(mdText: string): string {
+  const low = mdText.toLowerCase();
+  if (!low.includes('](aux://') && !low.includes('](artifact://')) return mdText;
+  const masked = maskCodeSpans(mdText);
+  const re = /\[([^\]\n]{1,160})\]\((aux|artifact):\/\/([a-z0-9][a-z0-9._-]{0,63})\)/gi;
+  let out = '';
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(masked)) !== null) {
+    out += `${mdText.slice(cursor, m.index)}${m[2]!.toLowerCase()}://${m[3]!}`;
+    cursor = m.index + m[0].length;
+  }
+  return cursor === 0 ? mdText : `${out}${mdText.slice(cursor)}`;
+}
+
+function pickPrincipalField(body: Readonly<Record<string, unknown>>, key: string): string {
+  const v = body[key];
+  if (typeof v === 'string') return v.trim();
+  if (Array.isArray(v)) {
+    for (let i = v.length - 1; i >= 0; i--) {
+      const item = v[i];
+      if (typeof item === 'string' && item.trim()) return item.trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * Picks the most concrete active principal from a task/goal body, preferring dispatched
+ * reviewer (when `in_review`) or dispatched worker/agent/PM instances over generic role/owner fields.
+ */
+export function resolveWorkAssignee(
+  body: Readonly<Record<string, unknown>> | null | undefined,
+  status?: string,
+  opts?: { readonly preferReviewer?: boolean },
+): string {
+  if (!body) return '';
+  const st = (status ?? '').trim().toLowerCase();
+  const prefRev = opts?.preferReviewer ?? (st === 'in_review' || st === 'review');
+  const rev = pickPrincipalField(body, 'dispatched_reviewer') || pickPrincipalField(body, 'dispatched_reviewers');
+  const wrk = pickPrincipalField(body, 'dispatched_worker')
+    || pickPrincipalField(body, 'dispatched_workers')
+    || pickPrincipalField(body, 'dispatched_agent')
+    || pickPrincipalField(body, 'dispatched_pm');
+  const asg = pickPrincipalField(body, 'assignee');
+  const own = pickPrincipalField(body, 'owner');
+  const order = prefRev
+    ? [rev, wrk, asg, own]
+    : [wrk, asg, own, ...(opts?.preferReviewer === false ? [] : [rev])];
+  return order.find((c) => !isSyntheticPrincipal(c)) ?? order.find(Boolean) ?? '';
 }
 

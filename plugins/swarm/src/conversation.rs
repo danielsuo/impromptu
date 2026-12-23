@@ -1,26 +1,29 @@
 //! Explicit user-facing [`ConversationMessage`] boundary and lightweight branch forking over [`Store`].
 
+use crate::activity::normalize_node_ref;
 use crate::edges::{
     canonical_channel_for_store, is_non_post_node, list_registered_plugin_channels,
     list_registered_user_channels, resolve_about_tag_plugin_channel, resolve_node_channel,
-    EVENT_KIND_MESSAGE, MAIN_CHANNEL,
+    EDGE_KIND_REPLIES_TO, EVENT_KIND_MESSAGE, MAIN_CHANNEL,
 };
-use impromptu_turn::JsonSchema;
 use impromptu_store::backend::{
-    canonical_caller_principal, next_node_id, opt_trimmed, validate_id, Caller, CommitError,
-    CommitOp, Edge, Handle, Node, NodeQuery, Precondition, StoreEvent, DEFAULT_HUMAN_PRINCIPAL,
+    canonical_caller_principal, is_human_principal, next_node_id, opt_trimmed, validate_id, Caller,
+    CommitError, CommitOp, Edge, Handle, Node, NodeQuery, Precondition, StoreEvent,
+    DEFAULT_HUMAN_PRINCIPAL,
 };
 use impromptu_store::{commit_fresh_numbered_result, Store, StoreError, TagPredicate};
+use impromptu_turn::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const MESSAGE_TAG: &str = "message";
 pub const BRANCH_TAG: &str = "branch";
 pub const EDGE_KIND_FORKED_FROM: &str = "forked_from";
 pub const THREAD_FORKED_EVENT: &str = "thread.forked";
+pub(crate) const MAX_THREAD_ROOT_HOPS: usize = 32;
 const MAX_LINEAGE_DEPTH: usize = 256;
-const EXCLUDED_CHAT_POST_TAGS: &[&str] = &[
+pub const EXCLUDED_CHAT_POST_TAGS: &[&str] = &[
     BRANCH_TAG,
     "feedback",
     "idea",
@@ -54,6 +57,100 @@ pub fn is_chat_message_node(n: &Node) -> bool {
             || (n.has_tag("post") && !is_non_post_node(n) && !is_excluded_chat_post_node(n)))
 }
 
+pub(crate) fn is_valid_thread_parent(node: &Node) -> bool {
+    !node.deleted
+        && !is_non_post_node(node)
+        && (node.has_tag(MESSAGE_TAG)
+            || (node.has_tag("post") && !is_excluded_chat_post_node(node))
+            || node.has_tag(BRANCH_TAG))
+}
+
+pub(crate) fn is_reply_edge_kind(kind: &str) -> bool {
+    matches!(kind.trim(), EDGE_KIND_REPLIES_TO | "reply_to" | "parent")
+}
+
+pub(crate) fn parent_thread_ref(node: &Node) -> Option<String> {
+    ["reply_to", "replyTo", "parent_id", "parentId", "thread_id", "threadId"].into_iter().find_map(
+        |k| {
+            node.body
+                .get(k)
+                .and_then(Value::as_str)
+                .and_then(normalize_node_ref)
+                .filter(|id| id != &node.id)
+        },
+    )
+}
+
+fn is_reply_edge_for_walk(edge: &Edge) -> bool {
+    let Some(dst) = edge.dst.strip_prefix("node:") else {
+        return false;
+    };
+    if dst.is_empty() || dst == edge.src {
+        return false;
+    }
+    let kind = edge.kind.trim();
+    is_reply_edge_kind(kind) || kind.is_empty()
+}
+
+/// Walks reply-parent references and edges from `start` up to the enclosing canonical thread
+/// root (up to [`MAX_THREAD_ROOT_HOPS`], stopping at any [`BRANCH_TAG`] node so branch replies
+/// remain anchored to that branch).
+pub(crate) fn walk_to_thread_root(store: &Store, start: Node) -> Option<Node> {
+    let mut cur = start;
+    let mut seen = HashSet::from([cur.id.clone()]);
+    for _ in 0..MAX_THREAD_ROOT_HOPS {
+        if cur.has_tag(BRANCH_TAG) {
+            break;
+        }
+        let explicit_thread_present = cur
+            .body
+            .get("thread_id")
+            .or_else(|| cur.body.get("threadId"))
+            .and_then(Value::as_str)
+            .and_then(normalize_node_ref)
+            .is_some();
+        let next_node = ["reply_to", "replyTo", "parent_id", "parentId", "thread_id", "threadId"]
+            .into_iter()
+            .filter_map(|k| cur.body.get(k).and_then(Value::as_str).and_then(normalize_node_ref))
+            .filter(|id| id != &cur.id && !seen.contains(id))
+            .find_map(|nid| store.node_get(&nid).ok().flatten().filter(is_valid_thread_parent))
+            .or_else(|| {
+                if explicit_thread_present {
+                    return None;
+                }
+                // Only follow `body.node_id` when `thread_id` is absent and it points to a
+                // message/thread parent so root posts tagged `about` a task stay anchored.
+                cur.body
+                    .get("node_id")
+                    .or_else(|| cur.body.get("nodeId"))
+                    .and_then(Value::as_str)
+                    .and_then(normalize_node_ref)
+                    .filter(|id| id != &cur.id && !seen.contains(id))
+                    .and_then(|nid| {
+                        store.node_get(&nid).ok().flatten().filter(is_valid_thread_parent)
+                    })
+            })
+            .or_else(|| {
+                store.edge_list(Some(&cur.id), None).ok().and_then(|es| {
+                    es.into_iter().find_map(|e| {
+                        if !is_reply_edge_for_walk(&e) {
+                            return None;
+                        }
+                        let nid = normalize_node_ref(&e.dst).filter(|id| !seen.contains(id))?;
+                        store.node_get(&nid).ok().flatten().filter(is_valid_thread_parent)
+                    })
+                })
+            });
+
+        let Some(parent) = next_node else {
+            break;
+        };
+        seen.insert(parent.id.clone());
+        cur = parent;
+    }
+    is_valid_thread_parent(&cur).then_some(cur)
+}
+
 fn de_null_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     Option::<Vec<String>>::deserialize(d).map(Option::unwrap_or_default)
 }
@@ -69,6 +166,8 @@ pub struct ConversationMessage {
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on: Vec<crate::waiting::WaitTarget>,
     pub version: u64,
     pub created_at: i64,
 }
@@ -121,6 +220,7 @@ impl ConversationMessage {
             ),
             node_id: opt_trimmed(n.body["node_id"].as_str()),
             to,
+            waiting_on: crate::waiting::collect_wait_targets(&n.tags),
             version: n.version,
             created_at,
         })
@@ -139,6 +239,11 @@ pub struct ReplyReq {
     pub channel: Option<String>,
     #[serde(default, deserialize_with = "de_null_vec")]
     pub to: Vec<String>,
+    /// Optional canonical wait targets (`human:<id>`, `agent:<id>`, `role:<name>`,
+    /// `external:<label>`) applied as `waiting:<target>` tags on the created message.
+    #[serde(default, deserialize_with = "de_null_vec")]
+    #[schemars(with = "Option<Vec<String>>")]
+    pub waiting_on: Vec<String>,
     #[serde(default)]
     pub store: Option<String>,
 }
@@ -200,12 +305,7 @@ impl BranchSummary {
                 "branch summary must include summary text or at least one structured entry".into(),
             ));
         }
-        Ok(Self {
-            summary,
-            lessons,
-            abandoned_attempts,
-            open_questions,
-        })
+        Ok(Self { summary, lessons, abandoned_attempts, open_questions })
     }
 }
 
@@ -340,21 +440,219 @@ fn parse_reply_handle(raw: &str) -> Result<Handle, StoreError> {
 }
 
 pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutcome, StoreError> {
+    reply_in_store_with_peers(s, c, req, None)
+}
+
+pub fn reply_in_store_with_peers(
+    s: &Store,
+    c: &Caller,
+    req: ReplyReq,
+    extra_allowed_peers: Option<&[String]>,
+) -> Result<ReplyOutcome, StoreError> {
     let actor = canonical_caller_principal(&c.principal).map_err(StoreError::BadRequest)?;
     let body = validate_message_body(&req.body)?;
-    let thread_node =
+    let target_node = require_existing_node_full(s, "node_id", "node", req.node_id.as_deref())?;
+    let node_id = target_node.as_ref().map(|n| n.id.clone());
+    let explicit_thread =
         require_existing_node_full(s, "thread_id", "thread", req.thread_id.as_deref())?;
+    let thread_node = match explicit_thread {
+        Some(tn) => Some(tn),
+        None => target_node
+            .as_ref()
+            .filter(|n| is_valid_thread_parent(n))
+            .and_then(|n| walk_to_thread_root(s, n.clone())),
+    };
     let thread_id = thread_node.as_ref().map(|n| n.id.clone());
     let isolated_branch = thread_node
         .as_ref()
         .is_some_and(|n| n.has_tag(BRANCH_TAG) && n.body["isolated"].as_bool().unwrap_or(true));
-    let target_node = require_existing_node_full(s, "node_id", "node", req.node_id.as_deref())?;
-    let node_id = target_node.as_ref().map(|n| n.id.clone());
     let mut to_handles = Vec::new();
     for raw in &req.to {
         let h = parse_reply_handle(raw)?;
         if !to_handles.contains(&h) {
             to_handles.push(h);
+        }
+    }
+    let desired_waits =
+        crate::waiting::parse_waiting_tags(&req.waiting_on).map_err(StoreError::BadRequest)?;
+    if !is_human_principal(&actor) {
+        let sender_bare = crate::actors::strip_agent_prefix(&actor);
+        let spec_peers = if let Some(sender_actor) =
+            crate::actors::actor_get(s, sender_bare).map_err(StoreError::Internal)?
+        {
+            if let Some(ap_val) = sender_actor.spec.get("allowed_peers").filter(|v| !v.is_null()) {
+                let raw_list: Vec<String> =
+                    serde_json::from_value(ap_val.clone()).map_err(|e| {
+                        StoreError::Internal(format!("invalid actor.spec.allowed_peers: {e}"))
+                    })?;
+                Some(
+                    crate::spawn::normalize_allowed_peers_list(
+                        &raw_list,
+                        "actor.spec.allowed_peers",
+                    )
+                    .map_err(StoreError::BadRequest)?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let eff_allowed_peers =
+            crate::spawn::intersect_opt_peers(spec_peers.as_deref(), extra_allowed_peers);
+        if let Some(allowed_peers) = eff_allowed_peers {
+            let deny = |target_desc: &str| {
+                StoreError::BadRequest(format!(
+                    "peer ACL denied: '{actor}' cannot target '{target_desc}' in store_reply (allowed_peers={allowed_peers:?})"
+                ))
+            };
+            let lookup_roles = |target: &str| -> Result<Vec<String>, StoreError> {
+                Ok(crate::actors::actor_get(s, target)
+                    .map_err(StoreError::Internal)?
+                    .map(|a| a.roles_list())
+                    .unwrap_or_default())
+            };
+            for h in &to_handles {
+                match h {
+                    Handle::Agent(target) => {
+                        let target_roles = lookup_roles(target)?;
+                        if !crate::spawn::is_peer_allowed_roles(
+                            &allowed_peers,
+                            target,
+                            &target_roles,
+                        ) {
+                            return Err(deny(&h.as_str()));
+                        }
+                    }
+                    Handle::Role(target_role) => {
+                        let role_handle = format!("role:{}", target_role.to_ascii_lowercase());
+                        if !crate::spawn::is_peer_allowed_roles(
+                            &allowed_peers,
+                            &role_handle,
+                            std::slice::from_ref(target_role),
+                        ) {
+                            return Err(deny(&h.as_str()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let (prose_direct, prose_roles) =
+                crate::wake_router::extract_mentions_and_roles(&body, &json!({}));
+            for role in &prose_roles {
+                if role.eq_ignore_ascii_case("owner") {
+                    continue;
+                }
+                let role_handle = format!("role:{}", role.to_ascii_lowercase());
+                if !crate::spawn::is_peer_allowed_roles(
+                    &allowed_peers,
+                    &role_handle,
+                    std::slice::from_ref(role),
+                ) {
+                    return Err(deny(&format!("@{role_handle}")));
+                }
+            }
+            for raw_mention in &prose_direct {
+                if raw_mention.starts_with("human:") {
+                    continue;
+                }
+                if let Some(agent_id) = raw_mention
+                    .strip_prefix("agent://")
+                    .or_else(|| raw_mention.strip_prefix("agent:"))
+                {
+                    let target_roles = lookup_roles(agent_id)?;
+                    if !crate::spawn::is_peer_allowed_roles(&allowed_peers, agent_id, &target_roles)
+                    {
+                        return Err(deny(&format!("@{raw_mention}")));
+                    }
+                } else if let Some(target_actor) =
+                    crate::actors::actor_get(s, raw_mention).map_err(StoreError::Internal)?
+                {
+                    let target_roles = target_actor.roles_list();
+                    if !crate::spawn::is_peer_allowed_roles(
+                        &allowed_peers,
+                        raw_mention,
+                        &target_roles,
+                    ) {
+                        return Err(deny(&format!("@{raw_mention}")));
+                    }
+                }
+            }
+            for wt_tag in &desired_waits {
+                let wt =
+                    crate::waiting::WaitTarget::from_tag(wt_tag).map_err(StoreError::BadRequest)?;
+                match wt.kind() {
+                    crate::waiting::WaitTargetKind::Agent => {
+                        let target = wt.id();
+                        let target_roles = lookup_roles(target)?;
+                        if !crate::spawn::is_peer_allowed_roles(
+                            &allowed_peers,
+                            target,
+                            &target_roles,
+                        ) {
+                            return Err(deny(&wt.to_string()));
+                        }
+                    }
+                    crate::waiting::WaitTargetKind::Role => {
+                        let role = wt.id();
+                        if !role.eq_ignore_ascii_case("owner") {
+                            let role_handle = format!("role:{}", role.to_ascii_lowercase());
+                            if !crate::spawn::is_peer_allowed_roles(
+                                &allowed_peers,
+                                &role_handle,
+                                std::slice::from_ref(&role.to_string()),
+                            ) {
+                                return Err(deny(&wt.to_string()));
+                            }
+                        }
+                    }
+                    crate::waiting::WaitTargetKind::Human
+                    | crate::waiting::WaitTargetKind::External => {}
+                }
+            }
+        }
+    }
+    // Option B PM-shepherd routing: on threads/tasks owned by an active `pm-<id>`, resolve
+    // `role:pm` to that exact shepherd, and redirect non-human, non-shepherd `lead` recipients
+    // (e.g. worker/reviewer handoffs and blockers) to `agent:pm-<id>` so `lead`'s raw
+    // `StoreWatcher` stays quiet while explicit human `@lead` and PM cross-task escalations pass
+    // straight through.
+    if !isolated_branch && !to_handles.is_empty() {
+        let target_is_work_node = target_node.as_ref().is_some_and(crate::goal_pm::is_work_node);
+        let shepherd = node_id
+            .as_deref()
+            .and_then(|nid| {
+                crate::goal_pm::resolve_active_pm_for_node_sync(s, nid, true).ok().flatten()
+            })
+            .or_else(|| {
+                if target_is_work_node {
+                    return None;
+                }
+                thread_id.as_deref().and_then(|tid| {
+                    crate::goal_pm::resolve_active_pm_for_node_sync(s, tid, true).ok().flatten()
+                })
+            });
+        if let Some(shepherd) = shepherd {
+            if let Ok(pm_handle) = Handle::parse(&shepherd.pm_id) {
+                let from_pm = actor == shepherd.pm_id
+                    || crate::goal_pm::is_pm_shepherd_actor_sync(s, &actor);
+                let redirect_lead = !is_human_principal(&actor) && !from_pm;
+                let mut rewritten = Vec::with_capacity(to_handles.len());
+                for h in to_handles {
+                    let hs = h.as_str();
+                    let next = if hs.eq_ignore_ascii_case(crate::goal_pm::TAG_ROLE_PM)
+                        || (redirect_lead && crate::goal_pm::is_lead_target_sync(s, &hs))
+                    {
+                        pm_handle.clone()
+                    } else {
+                        h
+                    };
+                    if !rewritten.contains(&next) {
+                        rewritten.push(next);
+                    }
+                }
+                to_handles = rewritten;
+            }
         }
     }
     let to_strs: Vec<String> = to_handles.iter().map(Handle::as_str).collect();
@@ -397,34 +695,46 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
     if !to_strs.is_empty() {
         node_body["to"] = json!(to_strs);
     }
+    let wait_delta =
+        crate::waiting::WaitTagDelta::from_sets(&std::collections::BTreeSet::new(), &desired_waits)
+            .map_err(StoreError::BadRequest)?;
     let mut node_tags = vec![MESSAGE_TAG.to_string()];
     if let Some(ref ch) = eff_channel {
         node_tags.push(format!("channel:{ch}"));
     }
+    wait_delta.apply_to_tags(&mut node_tags);
     let mut ops = vec![CommitOp::PutNode {
         id: Some(msg_id.clone()),
         tags: node_tags.clone(),
         owner: actor.clone(),
         body: node_body,
     }];
-    let mut edge_dsts = Vec::new();
-    for id in thread_id.iter().chain(node_id.iter()) {
-        let h = Handle::Node(id.clone());
+    let mut edge_dsts: Vec<Handle> = Vec::new();
+    let mut typed_edges: Vec<(Handle, &'static str)> = Vec::new();
+    if let Some(ref tid) = thread_id {
+        let h = Handle::Node(tid.clone());
+        edge_dsts.push(h.clone());
+        typed_edges.push((h, EDGE_KIND_REPLIES_TO));
+    }
+    if let Some(ref nid) = node_id {
+        let h = Handle::Node(nid.clone());
         if !edge_dsts.contains(&h) {
-            edge_dsts.push(h);
+            edge_dsts.push(h.clone());
+            typed_edges.push((h, crate::edges::EDGE_KIND_ABOUT));
         }
     }
     for h in &to_handles {
         if !edge_dsts.contains(h) {
             edge_dsts.push(h.clone());
+            typed_edges.push((h.clone(), crate::edges::EDGE_KIND_ABOUT));
         }
     }
-    for dst in &edge_dsts {
+    for (dst, kind) in typed_edges {
         ops.push(CommitOp::PutEdge {
             actor: actor.clone(),
             src: msg_id.clone(),
-            dst: dst.clone(),
-            kind: None,
+            dst,
+            kind: Some(kind.into()),
         });
     }
     // Replies inside an isolated branch with no explicit `to` target only `node:<branch_id>` so
@@ -464,6 +774,63 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
     if !ev_handles.is_empty() {
         pl["handles"] = json!(ev_handles);
     }
+    let mut pre = Vec::new();
+    if impromptu_store::is_human_principal(&actor) {
+        if let Some(caller_wait_tag) =
+            crate::waiting::wait_target_for_actor(&actor).map(|t| t.to_tag())
+        {
+            if !desired_waits.contains(&caller_wait_tag) {
+                let mut seen = std::collections::BTreeSet::new();
+                for target_id in node_id.iter().chain(thread_id.iter()) {
+                    if !seen.insert(target_id.as_str()) {
+                        continue;
+                    }
+                    if let Some(target_node) =
+                        s.node_get(target_id).map_err(StoreError::Internal)?.filter(|n| !n.deleted)
+                    {
+                        if target_node.has_tag(MESSAGE_TAG) && target_node.has_tag(&caller_wait_tag)
+                        {
+                            let cur = crate::waiting::collect_waiting_tags(&target_node.tags);
+                            let mut next = cur.clone();
+                            next.remove(&caller_wait_tag);
+                            let clear_delta = crate::waiting::WaitTagDelta::from_sets(&cur, &next)
+                                .map_err(StoreError::BadRequest)?;
+                            let sources =
+                                crate::waiting::load_waiting_tag_sources(s, &target_node.id);
+                            let fallback = crate::waiting::node_wait_requester(&target_node);
+                            pre.push(impromptu_store::Precondition::NodeVersion {
+                                id: target_node.id.clone(),
+                                expected: target_node.version,
+                            });
+                            ops.extend(clear_delta.tag_ops(&target_node.id, &actor));
+                            ops.extend(clear_delta.event_ops(&crate::waiting::WaitEventCtx {
+                                node_id: &target_node.id,
+                                actor: &actor,
+                                resolved_by: None,
+                                open_reason: None,
+                                resolve_reason: Some(crate::waiting::WAIT_REASON_REPLIED),
+                                tag_sources: Some(&sources),
+                                fallback_requester: fallback.as_deref(),
+                                wake_via_lifecycle: false,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !wait_delta.is_empty() {
+        ops.extend(wait_delta.event_ops(&crate::waiting::WaitEventCtx {
+            node_id: &msg_id,
+            actor: &actor,
+            resolved_by: None,
+            open_reason: None,
+            resolve_reason: None,
+            tag_sources: None,
+            fallback_requester: Some(&actor),
+            wake_via_lifecycle: false,
+        }));
+    }
     ops.push(CommitOp::EmitEvent {
         kind: EVENT_KIND_MESSAGE.into(),
         actor: actor.clone(),
@@ -471,18 +838,19 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
         payload: pl,
     });
     let res = s
-        .commit_as(&Caller::new(actor), &[], &ops)
+        .commit_as(&Caller::new(actor), &pre, &ops)
         .map_err(|e| StoreError::Internal(e.to_string()))?;
     Ok(ReplyOutcome {
         message: res
             .nodes
             .into_iter()
-            .next()
+            .find(|n| n.id == msg_id)
             .ok_or_else(|| StoreError::Internal("no message".into()))?,
         event: res
             .events
             .into_iter()
-            .last()
+            .rev()
+            .find(|e| e.kind == EVENT_KIND_MESSAGE)
             .ok_or_else(|| StoreError::Internal("no event".into()))?,
     })
 }
@@ -687,11 +1055,10 @@ pub fn fork_conversation(s: &Store, c: &Caller, req: ForkReq) -> Result<ForkOutc
                 ..Default::default()
             })
             .map_err(StoreError::Internal)?;
-        let (_, res) =
-            commit_fresh_numbered_result(s, Some(&actor), "branch_", &existing, |bid| {
-                build_fork_ops(bid, &spec)
-            })
-            .map_err(StoreError::Internal)?;
+        let (_, res) = commit_fresh_numbered_result(s, Some(&actor), "branch_", &existing, |bid| {
+            build_fork_ops(bid, &spec)
+        })
+        .map_err(StoreError::Internal)?;
         res
     };
 
@@ -767,12 +1134,7 @@ pub fn branch_lineage(s: &Store, branch_id: &str) -> Result<BranchLineage, Store
     }
     hops.reverse();
     let inherited_summaries = hops.iter().filter_map(|h| h.summary.clone()).collect();
-    Ok(BranchLineage {
-        branch_id: start_id,
-        root_id: cur,
-        hops,
-        inherited_summaries,
-    })
+    Ok(BranchLineage { branch_id: start_id, root_id: cur, hops, inherited_summaries })
 }
 
 fn hop_parent_cutoff(s: &Store, hop: &BranchHop) -> Result<Option<(i64, u64, String)>, StoreError> {

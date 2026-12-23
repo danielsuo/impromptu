@@ -36,6 +36,13 @@ reconstruction, deterministic zero-I/O [`replay`], and retention pruning for
     `Decision`/`Skill`/`Simplification` suggestions and contextual `impromptu`
     tips (suppressed on healthy runs). Exposed over OOP RPC
     (`tape/diagnose_friction`) and CLI (`impromptu-tape diagnose-friction`).
+-   `src/skill_telemetry.rs`: Structured hinted-vs-explicitly-read `SKILL.md`
+    telemetry (`collect_skill_telemetry`, `collect_skill_telemetry_with_db`,
+    `tape/skill_telemetry`, `impromptu-tape skill-telemetry`) and decoupled
+    `SkillPruneAudit` `core::Plugin` policy (`tape/skill_prune_audit`,
+    `impromptu-tape skill-prune-audit`, `trace.skill_prune_audit`) triggered
+    periodically, on demand, on `trace.spare_quota_dispatch`, or on
+    `trace.model_generation_changed`.
 -   **Retention, CLI & Pruning**: `TapeRetentionConfig` (loads `[tape]` from
     `.toml`, `.json`, or `.jsonc` via
     `impromptu_core::config::try_load_config_section`), `prune_tapes`, and

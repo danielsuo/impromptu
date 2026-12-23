@@ -85,8 +85,8 @@ async fn store_nodes_events_liveness_and_workers() {
     u.req("DELETE", &format!("/api/nodes/task-1?expected_version={}", cur + 9), None, 409).await;
     u.req("DELETE", &format!("/api/nodes/task-1?expected_version={cur}"), None, 200).await;
 
-    u.pm("/api/edge", r#"{"src":"node:a","dst":"agent:worker1"}"#, 201, r#"{"ok":true}"#).await;
-    u.req("DELETE", "/api/edge", Some(r#"{"src":"node:a","dst":"agent:worker1"}"#), 200).await;
+    u.pm("/api/edge", r#"{"src":"node:a","dst":"agent:worker1","kind":"assigned_to"}"#, 201, r#"{"ok":true}"#).await;
+    u.req("DELETE", "/api/edge", Some(r#"{"src":"node:a","dst":"agent:worker1","kind":"assigned_to"}"#), 200).await;
     u.pm(
         "/api/steer",
         r#"{"target":"lead","message":"Ping"}"#,
@@ -158,9 +158,10 @@ async fn models_agent_controls_trajectory_and_store_switch() {
     })
     .await;
     upsert_agent(&u_empty.store, "w0", "worker", None, None, None);
-    let gm0 = u_empty.req("GET", "/api/models", None, 200).await;
+    let gm0 = u_empty.req("GET", "/api/models/catalog", None, 200).await;
     mj(&gm0, r#"{"models": [], "default_model": null}"#);
-    assert!(gm0["quota_buckets"].is_array());
+    let qs0 = u_empty.req("GET", "/api/quota/summary", None, 200).await;
+    assert!(qs0["quota_buckets"].is_array());
     u_empty.chk(r#"POST /api/agents/w0/model {"model":"default"} -> 400"#).await;
     u_empty
         .pm(
@@ -191,7 +192,7 @@ async fn models_agent_controls_trajectory_and_store_switch() {
     let st = u.req("GET", "/api/state", None, 200).await;
     assert_eq!(st["models"].as_array().unwrap().len(), 2);
     assert_eq!(st["default_model"], "test-free");
-    let gm = u.req("GET", "/api/models", None, 200).await;
+    let gm = u.req("GET", "/api/models/catalog", None, 200).await;
     assert_eq!(gm["models"].as_array().unwrap().len(), 2);
     assert_eq!(gm["default_model"], "test-free");
     let f4 = st["models"].as_array().unwrap().iter().find(|m| m["slug"] == "test-pro").unwrap();
@@ -501,7 +502,7 @@ async fn models_orm_serves_state_cooldown_and_legacy_json_migration() {
     let _ = u.req("GET", "/api/state", None, 200).await;
     assert!(u.store.node_get("model:after-start").unwrap().is_some());
 
-    // Direct Store ORM upsert + cooldown + last_error surfaces cleanly on `/api/models`.
+    // Direct Store ORM upsert + cooldown + last_error surfaces cleanly on `/api/models/catalog`.
     ensure_model_tables(&u.store).unwrap();
     let paid = model_from_json(&json!({
         "id": "paid-1",
@@ -525,7 +526,7 @@ async fn models_orm_serves_state_cooldown_and_legacy_json_migration() {
     )
     .unwrap();
 
-    let gm = u.req("GET", "/api/models", None, 200).await;
+    let gm = u.req("GET", "/api/models/catalog?include_unavailable=1", None, 200).await;
     let p_row = gm["models"].as_array().unwrap().iter().find(|m| m["id"] == "paid-1").unwrap();
     assert_eq!(p_row["available"], false);
     assert_eq!(p_row["status"], "429_exhausted");
@@ -1028,8 +1029,10 @@ async fn ui_roster_hides_retired_ephemeral_workers_and_preserves_standing_paged_
         state["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "post-6240"),
         "historical post attribution must stay intact"
     );
-    // Observatory snapshot path (`/api/models`) stays healthy with filtered roster.
-    let models = u.req("GET", "/api/models", None, 200).await;
+    // Observatory snapshot paths (`/api/quota/summary` + `/api/models/catalog`) stay healthy with filtered roster.
+    let qsum = u.req("GET", "/api/quota/summary", None, 200).await;
+    assert!(qsum["quota_buckets"].is_array());
+    let models = u.req("GET", "/api/models/catalog", None, 200).await;
     assert!(models["models"].is_array());
 
     u.end().await;
@@ -1107,7 +1110,7 @@ async fn agents_crud_roundtrip_validation_and_active_delete_edge_cleanup() {
         assert_eq!(r.status, 403, "{method} {path} must reject untrusted provenance: {}", r.body());
     }
 
-    // Fail-closed validation on malformed/reserved IDs, unknown roles, disallowed models, managed tags.
+    // Fail-closed validation on malformed/reserved IDs, invalid/reserved agent types, disallowed models, managed tags.
     for bad_id in ["", "bad id", " lead", "@worker2", "agent:worker2", "bad/id", "-dash", "system", "owner", "all", "bulk", "supervisor"] {
         let payload = json!({ "id": bad_id, "role": "worker", "model": "model-alpha" }).to_string();
         let r = u
@@ -1116,7 +1119,16 @@ async fn agents_crud_roundtrip_validation_and_active_delete_edge_cleanup() {
         assert_eq!(r.status, 400, "id={bad_id:?} must fail with 400, got {}: {}", r.status, r.body());
     }
     for bad_body in [
-        json!({ "id": "w-ok", "role": "wizard", "model": "model-alpha" }),
+        json!({ "id": "w-ok", "role": "", "model": "model-alpha" }),
+        json!({ "id": "w-ok", "role": "Cos", "model": "model-alpha" }),
+        json!({ "id": "w-ok", "role": " cos", "model": "model-alpha" }),
+        json!({ "id": "w-ok", "role": "cos/../lead", "model": "model-alpha" }),
+        json!({ "id": "w-ok", "role": "cos//auditor", "model": "model-alpha" }),
+        json!({ "id": "w-ok", "role": "/cos", "model": "model-alpha" }),
+        json!({ "id": "w-ok", "role": "cos/", "model": "model-alpha" }),
+        json!({ "id": "w-ok", "role": "role:cos", "model": "model-alpha" }),
+        json!({ "id": "w-ok", "role": "owner", "model": "model-alpha" }),
+        json!({ "id": "w-ok", "role": "admin", "model": "model-alpha" }),
         json!({ "id": "w-ok", "role": "worker", "model": "" }),
         json!({ "id": "w-ok", "role": "worker", "model": "   " }),
         json!({ "id": "w-ok", "role": "worker", "model": "--flag" }),
@@ -2021,4 +2033,717 @@ command = ["/usr/bin/env", "synth-agent"]
     assert_eq!(b_post.status, 403, "protected bundle config must return 403: {}", b_post.body());
     assert_eq!(std::fs::read_to_string(&real_cfg).unwrap(), before_bundle);
     u_bundle.end().await;
+}
+
+#[tokio::test]
+async fn agents_api_supports_custom_and_nested_agent_types_ui_order_and_supervisor_routing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[swarm.supervisor]
+control_handle = "supervisor:role:cos"
+
+[roles.cos]
+ui_order = -10
+[roles.cos.supervisor]
+can_spawn = true
+dispatch_tasks = false
+watchdog = false
+control_handle = "supervisor:role:cos"
+
+[roles.lead]
+ui_order = 0
+
+[agents.release-steward]
+ui_order = 50
+"#,
+    )
+    .unwrap();
+
+    let u = Ui::start_cfg("custom_agent_types.db", |mut c| {
+        c.poll_ms = 15;
+        c.config_path = Some(cfg_path.clone());
+        c
+    })
+    .await;
+
+    // Registered types dynamically include config entries ordered by `ui_order`.
+    let list0 = u.req("GET", "/api/agents", None, 200).await;
+    let roles0: Vec<&str> =
+        list0["roles"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(roles0[0], "cos", "cos (ui_order=-10) should sort first: {roles0:?}");
+    assert_eq!(roles0[1], "lead", "lead (ui_order=0) should sort second: {roles0:?}");
+    assert_eq!(roles0[2], "release-steward", "release-steward (ui_order=50) third: {roles0:?}");
+    let cos_meta = list0["agent_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "cos")
+        .expect("cos in agent_types");
+    assert_eq!(cos_meta["supervisor"], true);
+    assert_eq!(cos_meta["builtin"], false);
+    assert_eq!(cos_meta["ui_order"], -10);
+
+    // Create custom `cos` and nested `cos/workflow-auditor` actors, plus a `worker`.
+    let c_cos = u
+        .req(
+            "POST",
+            "/api/agents",
+            Some(&json!({ "id": "cos", "role": "cos", "display_name": "Chief of Staff" }).to_string()),
+            201,
+        )
+        .await;
+    assert_eq!(c_cos["agent"]["spec"]["role"], "cos");
+    assert!(c_cos["agent"]["tags"].as_array().unwrap().iter().any(|t| t == "role:cos"));
+
+    let c_aud = u
+        .req(
+            "POST",
+            "/api/agents",
+            Some(&json!({ "id": "auditor-1", "role": "cos/workflow-auditor" }).to_string()),
+            201,
+        )
+        .await;
+    assert_eq!(c_aud["agent"]["spec"]["role"], "cos/workflow-auditor");
+    assert!(c_aud["agent"]["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t == "role:cos/workflow-auditor"));
+
+    u.req(
+        "POST",
+        "/api/agents",
+        Some(&json!({ "id": "alpha-worker", "role": "worker" }).to_string()),
+        201,
+    )
+    .await;
+
+    // GET /api/agents orders `cos` before `alpha-worker` via `ui_order` and exposes the nested type.
+    let list1 = u.req("GET", "/api/agents", None, 200).await;
+    let ids: Vec<&str> = list1["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert_eq!(ids[0], "cos", "expected cos first by ui_order: {ids:?}");
+    let roles1: Vec<&str> =
+        list1["roles"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert!(roles1.contains(&"cos/workflow-auditor"), "{roles1:?}");
+
+    // When no supervisor is live, control events fall back to configured `control_handle`.
+    let stop_offline = u.req("POST", "/api/agents/auditor-1/stop", Some("{}"), 202).await;
+    assert_eq!(stop_offline["event"]["target"], "supervisor:role:cos");
+
+    // Mark both `alpha-worker` and `cos` live; `cos` wins supervisor selection and `/api/workers`
+    // accepts nested `cos/workflow-auditor` with a child-id-safe principal prefix.
+    for id in ["alpha-worker", "cos"] {
+        impromptu_swarm::touch_actor_heartbeat_online_if(&u.store, id, || true);
+    }
+    let spawned = u
+        .req(
+            "POST",
+            "/api/workers",
+            Some(&json!({ "role": "cos/workflow-auditor" }).to_string()),
+            202,
+        )
+        .await;
+    assert_eq!(spawned["role"], "cos/workflow-auditor");
+    assert_eq!(spawned["principal"], "worker1");
+    assert_eq!(spawned["event"]["target"], "supervisor:cos");
+
+    // PATCH accepts switching to another valid custom type and rejects malformed types.
+    let patched = u
+        .req(
+            "PATCH",
+            "/api/agents/auditor-1",
+            Some(&json!({ "role": "release-steward" }).to_string()),
+            200,
+        )
+        .await;
+    assert_eq!(patched["agent"]["spec"]["role"], "release-steward");
+    let orig = format!("http://{}", u.addr);
+    let bad_patch = u
+        .http(
+            "PATCH",
+            "/api/agents/auditor-1",
+            &[("Origin", &orig), ("Content-Type", "application/json")],
+            Some(r#"{"role":"Bad/Type"}"#),
+        )
+        .await;
+    assert_eq!(bad_patch.status, 400);
+
+    u.end().await;
+}
+
+#[tokio::test]
+async fn models_catalog_exposes_effective_buckets_context_tiers_etag_304_and_gzip() {
+    use impromptu_models::{ensure_model_tables, model_from_json, upsert_models_for_provider};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("catalog_etag.toml");
+    std::fs::write(
+        &cfg_path,
+        "[plugins.models]\nenabled = true\n[models]\ndefault = \"alpha-pro\"\n",
+    )
+    .unwrap();
+
+    let u = Ui::start_cfg("cat_etag.db", move |mut c| {
+        c.poll_ms = 15;
+        c.hot_reload = false;
+        c.config_path = Some(cfg_path);
+        c
+    })
+    .await;
+    let now = epoch_ms();
+    let caller = impromptu_store::Caller::new("models-catalog-test");
+    ensure_model_tables(&u.store).unwrap();
+    let m = model_from_json(&json!({
+        "id": "alpha-pro",
+        "provider": "alpha",
+        "tier": "flagship",
+        "display_name": "Alpha Pro",
+        "status": "ready",
+        "available": true,
+        "bucket_id": "alpha-primary",
+        "surface": "api",
+        "max_tokens": 1_000_000,
+        "meta": {
+            "bucket_key": "alpha:api:alpha-primary",
+            "effective_bucket_keys": ["alpha:api:alpha-primary", "slot:alpha-shared"],
+            "context_tiers": [
+                {
+                    "tier": "standard",
+                    "max_input_tokens": 200_000,
+                    "cutoff_tokens": 200_000
+                },
+                {
+                    "tier": "long",
+                    "max_input_tokens": 1_000_000,
+                    "cutoff_tokens": 200_000
+                }
+            ]
+        }
+    }))
+    .unwrap();
+    upsert_models_for_provider(&u.store, &caller, "alpha", &[m], now).unwrap();
+
+    // Seed 300 additional models (both available and unavailable) with source_links to verify
+    // default `/api/models/catalog?include_unavailable=true` stays < 100 KB at ~300-model scale.
+    let bulk: Vec<_> = (0..300)
+        .map(|i| {
+            model_from_json(&json!({
+                "id": format!("alpha-model-{i:03}"),
+                "provider": "alpha-bulk",
+                "tier": if i % 3 == 0 { "flagship" } else { "usable" },
+                "display_name": format!("Alpha Model {i}"),
+                "status": if i % 2 == 0 { "ready" } else { "blocked" },
+                "available": i % 2 == 0,
+                "bucket_id": format!("pool-{}", i % 8),
+                "surface": "api",
+                "meta": {
+                    "bucket_key": format!("alpha:api:pool-{}", i % 8),
+                    "source_links": [
+                        { "label": "Console", "url": format!("https://console.example.com/model/{i}/long/provenance/path") },
+                        { "label": "Docs", "url": format!("https://docs.example.com/model/{i}/spec/details") }
+                    ]
+                }
+            }))
+            .unwrap()
+        })
+        .collect();
+    upsert_models_for_provider(&u.store, &caller, "alpha-bulk", &bulk, now).unwrap();
+
+    let extract_etag = |headers: &str| -> String {
+        headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("etag").then(|| v.trim().to_string())
+            })
+            .expect("expected ETag header")
+    };
+
+    let r1 = raw_http(u.addr, "GET", "/api/models/catalog", &[], None).await;
+    assert_eq!(r1.status, 200);
+    assert!(r1.bytes.len() < 100 * 1024, "catalog payload exceeded 100 KB: {}", r1.bytes.len());
+    let r_all =
+        raw_http(u.addr, "GET", "/api/models/catalog?include_unavailable=true", &[], None).await;
+    assert_eq!(r_all.status, 200);
+    assert!(
+        r_all.bytes.len() < 100 * 1024,
+        "include_unavailable catalog payload exceeded 100 KB at 300 models: {}",
+        r_all.bytes.len()
+    );
+    let v_all: Value = serde_json::from_slice(&r_all.bytes).unwrap();
+    let sample_m = v_all["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "alpha-model-000")
+        .unwrap();
+    assert!(sample_m.get("source_links").is_none(), "default catalog omits source_links");
+    assert_eq!(sample_m["sources"], json!(["models"]), "default catalog preserves sources");
+    let r_full = raw_http(u.addr, "GET", "/api/models/catalog?detail=full", &[], None).await;
+    assert_eq!(r_full.status, 200);
+    let v_full: Value = serde_json::from_slice(&r_full.bytes).unwrap();
+    let full_m = v_full["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "alpha-model-000")
+        .unwrap();
+    assert_eq!(full_m["source_links"].as_array().map(Vec::len), Some(2));
+    let h1 = r1.headers.to_ascii_lowercase();
+    assert!(h1.contains("cache-control: no-cache"), "headers:\n{}", r1.headers);
+    assert!(h1.contains("vary:") && h1.contains("accept-encoding"), "headers:\n{}", r1.headers);
+    let etag1 = extract_etag(&r1.headers);
+    let v1: Value = serde_json::from_slice(&r1.bytes).unwrap();
+    assert!(v1.get("quota_buckets").is_none());
+    assert!(v1.get("usage_summary").is_none());
+    assert!(v1.get("series").is_none());
+
+    let alpha = v1["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "alpha-pro")
+        .expect("alpha-pro in catalog");
+    assert_eq!(
+        alpha["effective_bucket_keys"],
+        json!(["alpha:api:alpha-primary", "slot:alpha-shared"])
+    );
+    assert_eq!(alpha["context_tiers"].as_array().map(Vec::len), Some(2));
+    assert!(alpha.get("slot_telemetry").is_none());
+    assert!(alpha.get("aggregate_samples").is_none());
+
+    // Matching If-None-Match -> 304 Not Modified with empty body.
+    let r304 =
+        raw_http(u.addr, "GET", "/api/models/catalog", &[("If-None-Match", &etag1)], None).await;
+    assert_eq!(r304.status, 304);
+    assert!(r304.bytes.is_empty(), "304 body must be empty, got {} bytes", r304.bytes.len());
+
+    // Accept-Encoding: gzip works and compresses payload.
+    let rgz =
+        raw_http(u.addr, "GET", "/api/models/catalog", &[("Accept-Encoding", "gzip")], None).await;
+    assert_eq!(rgz.status, 200);
+    assert!(rgz.headers.to_ascii_lowercase().contains("content-encoding: gzip"));
+    assert!(rgz.bytes.len() < r1.bytes.len());
+
+    // Mutating effective_bucket_keys rotates ETag and returns 200 even with stale If-None-Match.
+    let m2 = model_from_json(&json!({
+        "id": "alpha-pro",
+        "provider": "alpha",
+        "tier": "flagship",
+        "display_name": "Alpha Pro",
+        "status": "ready",
+        "available": true,
+        "bucket_id": "alpha-primary",
+        "surface": "api",
+        "meta": {
+            "bucket_key": "alpha:api:alpha-primary",
+            "effective_bucket_keys": [
+                "alpha:api:alpha-primary",
+                "slot:alpha-shared",
+                "slot:alpha-backup"
+            ]
+        }
+    }))
+    .unwrap();
+    upsert_models_for_provider(&u.store, &caller, "alpha", &[m2], now + 1000).unwrap();
+
+    let r2 =
+        raw_http(u.addr, "GET", "/api/models/catalog", &[("If-None-Match", &etag1)], None).await;
+    assert_eq!(r2.status, 200);
+    let etag2 = extract_etag(&r2.headers);
+    assert_ne!(etag2, etag1, "ETag must rotate when effective_bucket_keys changes");
+    let v2: Value = serde_json::from_slice(&r2.bytes).unwrap();
+    let alpha2 = v2["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "alpha-pro")
+        .unwrap();
+    assert_eq!(
+        alpha2["effective_bucket_keys"],
+        json!(["alpha:api:alpha-primary", "slot:alpha-shared", "slot:alpha-backup"])
+    );
+
+    u.end().await;
+}
+
+#[tokio::test]
+async fn agent_stop_and_resume_lifecycle_preflight_idempotency_and_pause() {
+    use impromptu_store::{format_state_node_id, human_caller, Caller, NodePutReq};
+    use impromptu_swarm::{
+        actor_patch_meta, actor_upsert_host_spawn, mark_actor_offline, ActorUpsertReq,
+        DispatchLedger, TaskDispatchRecord, META_MANUALLY_STOPPED, PARKED_STAGE_CANARY,
+        PARKED_STAGE_STOPPED, STATE_TASK_DISPATCH_PAUSE, STATE_TASK_DISPATCH_STATE,
+    };
+
+    let u = Ui::start_cfg("store_agent_lifecycle.db", |mut c| {
+        c.stale_after_secs = 60;
+        c.poll_ms = 15;
+        c
+    })
+    .await;
+    upsert_agent(&u.store, "lead", "lead", None, None, None);
+    upsert_agent(&u.store, "standing-w", "worker", None, None, None);
+
+    // Standing worker: stop & resume emit supervisor control events (resume reuses agent.start).
+    let st_stop = u
+        .req("POST", "/api/agents/standing-w/stop", Some(r#"{"reason":"pause work"}"#), 202)
+        .await;
+    assert_eq!(st_stop["ephemeral"], false);
+    assert_eq!(st_stop["event"]["kind"], "agent.stop");
+    assert_eq!(st_stop["event"]["target"], "supervisor:lead");
+    assert_eq!(st_stop["event"]["payload"]["reason"], "pause work");
+
+    let st_resume = u.req("POST", "/api/agents/standing-w/resume", Some("{}"), 202).await;
+    assert_eq!(st_resume["ephemeral"], false);
+    assert_eq!(st_resume["event"]["kind"], "agent.start");
+    assert_eq!(st_resume["event"]["target"], "supervisor:lead");
+    assert_eq!(st_resume["event"]["payload"]["resume"], true);
+    assert_eq!(st_resume["paused"], false);
+
+    // Unauthorized caller (non-human agent) is rejected on both stop and resume.
+    let orig = format!("http://{}", u.addr);
+    for act in ["stop", "resume"] {
+        let denied = u
+            .http(
+                "POST",
+                &format!("/api/agents/standing-w/{act}"),
+                &[
+                    ("Origin", &orig),
+                    ("Content-Type", "application/json"),
+                    ("X-Impromptu-Principal", "agent:standing-w"),
+                ],
+                Some("{}"),
+            )
+            .await;
+        assert_eq!(denied.status, 403, "agent caller must be denied /{act}: {}", denied.body());
+    }
+
+    // Missing / malformed principal handling.
+    u.chk("POST /api/agents/bad:id/resume {} -> 400 ;; POST /api/agents/missing-w/resume {} -> 404")
+        .await;
+
+    let lead = Caller::new("lead");
+    let put_task = |id: &str, tags: Vec<&str>, body: Value| {
+        u.store
+            .node_put(
+                &lead,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: tags.into_iter().map(str::to_string).collect(),
+                    body,
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+
+    // Terminal & handed-off ephemeral workers reject stale stop and resume with 409.
+    for (tid, wid, status) in [
+        ("t-done", "worker-t-done", "done"),
+        ("t-cancel", "worker-t-cancel", "cancelled"),
+        ("t-arch", "worker-t-arch", "archived"),
+        ("t-rev", "worker-t-rev", "in_review"),
+        ("t-app", "worker-t-app", "approved"),
+    ] {
+        let stag = format!("status:{status}");
+        put_task(
+            tid,
+            vec!["task", &stag],
+            json!({ "title": tid, "status": status, "dispatched_worker": wid, "auto_dispatched": true }),
+        );
+        for act in ["stop", "resume"] {
+            let r = u.req("POST", &format!("/api/agents/{wid}/{act}"), Some("{}"), 409).await;
+            assert!(
+                r["error"].as_str().unwrap_or("").contains(status),
+                "expected {status} in 409 for {wid}/{act}: {r}"
+            );
+        }
+    }
+
+    // Already-stopped ephemeral worker: duplicate POST /stop returns 200 idempotently with no event.
+    put_task(
+        "t-stopped",
+        vec!["task", "status:blocked", "parked"],
+        json!({
+            "title": "Stopped task",
+            "status": "blocked",
+            "parked_stage": PARKED_STAGE_STOPPED,
+            "parked_reason": "Stopped by human:owner",
+            "dispatched_worker": "worker-t-stopped",
+            "auto_dispatched": true,
+        }),
+    );
+    let stopped_caller = Caller::new("worker-t-stopped");
+    actor_upsert_host_spawn(
+        &u.store,
+        &stopped_caller,
+        ActorUpsertReq {
+            id: Some("worker-t-stopped".into()),
+            tags: vec!["role:worker".into(), "ephemeral".into(), "ephemeral_for:t-stopped".into()],
+            meta: Some(json!({ "ephemeral": true, "ephemeral_for": "t-stopped" })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    mark_actor_offline(&u.store, "worker-t-stopped");
+    actor_patch_meta(
+        &u.store,
+        &stopped_caller,
+        "worker-t-stopped",
+        [(META_MANUALLY_STOPPED.into(), Some(json!(true)))],
+        None,
+    )
+    .unwrap();
+    let mut ledger = DispatchLedger::default();
+    ledger.tasks.insert(
+        "t-stopped".into(),
+        TaskDispatchRecord {
+            parked: true,
+            last_worker: Some("worker-t-stopped".into()),
+            ..Default::default()
+        },
+    );
+    let ledger_id = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
+    u.store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(ledger_id),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ledger).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let seq_before = u.store.head_seq().unwrap();
+    let dup_stop = u.req("POST", "/api/agents/worker-t-stopped/stop", Some("{}"), 200).await;
+    assert_eq!(dup_stop["already_in_state"], true);
+    assert!(dup_stop["event"].is_null());
+    assert_eq!(u.store.head_seq().unwrap(), seq_before);
+
+    // Reaped ephemeral worker on a canary-parked task with submitted_cl reports resume_stage=canary.
+    put_task(
+        "t-canary",
+        vec!["task", "status:blocked", "parked", "circuit-open"],
+        json!({
+            "title": "Canary parked",
+            "status": "blocked",
+            "parked_stage": PARKED_STAGE_CANARY,
+            "submitted_cl": 987654,
+            "dispatched_workers": ["worker-t-canary"],
+            "auto_dispatched": true,
+        }),
+    );
+    let can_res = u.req("POST", "/api/agents/worker-t-canary/resume", Some("{}"), 202).await;
+    assert_eq!(can_res["ephemeral"], true);
+    assert_eq!(can_res["task_id"], "t-canary");
+    assert_eq!(can_res["resume_stage"], "canary");
+    assert_eq!(can_res["event"]["kind"], "agent.start");
+    assert_eq!(can_res["event"]["payload"]["resume"], true);
+
+    // Active global operator pause is surfaced honestly on resume.
+    let pause_id = format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE).unwrap();
+    u.store
+        .node_put(
+            &human_caller(),
+            NodePutReq {
+                id: Some(pause_id),
+                tags: vec!["state".into()],
+                body: json!({ "paused": true, "reason": "maintenance window" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let paused_res = u.req("POST", "/api/agents/worker-t-stopped/resume", Some("{}"), 202).await;
+    assert_eq!(paused_res["paused"], true);
+    assert_eq!(paused_res["paused_by_external_override"], true);
+    assert_eq!(paused_res["pause_reason"], "maintenance window");
+    assert!(
+        paused_res["warning"].as_str().unwrap_or("").contains("maintenance window"),
+        "expected pause warning: {paused_res}"
+    );
+
+    u.end().await;
+}
+
+#[tokio::test]
+async fn role_pool_stop_resume_and_delete_endpoints() {
+    use impromptu_store::{format_state_node_id, human_caller, Caller, NodePutReq};
+    use impromptu_swarm::{actor_upsert_host_spawn, ActorUpsertReq, STATE_TASK_DISPATCH_PAUSE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("live_swarm.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"# preserve me
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+default_worker_role = "worker"
+
+[agents.reviewer.config]
+model = "m-rev"
+
+[deploy.lead]
+type = "lead"
+principal = "lead"
+lifecycle = "standing"
+
+[deploy.reviewer]
+type = "reviewer"
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 4
+workspace_mode = "inherit"
+
+[deploy.worker]
+type = "worker"
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 4
+workspace_mode = "none"
+"#,
+    )
+    .unwrap();
+    let cp = cfg_path.clone();
+    let u = Ui::start_cfg("role_pool_lifecycle.db", move |mut c| {
+        c.config_path = Some(cp);
+        c.stale_after_secs = 120;
+        c.poll_ms = 15;
+        c
+    })
+    .await;
+    upsert_agent(&u.store, "lead", "lead", None, None, None);
+    let rev_caller = Caller::new("reviewer-t-1");
+    actor_upsert_host_spawn(
+        &u.store,
+        &rev_caller,
+        ActorUpsertReq {
+            id: Some("reviewer-t-1".into()),
+            tags: vec!["role:reviewer".into(), "ephemeral".into(), "pool:reviewer".into()],
+            endpoints: Some(vec!["proc://reviewer-t-1".into()]),
+            spec: Some(json!({ "role": "reviewer", "model": "m-rev" })),
+            meta: Some(json!({ "ephemeral": true, "pool_role": "reviewer", "active_turn": true })),
+            ..Default::default()
+        },
+        &["role:reviewer".into()],
+    )
+    .unwrap();
+
+    let orig = format!("http://{}", u.addr);
+    // Auth: non-human agent and untrusted provenance fail closed with 403.
+    for (method, path, body) in [
+        ("POST", "/api/roles/pools/reviewer/stop", Some("{}")),
+        ("POST", "/api/roles/pools/reviewer/resume", Some("{}")),
+        ("POST", "/api/roles/pools/reviewer/start", Some("{}")),
+        ("DELETE", "/api/roles/pools/reviewer", None),
+    ] {
+        let agent_denied = u
+            .http(
+                method,
+                path,
+                &[("Origin", &orig), ("Content-Type", "application/json"), ("X-Impromptu-Principal", "agent:reviewer-t-1")],
+                body,
+            )
+            .await;
+        assert_eq!(agent_denied.status, 403, "{method} {path}: {}", agent_denied.body());
+        let untrusted = u
+            .http(
+                method,
+                path,
+                &[("Origin", &orig), ("Content-Type", "application/json"), ("x-impromptu-provenance", "untrusted_data")],
+                body,
+            )
+            .await;
+        assert_eq!(untrusted.status, 403, "{method} {path}: {}", untrusted.body());
+    }
+
+    // Invalid action / role / standing / unknown fields fail closed.
+    assert_eq!(u.http("POST", "/api/roles/pools/reviewer/bogus", &[("Origin", &orig), ("Content-Type", "application/json")], Some("{}")).await.status, 404);
+    assert_eq!(u.http("POST", "/api/roles/pools/reviewer/stop", &[("Origin", &orig), ("Content-Type", "application/json")], Some(r#"{"extra":1}"#)).await.status, 400);
+    assert_eq!(u.http("POST", "/api/roles/pools/lead/stop", &[("Origin", &orig), ("Content-Type", "application/json")], Some("{}")).await.status, 409);
+    assert_eq!(u.http("POST", "/api/roles/pools/ghost/stop", &[("Origin", &orig), ("Content-Type", "application/json")], Some("{}")).await.status, 404);
+    assert_eq!(u.http("DELETE", "/api/roles/pools/lead", &[("Origin", &orig)], None).await.status, 409);
+
+    // Stop active reviewer pool -> 202, persists stop latch, emits agent.stop to active instance.
+    let stop1 = u.req("POST", "/api/roles/pools/reviewer/stop", Some(r#"{"reason":"pause reviews"}"#), 202).await;
+    assert_eq!(stop1["principal"], "pool:reviewer");
+    assert_eq!(stop1["stopped"], true);
+    assert_eq!(stop1["already_in_state"], false);
+    assert_eq!(stop1["stopped_principals"], json!(["reviewer-t-1"]));
+    assert_eq!(stop1["events"][0]["kind"], "agent.stop");
+    assert_eq!(stop1["events"][0]["target"], "supervisor:lead");
+    assert_eq!(stop1["events"][0]["payload"]["principal"], "reviewer-t-1");
+
+    // Duplicate stop is idempotent (200, no duplicate agent.stop event).
+    let stop2 = u.req("POST", "/api/roles/pools/reviewer/stop", Some("{}"), 200).await;
+    assert_eq!(stop2["already_in_state"], true);
+    assert_eq!(stop2["events"], json!([]));
+
+    // Resume while global operator pause is active clears pool latch and surfaces honest warning.
+    let pause_id = format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE).unwrap();
+    u.store
+        .node_put(
+            &human_caller(),
+            NodePutReq {
+                id: Some(pause_id),
+                tags: vec!["state".into()],
+                body: json!({ "paused": true, "reason": "freeze" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let res1 = u.req("POST", "/api/roles/pools/reviewer/resume", Some("{}"), 200).await;
+    assert_eq!(res1["stopped"], false);
+    assert_eq!(res1["already_in_state"], false);
+    assert_eq!(res1["paused"], true);
+    assert_eq!(res1["paused_by_external_override"], true);
+    assert!(res1["warning"].as_str().unwrap_or("").contains("freeze"));
+    let res2 = u.req("POST", "/api/roles/pools/reviewer/start", Some("{}"), 200).await;
+    assert_eq!(res2["action"], "resume");
+    assert_eq!(res2["already_in_state"], true);
+
+    // Delete active pool requires force=true (409 -> 200), stops active instance, keeps sibling config.
+    let conflict = u.http("DELETE", "/api/roles/pools/reviewer", &[("Origin", &orig)], None).await;
+    assert_eq!(conflict.status, 409, "{}", conflict.body());
+    let del = u.req("DELETE", "/api/roles/pools/reviewer?force=true", None, 200).await;
+    assert_eq!(del["deleted"], true);
+    assert_eq!(del["was_active"], true);
+    assert_eq!(del["stopped_principals"], json!(["reviewer-t-1"]));
+    assert_eq!(del["events"][0]["kind"], "agent.stop");
+    let remaining: Vec<&str> = del["snapshot"]["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["role"].as_str())
+        .collect();
+    assert_eq!(remaining, vec!["worker"]);
+    let text = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(text.contains("# preserve me") && text.contains("[agents.reviewer.config]") && text.contains("[deploy.worker]"));
+    assert!(!text.contains("[deploy.reviewer]"));
+    assert_eq!(u.http("DELETE", "/api/roles/pools/reviewer", &[("Origin", &orig)], None).await.status, 404);
+
+    // Read-only config still allows stop/resume in Store, while rejecting delete with 403.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let ro_stop = u.req("POST", "/api/roles/pools/worker/stop", Some("{}"), 200).await;
+        assert_eq!(ro_stop["stopped"], true);
+        let ro_del = u.http("DELETE", "/api/roles/pools/worker", &[("Origin", &orig)], None).await;
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(ro_del.status, 403, "{}", ro_del.body());
+    }
+
+    u.end().await;
 }

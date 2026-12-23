@@ -46,20 +46,23 @@ pub use backend::{
     opt_trimmed_str, resolve_op_status, resolve_put_node_owner, sha256_hex_json,
     stamp_ops_for_caller, table_event_payload, table_event_target, tags_match_query,
     validate_boot_id, validate_canonical_principal, validate_client_op_id, validate_commit_inputs,
-    validate_edge_kind, validate_id, validate_non_empty, validate_request_hash,
+    validate_edge_kind, validate_id, validate_non_empty, validate_put_edge_kind,
+    validate_request_hash,
     validate_snapshot_reads, validate_store_relative_path, Caller, ClockFn, CommitError,
-    CommitMeta, CommitOp, CommitResult, Edge, Handle, Node, NodePutReq, NodeQuery, NodeTagEntry,
-    OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord, Precondition,
-    StoreBackend, StoreEvent, StoreEventKind, StoreFileAction, StoreFileResult, StoreRead,
-    StoreReadResult, StoreSnapshot, StoreSyncMeta, TagCount, DEFAULT_AGENT_PRINCIPAL,
+    CommitMeta, CommitOp, CommitResult, Edge, Handle, IncomingSummary, IncomingSummarySpec,
+    IncomingTreeItem, IncomingTreeQuery, IncomingTreeResult, Node, NodePutReq, NodeQuery,
+    NodeTagEntry, OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord,
+    OutEdgeTargetFilter, Precondition, StoreBackend, StoreEvent, StoreEventKind, StoreFileAction,
+    StoreFileResult, StoreRead, StoreReadResult, StoreSnapshot, StoreSyncMeta, TagCount,
+    TagExclusion, TaggedPageItem, TaggedPageQuery, TaggedPageResult, DEFAULT_AGENT_PRINCIPAL,
     DEFAULT_HUMAN_ID, DEFAULT_HUMAN_PRINCIPAL, DEFAULT_STORE_POLL_MS, MAX_CLIENT_OP_ID_LEN,
     MAX_SNAPSHOT_READS, MAX_STORE_FILE_ACTION_BYTES, MAX_TAG_LEN, OMITTED_ACTOR,
     OP_DEDUPE_MAX_OUTCOME_BYTES, OP_DEDUPE_MAX_ROWS, OP_DEDUPE_PRUNE_BATCH, OP_DEDUPE_TTL_MS,
     STORE_PRINCIPAL,
 };
 pub use daemon::{
-    canonical_store_path_str, ensure_store_daemon, ensure_store_daemon_with_roots, is_noop_target,
-    register_store_daemon_command,
+    canonical_store_path_str, ensure_store_daemon, ensure_store_daemon_for_target,
+    ensure_store_daemon_with_roots, is_noop_target, register_store_daemon_command,
     open_store_path, open_store_target, resolve_shared_store_lock_path,
     resolve_shared_store_pid_path, resolve_shared_store_socket_path, resolve_ui_discovery_path,
     SharedStoreServer, StorePeerEndpoint,
@@ -71,9 +74,13 @@ pub use hooks::{
 };
 pub use memory::{in_memory_store, MemoryBackend, MemoryStoreOpener};
 pub use orm::{
-    validate_sql_ident, ColDef, ColSpec, ColType, DeletedRowRef, Filter, FilterOp, FromSqlVal,
-    IndexDef, IndexSpec, OrderBy, RowData, SqlVal, StoreRecord, TableQuery, TableRowResult,
-    TableSchema, TableSpec, VersionedRow, is_builtin_store_table,
+    is_builtin_store_table, validate_node_kind, validate_non_empty_edge_kind, validate_sql_ident,
+    ActorHandleKind, ColDef, ColSpec, ColType, DeletedRowRef, EdgeBackfillReport, EdgeBackfillRule,
+    EdgeKind, EdgeSchema, FieldType, Filter, FilterOp, FromSqlVal, GRAPH_KIND_PATTERN,
+    GraphSchemaProvider, GraphSchemaRegistry, IndexDef, IndexSpec, MAX_GRAPH_KIND_LEN, NodeKind,
+    NodeSchema, OrderBy,
+    RowData, SqlVal, StoreRecord, TableQuery, TableRowResult, TableSchema, TableSpec, TypedEdge,
+    TypedEdgeRecord, TypedNode, VersionedNode, VersionedRow,
 };
 pub use plugin_bridge::{
     ensure_plugin_tables, exec_store_table_rpc, extract_store_table_and_write, row_to_json,
@@ -111,8 +118,9 @@ pub use rpc_server::{
     build_authoritative_store, build_authoritative_store_for_session, build_store_registry,
     build_store_registry_with_auth, connect_in_process_authenticated_for_test,
     connect_in_process_for_test, run_stdio_store_server, run_unix_store_server,
-    run_unix_store_server_with_opts, MemoryStoreServerOpener, OpenedStore, SharedStoreOpener,
-    StoreServerAuth, StoreServerOpener, StoreSessionAuth, UnixStoreServerOpts, STORE_AUTH_SCOPE_ENV,
+    run_unix_store_server_with_opts, MemoryStoreServerOpener, OpenedStore, SessionReadPolicy,
+    SharedStoreOpener, StoreServerAuth, StoreServerOpener, StoreSessionAuth, UnixStoreServerOpts,
+    STORE_AUTH_SCOPE_ENV,
 };
 pub use scratch::{
     simulate_scratch_commit, NodeUpdateDiff, ScratchCommitRequest, ScratchCommitResponse,
@@ -126,7 +134,8 @@ pub use sqlite::{
 };
 pub use sqlite_util::{ensure_sqlite_parent_dir, retry_sqlite_busy, sq, sqlite_wal_init_sql};
 pub use store::{
-    commit_fresh_numbered, commit_fresh_numbered_result, human_caller, next_numbered_id,
+    backfill_typed_edges, commit_fresh_numbered, commit_fresh_numbered_result, human_caller,
+    next_numbered_id,
     query_recent_nodes, resolve_store_db_path, store_caller, store_emit_func, validate_identifier,
     is_ephemeral_temp_target, EphemeralStore, EphemeralStoreDir, EphemeralStoreMode, NoopBackend,
     Store, StoreError, StoreOpener, StoreTarget,

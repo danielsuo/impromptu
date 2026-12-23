@@ -3,8 +3,8 @@
 use super::inproc::{caller_principal_from_ctx, ForkedInproc};
 use super::launch::clean_opt_list;
 use super::types::{
-    AgentListArgs, AgentReloadArgs, AgentSendArgs, AgentSpawnArgs, AgentStartArgs, AgentStopArgs,
-    ChildSpec,
+    normalize_opt_allowed_peers, AgentListArgs, AgentReloadArgs, AgentSendArgs, AgentSpawnArgs,
+    AgentStartArgs, AgentStopArgs, ChildSpec,
 };
 use super::uri::{parse_emit_scheme, parse_target_uri, validate_endpoint_uri, ParsedTargetUri};
 use super::{
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::process::{opt_trimmed, validate_child_id};
 use impromptu_core::{Context, Event, Func, Output};
-use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, DoorClass, FuncToolExt};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -30,7 +30,7 @@ pub(super) fn register_spawn_tools(h: &SpawnHandle, ctx: &mut Context) {
     ctx.tool(impromptu_core::annotate_contract(
         Func::tool_typed_with_door::<AgentSpawnArgs, _, _>(
             "agent_spawn",
-            "Spawn or register an actor whose topology is inferred from its target URI (inproc://, proc://, stdio://, unix://, http(s)://, ui://, or registered remote scheme).",
+            "Spawn or register a child actor only when isolation or genuine parallelism warrants it (single-agent execution is the default for focused single-concern tasks). Set explicit effort (low/medium/high), token_job, and minimal allowed_peers.",
             DoorClass::OneWay,
             move |args, inp| {
                 let h = h1.clone();
@@ -162,13 +162,9 @@ fn register_send_and_list_tools(h: &SpawnHandle, ctx: &mut Context) {
             move |args, _| {
                 let h = h6.clone();
                 async move {
-                    let items = h.list(
-                        args.scheme.as_deref(),
-                        args.include_stopped.unwrap_or(false),
-                    );
-                    Ok(Output::text(
-                        json!({ "agents": items, "count": items.len() }).to_string(),
-                    ))
+                    let items =
+                        h.list(args.scheme.as_deref(), args.include_stopped.unwrap_or(false));
+                    Ok(Output::text(json!({ "agents": items, "count": items.len() }).to_string()))
                 }
             },
         ));
@@ -194,19 +190,51 @@ impl SpawnHandle {
             Some(pt) => pt.scheme().to_string(),
             None => super::uri::validate_default_scheme(&cfg.default_scheme)?,
         };
-        let custom_cmd =
-            args.cmd.as_ref().is_some_and(|c| !c.is_empty()) || scheme == STDIO_SCHEME;
+        let custom_cmd = args.cmd.as_ref().is_some_and(|c| !c.is_empty()) || scheme == STDIO_SCHEME;
         let is_proc = scheme == PROC_SCHEME;
-        let role = opt_trimmed(args.role.as_deref()).or_else(|| {
+        let mut role = opt_trimmed(args.role.as_deref()).or_else(|| {
             if !custom_cmd && is_proc {
                 Some("worker".into())
             } else {
                 None
             }
         });
-        if let (Some(ref r), Some(ref ext)) = (&role, &cfg.extension) {
-            if !custom_cmd {
-                ext.validate_role(r)?;
+        if !custom_cmd {
+            if let Some(ref r) = role {
+                let caller_role = caller_ctx.and_then(|c| {
+                    c.trusted()
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .and_then(|s| opt_trimmed(Some(s)))
+                });
+                if let Some(ref ext) = cfg.extension {
+                    role = Some(ext.resolve_role_in_scope(caller_role.as_deref(), r)?);
+                } else if let Some(cp) = cfg.config_path.as_deref().filter(|p| p.is_file()) {
+                    let root = impromptu_core::config::load_config_json(cp)?;
+                    if root.get("agents").is_some_and(|v| !v.is_null()) {
+                        let cat = crate::agent_types::AgentCatalog::from_config_root(&root, cp)?;
+                        match cat.resolve_id_in_scope(caller_role.as_deref(), r) {
+                            Ok(resolved) => role = Some(resolved.as_str().to_string()),
+                            Err(crate::agent_types::ScopeResolveError::NotFound(msg)) => {
+                                let req = crate::agent_types::AgentTypeId::parse(r)?;
+                                let cid = caller_role
+                                    .as_deref()
+                                    .map(|cr| {
+                                        crate::agent_types::AgentTypeId::parse(
+                                            &cr.to_ascii_lowercase(),
+                                        )
+                                    })
+                                    .transpose()?;
+                                if !req.is_builtin()
+                                    || !cat.caller_allows_enclosing_type(cid.as_ref(), &req)
+                                {
+                                    return Err(msg);
+                                }
+                            }
+                            Err(e) => return Err(e.into_message()),
+                        }
+                    }
+                }
             }
         }
         let explicit_principal = match opt_trimmed(args.principal.as_deref()) {
@@ -241,12 +269,16 @@ impl SpawnHandle {
             Some(pt) => pt.as_str().to_string(),
             None => format!("{scheme}://{principal}"),
         };
+        let allowed_peers = normalize_opt_allowed_peers(args.allowed_peers, "allowed_peers")?;
         let spec = ChildSpec {
             target,
             principal,
             inproc: args.inproc,
             role,
             model: opt_trimmed(args.model.as_deref()),
+            effort: args.effort,
+            token_job: args.token_job,
+            allowed_peers,
             system_prompt: opt_trimmed(args.system_prompt.as_deref()),
             skills: clean_opt_list(args.skills),
             tools: clean_opt_list(args.tools),
@@ -275,11 +307,29 @@ impl SpawnHandle {
         args: AgentStartArgs,
         caller_ctx: Option<&Context>,
     ) -> Result<Value, String> {
+        self.start_with_resume(args, caller_ctx, None).await
+    }
+
+    #[cfg(feature = "store")]
+    pub(crate) async fn resume_start(
+        &self,
+        args: AgentStartArgs,
+        resume_tape: Option<String>,
+    ) -> Result<Value, String> {
+        self.start_with_resume(args, None, resume_tape).await
+    }
+
+    async fn start_with_resume(
+        &self,
+        args: AgentStartArgs,
+        caller_ctx: Option<&Context>,
+        resume_tape: Option<String>,
+    ) -> Result<Value, String> {
         let (principal, uri_from_principal) = if args.principal.trim().contains("://") {
             let parsed = parse_target_uri(&args.principal)?;
-            let p = parsed.inferred_principal().ok_or_else(|| {
-                format!("cannot infer principal from URI '{}'", parsed.as_str())
-            })?;
+            let p = parsed
+                .inferred_principal()
+                .ok_or_else(|| format!("cannot infer principal from URI '{}'", parsed.as_str()))?;
             (p, Some(parsed.as_str().to_string()))
         } else {
             (validate_child_id(&args.principal)?, None)
@@ -304,9 +354,7 @@ impl SpawnHandle {
                         .as_deref()
                         .is_some_and(|t| parse_emit_scheme(t).as_deref() == Some(STDIO_SCHEME));
                 if !cfg.persistent || !has_boot {
-                    return Err(format!(
-                        "agent '{principal}' not found (use agent_spawn first)"
-                    ));
+                    return Err(format!("agent '{principal}' not found (use agent_spawn first)"));
                 }
                 let def_scheme = super::uri::validate_default_scheme(&cfg.default_scheme)?;
                 ChildSpec {
@@ -319,6 +367,11 @@ impl SpawnHandle {
             }
         };
         apply_start_overrides(&cfg, &principal, &mut spec, args, explicit_target)?;
+        if let Some(tape) = resume_tape.filter(|t| !t.trim().is_empty()) {
+            if !spec.is_custom_cmd() {
+                set_resume_extra_arg(&mut spec.extra_args, tape);
+            }
+        }
         self.spawn_spec_with_ctx(spec, false, caller_ctx).await
     }
 
@@ -334,13 +387,35 @@ impl SpawnHandle {
         let reason = opt_trimmed(args.reason.as_deref()).unwrap_or_else(|| "agent_stop".into());
         let res = self.stop_internal(&principal, delete, &reason, false).await;
         if res.is_ok()
-            && (delete || !matches!(reason.as_str(), "parent_shutdown" | "idle_page_out"))
+            && (delete || !super::stop_reason_preserves_checkpoint(Some(reason.as_str())))
         {
             let state_dir = self.config().state_dir;
             crate::checkpoint::remove_checkpoint_for_principal(state_dir.as_deref(), &principal);
         }
         res
     }
+}
+
+fn set_resume_extra_arg(extra_args: &mut Vec<String>, tape: String) {
+    let mut kept = Vec::with_capacity(extra_args.len() + 2);
+    let mut skip_next = false;
+    for arg in extra_args.drain(..) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--resume" {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--resume=") {
+            continue;
+        }
+        kept.push(arg);
+    }
+    kept.push("--resume".to_string());
+    kept.push(tape);
+    *extra_args = kept;
 }
 
 fn apply_start_overrides(
@@ -366,6 +441,15 @@ fn apply_start_overrides(
     }
     if let Some(m) = opt_trimmed(args.model.as_deref()) {
         spec.model = Some(m);
+    }
+    if let Some(ef) = args.effort {
+        spec.effort = Some(ef);
+    }
+    if let Some(tj) = args.token_job {
+        spec.token_job = Some(tj);
+    }
+    if let Some(ap) = normalize_opt_allowed_peers(args.allowed_peers, "allowed_peers")? {
+        spec.allowed_peers = Some(ap);
     }
     if let Some(sp) = opt_trimmed(args.system_prompt.as_deref()) {
         spec.system_prompt = Some(sp);

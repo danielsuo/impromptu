@@ -475,7 +475,7 @@ async fn handle_drive_inner(state: AppState, kind: DriveKind, req: Request) -> R
 }
 
 async fn get_clients(State(s): State<AppState>, h: HeaderMap) -> Response {
-    if !s.cfg.auth_token.as_deref().is_some_and(|exp| crate::auth::is_request_authenticated(&h, exp)) {
+    if crate::auth::authenticate_request_async(&s, &h).await.is_none() {
         if let Err(e) = s.ui_drive.authorize_turn(&h) { return e.resp(); }
     }
     json_ok(StatusCode::OK, json!({ "ok": true, "tabs": s.ui_drive.list_live_tabs() }))

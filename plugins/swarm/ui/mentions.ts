@@ -1,0 +1,650 @@
+// Direct viewer @mention detection, paired unread-mention rollups, and preserveDom badge sync.
+// Zero DOM globals at module evaluation time so pure Node tests can import safely.
+
+import type { BadgeTone, BadgeVariant, ImpBadge } from '@imp/components/badge.js';
+import { formatRelativeTime } from '@imp/core/format.js';
+import { normalizeChannelParam } from './channel_mute.js';
+import type { GraphMessage } from './graph.js';
+import {
+  type ThreadReadCursor,
+  type ThreadReadMessage,
+  isSelfReplyAuthor,
+  isThreadReplyUnread,
+} from './message_status.js';
+import { extractMentions, isSelfMentionTarget, normalizeUserHandle } from './tokens.js';
+
+export const EMPTY_MENTION_COUNTS: ReadonlyMap<string, number> = new Map();
+export const EMPTY_MENTION_IDS: ReadonlySet<string> = new Set();
+
+const mentionsByCounts = new WeakMap<ReadonlyMap<string, number>, Map<string, number>>();
+const companionBadge = new WeakMap<HTMLElement, ImpBadge>();
+const rowMentionState = new WeakMap<HTMLElement, number>();
+const UNREAD_MENTION_ARIA_PREFIX = 'Unread mention from ';
+
+/** Minimal message fields inspected for direct viewer `@mention` detection. */
+export type MentionableMessage = Pick<
+  ThreadReadMessage,
+  'author' | 'authorKind' | 'pending' | 'status' | 'mentions' | 'body' | 'isAudit'
+>;
+
+/** Clamps a raw numeric count to a non-negative integer bounded by `max`. */
+export function clampUnreadCount(raw: number | undefined, max = Infinity): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 1 || max <= 0) return 0;
+  return Math.min(max, Math.floor(raw));
+}
+
+function capCount(count: number): string {
+  const n = clampUnreadCount(count);
+  return n <= 0 ? '' : n > 99 ? '99+' : String(n);
+}
+
+/** Formats a compact `@`-prefixed mention badge count (`''` when `< 1`, `@99+` cap). */
+export function formatMentionCount(count: number): string {
+  const s = capCount(count);
+  return s ? `@${s}` : '';
+}
+
+/** Formats distinct accessible copy for total unread vs. direct unread mentions (no double-counting). */
+export function formatUnreadSummary(unread: number, mentions = 0): string {
+  const u = clampUnreadCount(unread);
+  if (u <= 0) return '';
+  const m = clampUnreadCount(mentions, u);
+  if (m <= 0) return `${u} unread`;
+  const mp = `${m} unread ${m === 1 ? 'mention' : 'mentions'}`;
+  const other = u - m;
+  return other > 0 ? `${mp}, ${other} other unread` : mp;
+}
+
+/** Returns `true` when a committed, non-audit, non-self message directly mentions `selfId`. */
+export function isDirectSelfMention(msg: MentionableMessage, selfId: string): boolean {
+  if (msg.isAudit || msg.pending || msg.status === 'failed') return false;
+  const self = normalizeUserHandle(selfId) || 'user';
+  if (isSelfReplyAuthor(msg, self)) return false;
+  const list = msg.mentions ?? (msg.body ? extractMentions(msg.body) : undefined);
+  if (!list || list.length === 0) return false;
+  for (let i = 0; i < list.length; i++) {
+    if (isSelfMentionTarget(list[i]!, self)) return true;
+  }
+  return false;
+}
+
+/** Counts unique unread replies directly mentioning `selfId` (at most 1 per message). */
+export function countUnreadThreadMentions(
+  replies: readonly ThreadReadMessage[],
+  cursor: ThreadReadCursor | null | undefined,
+  selfId: string,
+): number {
+  if (!cursor || replies.length === 0) return 0;
+  let count = 0;
+  let seen: Set<string> | null = null;
+  for (let i = 0; i < replies.length; i++) {
+    const r = replies[i]!;
+    if (!isThreadReplyUnread(r, cursor, selfId) || !isDirectSelfMention(r, selfId)) continue;
+    if (replies.length > 1 && r.id) {
+      if (!seen) seen = new Set<string>();
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+    }
+    count++;
+  }
+  return count;
+}
+
+/** Collects IDs of unique unread replies directly mentioning `selfId`. */
+export function collectUnreadReplyMentionIds(
+  replies: readonly ThreadReadMessage[],
+  cursor: ThreadReadCursor | null | undefined,
+  selfId: string,
+): ReadonlySet<string> {
+  if (!cursor || replies.length === 0) return EMPTY_MENTION_IDS;
+  let out: Set<string> | null = null;
+  for (let i = 0; i < replies.length; i++) {
+    const r = replies[i]!;
+    if (r.id && isThreadReplyUnread(r, cursor, selfId) && isDirectSelfMention(r, selfId)) {
+      (out ??= new Set()).add(r.id);
+    }
+  }
+  return out ?? EMPTY_MENTION_IDS;
+}
+
+/** Adds `delta` direct unread mentions to the sidecar map paired with `counts`. */
+export function addUnreadMention(counts: Map<string, number>, key: string, delta: number): void {
+  if (delta <= 0) return;
+  let m = mentionsByCounts.get(counts);
+  if (!m) {
+    m = new Map();
+    mentionsByCounts.set(counts, m);
+  }
+  m.set(key, (m.get(key) ?? 0) + delta);
+}
+
+/** Increments `counts[key]` for an unread message and records its direct mention when applicable. */
+export function addUnreadMessage(
+  counts: Map<string, number>,
+  key: string,
+  msg: ThreadReadMessage,
+  selfId: string,
+): void {
+  counts.set(key, (counts.get(key) ?? 0) + 1);
+  if (isDirectSelfMention(msg, selfId)) addUnreadMention(counts, key, 1);
+}
+
+/** Adds a thread's unread reply count and paired direct-mention count (clamped to `unread`). */
+export function addUnreadReplies(
+  counts: Map<string, number>,
+  key: string,
+  unread: number,
+  replies: readonly ThreadReadMessage[],
+  cursor: ThreadReadCursor | null | undefined,
+  selfId: string,
+): void {
+  if (unread <= 0) return;
+  counts.set(key, (counts.get(key) ?? 0) + unread);
+  if (replies.length > 0) {
+    addUnreadMention(counts, key, Math.min(unread, countUnreadThreadMentions(replies, cursor, selfId)));
+  }
+}
+
+/** Returns the paired per-key unread direct-mention map for an unread `counts` map. */
+export function getUnreadMentions(counts: ReadonlyMap<string, number> | null | undefined): ReadonlyMap<string, number> {
+  return (counts && counts.size > 0 ? mentionsByCounts.get(counts) : undefined) ?? EMPTY_MENTION_COUNTS;
+}
+
+/** Returns `true` when two count maps hold identical key/value pairs. */
+export function sameCountMap(a: ReadonlyMap<string, number>, b: ReadonlyMap<string, number>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) if (b.get(k) !== v) return false;
+  return true;
+}
+
+function setDataFlag(el: HTMLElement, key: string, on: boolean): boolean {
+  if (on) {
+    if (el.dataset[key] === 'true') return false;
+    el.dataset[key] = 'true';
+    return true;
+  }
+  if (!(key in el.dataset)) return false;
+  delete el.dataset[key];
+  return true;
+}
+
+function makeBadge(
+  doc: Document,
+  cls: string,
+  part: string,
+  tone: BadgeTone,
+  variant: BadgeVariant,
+  ariaHidden: boolean,
+): ImpBadge {
+  const b = doc.createElement('imp-badge') as ImpBadge;
+  b.className = cls;
+  b.tone = tone;
+  b.variant = variant;
+  b.size = 'sm';
+  b.dataset['part'] = part;
+  if (ariaHidden) b.setAttribute('aria-hidden', 'true');
+  return b;
+}
+
+function insertBadge(parent: HTMLElement, badge: HTMLElement, before: Element | null, spaced: boolean): void {
+  const doc = parent.ownerDocument;
+  if (before && typeof parent.insertBefore === 'function') {
+    parent.insertBefore(badge, before);
+    if (spaced) parent.insertBefore(doc.createTextNode(' '), before);
+  } else if (spaced) {
+    parent.append(doc.createTextNode(' '), badge);
+  } else {
+    parent.appendChild(badge);
+  }
+}
+
+function syncBadgeText(badge: ImpBadge | null, text: string, aria?: string): boolean {
+  if (!badge) return false;
+  let changed = false;
+  if (text) {
+    if (badge.textContent !== text) { badge.textContent = text; changed = true; }
+    if (aria !== undefined && badge.getAttribute('aria-label') !== aria) {
+      badge.setAttribute('aria-label', aria);
+      changed = true;
+    }
+    if (badge.hidden) { badge.hidden = false; changed = true; }
+  } else {
+    if (!badge.hidden) { badge.hidden = true; changed = true; }
+    if (badge.textContent !== '') { badge.textContent = ''; changed = true; }
+    if (aria !== undefined && badge.getAttribute('aria-label') !== null) {
+      badge.removeAttribute('aria-label');
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** Formatted display & accessibility copy for a feed message's inline thread reply pill. */
+export interface FormattedReplyBar {
+  readonly count: number;
+  readonly unread: number;
+  readonly mentions: number;
+  readonly otherUnread: number;
+  readonly countLabel: string;
+  readonly badgeText: string;
+  readonly mentionBadgeText: string;
+  readonly ariaLabel: string;
+  readonly title: string;
+}
+
+/** Formats total, unread, and direct-mention reply counts for `.swarm-reply-bar`. */
+export function formatReplyBarMeta(
+  msg: Pick<GraphMessage, 'replyCount' | 'replyAuthors' | 'lastReplyAt'>,
+  unreadCount: number,
+  nowMs: number,
+  mentionCount = 0,
+): FormattedReplyBar {
+  const count = clampUnreadCount(msg.replyCount);
+  const unread = clampUnreadCount(unreadCount, count);
+  const mentions = clampUnreadCount(mentionCount, unread);
+  const otherUnread = unread - mentions;
+  const countLabel = count === 1 ? '1 reply' : `${count} replies`;
+  const mentionBadgeText = formatMentionCount(mentions);
+  const badgeText = otherUnread > 0 ? `${capCount(otherUnread)} new` : '';
+  const summary = formatUnreadSummary(unread, mentions);
+  const lastRel = msg.lastReplyAt !== null
+    ? formatRelativeTime(msg.lastReplyAt, { now: nowMs, style: 'short' })
+    : '';
+  const metaParts = [
+    ...(summary ? [summary] : []),
+    ...(msg.replyAuthors.length > 0 ? [`from ${msg.replyAuthors.slice(0, 3).join(', ')}`] : []),
+    ...(lastRel ? [`last reply ${lastRel}`] : []),
+  ];
+  return {
+    count,
+    unread,
+    mentions,
+    otherUnread,
+    countLabel,
+    badgeText,
+    mentionBadgeText,
+    ariaLabel: metaParts.length > 0 ? `Open thread, ${countLabel}, ${metaParts.join(', ')}` : `Open thread, ${countLabel}`,
+    title: metaParts.length > 0 ? `${countLabel} · ${metaParts.join(' · ')}` : '',
+  };
+}
+
+/** Updates a `.swarm-reply-bar` pill's `@M` mention and `N new` unread badges in place. */
+export function updateReplyBarEl(
+  article: HTMLElement,
+  bar: HTMLElement,
+  msg: Pick<GraphMessage, 'replyCount' | 'replyAuthors' | 'lastReplyAt'>,
+  unreadCount: number,
+  nowMs: number,
+  mentionCount = 0,
+): boolean {
+  const fmt = formatReplyBarMeta(msg, unreadCount, nowMs, mentionCount);
+  let changed = false;
+  const countStr = String(fmt.count);
+  const unreadStr = String(fmt.unread);
+  const mentionStr = String(fmt.mentions);
+  if (bar.dataset['replyCount'] !== countStr) { bar.dataset['replyCount'] = countStr; changed = true; }
+  if (bar.dataset['unreadCount'] !== unreadStr) { bar.dataset['unreadCount'] = unreadStr; changed = true; }
+  if (bar.dataset['mentionCount'] !== mentionStr) { bar.dataset['mentionCount'] = mentionStr; changed = true; }
+  changed = setDataFlag(article, 'hasUnread', fmt.unread > 0) || changed;
+  changed = setDataFlag(bar, 'hasUnread', fmt.unread > 0) || changed;
+  changed = setDataFlag(article, 'hasMention', fmt.mentions > 0) || changed;
+  changed = setDataFlag(bar, 'hasMention', fmt.mentions > 0) || changed;
+  const countSpan = bar.querySelector<HTMLElement>(':scope > .swarm-reply-count');
+  if (countSpan && countSpan.textContent !== fmt.countLabel) {
+    countSpan.textContent = fmt.countLabel;
+    changed = true;
+  }
+  let mBadge = bar.querySelector<ImpBadge>(':scope > .swarm-reply-mention');
+  let uBadge = bar.querySelector<ImpBadge>(':scope > .swarm-reply-unread');
+  if (fmt.mentionBadgeText && !mBadge) {
+    mBadge = makeBadge(bar.ownerDocument, 'swarm-reply-mention', 'reply-mention', 'warn', 'solid', true);
+    insertBadge(bar, mBadge, uBadge, true);
+    changed = true;
+  }
+  changed = syncBadgeText(mBadge, fmt.mentionBadgeText) || changed;
+  if (fmt.badgeText && !uBadge) {
+    uBadge = makeBadge(bar.ownerDocument, 'swarm-reply-unread', 'reply-unread', 'accent', 'soft', true);
+    insertBadge(bar, uBadge, null, true);
+    changed = true;
+  }
+  changed = syncBadgeText(uBadge, fmt.badgeText) || changed;
+  if (bar.getAttribute('aria-label') !== fmt.ariaLabel) {
+    bar.setAttribute('aria-label', fmt.ariaLabel);
+    changed = true;
+  }
+  if (fmt.title) {
+    if (bar.title !== fmt.title) { bar.title = fmt.title; changed = true; }
+  } else if (bar.title || bar.hasAttribute('title')) {
+    bar.title = '';
+    bar.removeAttribute('title');
+    changed = true;
+  }
+  return changed;
+}
+
+/** Syncs `data-mentions-self` and `data-unread-mention` (plus unread mention `aria-label`) on a message row. */
+export function syncEntryMentionState(
+  article: HTMLElement,
+  mentionsSelf: boolean,
+  unreadMention: boolean,
+  author: string,
+): boolean {
+  const activeUnread = mentionsSelf && unreadMention;
+  let changed = setDataFlag(article, 'mentionsSelf', mentionsSelf);
+  changed = setDataFlag(article, 'unreadMention', activeUnread) || changed;
+  const curAria = article.getAttribute('aria-label');
+  if (activeUnread) {
+    const want = `${UNREAD_MENTION_ARIA_PREFIX}${author || 'sender'}`;
+    if (curAria !== want) { article.setAttribute('aria-label', want); changed = true; }
+  } else if (curAria?.startsWith(UNREAD_MENTION_ARIA_PREFIX)) {
+    article.removeAttribute('aria-label');
+    changed = true;
+  }
+  return changed;
+}
+
+/** Escapes a message ID for `article.swarm-entry[data-message-id="..."]` lookup. */
+export function escapeMessageAttr(raw: string): string {
+  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(raw)
+    : raw.replace(/["\\]/g, '\\$&');
+}
+
+/** Patches `data-unread-mention` on mounted rows in `prev` or `next` while keeping read `data-mentions-self`. */
+export function syncMountedUnreadMentions(
+  container: { querySelector<E extends Element = Element>(sel: string): E | null },
+  prev: ReadonlySet<string>,
+  next: ReadonlySet<string>,
+  messagesById?: ReadonlyMap<string, { readonly author: string }>,
+): boolean {
+  if (prev.size === 0 && next.size === 0) return false;
+  let changed = false;
+  const find = (id: string) =>
+    container.querySelector<HTMLElement>(`article.swarm-entry[data-message-id="${escapeMessageAttr(id)}"]`);
+  for (const id of next) {
+    const el = find(id);
+    if (!el) continue;
+    const author = messagesById?.get(id)?.author ?? el.dataset['author'] ?? '';
+    if (syncEntryMentionState(el, true, true, author)) changed = true;
+  }
+  for (const id of prev) {
+    if (next.has(id)) continue;
+    const el = find(id);
+    if (!el) continue;
+    if (syncEntryMentionState(el, el.dataset['mentionsSelf'] === 'true', false, '')) changed = true;
+  }
+  return changed;
+}
+
+/** Syncs `swarm.thread` header `@M` mention and `N new` unread badges plus `data-*-count` in place. */
+export function syncThreadUnreadBadge(
+  badge: HTMLElement,
+  wrap: HTMLElement,
+  count: number,
+  format: (n: number) => string,
+  mentions = 0,
+): void {
+  const n = clampUnreadCount(count);
+  const m = clampUnreadCount(mentions, n);
+  const other = n - m;
+  let mBadge = companionBadge.get(badge) ?? null;
+  if (m > 0 && !mBadge) {
+    const parent = (badge.parentElement ?? badge.parentNode) as HTMLElement | null;
+    if (parent && badge.ownerDocument) {
+      mBadge = makeBadge(badge.ownerDocument, 'swarm-thread-mention', 'thread-mention', 'warn', 'solid', false);
+      insertBadge(parent, mBadge, badge, false);
+      companionBadge.set(badge, mBadge);
+    }
+  }
+  syncBadgeText(mBadge, m > 0 ? `@${format(m)}` : '', m === 1 ? '1 unread mention' : `${m} unread mentions`);
+  const uAria = other > 0
+    ? `${other}${m > 0 ? ' other' : ''} unread ${other === 1 ? 'reply' : 'replies'}`
+    : '';
+  syncBadgeText(badge as ImpBadge, other > 0 ? `${format(other)} new` : '', uAria);
+  wrap.dataset['unreadCount'] = String(n);
+  wrap.dataset['mentionCount'] = String(m);
+}
+
+/** Syncs `swarm.thread` header badges and mounted reply `data-unread-mention` rows in one pass. */
+export function syncThreadUnreadView(
+  badge: HTMLElement,
+  wrap: HTMLElement,
+  feed: { querySelector<E extends Element = Element>(sel: string): E | null },
+  count: number,
+  prevIds: ReadonlySet<string>,
+  replies?: readonly ThreadReadMessage[],
+  cursor?: ThreadReadCursor | null,
+  selfId = '',
+  msgs?: ReadonlyMap<string, { readonly author: string }>,
+): ReadonlySet<string> {
+  const nextIds = count > 0 && replies ? collectUnreadReplyMentionIds(replies, cursor, selfId) : EMPTY_MENTION_IDS;
+  syncThreadUnreadBadge(badge, wrap, count, capCount, nextIds.size);
+  syncMountedUnreadMentions(feed, prevIds, nextIds, msgs);
+  return nextIds;
+}
+
+/** Syncs a channel drawer row's mute icon, `@M` mention badge, `N` unread badge, and accessible label in place. */
+export function syncChannelRowBadges(
+  entry: {
+    readonly row: HTMLElement;
+    readonly trailing: HTMLElement;
+    readonly muteIcon: HTMLElement;
+    readonly badge: ImpBadge;
+    unread: number;
+    muted: boolean;
+    ariaLabel: string;
+  },
+  label: string,
+  description: string,
+  unread: number,
+  mentions: number,
+  format: (n: number) => string,
+  muted = false,
+): void {
+  const u = clampUnreadCount(unread);
+  const m = clampUnreadCount(mentions, u);
+  const prevM = rowMentionState.get(entry.row) ?? -1;
+  if (entry.unread !== u || prevM !== m || entry.muted !== muted) {
+    entry.unread = u;
+    entry.muted = muted;
+    rowMentionState.set(entry.row, m);
+    entry.row.dataset['unread'] = String(u);
+    entry.row.dataset['mentions'] = String(m);
+    entry.row.toggleAttribute('data-has-unread', u > 0);
+    entry.row.toggleAttribute('data-has-mention', m > 0);
+    entry.row.toggleAttribute('data-muted', muted);
+    entry.muteIcon.hidden = !muted;
+    let mBadge = companionBadge.get(entry.trailing) ?? null;
+    if (m > 0 && !mBadge) {
+      mBadge = makeBadge(entry.trailing.ownerDocument, 'swarm-channel-mention', 'channel-mention', 'warn', 'solid', true);
+      insertBadge(entry.trailing, mBadge, entry.badge, false);
+      companionBadge.set(entry.trailing, mBadge);
+    }
+    if (mBadge) {
+      mBadge.tone = 'warn';
+      mBadge.variant = muted ? 'soft' : 'solid';
+    }
+    syncBadgeText(mBadge, m > 0 ? `@${format(m)}` : '');
+    entry.badge.tone = muted ? 'neutral' : 'accent';
+    entry.badge.variant = 'soft';
+    const other = u - m;
+    syncBadgeText(entry.badge, other > 0 ? format(other) : '');
+    entry.trailing.hidden = u <= 0 && !muted;
+  }
+  const summary = formatUnreadSummary(u, m);
+  // Keep label first (no leading `#`) so `attachRovingFocus` typeahead matches channel names.
+  const aria = `${label}${muted ? ', muted' : ''}${summary ? `, ${summary}` : ''}${description ? ` — ${description}` : ''}`;
+  if (entry.ariaLabel !== aria) {
+    entry.ariaLabel = aria;
+    entry.row.setAttribute('aria-label', aria);
+  }
+}
+
+/** Syncs the feed `Mark as read` icon button visibility, `aria-label`, and tooltip copy. */
+export function syncMarkReadControl(
+  btn: HTMLElement,
+  tip: { text: string },
+  unread: number,
+  mentions: number,
+): boolean {
+  const summary = formatUnreadSummary(unread, mentions);
+  const hasUnread = summary.length > 0;
+  if (btn.hidden !== !hasUnread) btn.hidden = !hasUnread;
+  if (hasUnread) {
+    const lbl = `Mark ${summary} as read`;
+    if (btn.getAttribute('aria-label') !== lbl) btn.setAttribute('aria-label', lbl);
+    if (tip.text !== lbl) tip.text = lbl;
+  }
+  return hasUnread;
+}
+
+/** Metadata published on `imp-workbench-view-action` for the top-left Chat channel drawer trigger. */
+export interface ChannelViewActionMeta {
+  readonly hasPopup: 'dialog';
+  readonly expanded: boolean;
+  readonly controls?: string;
+  readonly ariaLabel: string;
+  readonly title: string;
+  readonly indicator: boolean;
+  readonly indicatorCount: number;
+  readonly indicatorMentions?: number;
+  readonly badgeCount?: number;
+  readonly mentionBadgeCount?: number;
+  readonly focusKey: 'swarm-channel-trigger';
+}
+
+/** Builds top-left Chat trigger metadata, omitting mention fields at `0` for clean parity. */
+export function buildChannelViewActionMeta(
+  activeItem: { readonly label: string; readonly description: string },
+  drawerId: string,
+  isOpen: boolean,
+  otherUnread: number,
+  activeBadge = 0,
+  otherMentions = 0,
+  activeMentions = 0,
+): ChannelViewActionMeta {
+  const unread = clampUnreadCount(otherUnread);
+  const mentions = clampUnreadCount(otherMentions, unread);
+  const badge = clampUnreadCount(activeBadge);
+  const mentionBadge = clampUnreadCount(activeMentions, badge);
+  const verb = isOpen ? 'close channels' : 'open channels';
+  const summary = formatUnreadSummary(unread, mentions);
+  const ariaLabel = summary
+    ? `Chat, channel ${activeItem.label}, ${summary} in other channels, ${verb}`
+    : `Chat, channel ${activeItem.label}, ${verb}`;
+  const title = activeItem.description
+    ? `Channels · #${activeItem.label} — ${activeItem.description}`
+    : `Channels · #${activeItem.label}`;
+  return Object.freeze({
+    hasPopup: 'dialog' as const,
+    expanded: isOpen,
+    ...(drawerId ? { controls: drawerId } : {}),
+    ariaLabel,
+    title,
+    indicator: unread > 0 && !isOpen,
+    indicatorCount: unread,
+    ...(mentions > 0 ? { indicatorMentions: mentions } : {}),
+    ...(badge > 0 ? { badgeCount: badge } : {}),
+    ...(mentionBadge > 0 ? { mentionBadgeCount: mentionBadge } : {}),
+    focusKey: 'swarm-channel-trigger' as const,
+  });
+}
+
+/** Interactive action payload published on a Chat channel-view leaf breadcrumb segment. */
+export interface ChatBreadcrumbAction {
+  readonly onActivate: () => void;
+  readonly pressed?: boolean;
+  readonly ariaLabel?: string;
+  readonly title?: string;
+  readonly focusKey?: string;
+}
+
+/** Live unread-filter toggle binding shared between `swarm.feed` and `swarm.thread` on one bus. */
+export interface ChannelUnreadToggle {
+  readonly isActive: () => boolean;
+  readonly onToggle: () => void;
+}
+
+const unreadToggleByBus = new WeakMap<object, ChannelUnreadToggle>();
+
+/** Registers or clears the active feed's unread-filter toggle for a shared Swarm bus. */
+export function setBusChannelUnreadToggle(
+  bus: object,
+  toggle: ChannelUnreadToggle | null,
+  expected?: ChannelUnreadToggle,
+): void {
+  if (toggle) unreadToggleByBus.set(bus, toggle);
+  else if (!expected || unreadToggleByBus.get(bus) === expected) unreadToggleByBus.delete(bus);
+}
+
+/** Builds the leaf-breadcrumb unread-filter toggle action (stable `aria-label` paired with `aria-pressed`). */
+export function buildChannelUnreadAction(
+  label: string,
+  toggle: ChannelUnreadToggle | undefined,
+): ChatBreadcrumbAction | undefined {
+  if (!toggle) return undefined;
+  const pressed = toggle.isActive();
+  return Object.freeze({
+    onActivate: toggle.onToggle,
+    pressed,
+    ariaLabel: `${label}, filter unread`,
+    title: pressed ? `${label} · Unread filter on` : `${label} · Filter unread`,
+    focusKey: 'swarm-channel-unread',
+  });
+}
+
+/** Reads the bus-registered channel unread-filter toggle action (if a feed is mounted). */
+export function getBusChannelUnreadAction(bus: object, label: string): ChatBreadcrumbAction | undefined {
+  return buildChannelUnreadAction(label, unreadToggleByBus.get(bus));
+}
+
+/** Single Chat breadcrumb tail segment published via `imp-workbench-detail`. */
+export interface ChatBreadcrumbSegment {
+  readonly label: string;
+  readonly meta?: string;
+  readonly badge?: number;
+  readonly mentionBadge?: number;
+  readonly patch?: Readonly<{ readonly channel?: string; readonly thread?: string }>;
+  readonly action?: ChatBreadcrumbAction;
+}
+
+/** Builds `imp-workbench-detail` breadcrumb tail segments for Chat (channel + optional thread). */
+export function buildChatBreadcrumbSegments(
+  activeChannel: string,
+  visibleCount: number,
+  thread?: { readonly label: string; readonly meta?: string; readonly mentionBadge?: number } | null,
+  channelLabel?: string,
+  channelUnread?: number,
+  channelMentions?: number,
+  channelAction?: ChatBreadcrumbAction,
+): readonly ChatBreadcrumbSegment[] {
+  const ch = normalizeChannelParam(activeChannel) || 'main';
+  const chLabel = (channelLabel ?? '').trim() || ch;
+  const tMent = clampUnreadCount(thread?.mentionBadge);
+  const threadSeg: ChatBreadcrumbSegment | null = thread && thread.label.trim()
+    ? { label: thread.label.trim(), ...(thread.meta ? { meta: thread.meta } : {}), ...(tMent > 0 ? { mentionBadge: tMent } : {}) }
+    : null;
+  if (visibleCount > 1) {
+    if (!threadSeg) {
+      const badge = clampUnreadCount(channelUnread);
+      const mentionBadge = clampUnreadCount(channelMentions, badge);
+      return Object.freeze([{
+        label: chLabel,
+        ...(badge > 0 ? { badge } : {}),
+        ...(mentionBadge > 0 ? { mentionBadge } : {}),
+        ...(channelAction ? { action: channelAction } : {}),
+      }]);
+    }
+    return Object.freeze([
+      { label: chLabel, patch: { channel: ch === 'main' ? '' : ch, thread: '' } },
+      threadSeg,
+    ]);
+  }
+  return threadSeg ? Object.freeze([threadSeg]) : Object.freeze([]);
+}
+
+/** Dispatches a bubbling `imp-workbench-detail` breadcrumb update for the Chat view. */
+export function dispatchChatCrumb(host: HTMLElement, keys: readonly string[], segments: readonly ChatBreadcrumbSegment[]): void {
+  host.dispatchEvent(new CustomEvent('imp-workbench-detail', { bubbles: true, detail: { view: 'chat', keys, segments } }));
+}

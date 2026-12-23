@@ -3,10 +3,11 @@
 var _a;
 // Cohort-S Component #98: <imp-nav-stack> — mobile live-child push/pop stack w/ RTL edge swipe-back, CloseWatcher & keepAlive (ui/SPEC.md §§3.1, 7.3 #98).
 import { attachDrivable } from '../core/drivable.js';
-import { getActiveModalRoot, getResponderChain, hasOpenOverlay, isElementInert, isElementVisible, registerEscapePreemptor } from '../core/focus.js';
+import { getActiveModalRoot, getResponderChain, hasOpenOverlay, isEditableElement, isElementInert, isElementVisible, registerEscapePreemptor } from '../core/focus.js';
 import { APP_EDGE_BACK_MAX_PX, OS_EDGE_GUARD_PX, attachDrag } from '../core/gesture.js';
 import { isReducedMotion, spring } from '../core/motion.js';
 import { emitEvent, moveChild } from './element.js';
+import { shouldSuppressAutoFocus } from './omnibox_helpers.js';
 export const IMP_NAV_STACK_TAG = 'imp-nav-stack';
 const BaseEl = (typeof HTMLElement !== 'undefined' ? HTMLElement : class {
 });
@@ -83,11 +84,14 @@ function isBlocked(host) {
     return false;
 }
 function focusInto(view, pref) {
-    if (pref?.isConnected && !isElementInert(pref) && isElementVisible(pref)) {
+    const skipEdit = shouldSuppressAutoFocus(view.ownerDocument?.defaultView);
+    const ok = (el) => Boolean(el?.isConnected && !isElementInert(el) && isElementVisible(el) && (!skipEdit || (!isEditableElement(el) && !el.closest?.('imp-omnibox, imp-composer'))));
+    if (ok(pref)) {
         pref.focus({ preventScroll: true });
         return;
     }
-    const t = view.querySelector('[autofocus]') ?? [...view.querySelectorAll(FOCUSABLE)].find(isElementVisible);
+    const af = view.querySelector('[autofocus]');
+    const t = (ok(af) ? af : null) ?? [...view.querySelectorAll(FOCUSABLE)].find(ok);
     if (t)
         t.focus({ preventScroll: true });
     else {

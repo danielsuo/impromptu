@@ -7,14 +7,22 @@ use crate::index::{
     VISIBILITY_BOARD_TAG, VISIBILITY_OWNER_ONLY_TAG,
 };
 pub use crate::memory::{
-    kb_budget_for_role, ProvenanceMode, StartupMemoryState, DECISIONS_DELTA_CLOSE,
-    DECISIONS_DELTA_OPEN, KB_BUDGET_DEFAULT_BYTES, KB_BUDGET_LEAD_BYTES, KB_FENCE_CLOSE,
-    KB_FENCE_OPEN, KB_PAGE_TAGS, KB_PROVENANCE_BANNER, MAX_DECISIONS_BUDGET_BYTES,
-    MAX_DECISIONS_INJECTED, MAX_DECISION_CHARS_INJECTED, MAX_NOTES_BUDGET_BYTES,
-    MAX_NOTES_INJECTED, MAX_NOTE_CHARS_INJECTED, OWNER_APPROVED_PROVENANCE_PREFIX,
+    effective_expires_at_ms, has_generalized_lesson_evidence, independent_evidence_ids,
+    is_expired_at, is_lesson_generalized, kb_budget_for_role, render_kb_index_markdown,
+    resolve_kb_budget_bytes, resolve_kb_budget_for_profile, uses_default_provisional_ttl,
+    HydrationProfile, ProvenanceMode, StartupMemoryState, StoredExpiry, APPLIES_WHEN_TAG_PREFIX,
+    DECISIONS_DELTA_CLOSE, DECISIONS_DELTA_OPEN, DEFAULT_PROVISIONAL_TTL_MS,
+    DREAM_DISMISSED_TAG_PREFIX, DREAM_FP_TAG_PREFIX, EVIDENCE_TAG_PREFIX, KB_BUDGET_DEFAULT_BYTES,
+    KB_BUDGET_LEAD_BYTES, KB_CANDIDATE_TAG, KB_FENCE_CLOSE, KB_FENCE_OPEN, KB_INDEX_MAX_BYTES,
+    KB_PAGE_TAGS, KB_PROVENANCE_BANNER, MAX_DECISIONS_BUDGET_BYTES, MAX_DECISIONS_INJECTED,
+    MAX_DECISION_CHARS_INJECTED, MAX_KB_BUDGET_BYTES, MAX_NOTES_BUDGET_BYTES, MAX_NOTES_INJECTED,
+    MAX_NOTE_CHARS_INJECTED, MIN_LESSON_EVIDENCE_SESSIONS, OWNER_APPROVED_PROVENANCE_PREFIX,
     STATE_INJECTED_DECISIONS, STATE_STARTUP_MEMORY,
 };
-use crate::memory::{build_compaction_done_patch, build_turn_start_patch, MemoryContext};
+use crate::memory::{
+    build_compaction_done_patch, build_turn_start_patch, effective_expires_at_ms_for_parts,
+    MemoryContext,
+};
 use impromptu_core::{lock_or_recover, Func, Input, Output};
 use impromptu_turn::{DoorClass, FuncToolExt, JsonSchema, StatePatch, TurnState as State};
 use impromptu_store::{
@@ -266,6 +274,10 @@ pub struct KnowledgeHeader {
     pub user_facing: bool,
     pub created_ms: i64,
     pub updated_ms: i64,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub expired: bool,
     pub revisions: Vec<KnowledgeRevisionMeta>,
 }
 
@@ -307,6 +319,14 @@ pub struct KnowledgeConfig {
     /// Trusted agent profile/specialty tags used for K4 KB tag matching (merged with the caller's
     /// Store agent node tags when present).
     pub agent_tags: Vec<String>,
+    /// Explicit K4 Knowledge Base byte budget (`0..=MAX_KB_BUDGET_BYTES`) for hydrating profiles.
+    /// When unset, defaults to `0` under `pull_only`, `16384` for `coordinator`/`lead`, and `8192`
+    /// otherwise (`pull_only` always enforces `0`).
+    pub kb_budget_bytes: Option<usize>,
+    /// Explicit memory hydration profile. When unset, defaults to `pull_only` for
+    /// `worker`/`reviewer` roles and non-fork `ephemeral` agents, `coordinator` for `lead`, and
+    /// `default` for `cos` and other standing agents.
+    pub hydration_profile: Option<HydrationProfile>,
 }
 
 impl Default for KnowledgeConfig {
@@ -319,6 +339,8 @@ impl Default for KnowledgeConfig {
             owners: Vec::new(),
             role: None,
             agent_tags: Vec::new(),
+            kb_budget_bytes: None,
+            hydration_profile: None,
         }
     }
 }
@@ -358,6 +380,13 @@ impl KnowledgeConfig {
             self.agent_tags = normalize_tags(&self.agent_tags)
                 .map_err(|e| format!("invalid knowledge config agent_tags: {e}"))?;
         }
+        if let Some(budget) = self.kb_budget_bytes {
+            if budget > MAX_KB_BUDGET_BYTES {
+                return Err(format!(
+                    "invalid knowledge config kb_budget_bytes {budget}: must be <= {MAX_KB_BUDGET_BYTES}"
+                ));
+            }
+        }
         Ok(self)
     }
 }
@@ -365,12 +394,19 @@ impl KnowledgeConfig {
 pub(crate) fn validate_trusted_role(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     let bare = trimmed.strip_prefix("role:").unwrap_or(&trimmed);
-    if bare.is_empty() || bare.len() > 64 {
-        return Err(format!("invalid knowledge config role '{raw}': expected 1..=64 chars"));
+    if bare.is_empty() || bare.len() > 123 {
+        return Err(format!("invalid knowledge config role '{raw}': expected 1..=123 chars"));
+    }
+    if bare.contains('/')
+        && bare.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!(
+            "invalid knowledge config role '{raw}': empty or traversal '/' segment"
+        ));
     }
     if !bare
         .bytes()
-        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b':'))
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b':' | b'/'))
     {
         return Err(format!(
             "invalid knowledge config role '{raw}': disallowed characters"
@@ -490,6 +526,8 @@ pub struct CreateKnowledgeReq {
     #[serde(default)]
     pub user_facing: Option<bool>,
     #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
     pub author: Option<String>,
 }
 
@@ -520,6 +558,10 @@ pub struct UpdateKnowledgeReq {
     pub blob_id: Option<String>,
     #[serde(default)]
     pub user_facing: Option<bool>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub clear_expires_at: Option<bool>,
     #[serde(default)]
     pub author: Option<String>,
 }
@@ -561,7 +603,7 @@ pub struct DeleteKnowledgeReq {
 /// Core Store-backed `Knowledge` engine shared by `PluginBuilder` tools, RPCs, and `turn.start`.
 pub struct KnowledgeEngine {
     store: Arc<Store>,
-    index: Mutex<KnowledgeIndex>,
+    pub(crate) index: Mutex<KnowledgeIndex>,
     config: KnowledgeConfig,
     caller: Caller,
 }
@@ -632,10 +674,23 @@ impl KnowledgeEngine {
             }
         }
 
-        let user_tags = normalize_user_tags(&req.tags)?;
+        let user_tags = enforce_lesson_generalization_gate(normalize_user_tags(&req.tags)?);
         let node_tags = build_node_tags(kind, &scope, &user_tags)?;
         let now_ms = self.store.now_ms();
         let user_facing = req.user_facing.unwrap_or(true);
+        let expires_at_ms = match req.expires_at_ms {
+            Some(ms) => Some(validate_expires_at_ms(ms)?),
+            None if uses_default_provisional_ttl(
+                kind.as_str(),
+                user_facing,
+                node_tags.iter().map(String::as_str),
+            ) =>
+            {
+                Some(now_ms.saturating_add(DEFAULT_PROVISIONAL_TTL_MS))
+            }
+            None => None,
+        };
+        let expired = expires_at_ms.is_some_and(|exp| now_ms >= exp);
 
         let rev_meta = KnowledgeRevisionMeta {
             version: 1,
@@ -665,6 +720,8 @@ impl KnowledgeEngine {
             user_facing,
             created_ms: now_ms,
             updated_ms: now_ms,
+            expires_at_ms,
+            expired,
             revisions: vec![rev_meta],
         };
 
@@ -717,7 +774,17 @@ impl KnowledgeEngine {
             }
         }
 
-        let mut header = parse_header_from_node(&cur_node)?;
+        let now_ms = self.store.now_ms();
+        let mut header = parse_header_from_node(&cur_node, now_ms)?;
+        let was_provisional_ttl = uses_default_provisional_ttl(
+            &header.kind,
+            header.user_facing,
+            cur_node
+                .tags
+                .iter()
+                .chain(header.tags.iter())
+                .map(String::as_str),
+        );
         let cur_body = load_revision_body(&self.store, &kid, header.version)?
             .unwrap_or_else(|| {
                 cur_node
@@ -753,20 +820,23 @@ impl KnowledgeEngine {
             header.summary = validate_bounded_text("summary", s, MAX_SUMMARY_CHARS, false)?;
         }
         if let Some(tags) = req.tags {
-            header.tags = normalize_user_tags(&tags)?;
-        } else if is_node_owner_only(&cur_node) {
-            // Preserve owner-only visibility encoded via `body.visibility` or `node.tags` so an
-            // update omitting `tags` cannot silently downgrade v2 to board-visible.
-            header
-                .tags
-                .retain(|t| !t.trim().eq_ignore_ascii_case(VISIBILITY_BOARD_TAG));
-            if !header
-                .tags
-                .iter()
-                .any(|t| t.trim().eq_ignore_ascii_case(VISIBILITY_OWNER_ONLY_TAG))
-            {
-                header.tags.push(VISIBILITY_OWNER_ONLY_TAG.to_string());
+            header.tags = enforce_lesson_generalization_gate(normalize_user_tags(&tags)?);
+        } else {
+            if is_node_owner_only(&cur_node) {
+                // Preserve owner-only visibility encoded via `body.visibility` or `node.tags` so an
+                // update omitting `tags` cannot silently downgrade v2 to board-visible.
+                header
+                    .tags
+                    .retain(|t| !t.trim().eq_ignore_ascii_case(VISIBILITY_BOARD_TAG));
+                if !header
+                    .tags
+                    .iter()
+                    .any(|t| t.trim().eq_ignore_ascii_case(VISIBILITY_OWNER_ONLY_TAG))
+                {
+                    header.tags.push(VISIBILITY_OWNER_ONLY_TAG.to_string());
+                }
             }
+            header.tags = enforce_lesson_generalization_gate(header.tags);
         }
         if let Some(links) = req.links {
             header.links = links.validate_and_normalize()?;
@@ -807,8 +877,31 @@ impl KnowledgeEngine {
         }
 
         let author = resolve_display_author(req.author.as_deref(), &self.config, &self.caller)?;
-        let now_ms = self.store.now_ms();
         let next_ver = header.version + 1;
+        let node_tags = build_node_tags(kind, &scope, &header.tags)?;
+        let now_provisional_ttl = uses_default_provisional_ttl(
+            kind.as_str(),
+            header.user_facing,
+            node_tags.iter().map(String::as_str),
+        );
+        let next_expires_at_ms = match (req.expires_at_ms, req.clear_expires_at.unwrap_or(false)) {
+            (Some(_), true) => {
+                return Err(
+                    "'expires_at_ms' and 'clear_expires_at = true' are mutually exclusive".into(),
+                );
+            }
+            (Some(ms), false) => Some(validate_expires_at_ms(ms)?),
+            (None, true) => None,
+            (None, false) if was_provisional_ttl && !now_provisional_ttl => None,
+            (None, false)
+                if !was_provisional_ttl
+                    && now_provisional_ttl
+                    && header.expires_at_ms.is_none() =>
+            {
+                Some(now_ms.saturating_add(DEFAULT_PROVISIONAL_TTL_MS))
+            }
+            (None, false) => header.expires_at_ms,
+        };
 
         header.kind = kind.as_str().to_string();
         header.version = next_ver;
@@ -817,6 +910,8 @@ impl KnowledgeEngine {
         header.author = author.clone();
         header.blob_id = resolved_blob_id;
         header.updated_ms = now_ms;
+        header.expires_at_ms = next_expires_at_ms;
+        header.expired = next_expires_at_ms.is_some_and(|exp| now_ms >= exp);
         header.revisions.push(KnowledgeRevisionMeta {
             version: next_ver,
             title: header.title.clone(),
@@ -832,7 +927,6 @@ impl KnowledgeEngine {
             header.revisions.drain(..drain_count);
         }
 
-        let node_tags = build_node_tags(kind, &scope, &header.tags)?;
         let header_body = header_to_node_body(&header);
         let caller = &self.caller;
 
@@ -949,7 +1043,7 @@ impl KnowledgeEngine {
             .filter(|n| !n.deleted && n.has_tag(ARTIFACT_NODE_KIND))
             .ok_or_else(|| format!("knowledge item '{}' not found", kid.as_str()))?;
         self.ensure_node_visible(&node, &kid)?;
-        let header = parse_header_from_node(&node)?;
+        let header = parse_header_from_node(&node, self.store.now_ms())?;
         let target_ver = req.version.unwrap_or(header.version);
         if target_ver == 0 || target_ver > header.version {
             return Err(format!(
@@ -1092,6 +1186,7 @@ impl KnowledgeEngine {
             scope,
             author,
             since_ms,
+            now_ms: Some(self.store.now_ms()),
             include_owner_only,
             limit,
             offset,
@@ -1174,6 +1269,18 @@ impl KnowledgeEngine {
             }
         }
         if let Some(node) = caller_node {
+            if has_ephemeral_actor_meta(&node) {
+                tags.insert("ephemeral".to_string());
+            }
+            if let Some(trunk) = node
+                .body
+                .pointer("/meta/fork_of")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tags.insert(format!("fork_of:{}", trunk.to_ascii_lowercase()));
+            }
             for t in node.tags {
                 let clean = t.trim().to_ascii_lowercase();
                 if !clean.is_empty() {
@@ -1201,6 +1308,9 @@ impl KnowledgeEngine {
             owners: &self.config.owners,
             inject_shared_decisions: self.config.inject_shared_decisions,
             max_decisions_injected: self.config.max_decisions_injected,
+            kb_budget_bytes: self.config.kb_budget_bytes,
+            hydration_profile: self.config.hydration_profile,
+            now_ms: self.store.now_ms(),
         };
         let mut idx = lock_or_recover(&self.index);
         idx.ensure_synced(&self.store)?;
@@ -1229,6 +1339,9 @@ impl KnowledgeEngine {
             owners: &self.config.owners,
             inject_shared_decisions: self.config.inject_shared_decisions,
             max_decisions_injected: self.config.max_decisions_injected,
+            kb_budget_bytes: self.config.kb_budget_bytes,
+            hydration_profile: self.config.hydration_profile,
+            now_ms: self.store.now_ms(),
         };
         let mut idx = lock_or_recover(&self.index);
         idx.ensure_synced(&self.store)?;
@@ -1237,16 +1350,20 @@ impl KnowledgeEngine {
     }
 
     /// Builds the 4 `Func` tools (`knowledge_create`, `knowledge_update`, `knowledge_read`,
-    /// `knowledge_search`) backed by this engine.
-    pub fn tools(engine: Arc<Self>) -> Vec<Func> {
-        let e_create = Arc::clone(&engine);
+    /// `knowledge_search`) using a lazy/shared engine resolver.
+    pub(crate) fn tools_with<F>(resolve: F) -> Vec<Func>
+    where
+        F: Fn() -> Result<Arc<Self>, String> + Clone + Send + Sync + 'static,
+    {
+        let r_create = resolve.clone();
         let t_create = Func::tool_typed_with_door(
             "knowledge_create",
             "Create a versioned Knowledge artifact (doc, report, plot, dataset, snapshot, decision, runbook, note, or artifact) in Store.",
             DoorClass::TwoWay,
             move |req: CreateKnowledgeReq, _inp: Input| {
-                let eng = Arc::clone(&e_create);
+                let r = r_create.clone();
                 async move {
+                    let eng = r()?;
                     let rec = eng.create(req)?;
                     Ok(Output {
                         value: serde_json::to_value(&rec).map_err(|e| format!("encode record: {e}"))?,
@@ -1256,14 +1373,15 @@ impl KnowledgeEngine {
             },
         );
 
-        let e_update = Arc::clone(&engine);
+        let r_update = resolve.clone();
         let t_update = Func::tool_typed_with_door(
             "knowledge_update",
             "Update an existing Knowledge item (`kn-NNNNNN` or `aux://kn-NNNNNN`) with a new revision (retains last 20) and optional CAS `expected_version`.",
             DoorClass::TwoWay,
             move |req: UpdateKnowledgeReq, _inp: Input| {
-                let eng = Arc::clone(&e_update);
+                let r = r_update.clone();
                 async move {
+                    let eng = r()?;
                     let rec = eng.update(req)?;
                     Ok(Output {
                         value: serde_json::to_value(&rec).map_err(|e| format!("encode record: {e}"))?,
@@ -1273,14 +1391,15 @@ impl KnowledgeEngine {
             },
         );
 
-        let e_read = Arc::clone(&engine);
+        let r_read = resolve.clone();
         let t_read = Func::tool_typed_with_door(
             "knowledge_read",
             "Read a Knowledge item (`kn-NNNNNN` or `aux://kn-NNNNNN`) by ID and optional revision with char-offset pagination.",
             DoorClass::Read,
             move |req: ReadKnowledgeReq, _inp: Input| {
-                let eng = Arc::clone(&e_read);
+                let r = r_read.clone();
                 async move {
+                    let eng = r()?;
                     let res = eng.read(req)?;
                     Ok(Output {
                         value: serde_json::to_value(&res).map_err(|e| format!("encode read: {e}"))?,
@@ -1290,14 +1409,15 @@ impl KnowledgeEngine {
             },
         );
 
-        let e_search = Arc::clone(&engine);
+        let r_search = resolve;
         let t_search = Func::tool_typed_with_door(
             "knowledge_search",
             "Search and filter Knowledge items using hybrid BM25 + Damerau-Levenshtein + character-trigram ranking with highlighted <=160-char snippets.",
             DoorClass::Read,
             move |req: SearchKnowledgeReq, _inp: Input| {
-                let eng = Arc::clone(&e_search);
+                let r = r_search.clone();
                 async move {
+                    let eng = r()?;
                     let page = eng.search(req)?;
                     Ok(Output {
                         value: serde_json::to_value(&page).map_err(|e| format!("encode search: {e}"))?,
@@ -1308,6 +1428,12 @@ impl KnowledgeEngine {
         );
 
         vec![t_create, t_update, t_read, t_search]
+    }
+
+    /// Builds the 4 `Func` tools (`knowledge_create`, `knowledge_update`, `knowledge_read`,
+    /// `knowledge_search`) backed by this engine.
+    pub fn tools(engine: Arc<Self>) -> Vec<Func> {
+        Self::tools_with(move || Ok(Arc::clone(&engine)))
     }
 }
 
@@ -1674,6 +1800,38 @@ fn normalize_user_tags(raw: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Enforces the two-evidence generalization gate on `kb:lessons` promotions:
+/// - If `kb:lessons` is requested without `>= 2` independent `evidence:<session>` tags and without
+///   `provenance:owner-approved:<ref>`, holds the entry as `kb:candidate` instead of `kb:lessons`.
+/// - When `kb:lessons` passes the gate, strips any stale `kb:candidate` tag.
+pub fn enforce_lesson_generalization_gate(tags: Vec<String>) -> Vec<String> {
+    let wants_lessons = tags.iter().any(|t| t.trim().eq_ignore_ascii_case("kb:lessons"));
+    if !wants_lessons {
+        return tags;
+    }
+    let generalized = has_generalized_lesson_evidence(tags.iter().map(String::as_str));
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(tags.len());
+    for t in tags {
+        let low = t.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            continue;
+        }
+        if generalized && low == KB_CANDIDATE_TAG {
+            continue;
+        }
+        let mapped = if !generalized && low == "kb:lessons" {
+            KB_CANDIDATE_TAG.to_string()
+        } else {
+            low
+        };
+        if seen.insert(mapped.clone()) {
+            out.push(mapped);
+        }
+    }
+    out
+}
+
 fn build_node_tags(
     kind: KnowledgeKind,
     scope: &KnowledgeScope,
@@ -1685,6 +1843,28 @@ fn build_node_tags(
     raw.push(format!("scope:{}", scope.as_str()));
     raw.extend(user_tags.iter().cloned());
     normalize_tags(&raw)
+}
+
+fn validate_expires_at_ms(ms: i64) -> Result<i64, String> {
+    if ms < 0 {
+        return Err(format!("invalid 'expires_at_ms' {ms}: must be >= 0"));
+    }
+    Ok(ms)
+}
+
+fn has_ephemeral_actor_meta(node: &Node) -> bool {
+    let Some(meta) = node.body.get("meta") else {
+        return false;
+    };
+    meta.get("ephemeral").and_then(Value::as_bool) == Some(true)
+        || meta
+            .get("lifecycle")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ephemeral"))
+        || meta
+            .get("ephemeral_for")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
 }
 
 fn header_to_node_body(h: &KnowledgeHeader) -> Value {
@@ -1702,11 +1882,12 @@ fn header_to_node_body(h: &KnowledgeHeader) -> Value {
         "user_facing": h.user_facing,
         "created_ms": h.created_ms,
         "updated_ms": h.updated_ms,
+        "expires_at_ms": h.expires_at_ms,
         "versions_meta": h.revisions,
     })
 }
 
-fn parse_header_from_node(node: &Node) -> Result<KnowledgeHeader, String> {
+fn parse_header_from_node(node: &Node, now_ms: i64) -> Result<KnowledgeHeader, String> {
     let kid = KnowledgeId::parse(&node.id)?;
     let b = &node.body;
     let kind = b
@@ -1776,6 +1957,14 @@ fn parse_header_from_node(node: &Node) -> Result<KnowledgeHeader, String> {
         .get("updated_ms")
         .and_then(Value::as_i64)
         .unwrap_or(node.updated_at);
+    let expires_at_ms = effective_expires_at_ms_for_parts(
+        StoredExpiry::from_body(b),
+        &kind,
+        user_facing,
+        updated_ms,
+        node.tags.iter().chain(tags.iter()).map(String::as_str),
+    );
+    let expired = expires_at_ms.is_some_and(|exp| now_ms >= exp);
     let revisions: Vec<KnowledgeRevisionMeta> = b
         .get("versions_meta")
         .or_else(|| b.get("revisions"))
@@ -1800,6 +1989,8 @@ fn parse_header_from_node(node: &Node) -> Result<KnowledgeHeader, String> {
         user_facing,
         created_ms,
         updated_ms,
+        expires_at_ms,
+        expired,
         revisions,
     })
 }

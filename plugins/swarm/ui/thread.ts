@@ -1,43 +1,49 @@
 // swarm.thread — Collapsible reply thread over `reply_to` edges (zero chrome when idle; zero second composer; WORKBENCH.md §5.3).
 
+import type { ImpClient } from '@imp/core/client.js';
+import { hasPageSearchHost, requestPageSearch, shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
 import { type CommandSpec, type JsonSchema } from '@imp/core/dispatch.js';
 import type { Capability } from '@imp/core/doors.js';
 import { attachDrivable } from '@imp/core/drivable.js';
+import { isEditableElement } from '@imp/core/focus.js';
 import { computed, effect, signal } from '@imp/core/reactive.js';
 import type { NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext, WidgetFactory, WidgetManifest } from '@imp/core/widgets.js';
-import { type ImpBadge, defineBadge } from '@imp/components/badge.js';
-import { type ImpButton, defineButton } from '@imp/components/button.js';
-import '@imp/components/drawer.js';
-import type { ImpDrawer } from '@imp/components/drawer.js';
+import type { ImpBadge } from '@imp/components/badge.js';
+import type { ImpButton } from '@imp/components/button.js';
 import { type ImpFeed, defineFeed } from '@imp/components/feed.js';
 import type { FrameHostBridge } from '@imp/components/frame.js';
-import { defineIcon } from '@imp/components/icon.js';
-import { type ImpNavStack, defineNavStack } from '@imp/components/nav_stack.js';
+import { filterLiveOptimisticWakes } from './outbox.js';
 import { BOTTOM_THRESHOLD_PX } from '@imp/components/scroll.js';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card.js';
 import { showToast } from '@imp/components/toast.js';
 import { mergeChannelNodes } from './channel_crud.js';
 import {
+  DEFAULT_HISTORY_PAGE_SIZE,
   type HistoryScope,
   type SwarmHistoryApiClient,
   createHistoryPager,
   createHttpHistoryApi,
-  historyScopeKey,
   mergeHistoryEdges,
   mergeHistoryNodes,
   recordHydratedThread,
   resolveHistoryHasMore,
   resolveHistoryStoreId,
   scopedHistory,
+  selectHistoryData,
+  createOfflineOlderNote,
+  loadOlderHistory,
+  scheduleHistoryBackfill,
+  setThreadMissingCard,
   shouldAutoFetchHistory,
+  shouldAutoReadCachedHistory,
 } from './history.js';
 import {
   CHANNEL_QUERY_TAGS,
   MAIN_CHANNEL,
-  buildChatBreadcrumbSegments,
   buildRoutedAboutIndex,
   buildVisibleChannels,
+  createThreadCrumbEmitter,
   filterRepliesForRoot,
   formatUnreadCount,
   projectPluginChannels,
@@ -52,6 +58,7 @@ import {
   type StreamRow,
   buildThreadRows,
   projectStoreGraph,
+  resolveProfileRoute,
   resolveViewerHandle,
 } from './graph.js';
 import {
@@ -67,6 +74,7 @@ import {
   createAuxOverlayController,
   createLocalSendTracker,
   createStreamRowStabilizer,
+  ensureMessageComponents,
   focusOmniboxInput,
   makeIconEl,
   navigateSwarm,
@@ -79,24 +87,33 @@ import {
   retrySwarmSend,
 } from './message_body.js';
 import {
+  bindThreadMarkRead,
+  createThreadOpenRead,
+  findThreadUnreadBoundary,
+  positionThreadOnOpen,
+} from './feed_read.js';
+import { EMPTY_MENTION_IDS, syncThreadUnreadView } from './mentions.js';
+import {
   TAG_SWARM_WAKE,
   type ThreadActivity,
   type ThreadReadCursor,
   acquireThreadReadStore,
   countUnreadThreadReplies,
-  findThreadUnreadBoundary,
   hasAnyActiveTurn,
 } from './message_status.js';
 import {
   acquireActivityPreviewStore,
   applyRowActivityWhenConnected,
+  createLoadingPane,
   createThreadActivityBar,
   projectLiveActivity,
   resolveThreadPreview,
   scheduleActivityExpiry,
   syncMountedFeedActivity,
 } from './activity_preview.js';
+import { bindThreadProvenance } from './provenance.js';
 import { createSwarmReactionsController } from './reactions.js';
+import { createThreadSearch } from './search_tags.js';
 
 export const SWARM_THREAD_KIND = 'swarm.thread' as const;
 
@@ -133,13 +150,10 @@ export function resolveThreadHeaderTitle(rootNode: NodeRecord | null | undefined
 
 export function buildThreadOmniboxContext(threadId: string): ThreadOmniboxContext {
   const clean = threadId.trim();
-  if (!clean) {
-    return Object.freeze({ active: false, threadId: '', label: '', clearCommand: 'swarm.thread.close' });
-  }
   return Object.freeze({
-    active: true,
+    active: Boolean(clean),
     threadId: clean,
-    label: 'Replying in thread',
+    label: clean ? 'Replying in thread' : '',
     clearCommand: 'swarm.thread.close',
   });
 }
@@ -179,9 +193,9 @@ const KNOWLEDGE_ANY_TAGS = Object.freeze([
 
 const EMPTY_MESSAGES: ReadonlyMap<string, GraphMessage> = new Map();
 const EMPTY_REPLIES: readonly GraphMessage[] = [];
-const UNREAD_DIVIDER_PEEK_PX = 36;
 
 export interface SwarmThreadMountOptions {
+  readonly client?: ImpClient;
   readonly frameBridge?: FrameHostBridge;
   readonly getEdges?: () => readonly import('@imp/core/state.js').EdgeRecord[];
   readonly onRestoreDraft?: RestoreDraftHandler;
@@ -196,12 +210,13 @@ export interface SwarmThreadMountOptions {
 
 export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}): WidgetFactory {
   return (root: HTMLElement, ctx: WidgetContext): void => {
-    defineFeed(); defineBadge(); defineButton(); defineIcon(); defineStateCard();
+    defineFeed(); ensureMessageComponents(); defineStateCard();
     const doc = root.ownerDocument;
     const win = doc.defaultView;
     const sig = ctx.signal;
     const bus = acquireSwarmBus(doc, sig);
     const readStore = acquireThreadReadStore(bus);
+    const openRead = createThreadOpenRead(bus, readStore);
     const pinOwner = {};
     sig.addEventListener('abort', () => readStore.setPinnedOpen(pinOwner, ''), { once: true });
     const paramsSig = observeParams(ctx);
@@ -216,50 +231,50 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     wrap.setAttribute('aria-hidden', 'true');
     wrap.setAttribute('aria-label', 'Thread');
 
-    const updateLayoutAttr = (): void => {
-      const w = win?.innerWidth ?? 1280;
-      const layout = resolveThreadLayout(w);
-      const inShell = Boolean(root.closest('[data-widget="workbench.shell"]'));
-      wrap.dataset['layout'] = layout;
-      wrap.dataset['inShell'] = inShell ? 'true' : 'false';
-      if (header) header.hidden = inShell && layout === 'stack';
-    };
-
-    // Minimal 36px single-row header — Thread caption + subtle reply count + trailing icon-only x close (WORKBENCH.md §5.4).
     const header = doc.createElement('header');
     header.className = 'swarm-thread-header';
-
-    updateLayoutAttr();
-    win?.addEventListener('resize', updateLayoutAttr, { passive: true, signal: sig });
 
     const titleEl = Object.assign(doc.createElement('h2'), { className: 'swarm-thread-title', textContent: 'Thread' });
     const countEl = Object.assign(doc.createElement('span'), { className: 'swarm-thread-count' });
     const unreadBadge = doc.createElement('imp-badge') as ImpBadge;
     unreadBadge.className = 'swarm-thread-unread';
     unreadBadge.tone = 'accent';
-    unreadBadge.variant = 'solid';
+    unreadBadge.variant = 'soft';
     unreadBadge.size = 'sm';
     unreadBadge.dataset['part'] = 'thread-unread';
     unreadBadge.hidden = true;
 
-    const closeBtn = doc.createElement('imp-button') as ImpButton;
-    closeBtn.className = 'swarm-thread-close';
-    closeBtn.variant = 'ghost';
-    closeBtn.size = 'sm';
-    closeBtn.iconOnly = true;
-    closeBtn.dataset['action'] = 'close-thread';
-    closeBtn.setAttribute('aria-label', 'Close thread');
-    closeBtn.appendChild(makeIconEl(doc, 'x'));
-    attachControlTooltip(doc, wrap, closeBtn, 'Close thread', 'Escape');
+    const mkHdrBtn = (cls: string, action: string, label: string, icon: 'search' | 'x', chord?: string): ImpButton => {
+      const b = Object.assign(doc.createElement('imp-button') as ImpButton, { className: cls, variant: 'ghost' as const, size: 'sm' as const, iconOnly: true });
+      b.dataset['action'] = action;
+      b.setAttribute('aria-label', label);
+      b.appendChild(makeIconEl(doc, icon));
+      attachControlTooltip(doc, wrap, b, label, chord);
+      return b;
+    };
+    const searchBtn = mkHdrBtn('swarm-thread-search', 'search-thread', 'Search thread', 'search');
+    searchBtn.setAttribute('aria-haspopup', 'dialog');
+    searchBtn.setAttribute('aria-expanded', 'false');
+    searchBtn.setAttribute('aria-pressed', 'false');
+    const closeBtn = mkHdrBtn('swarm-thread-close', 'close-thread', 'Close thread', 'x', 'Escape');
 
-    header.append(titleEl, countEl, unreadBadge, closeBtn);
+    header.append(titleEl, countEl, unreadBadge, searchBtn, closeBtn);
+
+    const updateLayoutAttr = (): void => {
+      const w = win?.innerWidth ?? 1280;
+      const layout = resolveThreadLayout(w);
+      const inShell = Boolean(root.closest('[data-widget="workbench.shell"]'));
+      wrap.dataset['layout'] = layout;
+      wrap.dataset['inShell'] = inShell ? 'true' : 'false';
+      header.hidden = inShell && layout === 'stack';
+      searchBtn.hidden = !hasPageSearchHost(root);
+    };
+    updateLayoutAttr();
+    win?.addEventListener('resize', updateLayoutAttr, { passive: true, signal: sig });
 
     const stateCard = doc.createElement('imp-state-card') as ImpStateCard;
     stateCard.className = 'swarm-thread-state';
-    stateCard.kind = 'empty';
-    stateCard.icon = 'message-circle';
-    stateCard.setAttribute('title', 'Thread not found');
-    stateCard.description = 'This message is unavailable or has not synced yet.';
+    setThreadMissingCard(stateCard, false);
     stateCard.hidden = true;
     const backBtn = doc.createElement('imp-button') as ImpButton;
     backBtn.variant = 'secondary';
@@ -276,15 +291,40 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     const nowFn = mountOpts.now ?? Date.now;
     const previewStore = acquireActivityPreviewStore(doc, sig);
     let preserveBottomOnBarChange = (mutate: () => boolean): void => { mutate(); };
+    const getSelf = (): string => selfIdSig.peek();
+    const getMsgs = () => viewModel.peek().messagesById;
+    const agentLinks = {
+      getProfileContext: () => ({ selfId: getSelf(), messages: getMsgs().values(), actors: actorsQuery.peek().items }),
+      onOpenProfile: (raw: string, kind?: 'human' | 'agent' | 'system'): void => {
+        const r = resolveProfileRoute(raw, kind, getSelf(), getMsgs().values(), actorsQuery.peek().items);
+        if (!r) return;
+        overlays.close();
+        prov.close();
+        bus.restoreFocusTo.value = null;
+        navigateSwarm(doc, bus, ctx, r);
+      },
+    };
     const activityBar = createThreadActivityBar(doc, {
       signal: sig,
       now: nowFn,
+      ...agentLinks,
       onLayoutToggle: (apply) => {
         preserveBottomOnBarChange(() => { apply(); return true; });
       },
     });
 
-    wrap.append(header, stateCard, feed, activityBar.el);
+    const prov = bindThreadProvenance({
+      doc, host: wrap, feed, ctx, bus, getEdges: mountOpts.getEdges,
+      client: mountOpts.client,
+      getStoreId: () => resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.peek()),
+      getThread: () => currentRootId,
+      getSelf,
+      getMsgs,
+      ...agentLinks,
+    });
+    const offlineOlderEl = createOfflineOlderNote(doc);
+    const loader = createLoadingPane(doc, 3, true);
+    wrap.append(header, prov.bar, offlineOlderEl, loader.el, stateCard, feed, activityBar.el);
     root.replaceChildren(wrap);
 
     const msgQuery = queryNodes(ctx.state, undefined, sig, ['message', 'post']);
@@ -311,15 +351,13 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     const historyApi = mountOpts.historyApi
       ?? (mountOpts.fetchFn ? createHttpHistoryApi({ fetchFn: mountOpts.fetchFn }) : undefined);
     const history = createHistoryPager({
+      ...(mountOpts.client ? { client: mountOpts.client } : {}),
       ...(historyApi ? { api: historyApi } : {}),
+      isOnline: () => (ctx.state.sync?.peek().phase ?? 'live') === 'live',
       getKnownNodes: () => msgQuery.peek().items,
       signal: sig,
     });
-    feed.onLoadOlder = async () => {
-      const qr = msgQuery.peek();
-      if (qr.hasMore && qr.nextCursor !== null && qr.loadMore) { await qr.loadMore(); return; }
-      await history.loadMore();
-    };
+    feed.onLoadOlder = () => loadOlderHistory(msgQuery.peek(), history, ctx.state.sync?.peek().phase);
     feed.onRefresh = async () => {
       bumpActivity();
       await refreshSwarmState(ctx.state, ctx.dispatch, { forceResync: true, activeView: getView() });
@@ -340,13 +378,13 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     let suppressPinSync = false;
     const isNewLocalSend = createLocalSendTracker(bus);
 
+    const isOpenVisible = (): boolean =>
+      !wrap.hidden && wrap.isConnected && doc.visibilityState !== 'hidden'
+      && getView() === 'chat' && !wrap.closest('[hidden]')
+      && wrap.clientHeight > 0 && wrap.clientWidth > 0;
     const isPaneVisible = (): boolean => {
-      if (wrap.hidden || !wrap.isConnected) return false;
-      if (doc.visibilityState === 'hidden') return false;
-      if (getView() !== 'chat') return false;
-      if (wrap.closest('[hidden]')) return false;
       const sc = feed.scrollerElement;
-      return Boolean(sc && sc.clientHeight > 0 && sc.clientWidth > 0);
+      return isOpenVisible() && Boolean(sc && sc.clientHeight > 0 && sc.clientWidth > 0);
     };
 
     const isScrollerAtBottom = (): boolean => {
@@ -369,43 +407,23 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       feed.unreadAfterKey = key;
     };
 
-    const syncHeaderUnread = (count: number): void => {
-      const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
-      if (n > 0) {
-        const text = `${formatUnreadCount(n)} new`;
-        const aria = n === 1 ? '1 unread reply' : `${n} unread replies`;
-        if (unreadBadge.textContent !== text) unreadBadge.textContent = text;
-        if (unreadBadge.getAttribute('aria-label') !== aria) unreadBadge.setAttribute('aria-label', aria);
-        if (unreadBadge.hidden) unreadBadge.hidden = false;
-        wrap.dataset['unreadCount'] = String(n);
-      } else {
-        if (!unreadBadge.hidden) unreadBadge.hidden = true;
-        if (unreadBadge.textContent !== '') unreadBadge.textContent = '';
-        unreadBadge.removeAttribute('aria-label');
-        wrap.dataset['unreadCount'] = '0';
-      }
+    let unreadMentionIds: ReadonlySet<string> = EMPTY_MENTION_IDS;
+    const syncHeaderUnread = (
+      count: number,
+      replies?: readonly GraphMessage[],
+      cur?: ThreadReadCursor | null,
+      selfId?: string,
+      msgs?: ReadonlyMap<string, GraphMessage>,
+    ): number => {
+      unreadMentionIds = syncThreadUnreadView(unreadBadge, wrap, feed, count, unreadMentionIds, replies, cur, selfId, msgs);
+      return unreadMentionIds.size;
     };
 
     const positionOnOpen = (firstUnreadKey: string | null): boolean => {
-      const sc = feed.scrollerElement;
-      if (!sc || sc.clientHeight <= 0 || sc.clientWidth <= 0) {
-        pendingInitialPosition = true;
-        pendingFirstUnreadKey = firstUnreadKey;
-        return false;
-      }
-      pendingInitialPosition = false;
-      pendingFirstUnreadKey = null;
-      if (firstUnreadKey && feed.scrollToItem(firstUnreadKey, { align: 'start' })) {
-        const dist = sc.scrollHeight - sc.clientHeight - sc.scrollTop;
-        if (dist > BOTTOM_THRESHOLD_PX && sc.scrollTop > 0) {
-          sc.scrollTop = Math.max(0, sc.scrollTop - UNREAD_DIVIDER_PEEK_PX);
-        } else if (dist <= BOTTOM_THRESHOLD_PX) {
-          feed.jumpToLatest();
-        }
-      } else {
-        feed.jumpToLatest();
-      }
-      return true;
+      const ok = positionThreadOnOpen(feed, firstUnreadKey, BOTTOM_THRESHOLD_PX);
+      pendingInitialPosition = !ok;
+      pendingFirstUnreadKey = ok ? null : firstUnreadKey;
+      return ok;
     };
 
     const closeThread = (restoreFocus = true): string => {
@@ -425,26 +443,42 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         void ctx.dispatch('workbench.feedback.open');
       } else if (chord === 'Escape') {
         overlays.close();
+        if (prov.close()) return;
         closeThread(true);
       }
     };
 
     const overlays = createAuxOverlayController(wrap, sig, {
       onFrameChord: handleFrameChord,
+      ...agentLinks,
       ...(mountOpts.frameBridge ? { frameBridge: mountOpts.frameBridge } : {}),
+      ...(mountOpts.client ? { client: mountOpts.client } : {}),
     });
 
+    const expandedAudits = signal<ReadonlySet<string>>(new Set());
+    const searchVersion = signal(0);
+    let lastSearchMetaSig = '';
+    const bumpSearchVersion = (): void => { searchVersion.value = searchVersion.peek() + 1; };
+
+    searchBtn.addEventListener('imp-action', (ev) => {
+      ev.stopPropagation();
+      requestPageSearch({
+        scopeRoot: wrap,
+        trigger: searchBtn,
+        anchor: header,
+        actionId: 'search-thread',
+      });
+    }, { signal: sig });
     closeBtn.addEventListener('click', () => { closeThread(true); }, { signal: sig });
     backBtn.addEventListener('click', () => { closeThread(true); }, { signal: sig });
 
-    // `Escape` or `ArrowLeft` (outside editable controls) dismisses the thread and restores focus to the root message.
     wrap.addEventListener('keydown', (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-      const t = e.target as HTMLElement | null;
-      const editable = t !== null && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT');
+      const editable = isEditableElement(e.target as Element | null);
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        if (prov.close()) return;
         closeThread(true);
       } else if (e.key === 'ArrowLeft' && !editable) {
         const rtl = getComputedStyle(wrap).direction === 'rtl';
@@ -462,11 +496,18 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
 
     const hooks: MessageRenderHooks = {
       getKnowledge: () => latestKnowledge,
+      isUnreadMention: (mid) => unreadMentionIds.has(mid),
       onOpenThread: () => {
         focusOmniboxInput(ctx, doc, sig);
       },
+      ...agentLinks,
       onFilter: (q) => navigateSwarm(doc, bus, ctx, { view: 'chat', q }),
-      onToggleAudit: () => { /* thread rows show replies chronologically */ },
+      onToggleAudit: (clusterKey) => {
+        const next = new Set(expandedAudits.peek());
+        if (next.has(clusterKey)) next.delete(clusterKey);
+        else next.add(clusterKey);
+        expandedAudits.value = next;
+      },
       onRetry: (m) => { if (m.clientOpId) void retrySwarmSend(ctx.state, bus, m.clientOpId, m); },
       onRestoreDraft: (m) => {
         void restoreFailedDraft(ctx.state, bus, m, {
@@ -486,6 +527,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       onZoomImage: (att, el) => overlays.zoomImage(att, el),
       onFrameChord: handleFrameChord,
       ...(mountOpts.frameBridge ? { frameBridge: mountOpts.frameBridge } : {}),
+      ...(mountOpts.client ? { client: mountOpts.client } : {}),
       signal: sig,
     };
 
@@ -509,18 +551,20 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       state: ctx.state,
       getSelfId: () => selfIdSig.peek(),
       selfIdSignal: selfIdSig,
+      ...(mountOpts.client ? { client: mountOpts.client } : {}),
       signal: sig,
     });
     feed.renderItem = (row, _idx, prev) => {
       const el = renderStreamRow(doc, row, hooks, { inThread: true, ...(prev ? { prev } : {}) });
       if (row.kind === 'message') {
-        applyRowActivityWhenConnected(el, row.message.id, () => latestActivityByMessage, sig);
+        applyRowActivityWhenConnected(el, row.message.id, () => latestActivityByMessage, sig, agentLinks);
+        prov.applyRow(el, row.message.id);
         if (el !== prev) {
           reactions.attachRow(el, {
             id: row.message.id,
             createdAt: row.message.createdAt,
             compact: Boolean(row.compact),
-            canReact: !row.message.pending && row.message.status !== 'failed',
+            canReact: row.message.status !== 'failed',
           });
         }
       }
@@ -542,13 +586,54 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       }
     }, { signal: sig, owner: ctx.owner });
 
-    const viewModel = computed(() => {
+    const historyDataSig = selectHistoryData(history.state, historyScopeSig);
+
+    const threadProjection = computed(() => {
       const threadId = threadIdSig.value;
+      if (!threadId) return null;
+      const mq = msgQuery.value;
+      const kq = knQuery.value;
+      const hd = historyDataSig.value;
+      const selfId = selfIdSig.value;
+      const msgNodes = mergeHistoryNodes(hd.nodes, mq.items);
+      const nodes: NodeRecord[] = kq.items.length === 0 ? (msgNodes as NodeRecord[]) : [...msgNodes, ...kq.items];
+      const edgeFocus = hd.rootId || threadId;
+      let liveEdges = collectGraphEdges(ctx.state, mq.items, [], edgeFocus, mountOpts.getEdges);
+      if (edgeFocus !== threadId) {
+        liveEdges = mergeHistoryEdges(liveEdges, collectGraphEdges(ctx.state, mq.items, [], threadId, mountOpts.getEdges));
+      }
+      const edges = mergeHistoryEdges(liveEdges, hd.edges);
+      const outbox = collectOutboxEntries(ctx.state, bus);
+      const graph = projectStoreGraph(nodes, edges, { outbox, selfId });
+      const target = graph.messagesById.get(threadId) ?? null;
+      const hydratedRoot = hd.rootId ? (graph.messagesById.get(hd.rootId) ?? null) : null;
+      const rootMsg = target
+        ? (target.rootId ? (graph.messagesById.get(target.rootId) ?? hydratedRoot ?? target) : target)
+        : hydratedRoot;
+      const unresolvedReplyRoot = Boolean(target && target.rootId && !graph.messagesById.has(target.rootId) && !hydratedRoot);
+      const rootNode = rootMsg ? msgNodes.find((n) => n.id === rootMsg.id) : undefined;
+      return {
+        threadId,
+        graph,
+        rootMsg,
+        rootNode,
+        msgNodes,
+        unresolvedReplyRoot,
+        hydratedChannel: hd.channel,
+        completeness: mq.completeness,
+        queryHasMore: mq.hasMore,
+        queryNextCursor: mq.nextCursor,
+        selfId,
+      };
+    });
+
+    const viewModel = computed(() => {
+      const proj = threadProjection.value;
       const registered = registeredChannelsSig.value;
       const userChannels = userChannelsSig.value;
       const visible = visibleChannelsSig.value;
       const activeChannel = resolveActiveChannel(requestedChannelSig.value, visible);
-      if (!threadId) {
+      if (!proj) {
         return {
           open: false,
           requestedId: '',
@@ -563,6 +648,9 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
           selfId: '',
           hydrating: false,
           missing: false,
+          offlineMissing: false,
+          offlineOlder: false,
+          isOffline: false,
           streaming: false,
           hasMore: false,
           wantBackfill: false,
@@ -570,48 +658,35 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
           messagesById: EMPTY_MESSAGES,
         };
       }
-      const mq = msgQuery.value;
-      const kq = knQuery.value;
+      const { threadId, graph, rootMsg, rootNode, unresolvedReplyRoot, hydratedChannel, completeness, queryHasMore, queryNextCursor, selfId } = proj;
       const hs = scopedHistory(history.state.value, historyScopeSig.value);
       const syncPhase = ctx.state.sync?.value.phase ?? 'live';
-      const selfId = selfIdSig.value;
-      const msgNodes = hs ? mergeHistoryNodes(hs.nodes, mq.items) : mq.items;
-      const nodes: NodeRecord[] = kq.items.length === 0 ? (msgNodes as NodeRecord[]) : [...msgNodes, ...kq.items];
-      const edgeFocus = hs?.rootId || threadId;
-      let liveEdges = collectGraphEdges(ctx.state, msgNodes, [], edgeFocus, mountOpts.getEdges);
-      if (edgeFocus !== threadId) {
-        liveEdges = mergeHistoryEdges(liveEdges, collectGraphEdges(ctx.state, msgNodes, [], threadId, mountOpts.getEdges));
-      }
-      const edges = hs ? mergeHistoryEdges(liveEdges, hs.edges) : liveEdges;
-      const outbox = collectOutboxEntries(ctx.state, bus);
-      const graph = projectStoreGraph(nodes, edges, { outbox, selfId });
-      const target = graph.messagesById.get(threadId) ?? null;
-      const hydratedRoot = hs?.rootId ? (graph.messagesById.get(hs.rootId) ?? null) : null;
-      const rootMsg = target
-        ? (target.rootId ? (graph.messagesById.get(target.rootId) ?? hydratedRoot ?? target) : target)
-        : hydratedRoot;
-      const unresolvedReplyRoot = Boolean(target && target.rootId && !graph.messagesById.has(target.rootId) && !hydratedRoot);
       const routedAbout = buildRoutedAboutIndex(taskQuery.value.items, registered, userChannels);
       const resolvedChannel = rootMsg
         ? resolveMessageChannel(rootMsg, registered, routedAbout, userChannels)
         : (activeChannel || MAIN_CHANNEL);
-      const rootChannel = rootMsg && resolvedChannel === MAIN_CHANNEL && hs?.channel && hs.channel !== MAIN_CHANNEL
-        ? hs.channel
+      const rootChannel = rootMsg && resolvedChannel === MAIN_CHANNEL && hydratedChannel && hydratedChannel !== MAIN_CHANNEL
+        ? hydratedChannel
         : resolvedChannel;
-      const isOffline = syncPhase === 'offline' || mq.completeness === 'stale-offline';
+      const isOffline = syncPhase === 'offline' || completeness === 'stale-offline';
       const rootId = rootMsg?.id ?? threadId;
-      const rootNode = rootMsg ? msgNodes.find((n) => n.id === rootMsg.id) : undefined;
       const title = resolveThreadHeaderTitle(rootNode);
       const rawReplies = graph.repliesByRoot.get(rootId) ?? [];
       const replies = filterRepliesForRoot(rootChannel, rawReplies, registered);
-      const canAutoFetch = shouldAutoFetchHistory(hs, mq.hasMore, mq.nextCursor, mq.completeness === 'complete', isOffline);
-      const wantBackfill = canAutoFetch && (rootMsg === null || unresolvedReplyRoot || replies.length === 0);
-      const hydrating = (rootMsg === null || unresolvedReplyRoot)
-        && ((mq.completeness !== 'complete' && !isOffline) || wantBackfill || Boolean(hs?.loading));
+      const canAuto = shouldAutoFetchHistory(hs, queryHasMore, queryNextCursor, completeness === 'complete', isOffline)
+        || shouldAutoReadCachedHistory(hs, isOffline, history.hasCache);
+      const short = replies.length < DEFAULT_HISTORY_PAGE_SIZE;
+      const wantBackfill = canAuto && (rootMsg === null || unresolvedReplyRoot || short);
+      const paging = wantBackfill || Boolean(hs?.loading);
+      const stalled = isOffline || syncPhase === 'error' || syncPhase === 'paused_auth';
+      const hydrating = (!stalled && short && !hs?.fetched && !hs?.nodes.length && (paging || completeness !== 'complete'))
+        || ((rootMsg === null || unresolvedReplyRoot) && ((completeness !== 'complete' && !stalled) || paging));
       const missing = rootMsg === null && !hydrating;
-      const hasMore = !missing && resolveHistoryHasMore(hs, mq.hasMore, mq.nextCursor);
+      const offlineMissing = missing && isOffline && !hs?.notFound;
+      const offlineOlder = isOffline && Boolean(hs?.offlineUncached) && !missing && !hydrating;
+      const hasMore = !missing && !offlineOlder && resolveHistoryHasMore(hs, queryHasMore, queryNextCursor);
       const rows = rootMsg
-        ? rowStabilizer.stabilize(buildThreadRows(rootMsg, replies), graph.knowledgeById)
+        ? rowStabilizer.stabilize(buildThreadRows(rootMsg, replies, undefined, expandedAudits.value), graph.knowledgeById)
         : ([] as readonly StreamRow[]);
       const streaming = replies.length > 0 && replies[replies.length - 1]!.status === 'streaming';
       return {
@@ -628,12 +703,22 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         selfId,
         hydrating,
         missing,
+        offlineMissing,
+        offlineOlder,
+        isOffline,
         streaming,
         hasMore,
         wantBackfill,
         knowledge: graph.knowledgeById,
         messagesById: graph.messagesById,
       };
+    });
+
+    const ts = createThreadSearch({
+      doc, wrap, feed, ctx, bus, readStore, viewModel, expandedAudits, searchVersion,
+      getRenderedRows: (vm) => (lastRenderedThreadId === vm.requestedId && lastRowsRef ? lastRowsRef : (vm.hydrating ? [] : vm.rows)),
+      getDivider: () => dividerCursor,
+      getActivity: () => latestActivityByMessage,
     });
 
     const drv = attachDrivable(wrap, {
@@ -643,7 +728,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       state: () => {
         const vm = viewModel.peek();
         const unreadCount = vm.open && !vm.hydrating && !vm.missing
-          ? countUnreadThreadReplies(vm.replies, readStore.cursorFor(vm.rootId, bus.readOverride.peek()), vm.selfId)
+          ? countUnreadThreadReplies(vm.replies, readStore.cursorFor(vm.rootId, bus.readOverride.peek(), vm.rootChannel), vm.selfId)
           : 0;
         return {
           open: vm.open,
@@ -657,82 +742,61 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       },
     }, { signal: sig });
 
-    let lastThreadCrumbSig = '';
-    const emitThreadCrumb = (
-      keys: readonly string[],
-      channel: string,
-      visibleCount: number,
-      label: string,
-      meta: string,
-    ): void => {
-      if (!label && !lastThreadCrumbSig) return;
-      const chLabel = visibleChannelsSig.peek().find((c) => c.id === channel)?.label ?? channel;
-      const sigKey = label ? `${keys.join('\0')}\x01${channel}\x01${chLabel}\x01${visibleCount > 1 ? 1 : 0}\x01${label}\x01${meta}` : '';
-      if (sigKey === lastThreadCrumbSig) return;
-      lastThreadCrumbSig = sigKey;
-      const segments = buildChatBreadcrumbSegments(
-        channel,
-        visibleCount,
-        label ? { label, ...(meta ? { meta } : {}) } : null,
-        chLabel,
-      );
-      wrap.dispatchEvent(new CustomEvent('imp-workbench-detail', {
-        bubbles: true,
-        detail: {
-          view: 'chat',
-          keys: label ? keys : [`channel:${channel}`],
-          segments,
-        },
-      }));
-    };
+    const emitThreadCrumb = createThreadCrumbEmitter(wrap, bus, () => visibleChannelsSig.peek());
 
-    const syncThreadCrumb = (vm: ReturnType<typeof viewModel.peek>, unread: number): void => {
+    const syncThreadCrumb = (vm: ReturnType<typeof viewModel.peek>, unread: number, mentions = 0): void => {
       if (!vm.open) return;
       const base = countEl.hidden ? '' : (countEl.textContent ?? '');
-      const meta = base && unread > 0 ? `${base} · ${formatUnreadCount(unread)} new` : base;
+      const other = Math.max(0, unread - mentions);
+      const meta = base && other > 0 ? `${base} · ${formatUnreadCount(other)} new` : base;
       const crumbKeys = [vm.requestedId, vm.rootId].filter((k, idx, arr) => k.length > 0 && arr.indexOf(k) === idx);
-      emitThreadCrumb(crumbKeys, vm.rootChannel, vm.visibleCount, vm.title, meta);
+      emitThreadCrumb(crumbKeys, vm.rootChannel, vm.visibleCount, vm.title, meta, mentions);
     };
 
     const syncThreadReadState = (): void => {
       if (sig.aborted || suppressPinSync) return;
       const vm = viewModel.peek();
+      const openVis = vm.open && !vm.missing && Boolean(vm.rootId) && isOpenVisible();
+      const override = bus.readOverride.peek();
       if (!vm.open || vm.missing || vm.hydrating || !vm.rootId) {
         readStore.setPinnedOpen(pinOwner, '');
+        if (vm.hydrating && openVis) openRead.sync(vm, override, true, false);
         syncHeaderUnread(0);
         return;
       }
-      const visible = isPaneVisible();
+      const sc = feed.scrollerElement;
+      const visible = openVis && Boolean(sc && sc.clientHeight > 0 && sc.clientWidth > 0);
       if (visible && pendingInitialPosition) {
         suppressPinSync = true;
         try { positionOnOpen(pendingFirstUnreadKey); } finally { suppressPinSync = false; }
       }
       const atBottom = visible && (feed.pinned.peek() || isScrollerAtBottom());
       readStore.setPinnedOpen(pinOwner, atBottom ? vm.rootId : '');
-      if (atBottom) {
-        if (readStore.state.peek() !== null || bus.readOverride.peek() !== null) {
-          readStore.markThreadRead(vm.rootId, vm.replies);
-          if (dividerCursor !== null) dividerWasRead = true;
-        }
+      if (openRead.sync(vm, override, openVis, atBottom) || atBottom) {
+        if (atBottom && dividerCursor !== null) dividerWasRead = true;
         syncHeaderUnread(0);
         syncThreadCrumb(vm, 0);
       } else {
-        const cur = readStore.cursorFor(vm.rootId, bus.readOverride.peek());
+        const cur = readStore.cursorFor(vm.rootId, override, vm.rootChannel);
         const unread = countUnreadThreadReplies(vm.replies, cur, vm.selfId);
         if (unread > 0 && (dividerCursor === null || dividerWasRead) && cur !== null) {
           dividerCursor = cur;
           dividerWasRead = false;
           setUnreadDivider(findThreadUnreadBoundary(vm.rows, dividerCursor, vm.selfId)?.unreadAfterKey ?? null);
-        } else if (unread === 0 && dividerCursor !== null) {
-          dividerWasRead = true;
         }
-        syncHeaderUnread(unread);
-        syncThreadCrumb(vm, unread);
+        syncThreadCrumb(vm, unread, syncHeaderUnread(unread, vm.replies, cur, vm.selfId, vm.messagesById));
       }
     };
 
     feed.addEventListener('imp-pin-change', syncThreadReadState, { signal: sig });
     doc.addEventListener('visibilitychange', syncThreadReadState, { signal: sig });
+    effect(() => {
+      if (readRouteParam(paramsSig.value, bus.route.value, 'view', 'chat') !== 'chat') {
+        readStore.setPinnedOpen(pinOwner, '');
+      } else if (currentRootId) {
+        queueMicrotask(syncThreadReadState);
+      }
+    }, { signal: sig, owner: ctx.owner });
     if (typeof ResizeObserver === 'function') {
       const visRo = new ResizeObserver(() => {
         if (pendingInitialPosition || (currentRootId && !readStore.isPinnedOpen(currentRootId))) {
@@ -746,10 +810,20 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       sig.addEventListener('abort', () => visRo.disconnect(), { once: true });
     }
 
+    const clearDivider = (resetRoot?: string): void => {
+      dividerCursor = null;
+      dividerWasRead = false;
+      pendingFirstUnreadKey = null;
+      if (resetRoot !== undefined) {
+        dividerRootId = resetRoot;
+        entryCursorCaptured = false;
+        pendingInitialPosition = false;
+      }
+    };
+
     effect(() => {
       const vm = viewModel.value;
-      const _inChat = inChatSig.value;
-      void _inChat;
+      if (!inChatSig.value) readStore.setPinnedOpen(pinOwner, '');
       latestKnowledge = vm.knowledge;
       currentRootId = vm.rootId;
       currentRequestedId = vm.requestedId;
@@ -763,40 +837,38 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       }
 
       if (!vm.open) {
+        openRead.reset();
         emitThreadCrumb([], vm.activeChannel, vm.visibleCount, '', '');
         readStore.setPinnedOpen(pinOwner, '');
         syncHeaderUnread(0);
         setUnreadDivider(null);
-        dividerCursor = null;
-        dividerWasRead = false;
-        dividerRootId = '';
-        entryCursorCaptured = false;
-        pendingInitialPosition = false;
-        pendingFirstUnreadKey = null;
+        clearDivider('');
         wrap.hidden = true;
         wrap.dataset['open'] = 'false';
         wrap.setAttribute('aria-hidden', 'true');
         lastOpenedThread = '';
         lastRenderedThreadId = '';
         feed.hasMore = false;
-        if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; }
+        let searchDirty = false;
+        if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; searchDirty = true; }
+        if (lastSearchMetaSig !== '') { lastSearchMetaSig = ''; searchDirty = true; }
+        if (expandedAudits.peek().size > 0) expandedAudits.value = new Set();
         activityBar.clear();
+        prov.clear();
+        ts.hideEmpty();
+        loader.sync(false, feed);
         rowStabilizer.reset();
+        if (searchDirty) bumpSearchVersion();
         drv.bumpEpoch();
         return;
       }
 
-      if (vm.wantBackfill) {
-        const wantKey = historyScopeKey(historyScopeSig.peek());
-        queueMicrotask(() => {
-          if (!sig.aborted && history.state.peek().scopeKey === wantKey) void history.loadMore().catch(() => undefined);
-        });
-      }
-      feed.hasMore = !vm.missing && !vm.hydrating && vm.hasMore;
-
+      if (vm.wantBackfill) scheduleHistoryBackfill(history, historyScopeSig.peek(), vm.isOffline, sig);
+      offlineOlderEl.hidden = !vm.offlineOlder;
       const inShell = Boolean(root.closest('[data-widget="workbench.shell"]'));
       wrap.dataset['inShell'] = inShell ? 'true' : 'false';
       header.hidden = inShell && wrap.dataset['layout'] === 'stack';
+      searchBtn.hidden = !hasPageSearchHost(root);
       wrap.hidden = false;
       wrap.dataset['open'] = 'true';
       wrap.removeAttribute('aria-hidden');
@@ -816,41 +888,46 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         syncHeaderUnread(0);
       }
       if (vm.missing || vm.hydrating) syncThreadCrumb(vm, 0);
+      const showLoader = vm.hydrating && !retainThreadRows;
+      feed.hasMore = !vm.missing && !showLoader && vm.hasMore;
+      if (vm.missing) setThreadMissingCard(stateCard, vm.offlineMissing);
       stateCard.hidden = !vm.missing;
-      feed.hidden = vm.missing || (vm.hydrating && !retainThreadRows);
+      feed.hidden = vm.missing || showLoader;
+      loader.sync(showLoader, feed);
+      if (vm.missing || showLoader) ts.hideEmpty();
 
+      let searchDirty = false;
+      const nextSearchMetaSig = `${vm.requestedId}\0${vm.rootId}\0${vm.title}\0${feed.hidden ? 1 : 0}\0${vm.missing ? 1 : 0}`;
+      if (nextSearchMetaSig !== lastSearchMetaSig) {
+        lastSearchMetaSig = nextSearchMetaSig;
+        searchDirty = true;
+      }
       if (vm.missing) {
         readStore.setPinnedOpen(pinOwner, '');
         syncHeaderUnread(0);
         setUnreadDivider(null);
-        dividerCursor = null;
-        dividerWasRead = false;
-        dividerRootId = '';
-        entryCursorCaptured = false;
-        pendingInitialPosition = false;
-        pendingFirstUnreadKey = null;
+        clearDivider('');
         lastRenderedThreadId = '';
-        if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; }
+        if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; searchDirty = true; }
         activityBar.clear();
+        prov.clear();
+        openRead.reset();
         rowStabilizer.reset();
       } else if (!vm.hydrating) {
         const threadChanged = lastRenderedThreadId !== vm.requestedId;
         const rootChanged = dividerRootId !== vm.rootId;
-        if (threadChanged || rootChanged) {
-          dividerRootId = vm.rootId;
-          dividerCursor = null;
-          dividerWasRead = false;
-          entryCursorCaptured = false;
-          pendingInitialPosition = false;
-          pendingFirstUnreadKey = null;
-        }
-        const liveCursor = readStore.cursorFor(vm.rootId, bus.readOverride.peek());
+        if (threadChanged || rootChanged) clearDivider(vm.rootId);
+        const override = bus.readOverride.peek();
+        const liveCursor = readStore.cursorFor(vm.rootId, override, vm.rootChannel);
         const wasPinnedVisible = !threadChanged && !rootChanged && isPaneVisible() && (feed.pinned.peek() || isScrollerAtBottom());
-        if (!entryCursorCaptured && liveCursor !== null) {
-          entryCursorCaptured = true;
-          if (countUnreadThreadReplies(vm.replies, liveCursor, vm.selfId) > 0) {
-            dividerCursor = liveCursor;
-            dividerWasRead = false;
+        if (!entryCursorCaptured) {
+          const entryCur = openRead.entryCursor(vm, override);
+          if (entryCur !== null) {
+            entryCursorCaptured = true;
+            if (countUnreadThreadReplies(vm.replies, entryCur, vm.selfId) > 0) {
+              dividerCursor = entryCur;
+              dividerWasRead = false;
+            }
           }
         } else if (!wasPinnedVisible && (dividerCursor === null || dividerWasRead) && liveCursor !== null) {
           if (countUnreadThreadReplies(vm.replies, liveCursor, vm.selfId) > 0) {
@@ -860,18 +937,21 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         }
         lastRenderedThreadId = vm.requestedId;
         feed.streaming = vm.streaming;
-        const followSend = lastRowsRef !== vm.rows ? isNewLocalSend(vm.rows) : false;
+        const rows = ts.filterRows(vm);
+        const followSend = lastRowsRef !== rows ? isNewLocalSend(rows) : false;
         if (followSend) { dividerCursor = null; dividerWasRead = false; }
-        const boundary = dividerCursor ? findThreadUnreadBoundary(vm.rows, dividerCursor, vm.selfId) : null;
+        const boundary = dividerCursor ? findThreadUnreadBoundary(rows, dividerCursor, vm.selfId) : null;
         setUnreadDivider(boundary?.unreadAfterKey ?? null);
         suppressPinSync = true;
         try {
-          if (lastRowsRef !== vm.rows) {
-            lastRowsRef = vm.rows;
-            applyFeedItemsPreservingFocus(doc, feed, vm.rows);
+          if (lastRowsRef !== rows) {
+            lastRowsRef = rows;
+            searchDirty = true;
+            applyFeedItemsPreservingFocus(doc, feed, rows);
             if (latestActivityByMessage.size > 0) {
-              syncMountedFeedActivity(feed, latestActivityByMessage, latestActivityByMessage);
+              syncMountedFeedActivity(feed, latestActivityByMessage, latestActivityByMessage, agentLinks);
             }
+            prov.resync();
           }
           if (threadChanged) {
             positionOnOpen(boundary?.firstUnreadKey ?? null);
@@ -886,20 +966,27 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
           suppressPinSync = false;
         }
         syncThreadReadState();
+        if ((threadChanged || rootChanged) && expandedAudits.peek().size > 0) {
+          expandedAudits.value = new Set();
+        }
+      } else {
+        syncThreadReadState();
       }
 
       if (vm.requestedId !== lastOpenedThread) {
         lastOpenedThread = vm.requestedId;
-        // Anchor keyboard focus on the thread container (not closeBtn, which would pop its tooltip uninvited and block mobile swipe-back)
-        // whenever focus isn't already in the omnibox composer, so Escape / ArrowLeft / Tab work immediately.
         const intent = bus.threadOpenIntent.peek();
         const active = doc.activeElement as HTMLElement | null;
-        const inOmnibox = active !== null && (active.isContentEditable || active.tagName === 'TEXTAREA' || active.tagName === 'INPUT' || active.closest('imp-omnibox') !== null);
-        if (intent === 'inspect' || !inOmnibox) {
+        const inComposer = Boolean(active?.closest?.('imp-omnibox, imp-composer'));
+        const inOmnibox = active !== null && (inComposer || isEditableElement(active));
+        const suppress = shouldSuppressAutoFocus(doc.defaultView);
+        if (intent === 'inspect' || !inOmnibox || (suppress && inComposer)) {
+          if (suppress && inComposer) active?.blur();
           if (wrap.tabIndex < 0) wrap.tabIndex = -1;
           wrap.focus({ preventScroll: true });
         }
       }
+      if (searchDirty) bumpSearchVersion();
       drv.bumpEpoch();
     }, { signal: sig, owner: ctx.owner });
 
@@ -908,9 +995,9 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       const st = readStore.state.value;
       const override = bus.readOverride.value;
       const vm = viewModel.peek();
-      if (!vm.open || vm.missing || vm.hydrating || !vm.rootId || (st === null && override === null)) return;
-      if (!entryCursorCaptured) {
-        const cur = readStore.cursorFor(vm.rootId, override);
+      if (!vm.open || vm.missing || !vm.rootId || (st === null && override === null)) return;
+      if (!vm.hydrating && !entryCursorCaptured) {
+        const cur = openRead.entryCursor(vm, override);
         if (cur !== null) {
           entryCursorCaptured = true;
           if (countUnreadThreadReplies(vm.replies, cur, vm.selfId) > 0) {
@@ -926,9 +1013,12 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       syncThreadReadState();
     }, { signal: sig, owner: ctx.owner });
 
-    // Live per-message + bottom-of-thread agent activity: decoupled from `viewModel` so wake/turn/
-    // heartbeat/trace SSE deltas mutate only `.swarm-entry-status` and `.swarm-thread-activity` in
-    // place (preserving row DOM, scroll position when scrolled up, and omnibox/composer focus).
+    bindThreadMarkRead(bus, readStore, sig, () => viewModel.peek(), () => bus.readOverride.peek(), () => {
+      clearDivider();
+      setUnreadDivider(null);
+      syncThreadReadState();
+    });
+
     let reviewQueryStarted = false;
     effect(() => {
       const tick = activityTick.value;
@@ -938,7 +1028,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         if (latestActivityByMessage.size > 0) {
           const prev = latestActivityByMessage;
           latestActivityByMessage = new Map();
-          if (syncMountedFeedActivity(feed, prev, latestActivityByMessage)) changed = true;
+          if (syncMountedFeedActivity(feed, prev, latestActivityByMessage, agentLinks)) changed = true;
         }
         latestActivityByThread = new Map();
         if (!activityBar.el.hidden) {
@@ -957,7 +1047,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       }
       const actors = actorsQuery.value.items;
       const wakeNodes = wakesQuery.value.items;
-      const rawOptimistic = previewStore.optimisticWakes.value;
+      const rawOptimistic = filterLiveOptimisticWakes(ctx.state, previewStore.optimisticWakes.value);
       const anyActive = hasAnyActiveTurn(actors);
       if (anyActive) void previewStore.version.value;
       if (actors.length === 0 || (!anyActive && wakeNodes.length === 0 && rawOptimistic.length === 0)) {
@@ -1001,7 +1091,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       const prev = latestActivityByMessage;
       latestActivityByMessage = byMessage;
       latestActivityByThread = byThread;
-      let changed = syncMountedFeedActivity(feed, prev, byMessage);
+      let changed = syncMountedFeedActivity(feed, prev, byMessage, agentLinks);
 
       const previewModel = feed.hidden
         ? null
@@ -1032,6 +1122,8 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       });
     }, { signal: sig, owner: ctx.owner });
 
+    prov.start(taskQuery, viewModel, threadProjection, historyDataSig, preserveBottomOnBarChange, () => drv.bumpEpoch());
+
     const closeCmd: CommandSpec = {
       id: 'swarm.thread.close',
       title: 'Close reply thread',
@@ -1056,128 +1148,3 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
 }
 
 export const mountSwarmThread: WidgetFactory = createSwarmThreadFactory();
-
-export interface ResponsiveChatStageOptions {
-  readonly container: HTMLElement;
-  readonly feedSlot: HTMLElement;
-  readonly threadSlot: HTMLElement;
-  readonly signal: AbortSignal;
-  readonly onRequestCloseThread: () => void;
-}
-
-export interface ResponsiveChatStage {
-  readonly layout: () => ThreadLayoutMode;
-  sync(threadId: string, viewportWidth?: number): void;
-}
-
-/**
- * Adapts a `(swarm.feed, swarm.thread)` pair across the 3 WORKBENCH.md §5.3 breakpoints without remounting:
- * - `>= 1024px`: inline `360px` split pane
- * - `768..1023px`: `<imp-drawer side="end">` overlay sheet
- * - `< 768px`: `<imp-nav-stack>` full-screen push with RTL-aware inline-start edge swipe-back
- */
-export function attachResponsiveChatStage(opts: ResponsiveChatStageOptions): ResponsiveChatStage {
-  defineNavStack();
-  const { container, feedSlot, threadSlot, signal: sig } = opts;
-  const doc = container.ownerDocument;
-  const win = doc.defaultView;
-
-  container.classList.add('swarm-chat-stage');
-  feedSlot.classList.add('swarm-chat-feed-slot');
-  threadSlot.classList.add('swarm-chat-thread-slot');
-
-  let drawer: ImpDrawer | null = null;
-  let stack: ImpNavStack | null = null;
-  let currentMode: ThreadLayoutMode | null = null;
-  let currentThread = '';
-  let syncing = false;
-
-  const ensureDrawer = (): ImpDrawer => {
-    if (drawer) return drawer;
-    drawer = doc.createElement('imp-drawer') as ImpDrawer;
-    drawer.className = 'swarm-chat-drawer';
-    drawer.side = 'end';
-    drawer.modal = false;
-    drawer.setAttribute('aria-label', 'Thread');
-    drawer.addEventListener('imp-close', () => {
-      if (!syncing && currentMode === 'drawer' && currentThread) opts.onRequestCloseThread();
-    }, { signal: sig });
-    return drawer;
-  };
-
-  const ensureStack = (): ImpNavStack => {
-    if (stack) return stack;
-    stack = doc.createElement('imp-nav-stack') as ImpNavStack;
-    stack.className = 'swarm-chat-nav-stack';
-    stack.keepAlive = true;
-    stack.addEventListener('imp-pop', () => {
-      if (!syncing && currentMode === 'stack' && currentThread) opts.onRequestCloseThread();
-    }, { signal: sig });
-    return stack;
-  };
-
-  const sync = (threadId: string, viewportWidth = win?.innerWidth ?? 1280): void => {
-    const mode = resolveThreadLayout(viewportWidth);
-    const open = threadId.trim().length > 0;
-    const prevScroll = feedSlot.querySelector<HTMLElement>('.imp-feed-viewport')?.scrollTop ?? null;
-    syncing = true;
-    try {
-      currentThread = threadId.trim();
-      container.dataset['layout'] = mode;
-      container.dataset['threadOpen'] = open ? 'true' : 'false';
-
-      if (mode !== currentMode) {
-        currentMode = mode;
-        if (drawer) drawer.open = false;
-        if (mode === 'split') {
-          container.replaceChildren(feedSlot, threadSlot);
-        } else if (mode === 'drawer') {
-          const d = ensureDrawer();
-          d.replaceChildren(threadSlot);
-          container.replaceChildren(feedSlot, d);
-        } else {
-          const s = ensureStack();
-          container.replaceChildren(s);
-          s.stack = [{ id: 'chat', title: 'Chat', view: feedSlot }];
-        }
-      }
-
-      if (mode === 'split') {
-        threadSlot.hidden = !open;
-      } else if (mode === 'drawer') {
-        threadSlot.hidden = false;
-        const d = ensureDrawer();
-        if (d.open !== open) d.open = open;
-      } else {
-        threadSlot.hidden = false;
-        const s = ensureStack();
-        if (open) {
-          const id = `thread:${currentThread}`;
-          if (s.activeId !== id) {
-            s.stack = [
-              { id: 'chat', title: 'Chat', view: feedSlot },
-              { id, title: 'Thread', view: threadSlot },
-            ];
-          }
-        } else if (s.canPop) {
-          s.pop();
-        }
-      }
-
-      if (prevScroll !== null) {
-        const vp = feedSlot.querySelector<HTMLElement>('.imp-feed-viewport');
-        if (vp && Math.abs(vp.scrollTop - prevScroll) > 1) vp.scrollTop = prevScroll;
-      }
-    } finally {
-      syncing = false;
-    }
-  };
-
-  win?.addEventListener('resize', () => sync(currentThread), { passive: true, signal: sig });
-  sync('', win?.innerWidth ?? 1280);
-
-  return {
-    layout: () => currentMode ?? 'split',
-    sync,
-  };
-}

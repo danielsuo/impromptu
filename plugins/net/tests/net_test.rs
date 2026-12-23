@@ -1,8 +1,7 @@
 //! Behavioral tests for `core::emit` `Func`-backed `http`/`https`/`unix` handlers,
-//! `impromptu-net` NDJSON/ExecPlugins ingress, multi-host placement routing, and HTTP limits.
+//! `impromptu-net` NDJSON/ExecPlugins ingress, and HTTP limits.
 
 use impromptu_turn::{ContextTurnExt, FuncToolExt, InputTurnExt};
-mod placement_test;
 mod watchdog_test;
 
 use agent_test_common::{reply_calls as step, reply_text, tc, MockModel};

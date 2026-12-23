@@ -24,14 +24,12 @@ pub use impromptu_services::services::{
     AgentToolsState, DiagnosticSeverity, StartupDiagnostic,
 };
 pub use impromptu_swarm::{
-    attach_error_escalation, reconcile_dependency_event, register_agent_spec, try_unblock_node,
-    unblock_ready_dependents, wire_store_agent_lifecycle, Actor, ActorBridge, ActorBridgeConfig,
-    ActorUpsertReq, ErrorRelay, InprocForkMode, InprocLifetime, InprocOptions, InprocStateMode,
-    InprocWorkspaceMode, NodeWatch, NodeWatchConfig, Spawn, SpawnConfig, SpawnHandle, SpawnLimits,
-    StoreAgentSpec, StoreWireResult, StoreWiringOpts, UnblockedNode, WiredStore,
-    DEFAULT_SPAWN_SCHEME, EVENT_NODE_UNBLOCKED as NODE_UNBLOCKED_EVENT_KIND, INPROC_SCHEME,
-    MAX_CHILDREN_PER_PARENT, MAX_SPAWN_DEPTH, PROC_SCHEME, REPLY_BOUNDARY_PROMPT, STDIO_SCHEME,
-    UNIX_SCHEME,
+    attach_error_escalation, register_agent_spec, wire_store_agent_lifecycle, Actor, ActorBridge,
+    ActorBridgeConfig, ActorUpsertReq, ErrorRelay, InprocForkMode, InprocLifetime, InprocOptions,
+    InprocStateMode, InprocWorkspaceMode, Spawn, SpawnConfig, SpawnHandle, SpawnLimits,
+    StoreAgentSpec, StoreWireResult, StoreWiringOpts, WiredStore, DEFAULT_SPAWN_SCHEME,
+    INPROC_SCHEME, MAX_CHILDREN_PER_PARENT, MAX_SPAWN_DEPTH, PROC_SCHEME, REPLY_BOUNDARY_PROMPT,
+    STDIO_SCHEME, UNIX_SCHEME,
 };
 pub use impromptu_turn::{
     run_single_turn_prompt, run_turn_loop, Turn, TurnConfig, TurnRetry, TURN_RETRY_NAME,
@@ -377,6 +375,9 @@ pub async fn execute_engine_command(
 ) -> Result<(), String> {
     if let EngineCommand::Store { listen } = cmd {
         return run_store_server(listen.as_deref()).await;
+    }
+    if let EngineCommand::Flywheel { args } = cmd {
+        return builtins::run_flywheel_cli(&args, opts.output_format == OutputFormat::Json).await;
     }
     if let EngineCommand::Plugin { command } = cmd {
         return cli::plugin::run_plugin_command(&command, opts.cfg_path, opts.output_format, &[])

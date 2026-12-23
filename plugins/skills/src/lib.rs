@@ -18,8 +18,6 @@ pub mod plugin;
 #[cfg(feature = "store")]
 pub mod store;
 #[cfg(feature = "store")]
-mod store_decisions;
-#[cfg(feature = "store")]
 mod store_migration;
 #[cfg(feature = "store")]
 mod store_paths;
@@ -77,11 +75,11 @@ pub use store::{
     list_agent_skills_versioned, list_skill_paths, list_skill_paths_json,
     list_skills_snapshot_json, migrate_legacy_agent_skills, read_agent_skill_selection,
     read_agent_skills_state, read_channel_prompt_files, read_dynamic_skill_paths,
-    read_role_skill_bindings, read_shared_decisions, remove_skill_path,
-    reset_agent_skill_overrides, seed_skill_paths_from_config, set_agent_skill_override,
-    set_agent_skill_selection, set_role_skill_enabled, set_skill_path_enabled,
-    sync_plugin_skills, sync_skills_state_to_store, AgentSkill, LegacyAgentSkills,
-    PluginSkillBundle, RoleSkill, SkillPath,
+    read_role_skill_bindings, remove_skill_path, reset_agent_skill_overrides,
+    seed_skill_paths_from_config, set_agent_skill_override, set_agent_skill_selection,
+    set_role_skill_enabled, set_skill_path_enabled, sync_plugin_skills,
+    sync_skills_state_to_store, AgentSkill, LegacyAgentSkills, PluginSkillBundle, RoleSkill,
+    SkillPath,
 };
 pub use sync::{
     parse_skills_reload_bust_cache, render_pinned_skills_block, RenderedPinnedSkills,

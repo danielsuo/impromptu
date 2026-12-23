@@ -5,10 +5,11 @@ use crate::strategies::{
     format_pinned_notes_section, is_trusted_compaction_marker, pinned_notes_budget,
 };
 use crate::{
-    archive_segment, clamp_threshold_for_model, clip, fixed_floor_tokens, msgs_bytes, msgs_hash,
-    record_compaction_outcome, redact_secrets, resolve_model_key, state_patch_out, sys_text,
-    threshold_for, tok, CompactionConfig, CompactionOutcome, FocusCompactReq, HookState,
-    DEFAULT_COMPACT_TOKENS, MARKER,
+    archive_segment, clamp_threshold_for_model_and_window, clip, fixed_floor_bytes,
+    fixed_floor_tokens, msgs_bytes, msgs_hash, record_compaction_outcome, redact_secrets,
+    resolve_model_context_window, resolve_model_key, state_patch_out, sys_text, threshold_for, tok,
+    CompactionConfig, CompactionOutcome, FocusCompactReq, HookState, DEFAULT_COMPACT_TOKENS,
+    MARKER,
 };
 use crate::contract::CompactResult;
 use impromptu_turn::{Message, TurnState as State};
@@ -112,11 +113,13 @@ pub(crate) fn context_breakdown_for_role(
         st.tool_specs.iter().map(|t| serde_json::to_string(t).map_or(0, |s| s.len())).sum();
     let model_key = resolve_model_key(&eff, &Value::Null, None, &hook);
     let floor_tok = fixed_floor_tokens(&sys, &st.tool_specs);
-    let threshold_tokens = clamp_threshold_for_model(
+    let context_window = resolve_model_context_window(st, &Value::Null, &model_key);
+    let threshold_tokens = clamp_threshold_for_model_and_window(
         threshold_for(&eff, &sys, &st.tool_specs),
         floor_tok,
         &hook,
         &model_key,
+        context_window,
     );
     let utilization_pct = if threshold_tokens == 0 {
         0.0
@@ -410,8 +413,9 @@ pub(crate) fn compact_with_focus_for_role(
     }
     let pre_ns_len = ns.len();
     let sys = sys_text(&st.messages[..sys_n], &st.system_prompt);
+    let floor_bytes = fixed_floor_bytes(&sys, &st.tool_specs);
     let mb = msgs_bytes(ns);
-    let eff_tok = tok(sys.len() + mb);
+    let eff_tok = tok(floor_bytes + mb);
     let target_thresh = budget
         .map(|b| (b.min(u32::MAX as usize) as u32).max(1))
         .unwrap_or_else(|| (eff_tok / 2).max(1));
@@ -424,7 +428,7 @@ pub(crate) fn compact_with_focus_for_role(
         .map_or(0, |(l, _)| l);
     let (mut replaced_ns, dropped, freed, est_after, used_pinned) =
         crate::compact_slice_with_focus_and_pinned(FocusCompactReq {
-            sys_len: sys.len(),
+            sys_len: floor_bytes,
             msgs: ns,
             eff_tok,
             thresh: target_thresh,
@@ -442,17 +446,19 @@ pub(crate) fn compact_with_focus_for_role(
 
     let mut hook = prev.clone();
     let model_key = resolve_model_key(&eff, &Value::Null, None, &hook);
-    let floor_tok = fixed_floor_tokens(&sys, &st.tool_specs);
+    let floor_tok = tok(floor_bytes);
     hook.anchor = None;
     hook.prefix_anchor = (used_pinned > 0 && used_pinned <= full.len().saturating_sub(sys_n))
         .then(|| (used_pinned, msgs_hash(&sys, &full[sys_n..sys_n + used_pinned])));
     hook.cooldown = 0;
     hook.awaiting_reply = false;
-    hook.last_thresh = clamp_threshold_for_model(
+    let context_window = resolve_model_context_window(st, &Value::Null, &model_key);
+    hook.last_thresh = clamp_threshold_for_model_and_window(
         threshold_for(&eff, &sys, &st.tool_specs),
         floor_tok,
         &hook,
         &model_key,
+        context_window,
     );
     let reason = if clean_focus.is_some() { "manual_focus" } else { "manual" };
     if eff.write_segments && !dropped.is_empty() {

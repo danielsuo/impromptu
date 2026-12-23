@@ -2,7 +2,7 @@
 // @generated
 // Pure Store graph projection, single Omni-Chat / Thread row builder & idempotent send ops (WORKBENCH.md §§2.3, 5.2, 5.4).
 // Zero channels in MVP, zero DOM dependencies, zero I/O, zero cross-plugin imports.
-import { RAW_INTERNAL_ID_RE, extractAuxRefs, extractMentions, formatHumanPrincipal, humanizeAuxFallback, isGenericHumanHandle, normalizePrincipal, normalizeUserHandle, resolveViewerHandle, shortMessageId, } from './tokens.js';
+import { RAW_INTERNAL_ID_RE, extractAuxRefs, extractMentions, formatHumanPrincipal, humanizeAuxFallback, isGenericHumanHandle, isSelfMentionTarget, isSyntheticPrincipal, maskCodeSpans, normalizePrincipal, normalizeUserHandle, resolveViewerHandle, shortMessageId, } from './tokens.js';
 export * from './tokens.js';
 export * from './mood.js';
 export const EDGE_REPLY_TO = 'reply_to';
@@ -12,6 +12,7 @@ export const EDGE_ABOUT = 'about';
 export const EDGE_CITES = 'cites';
 export const EDGE_PRODUCES = 'produces';
 export const EDGE_WORKING_ON = 'working_on';
+export const EDGE_DERIVED_FROM = 'derived_from';
 export const AUTHOR_GROUP_WINDOW_MS = 5 * 60_000;
 /** Max trimmed character length (~1 desktop measure line) eligible to drop the author header in a grouped non-human run. */
 export const COMPACT_GROUP_MAX_CHARS = 80;
@@ -492,7 +493,7 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
                     d.replyTo = dst.id;
             }
             else if (k === EDGE_MENTIONS) {
-                addUniq(d.mentions, dst.prefix === 'role' ? `role:${dst.id}` : dst.id);
+                addUniq(d.mentions, dst.prefix === 'role' || dst.prefix === 'human' ? `${dst.prefix}:${dst.id}` : dst.id);
             }
             else if (k === EDGE_ABOUT) {
                 addUniq(d.about, dst.id);
@@ -562,11 +563,41 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
         if (!d.isOptimisticOnly && d.seq > headSeq)
             headSeq = d.seq;
     }
+    const replySummaries = opts.replySummaries;
     const toGraphMsg = (d, rootId, replies) => {
-        const replyCount = replies?.length ?? 0;
-        let lastReplyAt = null;
+        const localCount = replies?.length ?? 0;
+        const summary = rootId === null ? replySummaries?.get(d.id) : undefined;
+        let replyCount = localCount;
+        let lastReplyAt = summary?.lastReplyAt ?? null;
         const replyAuthors = [];
-        if (replies && replyCount > 0) {
+        if (summary && summary.count > 0) {
+            for (const raw of summary.authors) {
+                if (replyAuthors.length >= 3)
+                    break;
+                const normId = normalizePrincipal(raw, selfId).id;
+                if (normId && !replyAuthors.includes(normId))
+                    replyAuthors.push(normId);
+            }
+            let newerLive = 0;
+            if (replies && localCount > 0) {
+                const sTs = summary.lastReplyAt;
+                const sId = summary.lastReplyId;
+                for (const r of replies) {
+                    if (r.isOptimisticOnly) {
+                        newerLive += 1;
+                    }
+                    else if (sTs !== null && r.id !== sId) {
+                        // `version === 1` `updatedAt` matches the server commit timestamp stored on the reply
+                        // edge; edited replies fall back to `createdAt` so edits never inflate `replyCount`.
+                        const rTs = r.version === 1 && r.updatedAt > 0 ? r.updatedAt : r.createdAt;
+                        if (rTs > sTs || (rTs === sTs && sId !== undefined && r.id > sId))
+                            newerLive += 1;
+                    }
+                }
+            }
+            replyCount = Math.max(localCount, summary.count + newerLive);
+        }
+        if (replies && localCount > 0) {
             for (const r of replies) {
                 if (lastReplyAt === null || r.createdAt > lastReplyAt)
                     lastReplyAt = r.createdAt;
@@ -676,7 +707,10 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
             linkedNodeIds: a.linked,
         });
     }
-    return { messagesById, omniMessages, repliesByRoot, knowledgeById, agentActivityById, headSeq };
+    return {
+        messagesById, omniMessages, repliesByRoot, knowledgeById, agentActivityById, headSeq,
+        ...(replySummaries && replySummaries.size > 0 ? { replySummaries } : {}),
+    };
 }
 /** Returns `msg.about` refs eligible for trailing entity chips, hiding self, parent/thread, raw message/node IDs, and inline `about:` duplicates. */
 export function visibleAboutRefs(msg, knowledge) {
@@ -729,16 +763,24 @@ function messageMatchesToken(msg, tok) {
         || msg.mentions.some((m) => m.toLowerCase().includes(tok))
         || msg.tags.some((t) => t !== 'message' && t.toLowerCase().includes(tok));
 }
-/** Instant projection filter over the single Omni-Chat stream (`?q=` text, `@agent`, `about:`, `cites:`, `tag:`). */
-export function filterOmniMessages(omniMessages, rawQuery, repliesByRoot) {
+/** Instant projection filter over the single Omni-Chat stream (`?q=` text, `@agent`, `about:`, `cites:`, `tag:`, `is:working`). */
+export function filterOmniMessages(omniMessages, rawQuery, repliesByRoot, opts) {
     const q = rawQuery.trim().toLowerCase();
     if (!q)
         return omniMessages;
-    const tokens = q.split(/\s+/).filter(Boolean);
-    if (tokens.length === 0)
+    const rawTokens = q.split(/\s+/).filter(Boolean);
+    if (rawTokens.length === 0)
         return omniMessages;
+    const wantWorking = Boolean(opts?.isWorking) && rawTokens.includes('is:working');
+    const tokens = wantWorking ? rawTokens.filter((t) => t !== 'is:working') : rawTokens;
     const out = [];
     for (const msg of omniMessages) {
+        if (wantWorking && !opts.isWorking(msg))
+            continue;
+        if (tokens.length === 0) {
+            out.push(msg);
+            continue;
+        }
         const rootHit = tokens.every((t) => messageMatchesToken(msg, t));
         if (rootHit) {
             out.push(msg);
@@ -772,16 +814,18 @@ export function buildOmniRows(messages, opts = {}) {
     let prevMsg = null;
     let prevDay = 0;
     let prevWasRead = false;
+    const checkUnread = opts.isUnread ?? null;
+    const msgUnread = (m) => checkUnread
+        ? checkUnread(m)
+        : (watermark !== null && !m.pending && m.status !== 'failed' && m.author.toLowerCase() !== selfLower && m.seq > watermark);
     for (let i = 0; i < n; i++) {
         const msg = messages[i];
-        const isSelf = msg.author.toLowerCase() === selfLower;
-        const isUnread = watermark !== null && !msg.pending && msg.status !== 'failed' && !isSelf && msg.seq > watermark;
+        const isUnread = msgUnread(msg);
         if (msg.isAudit) {
             // Cluster consecutive audit events that stay on the same side of the unread watermark.
             let j = i + 1;
             while (j < n && messages[j].isAudit) {
-                const nextUnread = watermark !== null && messages[j].seq > watermark;
-                if (nextUnread !== isUnread)
+                if (msgUnread(messages[j]) !== isUnread)
                     break;
                 j++;
             }
@@ -819,7 +863,7 @@ export function buildOmniRows(messages, opts = {}) {
         }
         if (isUnread) {
             unreadCount++;
-            if (selfLower && msg.mentions.some((m) => m.toLowerCase() === selfLower))
+            if (selfLower && msg.mentions.some((m) => isSelfMentionTarget(m, selfLower)))
                 unreadMentionCount++;
         }
         else {
@@ -846,16 +890,16 @@ export function buildOmniRows(messages, opts = {}) {
         prevDay = day;
         prevWasRead = !isUnread;
     }
-    const unreadAfterKey = watermark !== null && sawRead && unreadCount > 0 ? lastReadRowKey : null;
+    const unreadAfterKey = (checkUnread !== null || watermark !== null) && sawRead && unreadCount > 0 ? lastReadRowKey : null;
     return { rows, unreadAfterKey, unreadCount, unreadMentionCount };
 }
 /** Builds chronological rows for `swarm.thread`: root anchor + `N replies` divider + compact-grouped replies. */
-export function buildThreadRows(root, replies, groupWindowMs = AUTHOR_GROUP_WINDOW_MS) {
+export function buildThreadRows(root, replies, groupWindowMs = AUTHOR_GROUP_WINDOW_MS, expandedAuditKeys) {
     const rows = [
         { kind: 'message', key: `root:${root.id}`, message: root, compact: false, isRoot: true },
         { kind: 'replies-divider', key: `divider:${root.id}`, count: replies.length },
     ];
-    const sub = buildOmniRows(replies, { groupWindowMs });
+    const sub = buildOmniRows(replies, { groupWindowMs, ...(expandedAuditKeys ? { expandedAuditKeys } : {}) });
     for (const r of sub.rows)
         rows.push(r);
     return rows;
@@ -937,4 +981,54 @@ export function buildSendMessageOps(input) {
         },
     });
     return ops;
+}
+/** Pre-rewrites `[label](aux://id)` links into bare `aux://id` outside fenced/inline code so `<imp-markdown>` passes them cleanly to chip hydration. */
+export function normalizeMarkdownAuxLinks(mdText) {
+    const low = mdText.toLowerCase();
+    if (!low.includes('](aux://') && !low.includes('](artifact://'))
+        return mdText;
+    const masked = maskCodeSpans(mdText);
+    const re = /\[([^\]\n]{1,160})\]\((aux|artifact):\/\/([a-z0-9][a-z0-9._-]{0,63})\)/gi;
+    let out = '';
+    let cursor = 0;
+    let m;
+    while ((m = re.exec(masked)) !== null) {
+        out += `${mdText.slice(cursor, m.index)}${m[2].toLowerCase()}://${m[3]}`;
+        cursor = m.index + m[0].length;
+    }
+    return cursor === 0 ? mdText : `${out}${mdText.slice(cursor)}`;
+}
+function pickPrincipalField(body, key) {
+    const v = body[key];
+    if (typeof v === 'string')
+        return v.trim();
+    if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) {
+            const item = v[i];
+            if (typeof item === 'string' && item.trim())
+                return item.trim();
+        }
+    }
+    return '';
+}
+/**
+ * Picks the most concrete active principal from a task/goal body, preferring dispatched
+ * reviewer (when `in_review`) or dispatched worker/agent/PM instances over generic role/owner fields.
+ */
+export function resolveWorkAssignee(body, status, opts) {
+    if (!body)
+        return '';
+    const st = (status ?? '').trim().toLowerCase();
+    const prefRev = opts?.preferReviewer ?? (st === 'in_review' || st === 'review');
+    const rev = pickPrincipalField(body, 'dispatched_reviewer') || pickPrincipalField(body, 'dispatched_reviewers');
+    const wrk = pickPrincipalField(body, 'dispatched_worker')
+        || pickPrincipalField(body, 'dispatched_workers')
+        || pickPrincipalField(body, 'dispatched_agent')
+        || pickPrincipalField(body, 'dispatched_pm');
+    const asg = pickPrincipalField(body, 'assignee');
+    const own = pickPrincipalField(body, 'owner');
+    const order = prefRev
+        ? [rev, wrk, asg, own]
+        : [wrk, asg, own, ...(opts?.preferReviewer === false ? [] : [rev])];
+    return order.find((c) => !isSyntheticPrincipal(c)) ?? order.find(Boolean) ?? '';
 }

@@ -6,6 +6,7 @@ pub mod analytics_fmt;
 pub mod compaction_suite;
 pub mod report;
 pub mod runner;
+pub mod skill_suite;
 mod store;
 
 pub use analytics::*;
@@ -17,8 +18,9 @@ pub use compaction_suite::{
 };
 pub use report::*;
 pub use runner::*;
-pub use store::*;
+pub use skill_suite::*;
 pub use store::quote_arg as shell_quote;
+pub use store::*;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +31,24 @@ use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 900;
+
+/// Eval-only `lead` prompt instruction appended when materializing `imp/recipes/store_swarm.toml`
+/// for multi-agent evaluation harnesses so production swarm recipes stay free of `final-response`
+/// capture prose.
+pub const SWARM_EVAL_FINAL_RESPONSE_OVERLAY: &str = "- Eval triad capture: when a task reaches `status:approved` (after `review_gate` quorum is satisfied via `task_review`), read the task thread (`store_conversation(node_id=\"<id>\")`) and copy the verified worker report content verbatim into `node_put(id=\"final-response\", tags=[\"response\"], body={\"task_id\":\"<id>\",\"content\":\"<verbatim worker report>\"})` — NEVER summarize, paraphrase, shorten, or drop cited file paths, exact symbol/field names, line numbers, or sub-question details — before calling `task_update(task_id=\"<id>\", status=\"done\", comment=\"...\")`.";
+
+/// Appends [`SWARM_EVAL_FINAL_RESPONSE_OVERLAY`] idempotently to a swarm `lead` system prompt.
+pub fn apply_swarm_eval_final_response_overlay(lead_prompt: &str) -> String {
+    if lead_prompt.contains("id=\"final-response\"") {
+        return lead_prompt.to_string();
+    }
+    let trimmed = lead_prompt.trim_end();
+    if trimmed.is_empty() {
+        format!("{SWARM_EVAL_FINAL_RESPONSE_OVERLAY}\n")
+    } else {
+        format!("{trimmed}\n{SWARM_EVAL_FINAL_RESPONSE_OVERLAY}\n")
+    }
+}
 
 macro_rules! deref {
     ($ty:ty => $target:ty, $field:ident) => {
@@ -233,6 +253,8 @@ pub struct QualityTelemetry {
     pub turn_denied: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub retry_loops: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens_thought: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -613,3 +635,21 @@ pub struct GridRunConfig {
     pub external_completed: BTreeMap<(String, String, u32), Option<String>>,
 }
 
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn apply_swarm_eval_final_response_overlay_is_idempotent() {
+        let base = "Role: lead.\n- Complete approved tasks.\n";
+        let once = apply_swarm_eval_final_response_overlay(base);
+        assert!(once.starts_with("Role: lead.\n- Complete approved tasks.\n"));
+        assert_eq!(once.matches("id=\"final-response\"").count(), 1);
+        let twice = apply_swarm_eval_final_response_overlay(&once);
+        assert_eq!(once, twice);
+        assert_eq!(
+            apply_swarm_eval_final_response_overlay("  \n"),
+            format!("{SWARM_EVAL_FINAL_RESPONSE_OVERLAY}\n")
+        );
+    }
+}

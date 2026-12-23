@@ -5,6 +5,7 @@ import { isElementInert, pushFocusScope } from '../core/focus';
 import { attachDrag, projectSnap, rubberBand } from '../core/gesture';
 import { type SpringController, hapticTick, isReducedMotion, presence, spring } from '../core/motion';
 import { attachPress } from '../core/press';
+import { attachKeyboardScrollAnchor } from './scroll_helpers';
 
 export type SheetSide = 'bottom' | 'top' | 'start' | 'end';
 export type SheetCloseReason = 'escape' | 'backdrop' | 'swipe' | 'close-button' | 'programmatic';
@@ -202,7 +203,8 @@ export class ImpSheet extends HTMLElement {
     else { if (mid) this.dataset['state'] = 'entering'; else this._sp?.set(this._ext); this._sig.set(true); void this._sp?.retarget(tgt).then(() => { if (tok === this._epoch) this.dataset['state'] = 'open'; }); }
     const [win, upd] = [this.ownerDocument.defaultView, (): void => { if (this.open) this._layout('snap'); }];
     win?.addEventListener('resize', upd, { passive: true, signal: sc.signal });
-    win?.visualViewport?.addEventListener('resize', upd, { passive: true, signal: sc.signal });
+    for (const ev of ['resize', 'scroll'] as const) win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: sc.signal });
+    attachKeyboardScrollAnchor(this, { signal: sc.signal });
     if (this.dismissible) { const g = globalThis as Record<symbol, number | undefined>; this.dataset['impEsc'] = String((g[ESEQ] = (g[ESEQ] ?? 0) + 1)); } else delete this.dataset['impEsc'];
     pushFocusScope(this, { layer: this.modal ? 'modal' : 'drawer', trap: this.modal, modal: this.modal, restoreFocus: true, ...(this.dismissible ? { onDismiss: () => this.close('escape') } : {}), signal: sc.signal });
   }

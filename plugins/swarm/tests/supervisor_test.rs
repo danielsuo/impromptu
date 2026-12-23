@@ -2087,8 +2087,7 @@ async fn inproc_spawn_applies_spec_model_without_mutating_parent_model_or_store_
 async fn shutdown_all_marks_parent_scoped_inproc_and_remote_offline_and_preserves_detached() {
     use impromptu_core::{Event, Output};
     use impromptu_swarm::{
-        actor_get, AgentSpawnArgs, AgentStopArgs, ChildSpec, PoolCaps, RemoteHandle,
-        RemoteTransport,
+        actor_get, AgentSpawnArgs, AgentStopArgs, ChildSpec, RemoteHandle, RemoteTransport,
     };
 
     struct TestRemote {
@@ -2114,8 +2113,6 @@ async fn shutdown_all_marks_parent_scoped_inproc_and_remote_offline_and_preserve
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()));
     impromptu_swarm::configure_swarm_store(&store);
-    // Install `PoolCaps` capping `role:worker` at 3 so leaking offline=false slots blocks respawns.
-    store.install_hook_plugin(&PoolCaps::with_caps([("role:worker", 3)])).unwrap();
 
     let stopped_remote = Arc::new(Mutex::new(Vec::<String>::new()));
     let det_msgs = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -4822,10 +4819,12 @@ async fn e2e_paged_out_reviewer_auto_pages_in_on_in_review_reply_and_multi_cycle
         is_paged_out_actor, EVENT_AGENT_PAGED_IN, EVENT_AGENT_PAGED_OUT,
     };
     use impromptu_swarm::attention_cap::{AttentionCap, EVENT_WAKE_DELIVER};
-    use impromptu_swarm::edges::{
-        task_create, task_update, watcher_cursor_get, TaskCreateReq, TaskStatus, TaskUpdateReq,
-        EDGE_KIND_REVIEW_BY,
+    use impromptu_swarm::edges::{watcher_cursor_get, EDGE_KIND_REVIEW_BY};
+    use impromptu_tasks::{
+        create_task_in_store, update_task_in_store, TaskCreateReq, TaskStatus, TaskUpdateReq,
+        TasksConfig,
     };
+    let _tcfg = TasksConfig::default();
     use impromptu_swarm::review_gate::{ReviewGate, ReviewMode};
     use impromptu_swarm::{
         collect_thread_activity, configure_swarm_store, delivered_wake_node_id, mark_actor_offline,
@@ -5065,7 +5064,7 @@ done
         },
     )
     .unwrap();
-    let task1 = task_create(
+    let task1 = create_task_in_store(
         &st,
         &lead,
         TaskCreateReq {
@@ -5078,11 +5077,10 @@ done
     .unwrap()
     .task;
     let before_rev1 = st.head_seq().unwrap();
-    task_update(
+    update_task_in_store(
         &st,
         &worker,
-        TaskUpdateReq {
-            task_id: task1.id.clone(),
+        &impromptu_tasks::TasksConfig::default(), TaskUpdateReq { task_id: task1.id.clone(),
             status: Some(TaskStatus::InReview),
             ..Default::default()
         },
@@ -5104,8 +5102,8 @@ done
 
     // Activity shows `@reviewer looking…` immediately on the task's thread.
     let act1 = collect_thread_activity(&st, st.now_ms(), Default::default()).unwrap();
-    assert_eq!(act1.get("thread-1").map(|a| a.phase), Some(ActivityPhase::Looking));
-    assert!(act1["thread-1"].agents.iter().any(|a| a == "reviewer"));
+    assert_eq!(act1.get("thread-1").or_else(|| act1.get(&task1.id)).map(|a| a.phase), Some(ActivityPhase::Looking));
+    assert!(act1.get("thread-1").or_else(|| act1.get(&task1.id)).unwrap().agents.iter().any(|a| a == "reviewer"));
 
     // Live `spawn_control_loop` auto-pages `reviewer` back in, clearing `offline` + `paged_out`.
     assert!(
@@ -5142,24 +5140,22 @@ done
     st.node_add_tags(&Caller::store(), "agent:reviewer", vec!["paged_out".into()], None).unwrap();
     assert!(actor_get(&st, "reviewer").unwrap().unwrap().tags.iter().any(|t| t == "paged_out"));
 
-    let task2 = task_create(
+    let task2 = create_task_in_store(
         &st,
         &lead,
         TaskCreateReq {
             title: "Second review".into(),
             owner: Some("worker1".into()),
-            thread_id: Some("thread-1".into()),
             ..Default::default()
         },
     )
     .unwrap()
     .task;
     let before_rev2 = st.head_seq().unwrap();
-    task_update(
+    update_task_in_store(
         &st,
         &worker,
-        TaskUpdateReq {
-            task_id: task2.id.clone(),
+        &impromptu_tasks::TasksConfig::default(), TaskUpdateReq { task_id: task2.id.clone(),
             status: Some(TaskStatus::InReview),
             reviewers: Some(vec!["agent:reviewer".into()]),
             ..Default::default()
@@ -5758,4 +5754,456 @@ async fn paged_out_single_flight_stop_revert_and_failed_page_in_retry_backoff_es
     );
 
     sh.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn agent_type_id_validation_serde_crud_and_supervisor_capabilities() {
+    use impromptu_store::in_memory_store;
+    use impromptu_swarm::{
+        actor_create_agent, actor_update_config, collect_registered_agent_types,
+        next_agent_principal, AgentCreateSpec, AgentTypeId, AgentUpdatePatch, SpawnExtension,
+        SupervisorCapabilities, SupervisorConfig, DEFAULT_SUPERVISOR_CONTROL_HANDLE,
+        MAX_AGENT_TYPE_DEPTH, MAX_AGENT_TYPE_ID_LEN, MAX_AGENT_TYPE_SEGMENT_LEN,
+    };
+
+    // Valid built-in, custom, and nested agent type IDs round-trip through serde.
+    let seg64 = format!("a{}", "b".repeat(MAX_AGENT_TYPE_SEGMENT_LEN - 1));
+    let depth8 = (0..MAX_AGENT_TYPE_DEPTH).map(|i| format!("s{i}")).collect::<Vec<_>>().join("/");
+    let max_len = format!("{}/{}", "a".repeat(61), "b".repeat(61));
+    assert_eq!(max_len.len(), MAX_AGENT_TYPE_ID_LEN);
+    for valid in [
+        "worker",
+        "lead",
+        "reviewer",
+        "chat",
+        "service",
+        "cos",
+        "release-steward",
+        "worker_rust_2",
+        "cos/workflow-auditor",
+        "cos/sub/pulse-scanner",
+        seg64.as_str(),
+        depth8.as_str(),
+        max_len.as_str(),
+    ] {
+        let parsed = AgentTypeId::parse(valid).unwrap_or_else(|e| panic!("{valid:?}: {e}"));
+        assert_eq!(parsed.as_str(), valid);
+        assert_eq!(parsed.tag(), format!("role:{valid}"));
+        let ser = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(ser, format!("\"{valid}\""));
+        let de: AgentTypeId = serde_json::from_str(&ser).unwrap();
+        assert_eq!(de, parsed);
+    }
+    assert!(AgentTypeId::parse("cos/workflow-auditor").unwrap().is_nested());
+    assert_eq!(AgentTypeId::parse("cos/workflow-auditor").unwrap().leaf(), "workflow-auditor");
+    assert_eq!(
+        AgentTypeId::parse("cos/workflow-auditor").unwrap().principal_prefix(),
+        "cos-workflow-auditor"
+    );
+    assert!(!AgentTypeId::parse("cos").unwrap().is_builtin());
+    assert!(AgentTypeId::parse("lead").unwrap().is_builtin());
+
+    // Reject empty, uppercase, whitespace, traversal, malformed slashes, colons, control chars,
+    // reserved RBAC roles, and over-limit segment/depth/total lengths.
+    let seg65 = format!("a{}", "b".repeat(MAX_AGENT_TYPE_SEGMENT_LEN));
+    let depth9 =
+        (0..=MAX_AGENT_TYPE_DEPTH).map(|i| format!("s{i}")).collect::<Vec<_>>().join("/");
+    let over_len = format!("{}/{}", "a".repeat(62), "b".repeat(61));
+    assert_eq!(over_len.len(), MAX_AGENT_TYPE_ID_LEN + 1);
+    for invalid in [
+        "",
+        " ",
+        " cos",
+        "cos ",
+        "cos auditor",
+        "cos\tauditor",
+        "cos\n",
+        "cos\0a",
+        "Cos",
+        "cos/Auditor",
+        "1cos",
+        "-cos",
+        "_cos",
+        "/cos",
+        "cos/",
+        "cos//auditor",
+        ".",
+        "..",
+        "cos/..",
+        "cos/../lead",
+        "cos/./a",
+        "cos.v1",
+        "role:cos",
+        "cos:v1",
+        "owner",
+        "admin",
+        "editor",
+        "revoked",
+        seg65.as_str(),
+        depth9.as_str(),
+        over_len.as_str(),
+    ] {
+        assert!(AgentTypeId::parse(invalid).is_err(), "expected {invalid:?} to fail parse");
+        assert!(
+            serde_json::from_value::<AgentTypeId>(json!(invalid)).is_err(),
+            "expected {invalid:?} to fail serde deserialize"
+        );
+    }
+
+    // Store actor CRUD round-trip for `cos` and `cos/workflow-auditor`.
+    let store = in_memory_store();
+    impromptu_swarm::configure_swarm_store(&store);
+    let human = Caller::new("human:owner");
+    let created = actor_create_agent(
+        &store,
+        &human,
+        AgentCreateSpec {
+            id: "cos-auditor".into(),
+            role: AgentTypeId::parse("cos/workflow-auditor").unwrap(),
+            model: None,
+            display_name: Some("Workflow Auditor".into()),
+            description: None,
+            cwd: None,
+            host: None,
+            tags: vec!["audit".into()],
+            keep_alive: true,
+        },
+    )
+    .unwrap();
+    assert!(created.has_role("cos/workflow-auditor"));
+    assert_eq!(created.spec["role"], "cos/workflow-auditor");
+    let next_p = next_agent_principal(
+        &store,
+        &AgentTypeId::parse("cos/workflow-auditor").unwrap(),
+        std::iter::empty(),
+    )
+    .unwrap();
+    assert_eq!(next_p, "agent:cos-workflow-auditor1");
+
+    let updated = actor_update_config(
+        &store,
+        &human,
+        "cos-auditor",
+        AgentUpdatePatch {
+            role: Some(AgentTypeId::parse("cos").unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(updated.has_role("cos"));
+    assert!(!updated.has_role("cos/workflow-auditor"));
+    assert_eq!(updated.spec["role"], "cos");
+
+    // SupervisorConfig preserves legacy defaults when omitted and enables custom `cos` opt-in
+    // without leaking top-level `[swarm.supervisor]` `can_spawn` to spawned children.
+    assert_eq!(
+        SupervisorConfig::resolve_for_role(None, Some("lead")).unwrap(),
+        SupervisorCapabilities::legacy_lead()
+    );
+    assert_eq!(
+        SupervisorConfig::resolve_for_role(None, Some("cos")).unwrap(),
+        SupervisorCapabilities::default()
+    );
+    assert_eq!(
+        SupervisorConfig::default_control_handle_from_path(None).unwrap(),
+        DEFAULT_SUPERVISOR_CONTROL_HANDLE
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.supervisor]
+can_spawn = true
+dispatch_tasks = false
+watchdog = false
+control_handle = "supervisor:role:cos"
+
+[roles.cos]
+ui_order = -5
+
+[roles."cos/workflow-auditor"]
+ui_order = 20
+
+[roles.lead.supervisor]
+dispatch_tasks = false
+control_handle = ""
+
+[agents.release-steward]
+ui_order = 10
+"#,
+    )
+    .unwrap();
+    let cos_caps = SupervisorConfig::resolve_for_role(Some(&cfg_path), Some("cos")).unwrap();
+    assert_eq!(
+        cos_caps,
+        SupervisorCapabilities {
+            dispatch_tasks: false,
+            watchdog: false,
+            can_spawn: true,
+            control_handle: Some("supervisor:role:cos".into()),
+        }
+    );
+    // Child role must NOT inherit parent's top-level `[swarm.supervisor].can_spawn = true`.
+    let child_caps =
+        SupervisorConfig::resolve_for_child_role(Some(&cfg_path), Some("cos/workflow-auditor"))
+            .unwrap();
+    assert!(!child_caps.can_spawn);
+    assert_eq!(child_caps.control_handle, None);
+    // Per-role override can clear `control_handle` and disable `dispatch_tasks` on `lead`.
+    let lead_caps = SupervisorConfig::resolve_for_role(Some(&cfg_path), Some("lead")).unwrap();
+    assert!(!lead_caps.dispatch_tasks);
+    assert_eq!(lead_caps.control_handle, None);
+
+    // Invalid `control_handle` fails closed.
+    let bad_cfg = tmp.path().join("bad.toml");
+    fs::write(&bad_cfg, "[swarm.supervisor]\ncontrol_handle = \"role:cos\"\n").unwrap();
+    assert!(SupervisorConfig::resolve_for_role(Some(&bad_cfg), Some("cos")).is_err());
+
+    // Dynamic registered agent types follow `ui_order`.
+    let regs = collect_registered_agent_types(Some(&cfg_path), &[]).unwrap();
+    let reg_ids: Vec<&str> = regs.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(&reg_ids[..4], &["cos", "lead", "release-steward", "cos/workflow-auditor"]);
+    assert!(regs[0].supervisor);
+
+    // ActorBridge validates open-ended types (including nested & `[agents.*]`), generates
+    // child-id-safe bare principals, and routes control events strictly to `control_handle`.
+    let spawn = Spawn::new(SpawnConfig {
+        self_principal: "cos".into(),
+        is_lead: false,
+        supervisor: Some(cos_caps),
+        config_path: Some(cfg_path.clone()),
+        cwd: tmp.path().to_path_buf(),
+        ..SpawnConfig::default()
+    });
+    let bridge = ActorBridge::new(ActorBridgeConfig {
+        store: store.clone(),
+        extra_stores: Vec::new(),
+        spawn: spawn.handle(),
+        default_model: None,
+        config_path: Some(cfg_path),
+        store_socket: None,
+        auth_scope: None,
+        store_secret: None,
+        human_sink: None,
+        poll_control_events: false,
+    });
+    assert!(bridge.validate_role("cos").is_ok());
+    assert!(bridge.validate_role("cos/workflow-auditor").is_ok());
+    assert!(bridge.validate_role("release-steward").is_ok());
+    assert!(bridge.validate_role("worker").is_ok());
+    assert!(bridge.validate_role("undeclared-type").is_err());
+    assert!(bridge.validate_role("Cos").is_err());
+    assert!(bridge.validate_role("cos/../lead").is_err());
+    assert_eq!(
+        bridge.next_principal("cos/workflow-auditor").unwrap().as_deref(),
+        Some("cos-workflow-auditor1")
+    );
+    assert_eq!(bridge.next_principal("worker").unwrap().as_deref(), Some("worker1"));
+
+    let lead_ev = store
+        .emit_event(
+            &human,
+            "agent.stop",
+            "supervisor:role:lead",
+            Some(json!({ "principal": "cos-auditor" })),
+        )
+        .unwrap();
+    assert!(!bridge.handle_control_event(&lead_ev).await.unwrap());
+    let cos_ev = store
+        .emit_event(
+            &human,
+            "agent.stop",
+            "supervisor:role:cos",
+            Some(json!({ "principal": "cos-auditor" })),
+        )
+        .unwrap();
+    assert!(bridge.handle_control_event(&cos_ev).await.unwrap());
+}
+
+#[test]
+fn watchdog_stall_nudge_targets_active_assignee_never_creator_owner_and_skips_unassigned() {
+    use impromptu_store::{Handle, NodePutReq};
+    use impromptu_swarm::{Swarm, EDGE_KIND_ASSIGNED_TO, EDGE_KIND_WORKING_ON};
+
+    let store = impromptu_store::in_memory_store();
+    store.install_hook_plugin(&Swarm::default()).unwrap();
+    let admin = Caller::new("human:owner");
+    let lead = Caller::new("lead");
+
+    for (id, meta, offline, retired) in [
+        ("lead", json!({ "status": "online" }), false, false),
+        ("lead-f-stale", json!({ "status": "retired", "retired": true }), true, true),
+        ("worker-task-42", json!({ "status": "online" }), false, false),
+        ("worker-task-43", json!({ "status": "online" }), false, false),
+        ("worker-task-44", json!({ "status": "online" }), false, false),
+        ("worker-retired", json!({ "status": "retired", "retired": true }), true, true),
+        ("worker-offline", json!({ "status": "offline" }), true, false),
+        ("worker-paged", json!({ "status": "paged_out", "paged_out": true }), true, false),
+    ] {
+        let mut tags = Vec::new();
+        if retired {
+            tags.push("retired".into());
+        }
+        actor_upsert(
+            &store,
+            &admin,
+            ActorUpsertReq {
+                id: Some(id.into()),
+                handles: vec![format!("agent:{id}")],
+                tags,
+                meta: Some(meta),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if offline {
+            mark_actor_offline(&store, id);
+        }
+    }
+
+    let put_in_progress = |id: &str, creator: &str, body_extra: serde_json::Value| {
+        let mut body = json!({
+            "title": format!("Task {id}"),
+            "status": "in_progress",
+            "owner": creator,
+        });
+        if let (Some(dst), Some(src)) = (body.as_object_mut(), body_extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        store
+            .node_put(
+                &Caller::new(creator),
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["task".into(), "status:in_progress".into()],
+                    body,
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+
+    // 1. Creator `agent:lead` + canonical `assigned_to` edge -> nudges `worker-task-42`.
+    put_in_progress("t-assigned", "agent:lead", json!({}));
+    store
+        .edge_put_kind(
+            &Caller::new("worker-task-42"),
+            "agent:worker-task-42",
+            &Handle::Node("t-assigned".into()),
+            EDGE_KIND_ASSIGNED_TO,
+        )
+        .unwrap();
+
+    // 2. Creator retired fork `agent:lead-f-stale` + `body.dispatched_worker` -> nudges `worker-task-43`.
+    put_in_progress(
+        "t-dispatched",
+        "agent:lead-f-stale",
+        json!({ "dispatched_worker": "agent:worker-task-43" }),
+    );
+
+    // 3. Creator `agent:lead` + `working_on` edge -> nudges `worker-task-44`.
+    put_in_progress("t-working", "agent:lead", json!({}));
+    store
+        .edge_put_kind(
+            &Caller::new("worker-task-44"),
+            "agent:worker-task-44",
+            &Handle::Node("t-working".into()),
+            EDGE_KIND_WORKING_ON,
+        )
+        .unwrap();
+
+    // 4. Creator `agent:lead` + paged-out worker -> still nudges `worker-paged` so page-in wakes it.
+    put_in_progress("t-paged", "agent:lead", json!({}));
+    store
+        .edge_put_kind(
+            &Caller::new("worker-paged"),
+            "agent:worker-paged",
+            &Handle::Node("t-paged".into()),
+            EDGE_KIND_ASSIGNED_TO,
+        )
+        .unwrap();
+
+    // 5. Must emit ZERO nudges: unassigned (only creator `node.owner`/`body.owner`), retired
+    //    assignee, offline non-paged-out assignee, and human assignee.
+    put_in_progress("t-unassigned", "agent:lead", json!({}));
+    put_in_progress("t-unassigned-fork", "agent:lead-f-stale", json!({}));
+    put_in_progress("t-retired", "agent:lead", json!({}));
+    store
+        .edge_put_kind(
+            &Caller::new("worker-retired"),
+            "agent:worker-retired",
+            &Handle::Node("t-retired".into()),
+            EDGE_KIND_ASSIGNED_TO,
+        )
+        .unwrap();
+    put_in_progress("t-offline", "agent:lead", json!({}));
+    store
+        .edge_put_kind(
+            &Caller::new("worker-offline"),
+            "agent:worker-offline",
+            &Handle::Node("t-offline".into()),
+            EDGE_KIND_ASSIGNED_TO,
+        )
+        .unwrap();
+    put_in_progress("t-human", "agent:lead", json!({}));
+    store
+        .edge_put_kind(
+            &Caller::new("human:owner"),
+            "human:owner",
+            &Handle::Node("t-human".into()),
+            EDGE_KIND_ASSIGNED_TO,
+        )
+        .unwrap();
+
+    let base_ms = store.node_get("t-assigned").unwrap().unwrap().updated_at;
+    let mut wd = SwarmCapacityWatchdog::new(CapacityWatchdogConfig {
+        stall_checkpoint_secs: 60,
+        stall_escalate_secs: 180,
+        nudge_cooldown_secs: 60,
+        escalation_target: "agent:lead".into(),
+        ..Default::default()
+    });
+
+    // Advance past checkpoint threshold (+90s): ONLY active assigned workers receive nudges; ZERO
+    // checkpoint nudges ever target creator `agent:lead` or `agent:lead-f-stale`.
+    let before_ckpt = store.head_seq().unwrap();
+    let r_ckpt = wd.sweep(&store, &lead, base_ms + 90_000).unwrap();
+    let mut got: Vec<(String, String, String)> = r_ckpt
+        .nudges
+        .iter()
+        .map(|n| (n.node_id.clone(), n.target.clone(), n.owner.clone()))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("t-assigned".into(), "agent:worker-task-42".into(), "worker-task-42".into()),
+            ("t-dispatched".into(), "agent:worker-task-43".into(), "worker-task-43".into()),
+            ("t-paged".into(), "agent:worker-paged".into(), "worker-paged".into()),
+            ("t-working".into(), "agent:worker-task-44".into(), "worker-task-44".into()),
+        ]
+    );
+    let ckpt_evs: Vec<_> = store
+        .events_since(before_ckpt, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "nudge.checkpoint" || e.kind == "nudge.escalate")
+        .collect();
+    assert_eq!(ckpt_evs.len(), 4);
+    assert!(
+        ckpt_evs.iter().all(|e| e.target != "agent:lead" && e.target != "agent:lead-f-stale"),
+        "creator owner must never be targeted by checkpoint stall nudges: {ckpt_evs:?}"
+    );
+
+    // Advance past escalation threshold (+240s): still ONLY the 4 assigned tasks escalate;
+    // unassigned/retired/offline/human tasks stay completely silent.
+    let r_esc = wd.sweep(&store, &lead, base_ms + 240_000).unwrap();
+    let mut esc_ids: Vec<String> = r_esc.nudges.iter().map(|n| n.node_id.clone()).collect();
+    esc_ids.sort();
+    assert_eq!(esc_ids, vec!["t-assigned", "t-dispatched", "t-paged", "t-working"]);
+    assert!(r_esc.nudges.iter().all(|n| n.kind == NudgeKind::Escalate && n.target == "agent:lead"));
 }

@@ -7,497 +7,232 @@
  */
 /** Explicit placeholder for `null` / `undefined` / missing data (never coerced to `'0'`). */
 export const MISSING_VALUE = '—';
-const MAX_FORMATTER_CACHE = 64;
-const numberCache = new Map();
-const dateCache = new Map();
-const relTimeCache = new Map();
-const SI_BYTE_UNITS = ['B', 'kB', 'MB', 'GB', 'TB', 'PB', 'EB'];
-const IEC_BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
-const SI_PREFIXES = ['p', 'n', 'µ', 'm', '', 'k', 'M', 'G', 'T', 'P', 'E'];
-const SI_ZERO_INDEX = 4;
-const ALLOWED_PROTOCOLS = new Set(['https:', 'http:', 'mailto:']);
-const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
-function hasControlChar(s) {
-    for (let i = 0; i < s.length; i++) {
-        const code = s.charCodeAt(i);
-        if (code <= 0x1f || code === 0x7f)
-            return true;
-    }
-    return false;
-}
-function cacheSet(map, key, val) {
-    if (map.size >= MAX_FORMATTER_CACHE) {
-        const oldest = map.keys().next().value;
-        if (oldest !== undefined)
-            map.delete(oldest);
-    }
-    map.set(key, val);
-    return val;
-}
-function clampDigits(n, fallback) {
-    if (n === undefined || !Number.isFinite(n))
-        return fallback;
-    return Math.min(20, Math.max(0, Math.floor(n)));
-}
-function getNumberFormatter(locale, minFrac, maxFrac, signDisplay, notation = 'standard', style = 'decimal') {
-    const key = `${locale ?? ''}|${style}|${notation}|${minFrac}|${maxFrac}|${signDisplay}`;
-    const hit = numberCache.get(key);
-    if (hit)
-        return hit;
-    const nfOpts = {
-        style,
-        notation,
-        minimumFractionDigits: minFrac,
-        maximumFractionDigits: Math.max(minFrac, maxFrac),
-        signDisplay,
-    };
-    if (notation === 'compact') {
-        nfOpts.compactDisplay = 'short';
-    }
-    return cacheSet(numberCache, key, new Intl.NumberFormat(locale, nfOpts));
-}
-function getDateFormatter(locale, style, timeZone) {
-    const key = `${locale ?? ''}|${style}|${timeZone ?? ''}`;
-    const hit = dateCache.get(key);
-    if (hit)
-        return hit;
-    const dtOpts = style === 'time'
-        ? { hour: '2-digit', minute: '2-digit', second: '2-digit' }
-        : { dateStyle: style, timeStyle: style === 'long' ? 'long' : 'short' };
-    if (timeZone !== undefined) {
-        dtOpts.timeZone = timeZone;
-    }
+const U = undefined, N = null, M = Math, I = Intl, abs = M.abs, fl = M.floor, rd = M.round, mn = M.min, mx = M.max, fin = Number.isFinite, isN = (x) => typeof x === 'number', isS = (x) => typeof x === 'string', nc = new Map(), dc = new Map(), rc = new Map(), SB = 'B kB MB GB TB PB EB'.split(' '), IB = 'B KiB MiB GiB TiB PiB EiB'.split(' '), SP = 'p,n,µ,m,,k,M,G,T,P,E'.split(','), cGet = (m, k, mk) => {
+    let h = m.get(k);
+    if (h)
+        return h;
+    let v = mk();
+    if (m.size >= 64)
+        m.delete(m.keys().next().value);
+    m.set(k, v);
+    return v;
+}, cl = (n, fb) => fin(n) ? mn(20, mx(0, fl(n))) : fb, nf = (l, lo, hi, sd = 'auto', nt = 'standard', st = 'decimal') => cGet(nc, `${l ?? ''}|${st}|${nt}|${lo}|${hi}|${sd}`, () => new I.NumberFormat(l, { style: st, notation: nt, minimumFractionDigits: lo, maximumFractionDigits: mx(lo, hi), signDisplay: sd, ...(nt === 'compact' ? { compactDisplay: 'short' } : {}) })), nfo = (o, lo, hi, nt, st) => nf(o?.locale, lo, hi, o?.signDisplay, nt, st), df = (l, st, tz) => cGet(dc, `${l ?? ''}|${st}|${tz ?? ''}`, () => {
+    let d = '2-digit', o = st === 'time' ? { hour: d, minute: d, second: d } : { dateStyle: st, timeStyle: st === 'long' ? st : 'short' };
     try {
-        return cacheSet(dateCache, key, new Intl.DateTimeFormat(locale, dtOpts));
+        return new I.DateTimeFormat(l, tz !== U ? { ...o, timeZone: tz } : o);
     }
     catch {
-        // Fall back to default timezone if caller passes an unrecognized IANA zone.
-        const { timeZone: _ignored, ...safeOpts } = dtOpts;
-        void _ignored;
-        return cacheSet(dateCache, key, new Intl.DateTimeFormat(locale, safeOpts));
+        return new I.DateTimeFormat(l, o);
     }
-}
-function getRelTimeFormatter(locale, style, numeric) {
-    const key = `${locale ?? ''}|${style}|${numeric}`;
-    const hit = relTimeCache.get(key);
-    if (hit)
-        return hit;
-    return cacheSet(relTimeCache, key, new Intl.RelativeTimeFormat(locale, { style, numeric }));
-}
-function guardNonFinite(value, fallback = MISSING_VALUE) {
-    if (value === null || value === undefined)
-        return fallback;
-    if (Number.isNaN(value))
-        return 'NaN';
-    if (!Number.isFinite(value))
-        return value > 0 ? '∞' : '-∞';
-    return null;
-}
-/** Prevents `"-0"` / `"-0.0"` when negative magnitudes round to zero at `maxFrac` digits. */
-function normalizeRoundedZero(value, maxFrac) {
-    if (value === 0)
-        return 0;
-    const halfUlp = 0.5 * Math.pow(10, -maxFrac);
-    return Math.abs(value) < halfUlp ? 0 : value;
-}
-function roundTo(value, digits) {
-    const factor = Math.pow(10, digits);
-    return Math.round(value * factor) / factor;
-}
-function resolveDigits(opts, defaultMax) {
-    if (opts?.decimals !== undefined) {
-        const fixed = clampDigits(opts.decimals, defaultMax);
-        return { min: fixed, max: fixed };
-    }
-    return { min: 0, max: clampDigits(opts?.maxDecimals, defaultMax) };
-}
+}), bad = (v, fb = MISSING_VALUE) => v == N ? fb : fin(v) ? N : v !== v ? 'NaN' : v > 0 ? '∞' : '-∞', nz = (v, d) => !v || abs(v) < 0.5 * 10 ** -d ? 0 : v, rt = (v, d) => { let f = 10 ** d; return rd(v * f) / f; }, dg = (o, dm) => { let f = cl(o?.decimals, dm); return o?.decimals !== U ? [f, f] : [0, cl(o?.maxDecimals, dm)]; }, ep = (v) => {
+    let t = isN(v) ? v : v instanceof Date ? v.getTime() : isS(v) && v.trim() ? Date.parse(v.trim()) : NaN;
+    return fin(t) ? t : N;
+}, REL = [[45, 1, 'second'], [2700, 60, 'minute'], [79200, 3600, 'hour'], [2246400, 86400, 'day']];
 /** Locale-grouped decimal number (tabular-safe; honest on `null`/`undefined`/`NaN`/`±Infinity`). */
-export function formatNumber(value, opts) {
-    const bad = guardNonFinite(value);
-    if (bad !== null)
-        return bad;
-    const { min, max } = resolveDigits(opts, 2);
-    const clean = normalizeRoundedZero(value, max);
-    return getNumberFormatter(opts?.locale, min, max, opts?.signDisplay ?? 'auto').format(clean);
+export function formatNumber(v, o) {
+    let b = bad(v);
+    if (b !== N)
+        return b;
+    let [lo, hi] = dg(o, 2);
+    return nfo(o, lo, hi).format(nz(v, hi));
 }
 /** Locale-aware compact count (e.g. `'1.2K'`, `'3.4M'`). */
-export function formatCount(value, opts) {
-    const bad = guardNonFinite(value);
-    if (bad !== null)
-        return bad;
-    const { min, max } = resolveDigits(opts, 1);
-    const clean = value === 0 ? 0 : value;
-    const sign = opts?.signDisplay ?? 'auto';
-    if (Math.abs(clean) < 1000) {
-        const norm = normalizeRoundedZero(clean, max);
-        return getNumberFormatter(opts?.locale, min, max, sign, 'standard').format(norm);
-    }
-    return getNumberFormatter(opts?.locale, min, max, sign, 'compact').format(clean);
+export function formatCount(v, o) {
+    let b = bad(v);
+    if (b !== N)
+        return b;
+    let [lo, hi] = dg(o, 1), c = v || 0, sm = abs(c) < 1e3;
+    return nfo(o, lo, hi, sm ? U : 'compact').format(sm ? nz(c, hi) : c);
 }
 /** Metric SI prefix formatter (`p..E`, 1000-based) with boundary-rollover safety and optional unit. */
-export function formatSI(value, opts) {
-    const unit = opts?.unit ?? '';
-    const suffixBase = unit !== '' ? ` ${unit}` : '';
-    const bad = guardNonFinite(value);
-    if (bad !== null)
-        return bad;
-    const { min, max } = resolveDigits(opts, 1);
-    const sign = opts?.signDisplay ?? 'auto';
-    const num = value;
-    const abs = Math.abs(num);
-    if (abs === 0) {
-        return `${getNumberFormatter(opts?.locale, min, max, sign).format(0)}${suffixBase}`;
-    }
-    const rawExp = Math.floor(Math.log10(abs) / 3);
-    if (rawExp < -SI_ZERO_INDEX) {
-        return `${num.toExponential(max)}${suffixBase}`;
-    }
-    let idx = Math.min(SI_PREFIXES.length - 1, Math.max(0, SI_ZERO_INDEX + rawExp));
-    let scale = Math.pow(1000, idx - SI_ZERO_INDEX);
-    if (idx < SI_PREFIXES.length - 1 && roundTo(abs / scale, max) >= 1000) {
-        idx += 1;
-        scale = Math.pow(1000, idx - SI_ZERO_INDEX);
-    }
-    const scaled = normalizeRoundedZero(num / scale, max);
-    const prefix = SI_PREFIXES[idx];
-    const formatted = getNumberFormatter(opts?.locale, min, max, sign).format(scaled);
-    if (unit !== '') {
-        return `${formatted} ${prefix}${unit}`;
-    }
-    return `${formatted}${prefix}`;
+export function formatSI(v, o) {
+    let b = bad(v);
+    if (b !== N)
+        return b;
+    let u = o?.unit ?? '', sf = u ? ' ' + u : '', [lo, hi] = dg(o, 1), n = v, a = abs(n);
+    if (!a)
+        return nfo(o, lo, hi).format(0) + sf;
+    let e = fl(M.log10(a) / 3);
+    if (e < -4)
+        return n.toExponential(hi) + sf;
+    let i = mn(10, mx(0, 4 + e)), sc = 1e3 ** (i - 4);
+    if (i < 10 && rt(a / sc, hi) >= 1e3)
+        sc = 1e3 ** (++i - 4);
+    let f = nfo(o, lo, hi).format(nz(n / sc, hi));
+    return u ? `${f} ${SP[i]}${u}` : f + SP[i];
 }
 /** Byte size formatter supporting decimal SI (`1000`: `kB`, `MB`) and binary IEC (`1024`: `KiB`, `MiB`). */
-export function formatBytes(value, opts) {
-    const bad = guardNonFinite(value);
-    if (bad !== null)
-        return bad;
-    const isIec = opts?.base === 'iec';
-    const step = isIec ? 1024 : 1000;
-    const units = isIec ? IEC_BYTE_UNITS : SI_BYTE_UNITS;
-    const sign = opts?.signDisplay ?? 'auto';
-    const num = value;
-    const abs = Math.abs(num);
-    let tier = 0;
-    if (abs > 0) {
-        tier = Math.min(units.length - 1, Math.max(0, Math.floor(Math.log(abs) / Math.log(step))));
+export function formatBytes(v, o) {
+    let b = bad(v);
+    if (b !== N)
+        return b;
+    let iec = o?.base === 'iec', st = iec ? 1024 : 1e3, us = iec ? IB : SB, n = v, a = abs(n), t = a > 0 ? mn(6, mx(0, fl(M.log(a) / M.log(st)))) : 0, d = dg(o, t ? 1 : 0), dv = st ** t;
+    if (t < 6 && rt(a / dv, d[1]) >= st) {
+        dv = st ** ++t;
+        d = dg(o, 1);
     }
-    const tierDigits = (t) => resolveDigits(opts, t === 0 ? 0 : 1);
-    let digits = tierDigits(tier);
-    let divisor = Math.pow(step, tier);
-    if (tier < units.length - 1 && roundTo(abs / divisor, digits.max) >= step) {
-        tier += 1;
-        divisor = Math.pow(step, tier);
-        digits = tierDigits(tier);
-    }
-    const scaled = normalizeRoundedZero(num / divisor, digits.max);
-    const formatted = getNumberFormatter(opts?.locale, digits.min, digits.max, sign).format(scaled);
-    return `${formatted} ${units[tier]}`;
+    return `${nfo(o, d[0], d[1]).format(nz(n / dv, d[1]))} ${us[t]}`;
 }
 /** Throughput / rate formatter (e.g. `1500` -> `'1.5k/s'`, `0.5` -> `'0.5/s'`, `'1.5 kB/s'` for `unit: 'B/s'`). */
-export function formatRate(value, opts) {
-    const bad = guardNonFinite(value);
-    if (bad !== null)
-        return bad;
-    const unit = opts?.unit?.trim() ?? '';
-    if (unit === 'B/s') {
-        return `${formatBytes(value, opts)}/s`;
-    }
-    if (unit === 'Bi/s' || unit === 'iB/s') {
-        return `${formatBytes(value, { ...opts, base: 'iec' })}/s`;
-    }
-    const { unit: _drop, ...numOpts } = opts ?? {};
-    void _drop;
-    const num = value;
-    const max = numOpts.decimals !== undefined ? clampDigits(numOpts.decimals, 1) : clampDigits(numOpts.maxDecimals, 1);
-    // Avoid confusing sub-unity SI prefixes (`500m/s`, `500m req/s`) and never double-prefix units (`MB/s`).
-    const mag = roundTo(Math.abs(num), max) >= 1000
-        ? formatSI(num, numOpts)
-        : formatNumber(num, { ...numOpts, ...(numOpts.decimals === undefined && numOpts.maxDecimals === undefined ? { maxDecimals: 1 } : {}) });
-    return unit !== '' ? `${mag} ${unit}` : `${mag}/s`;
+export function formatRate(v, o) {
+    let b = bad(v);
+    if (b !== N)
+        return b;
+    let u = o?.unit?.trim() ?? '';
+    if (u === 'B/s' || u === 'Bi/s' || u === 'iB/s')
+        return formatBytes(v, u === 'B/s' ? o : { ...o, base: 'iec' }) + '/s';
+    let { unit: _, ...no } = o ?? {}, n = v, hi = cl(no.decimals ?? no.maxDecimals, 1), mg = rt(abs(n), hi) >= 1e3 ? formatSI(n, no) : formatNumber(n, no.decimals === U && no.maxDecimals === U ? { ...no, maxDecimals: 1 } : no);
+    return u ? `${mg} ${u}` : mg + '/s';
 }
 /** Locale-safe percentage formatter from ratio (`0.125` -> `'12.5%'`, `1` -> `'100%'`). */
-export function formatPercent(ratio, opts) {
-    const bad = guardNonFinite(ratio);
-    if (bad !== null)
-        return bad;
-    const { min, max } = resolveDigits(opts, 1);
-    // Ratio is multiplied by 100 inside Intl percent formatting, so zero threshold is shifted by 2 digits.
-    const clean = normalizeRoundedZero(ratio, max + 2);
-    return getNumberFormatter(opts?.locale, min, max, opts?.signDisplay ?? 'auto', 'standard', 'percent').format(clean);
+export function formatPercent(v, o) {
+    let b = bad(v);
+    if (b !== N)
+        return b;
+    let [lo, hi] = dg(o, 1);
+    return nfo(o, lo, hi, U, 'percent').format(nz(v, hi + 2));
 }
 /** Tabular-safe duration formatter from milliseconds (`ns`, `µs`, `ms`, `s`, `m s`, `h m`, `d h`). */
-export function formatDuration(ms, opts) {
-    const bad = guardNonFinite(ms);
-    if (bad !== null)
-        return bad;
-    const maxDec = clampDigits(opts?.maxDecimals, 1);
-    const loc = opts?.locale;
-    const fmt = (n, max) => getNumberFormatter(loc, 0, max, 'auto').format(n);
-    const fmtInt = (n) => getNumberFormatter(loc, 0, 0, 'auto').format(n);
-    const raw = ms;
-    if (raw === 0)
-        return `${fmtInt(0)}ms`;
-    const prefix = raw < 0 ? '-' : '';
-    const abs = Math.abs(raw);
-    if (abs < 0.001) {
-        const ns = roundTo(abs * 1_000_000, maxDec);
-        if (ns === 0)
-            return `${fmtInt(0)}ms`;
-        if (ns < 1000)
-            return `${prefix}${fmt(ns, maxDec)}ns`;
-        return `${prefix}${fmt(1, maxDec)}µs`;
+export function formatDuration(ms, o) {
+    let b = bad(ms);
+    if (b !== N)
+        return b;
+    let md = cl(o?.maxDecimals, 1), f = (n, d = 0) => nf(o?.locale, 0, d).format(n), r = ms, p = r < 0 ? '-' : '', a = abs(r);
+    if (!r)
+        return f(0) + 'ms';
+    for (let [lim, mul, cap, u, nu] of [[1e-3, 1e6, 1e3, 'ns', 'µs'], [1, 1e3, 1e3, 'µs', 'ms'], [1e3, 1, 1e3, 'ms', 's'], [6e4, 1e-3, 60, 's', 'm']]) {
+        if (a < lim) {
+            let x = rt(a * mul, md);
+            return !x && lim < 1e-2 ? f(0) + 'ms' : p + (x < cap ? f(x, md) + u : f(1, cap < 1e3 ? 0 : md) + nu);
+        }
     }
-    if (abs < 1) {
-        const us = roundTo(abs * 1000, maxDec);
-        if (us < 1000)
-            return `${prefix}${fmt(us, maxDec)}µs`;
-        return `${prefix}${fmt(1, maxDec)}ms`;
+    let pr = (t, m, u1, u2) => { let rm = t % m; return p + f(fl(t / m)) + u1 + (rm ? ` ${f(rm)}${u2}` : ''); };
+    if (a < 36e5) {
+        let s = rd(a / 1e3);
+        return s >= 3600 ? p + f(1) + 'h' : pr(s, 60, 'm', 's');
     }
-    if (abs < 1000) {
-        const roundedMs = roundTo(abs, maxDec);
-        if (roundedMs < 1000)
-            return `${prefix}${fmt(roundedMs, maxDec)}ms`;
-        return `${prefix}${fmt(1, maxDec)}s`;
+    if (a < 864e5) {
+        let m = rd(a / 6e4);
+        return m >= 1440 ? p + f(1) + 'd' : pr(m, 60, 'h', 'm');
     }
-    if (abs < 60_000) {
-        const sec = roundTo(abs / 1000, maxDec);
-        if (sec < 60)
-            return `${prefix}${fmt(sec, maxDec)}s`;
-        return `${prefix}${fmtInt(1)}m`;
-    }
-    if (abs < 3_600_000) {
-        const totalSec = Math.round(abs / 1000);
-        if (totalSec >= 3600)
-            return `${prefix}${fmtInt(1)}h`;
-        const mins = Math.floor(totalSec / 60);
-        const secs = totalSec % 60;
-        return secs === 0 ? `${prefix}${fmtInt(mins)}m` : `${prefix}${fmtInt(mins)}m ${fmtInt(secs)}s`;
-    }
-    if (abs < 86_400_000) {
-        const totalMin = Math.round(abs / 60_000);
-        if (totalMin >= 1440)
-            return `${prefix}${fmtInt(1)}d`;
-        const hours = Math.floor(totalMin / 60);
-        const mins = totalMin % 60;
-        return mins === 0 ? `${prefix}${fmtInt(hours)}h` : `${prefix}${fmtInt(hours)}h ${fmtInt(mins)}m`;
-    }
-    const totalHours = Math.round(abs / 3_600_000);
-    const days = Math.floor(totalHours / 24);
-    const hours = totalHours % 24;
-    return hours === 0 ? `${prefix}${fmtInt(days)}d` : `${prefix}${fmtInt(days)}d ${fmtInt(hours)}h`;
-}
-function toEpochMs(value) {
-    if (value === null || value === undefined)
-        return null;
-    if (typeof value === 'number')
-        return Number.isFinite(value) ? value : null;
-    if (value instanceof Date) {
-        const t = value.getTime();
-        return Number.isFinite(t) ? t : null;
-    }
-    if (typeof value === 'string') {
-        const trimmed = value.trim();
-        if (trimmed === '')
-            return null;
-        const t = Date.parse(trimmed);
-        return Number.isFinite(t) ? t : null;
-    }
-    return null;
+    return pr(rd(a / 36e5), 24, 'd', 'h');
 }
 /** Locale- and timezone-safe absolute date/time formatter. */
-export function formatDate(value, opts) {
-    const ms = toEpochMs(value);
-    if (ms === null)
+export function formatDate(v, o) {
+    let ms = ep(v);
+    if (ms === N)
         return MISSING_VALUE;
-    const date = new Date(ms);
-    const style = opts?.style ?? 'medium';
-    if (style === 'iso') {
-        try {
-            return date.toISOString();
-        }
-        catch {
-            return MISSING_VALUE;
-        }
-    }
-    const tzOpt = opts?.tz;
-    const timeZone = tzOpt === undefined || tzOpt === 'local' ? undefined : tzOpt === 'utc' ? 'UTC' : tzOpt;
+    let d = new Date(ms), st = o?.style ?? 'medium', tz = o?.tz;
     try {
-        return getDateFormatter(opts?.locale, style, timeZone).format(date);
+        return st === 'iso' ? d.toISOString() : df(o?.locale, st, !tz || tz === 'local' ? U : tz === 'utc' ? 'UTC' : tz).format(d);
     }
     catch {
         return MISSING_VALUE;
     }
 }
 /** Locale-safe `Intl.RelativeTimeFormat` relative timestamp (past & future, rollover-safe). */
-export function formatRelativeTime(value, opts) {
-    const targetMs = toEpochMs(value);
-    if (targetMs === null)
+export function formatRelativeTime(v, o) {
+    let t = ep(v);
+    if (t === N)
         return MISSING_VALUE;
-    const refMs = opts?.now !== undefined && Number.isFinite(opts.now) ? opts.now : Date.now();
-    const diffSec = (targetMs - refMs) / 1000;
-    if (!Number.isFinite(diffSec))
+    let ds = (t - (fin(o?.now) ? o.now : Date.now())) / 1e3;
+    if (!fin(ds))
         return MISSING_VALUE;
-    const absSec = Math.abs(diffSec);
-    let amount;
-    let unit;
-    if (absSec < 45) {
-        amount = Math.round(diffSec);
-        unit = 'second';
+    let a = abs(ds), sg = ds < 0 ? -1 : 1, amt, u, hit = REL.find((x) => a < x[0]);
+    if (hit) {
+        amt = rd(ds / hit[1]);
+        u = hit[2];
     }
-    else if (absSec < 45 * 60) {
-        amount = Math.round(diffSec / 60);
-        unit = 'minute';
-    }
-    else if (absSec < 22 * 3600) {
-        amount = Math.round(diffSec / 3600);
-        unit = 'hour';
-    }
-    else if (absSec < 26 * 86_400) {
-        amount = Math.round(diffSec / 86_400);
-        unit = 'day';
-    }
-    else if (absSec < 320 * 86_400) {
-        const sign = diffSec < 0 ? -1 : 1;
-        amount = sign * Math.min(11, Math.max(1, Math.round(absSec / (30.436875 * 86_400))));
-        unit = 'month';
+    else if (a < 27648e3) {
+        amt = sg * mn(11, mx(1, rd(a / 2629746)));
+        u = 'month';
     }
     else {
-        const sign = diffSec < 0 ? -1 : 1;
-        amount = sign * Math.max(1, Math.round(absSec / (365.2425 * 86_400)));
-        unit = 'year';
+        amt = sg * mx(1, rd(a / 31556952));
+        u = 'year';
     }
-    const rtf = getRelTimeFormatter(opts?.locale, opts?.style ?? 'short', opts?.numeric ?? 'auto');
-    return rtf.format(amount === 0 ? 0 : amount, unit);
+    let st = o?.style ?? 'short', nm = o?.numeric ?? 'auto';
+    return cGet(rc, `${o?.locale ?? ''}|${st}|${nm}`, () => new I.RelativeTimeFormat(o?.locale, { style: st, numeric: nm })).format(amt || 0, u);
 }
 /** Unified value formatter for `FormatKind` bindings, table columns, and plot axes. */
-export function formatValue(value, kind, opts) {
-    const fallback = opts?.fallback ?? MISSING_VALUE;
-    if (kind === 'missing' || value === null || value === undefined)
-        return fallback;
-    if (kind === 'date' || kind === 'reltime') {
-        if (typeof value !== 'number' && typeof value !== 'string' && !(value instanceof Date)) {
-            return fallback;
-        }
-        const out = kind === 'date'
-            ? formatDate(value, {
-                ...(opts?.locale !== undefined ? { locale: opts.locale } : {}),
-                ...(opts?.tz !== undefined ? { tz: opts.tz } : {}),
-            })
-            : formatRelativeTime(value, {
-                ...(opts?.locale !== undefined ? { locale: opts.locale } : {}),
-                ...(opts?.now !== undefined ? { now: opts.now } : {}),
-            });
-        return out === MISSING_VALUE ? fallback : out;
+export function formatValue(v, k, o) {
+    let fb = o?.fallback ?? MISSING_VALUE;
+    if (k === 'missing' || v == N)
+        return fb;
+    if (k === 'date' || k === 'reltime') {
+        if (!isN(v) && !isS(v) && !(v instanceof Date))
+            return fb;
+        let r = (k === 'date' ? formatDate : formatRelativeTime)(v, o);
+        return r === MISSING_VALUE ? fb : r;
     }
-    if (typeof value !== 'number')
-        return fallback;
-    const numOpts = {
-        ...(opts?.locale !== undefined ? { locale: opts.locale } : {}),
-        ...(opts?.decimals !== undefined ? { decimals: opts.decimals } : {}),
-        ...(opts?.maxDecimals !== undefined ? { maxDecimals: opts.maxDecimals } : {}),
-    };
-    switch (kind) {
-        case 'number':
-            return formatNumber(value, numOpts);
-        case 'compact':
-            return formatCount(value, numOpts);
-        case 'si':
-            return formatSI(value, { ...numOpts, ...(opts?.unit !== undefined ? { unit: opts.unit } : {}) });
-        case 'bytes':
-            return formatBytes(value, { ...numOpts, base: 'si' });
-        case 'iec':
-            return formatBytes(value, { ...numOpts, base: 'iec' });
-        case 'percent':
-            return formatPercent(value, numOpts);
-        case 'rate':
-            return formatRate(value, { ...numOpts, ...(opts?.unit !== undefined ? { unit: opts.unit } : {}) });
-        case 'duration':
-            return formatDuration(value, {
-                ...(opts?.locale !== undefined ? { locale: opts.locale } : {}),
-                ...(opts?.maxDecimals !== undefined
-                    ? { maxDecimals: opts.maxDecimals }
-                    : opts?.decimals !== undefined
-                        ? { maxDecimals: opts.decimals }
-                        : {}),
-            });
-    }
+    if (!isN(v))
+        return fb;
+    return k === 'number' ? formatNumber(v, o)
+        : k === 'compact' ? formatCount(v, o)
+            : k === 'si' ? formatSI(v, o)
+                : k === 'bytes' || k === 'iec' ? formatBytes(v, { ...o, base: k === 'iec' ? k : 'si' })
+                    : k === 'percent' ? formatPercent(v, o)
+                        : k === 'rate' ? formatRate(v, o)
+                            : formatDuration(v, o?.maxDecimals === U && o?.decimals !== U ? { ...o, maxDecimals: o.decimals } : o);
 }
 /**
  * URL allowlist (`ui/SPEC.md` §6.1): allows `https:`, `http:`, `mailto:`, and same-origin relative URLs;
  * rejects `javascript:`, `data:`, `vbscript:`, `blob:`, protocol-relative `//`, and embedded control chars.
  */
 export function isSafeUrl(url) {
-    if (typeof url !== 'string')
-        return false;
-    const trimmed = url.trim();
-    if (trimmed === '' || hasControlChar(trimmed))
-        return false;
-    if (trimmed.startsWith('/')) {
-        return !trimmed.startsWith('//') && !trimmed.startsWith('/\\');
-    }
-    if (trimmed.startsWith('\\'))
-        return false;
-    if (trimmed.startsWith('./') ||
-        trimmed.startsWith('../') ||
-        trimmed.startsWith('?') ||
-        trimmed.startsWith('#') ||
-        trimmed === '.' ||
-        trimmed === '..') {
-        return true;
-    }
-    if (SCHEME_RE.test(trimmed)) {
+    if (!isS(url))
+        return !1;
+    let t = url.trim();
+    if (!t || /[\x00-\x1f\x7f]/.test(t) || t[0] === '\\')
+        return !1;
+    if (t[0] === '/')
+        return t[1] !== '/' && t[1] !== '\\';
+    if (/^(?:\.\.?(?:\/|$)|[?#])/.test(t))
+        return !0;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t)) {
         try {
-            const parsed = new URL(trimmed);
-            return ALLOWED_PROTOCOLS.has(parsed.protocol);
+            return /^(https?|mailto):$/.test(new URL(t).protocol);
         }
         catch {
-            return false;
+            return !1;
         }
     }
-    const colon = trimmed.indexOf(':');
-    if (colon === -1)
-        return true;
-    // Allow colons in relative path/query/hash segments (`docs/page?next=https://x`) after the first delimiter.
-    const delim = trimmed.search(/[/?#]/);
-    return delim !== -1 && delim < colon;
+    let c = t.indexOf(':'), d = t.search(/[/?#]/);
+    return c < 0 || (d >= 0 && d < c);
 }
 /** Writes `text` to the system clipboard; returns `false` without throwing when unavailable or denied. */
 export async function copyText(text) {
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText)
-        return false;
     try {
-        await navigator.clipboard.writeText(text);
-        return true;
+        let w = globalThis.navigator?.clipboard;
+        if (w?.writeText) {
+            await w.writeText(text);
+            return !0;
+        }
     }
-    catch {
-        return false;
-    }
+    catch { }
+    return !1;
 }
 /** Invokes native Web Share when supported, falling back to `copyText` (`ui/SPEC.md` §7.4 #22). */
 export async function shareOrCopy(data) {
-    if (data.url !== undefined && !isSafeUrl(data.url))
+    if (data.url !== U && !isSafeUrl(data.url))
         return 'failed';
-    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-        const payload = {
-            ...(data.title !== undefined ? { title: data.title } : {}),
-            ...(data.text !== undefined ? { text: data.text } : {}),
-            ...(data.url !== undefined ? { url: data.url } : {}),
-        };
-        const canShare = typeof navigator.canShare !== 'function' || navigator.canShare(payload);
-        if (canShare) {
+    let nv = globalThis.navigator;
+    if (typeof nv?.share === 'function') {
+        let p = {};
+        for (let k of ['title', 'text', 'url'])
+            if (data[k] !== U)
+                p[k] = data[k];
+        if (typeof nv.canShare !== 'function' || nv.canShare(p)) {
             try {
-                await navigator.share(payload);
+                await nv.share(p);
                 return 'shared';
             }
-            catch (err) {
-                if (err instanceof DOMException && err.name === 'AbortError') {
+            catch (e) {
+                if (e instanceof DOMException && e.name === 'AbortError')
                     return 'failed';
-                }
             }
         }
     }
-    const fallback = data.url ?? data.text ?? data.title ?? '';
-    if (fallback === '')
-        return 'failed';
-    return (await copyText(fallback)) ? 'copied' : 'failed';
+    let fb = data.url ?? data.text ?? data.title ?? '';
+    return fb && await copyText(fb) ? 'copied' : 'failed';
 }

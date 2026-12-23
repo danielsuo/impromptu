@@ -2807,6 +2807,13 @@
                   },
                   "default": "'programmatic'",
                   "optional": true
+                },
+                {
+                  "name": "opts",
+                  "type": {
+                    "text": "DialogCloseOptions"
+                  },
+                  "optional": true
                 }
               ],
               "return": {
@@ -2905,6 +2912,624 @@
           "declaration": {
             "name": "ImpDialog",
             "module": "ui/components/dialog.js"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "javascript-module",
+      "path": "ui/components/diff_view.js",
+      "declarations": [
+        {
+          "kind": "class",
+          "description": "<imp-diff-view> — Lazy, domain-free virtualized unified/split diff view.",
+          "name": "ImpDiffView",
+          "superclass": {
+            "name": "ImpElement",
+            "module": "ui/components/element.js"
+          },
+          "tagName": "imp-diff-view",
+          "customElement": true,
+          "attributes": [
+            {
+              "name": "mode",
+              "type": {
+                "text": "DiffViewMode"
+              },
+              "fieldName": "mode"
+            },
+            {
+              "name": "wrap",
+              "type": {
+                "text": "boolean"
+              },
+              "fieldName": "wrap"
+            },
+            {
+              "name": "ignore-whitespace",
+              "type": {
+                "text": "boolean"
+              },
+              "fieldName": "ignoreWhitespace"
+            },
+            {
+              "name": "show-blame",
+              "type": {
+                "text": "boolean"
+              },
+              "fieldName": "showBlame"
+            },
+            {
+              "name": "language",
+              "type": {
+                "text": "string"
+              },
+              "fieldName": "language"
+            },
+            {
+              "name": "aria-label",
+              "type": {
+                "text": "string"
+              }
+            }
+          ],
+          "members": [
+            {
+              "kind": "field",
+              "name": "activeHunkIndex",
+              "privacy": "public",
+              "readonly": true,
+              "type": {
+                "text": "number"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "annotations",
+              "privacy": "public",
+              "type": {
+                "text": "readonly DiffViewAnnotation[]"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "blame",
+              "privacy": "public",
+              "type": {
+                "text": "readonly DiffViewBlameSpan[]"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "contextAvailable",
+              "privacy": "public",
+              "type": {
+                "text": "boolean"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "contextUnavailableReason",
+              "privacy": "public",
+              "type": {
+                "text": "string"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "effectiveMode",
+              "privacy": "public",
+              "readonly": true,
+              "type": {
+                "text": "DiffViewMode"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "hunks",
+              "privacy": "public",
+              "type": {
+                "text": "readonly DiffViewHunk[]"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "ignoreWhitespace",
+              "privacy": "public",
+              "type": {
+                "text": "boolean"
+              },
+              "attribute": "ignore-whitespace"
+            },
+            {
+              "kind": "field",
+              "name": "isVirtualized",
+              "privacy": "public",
+              "readonly": true,
+              "type": {
+                "text": "boolean"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "language",
+              "privacy": "public",
+              "type": {
+                "text": "string"
+              },
+              "attribute": "language"
+            },
+            {
+              "kind": "field",
+              "name": "mode",
+              "privacy": "public",
+              "type": {
+                "text": "DiffViewMode"
+              },
+              "attribute": "mode"
+            },
+            {
+              "kind": "field",
+              "name": "renderAnnotation",
+              "privacy": "public",
+              "type": {
+                "text": "DiffViewAnnotationRenderer | null"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "rowCount",
+              "privacy": "public",
+              "readonly": true,
+              "type": {
+                "text": "number"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "selection",
+              "privacy": "public",
+              "type": {
+                "text": "DiffViewSelection | null"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "showBlame",
+              "privacy": "public",
+              "type": {
+                "text": "boolean"
+              },
+              "attribute": "show-blame"
+            },
+            {
+              "kind": "field",
+              "name": "totalNewLines",
+              "privacy": "public",
+              "type": {
+                "text": "number | null"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "totalOldLines",
+              "privacy": "public",
+              "type": {
+                "text": "number | null"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "wrap",
+              "privacy": "public",
+              "type": {
+                "text": "boolean"
+              },
+              "attribute": "wrap"
+            },
+            {
+              "kind": "method",
+              "name": "copy",
+              "privacy": "public",
+              "return": {
+                "type": {
+                  "text": "Promise<boolean>"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "expandContext",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "gapIndex",
+                  "type": {
+                    "text": "number"
+                  },
+                  "optional": true
+                },
+                {
+                  "name": "direction",
+                  "type": {
+                    "text": "DiffViewExpandDirection"
+                  },
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "focusHunk",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "target",
+                  "type": {
+                    "text": "number | string"
+                  }
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "getAnnotationSlot",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "anchorId",
+                  "type": {
+                    "text": "string"
+                  }
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "HTMLElement | null"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "getSelectedText",
+              "privacy": "public",
+              "return": {
+                "type": {
+                  "text": "string"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "openComment",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "o",
+                  "type": {
+                    "text": "DiffViewOpenCommentOptions"
+                  },
+                  "default": "{}",
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "scrollToLine",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "line",
+                  "type": {
+                    "text": "number"
+                  }
+                },
+                {
+                  "name": "side",
+                  "type": {
+                    "text": "DiffViewSide"
+                  },
+                  "default": "N",
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "selectLines",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "sel",
+                  "type": {
+                    "text": "DiffViewSelection | null"
+                  }
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "void"
+                }
+              }
+            }
+          ],
+          "events": [
+            {
+              "name": "imp-comment-open",
+              "type": {
+                "text": "CustomEvent<DiffViewCommentOpenDetail>"
+              }
+            },
+            {
+              "name": "imp-context-expand",
+              "type": {
+                "text": "CustomEvent<DiffViewContextExpandDetail>"
+              }
+            },
+            {
+              "name": "imp-hunk-focus",
+              "type": {
+                "text": "CustomEvent<DiffViewHunkFocusDetail>"
+              }
+            },
+            {
+              "name": "imp-line-expand",
+              "type": {
+                "text": "CustomEvent<DiffViewLineExpandDetail>"
+              }
+            },
+            {
+              "name": "imp-line-select",
+              "type": {
+                "text": "CustomEvent<DiffViewLineSelectDetail>"
+              }
+            }
+          ],
+          "slots": [
+            {
+              "name": "empty",
+              "description": "Direct child with data-slot=\"empty\" (0-reparent)."
+            }
+          ],
+          "cssParts": [
+            {
+              "name": "annotation-body"
+            }
+          ],
+          "custom": {
+            "stylesheet": "ui/components/diff_view.css",
+            "cssLayer": "components",
+            "cssScope": "@scope (imp-diff-view) to ([data-part='annotation-body'])",
+            "drivable": {
+              "registered": true,
+              "kind": "diff-view",
+              "commands": [
+                {
+                  "id": "diff_view.copy",
+                  "door": "read",
+                  "capabilities": [
+                    "ui.clipboard"
+                  ],
+                  "title": "Copy diff lines"
+                },
+                {
+                  "id": "diff_view.expand_context",
+                  "door": "read",
+                  "capabilities": [
+                    "ui.navigate"
+                  ],
+                  "title": "Expand hidden context lines"
+                },
+                {
+                  "id": "diff_view.focus_hunk",
+                  "door": "read",
+                  "capabilities": [
+                    "ui.navigate"
+                  ],
+                  "title": "Focus hunk by index, hunk_id, or delta"
+                },
+                {
+                  "id": "diff_view.open_comment",
+                  "door": "two-way",
+                  "capabilities": [
+                    "ui.select"
+                  ],
+                  "title": "Open comment on line, range, or hunk"
+                },
+                {
+                  "id": "diff_view.select_lines",
+                  "door": "two-way",
+                  "capabilities": [
+                    "ui.select"
+                  ],
+                  "title": "Select or clear line range"
+                },
+                {
+                  "id": "diff_view.set_mode",
+                  "door": "two-way",
+                  "capabilities": [
+                    "ui.layout"
+                  ],
+                  "title": "Set unified or split mode"
+                },
+                {
+                  "id": "diff_view.set_options",
+                  "door": "two-way",
+                  "capabilities": [
+                    "ui.layout"
+                  ],
+                  "title": "Set wrap, ignoreWhitespace, or showBlame"
+                }
+              ]
+            },
+            "fixture": "ui/gallery/fixtures/diff_view.fixture.ts"
+          }
+        }
+      ],
+      "exports": [
+        {
+          "kind": "js",
+          "name": "CONTEXT_EXPAND_ALL_MAX",
+          "declaration": {
+            "name": "CONTEXT_EXPAND_ALL_MAX",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "CONTEXT_STEP_LINES",
+          "declaration": {
+            "name": "CONTEXT_STEP_LINES",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "DEFAULT_CONTEXT_UNAVAILABLE_REASON",
+          "declaration": {
+            "name": "DEFAULT_CONTEXT_UNAVAILABLE_REASON",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "IMP_DIFF_VIEW_TAG",
+          "declaration": {
+            "name": "IMP_DIFF_VIEW_TAG",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "ImpDiffView",
+          "declaration": {
+            "name": "ImpDiffView",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "MAX_EXPANDED_LINE_BYTES",
+          "declaration": {
+            "name": "MAX_EXPANDED_LINE_BYTES",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "MAX_INTRALINE_CHARS",
+          "declaration": {
+            "name": "MAX_INTRALINE_CHARS",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "MAX_LINE_BYTES",
+          "declaration": {
+            "name": "MAX_LINE_BYTES",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "MIN_INTRALINE_SIMILARITY",
+          "declaration": {
+            "name": "MIN_INTRALINE_SIMILARITY",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "SPLIT_BREAKPOINT_PX",
+          "declaration": {
+            "name": "SPLIT_BREAKPOINT_PX",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "buildDiffRows",
+          "declaration": {
+            "name": "buildDiffRows",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "buildExpandDetail",
+          "declaration": {
+            "name": "buildExpandDetail",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "computeIntralineSpans",
+          "declaration": {
+            "name": "computeIntralineSpans",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "defineDiffView",
+          "declaration": {
+            "name": "defineDiffView",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "mergeTokensAndSpans",
+          "declaration": {
+            "name": "mergeTokensAndSpans",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "normalizeSpans",
+          "declaration": {
+            "name": "normalizeSpans",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "truncateUtf8Bytes",
+          "declaration": {
+            "name": "truncateUtf8Bytes",
+            "module": "ui/components/diff_view.js"
+          }
+        },
+        {
+          "kind": "custom-element-definition",
+          "name": "imp-diff-view",
+          "declaration": {
+            "name": "ImpDiffView",
+            "module": "ui/components/diff_view.js"
           }
         }
       ]
@@ -3095,6 +3720,13 @@
                   "name": "vel",
                   "type": {
                     "text": "number"
+                  },
+                  "optional": true
+                },
+                {
+                  "name": "opts",
+                  "type": {
+                    "text": "DrawerCloseOptions"
                   },
                   "optional": true
                 }
@@ -3639,6 +4271,35 @@
             },
             {
               "kind": "method",
+              "name": "restoreScroll",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "state",
+                  "type": {
+                    "text": "FeedScrollState | null"
+                  },
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "saveScroll",
+              "privacy": "public",
+              "return": {
+                "type": {
+                  "text": "FeedScrollState | null"
+                }
+              }
+            },
+            {
+              "kind": "method",
               "name": "scrollToItem",
               "privacy": "public",
               "parameters": [
@@ -3749,6 +4410,14 @@
         }
       ],
       "exports": [
+        {
+          "kind": "js",
+          "name": "FEED_UNREAD_START_KEY",
+          "declaration": {
+            "name": "FEED_UNREAD_START_KEY",
+            "module": "ui/components/feed.js"
+          }
+        },
         {
           "kind": "js",
           "name": "ImpFeed",
@@ -4011,6 +4680,482 @@
           "declaration": {
             "name": "ImpField",
             "module": "ui/components/field.js"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "javascript-module",
+      "path": "ui/components/filter_box.js",
+      "declarations": [
+        {
+          "kind": "class",
+          "description": "<imp-filter-box> — Reusable expandable filter input with toggleable shortcut chips & two-stage Escape.",
+          "name": "ImpFilterBox",
+          "superclass": {
+            "name": "ImpElement",
+            "module": "ui/components/element.js"
+          },
+          "tagName": "imp-filter-box",
+          "customElement": true,
+          "attributes": [
+            {
+              "name": "value",
+              "type": {
+                "text": "string"
+              },
+              "fieldName": "value",
+              "default": "''"
+            },
+            {
+              "name": "placeholder",
+              "type": {
+                "text": "string"
+              },
+              "fieldName": "placeholder",
+              "default": "''"
+            },
+            {
+              "name": "open",
+              "type": {
+                "text": "boolean"
+              },
+              "fieldName": "open",
+              "default": "false"
+            },
+            {
+              "name": "size",
+              "type": {
+                "text": "'sm' | 'md' | 'lg'"
+              },
+              "fieldName": "size",
+              "default": "'sm'"
+            },
+            {
+              "name": "disabled",
+              "type": {
+                "text": "boolean"
+              },
+              "fieldName": "disabled",
+              "default": "false"
+            },
+            {
+              "name": "aria-label",
+              "type": {
+                "text": "string"
+              }
+            },
+            {
+              "name": "aria-labelledby",
+              "type": {
+                "text": "string"
+              }
+            }
+          ],
+          "members": [
+            {
+              "kind": "field",
+              "name": "active",
+              "privacy": "public",
+              "readonly": true,
+              "type": {
+                "text": "boolean"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "activeShortcuts",
+              "privacy": "public",
+              "readonly": true,
+              "type": {
+                "text": "readonly string[]"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "disabled",
+              "privacy": "public",
+              "type": {
+                "text": "boolean"
+              },
+              "attribute": "disabled",
+              "reflects": true,
+              "default": "false"
+            },
+            {
+              "kind": "field",
+              "name": "inputElement",
+              "privacy": "public",
+              "readonly": true,
+              "type": {
+                "text": "HTMLInputElement | null"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "observed",
+              "privacy": "public",
+              "readonly": true,
+              "type": {
+                "text": "boolean"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "open",
+              "privacy": "public",
+              "type": {
+                "text": "boolean"
+              },
+              "attribute": "open",
+              "reflects": true,
+              "default": "false"
+            },
+            {
+              "kind": "field",
+              "name": "placeholder",
+              "privacy": "public",
+              "type": {
+                "text": "string"
+              },
+              "attribute": "placeholder",
+              "reflects": true,
+              "default": "''"
+            },
+            {
+              "kind": "field",
+              "name": "shortcuts",
+              "privacy": "public",
+              "type": {
+                "text": "readonly FilterBoxShortcut[]"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "size",
+              "privacy": "public",
+              "type": {
+                "text": "InputSize"
+              },
+              "attribute": "size",
+              "reflects": true,
+              "default": "'sm'"
+            },
+            {
+              "kind": "field",
+              "name": "triggerElement",
+              "privacy": "public",
+              "type": {
+                "text": "HTMLElement | null"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "value",
+              "privacy": "public",
+              "type": {
+                "text": "string"
+              },
+              "attribute": "value",
+              "reflects": false,
+              "default": "''"
+            },
+            {
+              "kind": "method",
+              "name": "clear",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "reason",
+                  "type": {
+                    "text": "FilterBoxClearReason"
+                  },
+                  "default": "'command'",
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "close",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "reason",
+                  "type": {
+                    "text": "FilterBoxCloseReason"
+                  },
+                  "default": "'command'",
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "focus",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "options",
+                  "type": {
+                    "text": "FocusOptions"
+                  },
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "void"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "observe",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "sig",
+                  "type": {
+                    "text": "AbortSignal"
+                  },
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "() => void"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "setQuery",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "next",
+                  "type": {
+                    "text": "string"
+                  }
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "toggle",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "force",
+                  "type": {
+                    "text": "boolean"
+                  },
+                  "optional": true
+                },
+                {
+                  "name": "opts",
+                  "type": {
+                    "text": "{ readonly focus?: boolean }"
+                  },
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "toggleShortcut",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "id",
+                  "type": {
+                    "text": "string"
+                  }
+                },
+                {
+                  "name": "force",
+                  "type": {
+                    "text": "boolean"
+                  },
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            }
+          ],
+          "events": [
+            {
+              "name": "imp-change",
+              "type": {
+                "text": "CustomEvent<FilterBoxChangeDetail>"
+              }
+            },
+            {
+              "name": "imp-clear",
+              "type": {
+                "text": "CustomEvent<FilterBoxClearDetail>"
+              }
+            },
+            {
+              "name": "imp-close",
+              "type": {
+                "text": "CustomEvent<FilterBoxCloseDetail>"
+              }
+            },
+            {
+              "name": "imp-input",
+              "type": {
+                "text": "CustomEvent<FilterBoxQueryDetail>"
+              }
+            },
+            {
+              "name": "imp-toggle",
+              "type": {
+                "text": "CustomEvent<FilterBoxToggleDetail>"
+              }
+            }
+          ],
+          "cssParts": [
+            {
+              "name": "clear-all"
+            },
+            {
+              "name": "input"
+            },
+            {
+              "name": "row"
+            },
+            {
+              "name": "shortcut"
+            },
+            {
+              "name": "shortcut-count"
+            },
+            {
+              "name": "shortcuts"
+            }
+          ],
+          "custom": {
+            "stylesheet": "ui/components/filter_box.css",
+            "cssLayer": "components",
+            "cssScope": "@scope (imp-filter-box)",
+            "drivable": {
+              "registered": true,
+              "kind": "filter-box",
+              "commands": [
+                {
+                  "id": "filter_box.clear",
+                  "door": "two-way",
+                  "capabilities": [
+                    "ui.select"
+                  ],
+                  "title": "Clear filters",
+                  "description": "Clears active query text and shortcut toggles."
+                },
+                {
+                  "id": "filter_box.set",
+                  "door": "two-way",
+                  "capabilities": [
+                    "ui.select"
+                  ],
+                  "title": "Set filter query",
+                  "description": "Sets the filter box query text."
+                },
+                {
+                  "id": "filter_box.toggle",
+                  "door": "two-way",
+                  "capabilities": [
+                    "ui.select"
+                  ],
+                  "title": "Toggle filter shortcut or box",
+                  "description": "Toggles a named shortcut chip, or expands/collapses the filter box."
+                }
+              ]
+            },
+            "fixture": "ui/gallery/fixtures/filter_box.fixture.ts"
+          }
+        }
+      ],
+      "exports": [
+        {
+          "kind": "js",
+          "name": "IMP_FILTER_BOX_TAG",
+          "declaration": {
+            "name": "IMP_FILTER_BOX_TAG",
+            "module": "ui/components/filter_box.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "ImpFilterBox",
+          "declaration": {
+            "name": "ImpFilterBox",
+            "module": "ui/components/filter_box.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "createFilterBoxDisclosure",
+          "declaration": {
+            "name": "createFilterBoxDisclosure",
+            "module": "ui/components/filter_box.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "defineFilterBox",
+          "declaration": {
+            "name": "defineFilterBox",
+            "module": "ui/components/filter_box.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "isFilterBoxActive",
+          "declaration": {
+            "name": "isFilterBoxActive",
+            "module": "ui/components/filter_box.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "resolveFilterBoxEscape",
+          "declaration": {
+            "name": "resolveFilterBoxEscape",
+            "module": "ui/components/filter_box.js"
+          }
+        },
+        {
+          "kind": "custom-element-definition",
+          "name": "imp-filter-box",
+          "declaration": {
+            "name": "ImpFilterBox",
+            "module": "ui/components/filter_box.js"
           }
         }
       ]
@@ -6783,6 +7928,20 @@
               "fieldName": "author"
             },
             {
+              "name": "author-badge",
+              "type": {
+                "text": "string"
+              },
+              "fieldName": "authorBadge"
+            },
+            {
+              "name": "author-interactive",
+              "type": {
+                "text": "boolean"
+              },
+              "fieldName": "authorInteractive"
+            },
+            {
               "name": "avatar",
               "type": {
                 "text": "string"
@@ -6841,6 +8000,24 @@
                 "text": "string"
               },
               "attribute": "author"
+            },
+            {
+              "kind": "field",
+              "name": "authorBadge",
+              "privacy": "public",
+              "type": {
+                "text": "string"
+              },
+              "attribute": "author-badge"
+            },
+            {
+              "kind": "field",
+              "name": "authorInteractive",
+              "privacy": "public",
+              "type": {
+                "text": "boolean"
+              },
+              "attribute": "author-interactive"
             },
             {
               "kind": "field",
@@ -6926,6 +8103,11 @@
             {
               "name": "attachments",
               "description": "Direct child with data-slot=\"attachments\" (0-reparent)."
+            }
+          ],
+          "cssParts": [
+            {
+              "name": "avatar-btn"
             }
           ],
           "custom": {
@@ -7599,6 +8781,13 @@
               "kind": "method",
               "name": "closeModal",
               "privacy": "public",
+              "parameters": [
+                {
+                  "name": "restoreFocus",
+                  "default": "true",
+                  "optional": true
+                }
+              ],
               "return": {
                 "type": {
                   "text": "void"
@@ -7774,6 +8963,22 @@
         },
         {
           "kind": "js",
+          "name": "PAGE_SEARCH_HOST_ATTR",
+          "declaration": {
+            "name": "PAGE_SEARCH_HOST_ATTR",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "SUPPRESS_AUTO_FOCUS_MEDIA",
+          "declaration": {
+            "name": "SUPPRESS_AUTO_FOCUS_MEDIA",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "bindOmniboxHost",
           "declaration": {
             "name": "bindOmniboxHost",
@@ -7806,6 +9011,14 @@
         },
         {
           "kind": "js",
+          "name": "findPageSearch",
+          "declaration": {
+            "name": "findPageSearch",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "getOmniboxFrecency",
           "declaration": {
             "name": "getOmniboxFrecency",
@@ -7814,9 +9027,25 @@
         },
         {
           "kind": "js",
+          "name": "hasPageSearchHost",
+          "declaration": {
+            "name": "hasPageSearchHost",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "hidePopoverSafe",
           "declaration": {
             "name": "hidePopoverSafe",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "installComposerFocusRestoreGuard",
+          "declaration": {
+            "name": "installComposerFocusRestoreGuard",
             "module": "ui/components/omnibox.js"
           }
         },
@@ -7886,6 +9115,30 @@
         },
         {
           "kind": "js",
+          "name": "registerPageSearch",
+          "declaration": {
+            "name": "registerPageSearch",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "registerPageSearchHost",
+          "declaration": {
+            "name": "registerPageSearchHost",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "requestPageSearch",
+          "declaration": {
+            "name": "requestPageSearch",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "resolveEnterKeyAction",
           "declaration": {
             "name": "resolveEnterKeyAction",
@@ -7921,6 +9174,14 @@
           "name": "setComboboxAria",
           "declaration": {
             "name": "setComboboxAria",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "shouldSuppressAutoFocus",
+          "declaration": {
+            "name": "shouldSuppressAutoFocus",
             "module": "ui/components/omnibox.js"
           }
         },
@@ -10420,6 +11681,14 @@
           "name": "ImpSelect",
           "declaration": {
             "name": "ImpSelect",
+            "module": "ui/components/select.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "defineSelect",
+          "declaration": {
+            "name": "defineSelect",
             "module": "ui/components/select.js"
           }
         },

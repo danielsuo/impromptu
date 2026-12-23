@@ -8,33 +8,9 @@ import { defineAvatar } from './avatar.js';
 import { defineBadge } from './badge.js';
 import { defineIcon } from './icon.js';
 import { defineMarkdown } from './markdown.js';
+import { attachMessageSelectScope, displayMessageAuthor, syncMessageAuthor } from './message_helpers.js';
 import { emitImp, makeEl, makeIcon, upgradeProps } from './omnibox.js';
 const STATUSES = new Set(['sending', 'sent', 'streaming', 'failed', 'edited']);
-const GENERIC_HUMAN_AUTHOR_RE = /^(?:human|owner|local|user|you)$/i;
-/** Formats a message author handle for display, stripping principal prefixes and `@domain` suffixes. */
-function displayMessageAuthor(doc, raw) {
-    const s = (typeof raw === 'string' ? raw : '').trim();
-    if (!s || /\s/.test(s))
-        return s;
-    const resolveFallback = () => {
-        const metaUser = (doc.querySelector('meta[name="imp-user-name"]')?.getAttribute('content') ?? '')
-            .trim().replace(/^@+/, '').split('@')[0].toLowerCase().replace(/[^a-z0-9._-]/g, '');
-        return metaUser && !GENERIC_HUMAN_AUTHOR_RE.test(metaUser) ? metaUser : 'user';
-    };
-    if (s.includes(':')) {
-        if (/^human:/i.test(s)) {
-            const h = s.slice(6).trim().replace(/^@+/, '').split('@')[0].toLowerCase().replace(/[^a-z0-9._-]/g, '');
-            return !h || GENERIC_HUMAN_AUTHOR_RE.test(h) ? resolveFallback() : h;
-        }
-        if (/^(?:agent|system|store):/i.test(s))
-            return s.replace(/^(?:agent|system|store):/i, '') || s;
-    }
-    if (s.includes('@')) {
-        const h = s.replace(/^@+/, '').split('@')[0].toLowerCase().replace(/[^a-z0-9._-]/g, '');
-        return h ? (GENERIC_HUMAN_AUTHOR_RE.test(h) ? resolveFallback() : h) : s;
-    }
-    return GENERIC_HUMAN_AUTHOR_RE.test(s) ? resolveFallback() : s;
-}
 export function normalizeMessageTime(raw) {
     if (raw === null || raw === undefined || raw === '')
         return { iso: '', label: '' };
@@ -61,11 +37,14 @@ function makeBadge(doc, part, tone, text, icon) {
     b.size = 'sm';
     b.dataset['part'] = part;
     b.hidden = true;
-    b.append(makeIcon(doc, icon), doc.createTextNode(text));
+    if (icon)
+        b.append(makeIcon(doc, icon), doc.createTextNode(text));
+    else if (text)
+        b.textContent = text;
     return b;
 }
 export class ImpMessage extends HTMLElement {
-    static observedAttributes = ['author', 'avatar', 'timestamp', 'status', 'pending', 'tainted', 'reply-count', 'body'];
+    static observedAttributes = ['author', 'author-badge', 'author-interactive', 'avatar', 'timestamp', 'status', 'pending', 'tainted', 'reply-count', 'body'];
     _tsProp = null;
     _bodyProp = null;
     _ac = null;
@@ -73,6 +52,7 @@ export class ImpMessage extends HTMLElement {
     _av = null;
     _head = null;
     _authorEl = null;
+    _authorB = null;
     _timeEl = null;
     _editedEl = null;
     _streamEl = null;
@@ -89,6 +69,13 @@ export class ImpMessage extends HTMLElement {
         this.setAttribute('author', v);
     else
         this.removeAttribute('author'); }
+    get authorBadge() { return this.getAttribute('author-badge') ?? ''; }
+    set authorBadge(v) { const t = typeof v === 'string' ? v.trim() : ''; if (t)
+        this.setAttribute('author-badge', t);
+    else
+        this.removeAttribute('author-badge'); }
+    get authorInteractive() { return this.hasAttribute('author-interactive'); }
+    set authorInteractive(v) { this.toggleAttribute('author-interactive', Boolean(v)); }
     get avatar() { return this.getAttribute('avatar') ?? ''; }
     set avatar(v) { if (v)
         this.setAttribute('avatar', v);
@@ -134,7 +121,7 @@ export class ImpMessage extends HTMLElement {
         defineBadge();
         defineIcon();
         defineMarkdown();
-        upgradeProps(this, ['author', 'avatar', 'timestamp', 'status', 'pending', 'tainted', 'replyCount', 'body']);
+        upgradeProps(this, ['author', 'authorBadge', 'authorInteractive', 'avatar', 'timestamp', 'status', 'pending', 'tainted', 'replyCount', 'body']);
         this._ac?.abort();
         const ac = (this._ac = new AbortController());
         if (!this.hasAttribute('role'))
@@ -177,6 +164,8 @@ export class ImpMessage extends HTMLElement {
             const head = makeEl(doc, 'div', 'imp-message-header', 'header');
             head.dataset['impChrome'] = '';
             const author = makeEl(doc, 'span', 'imp-message-author', 'author');
+            const authorB = makeBadge(doc, 'author-badge', 'neutral', '');
+            authorB.className = 'imp-message-author-badge';
             const time = makeEl(doc, 'time', 'imp-message-time', 'time');
             const edited = makeEl(doc, 'span', 'imp-message-edited', 'edited', '(edited)');
             edited.hidden = true;
@@ -186,7 +175,7 @@ export class ImpMessage extends HTMLElement {
             const pendB = makeBadge(doc, 'pending-badge', 'neutral', 'Pending', 'more-horizontal');
             const taintB = makeBadge(doc, 'tainted-badge', 'warn', 'Untrusted', 'shield-alert');
             const failB = makeBadge(doc, 'failed-badge', 'danger', 'Failed', 'alert-circle');
-            head.append(author, time, edited, stream, pendB, taintB, failB);
+            head.append(author, authorB, time, edited, stream, pendB, taintB, failB);
             const md = doc.createElement('imp-markdown');
             md.className = 'imp-message-body';
             md.hidden = true;
@@ -208,6 +197,7 @@ export class ImpMessage extends HTMLElement {
             this._av = av;
             this._head = head;
             this._authorEl = author;
+            this._authorB = authorB;
             this._timeEl = time;
             this._editedEl = edited;
             this._streamEl = stream;
@@ -227,6 +217,7 @@ export class ImpMessage extends HTMLElement {
         }
         attachPress(this._retryBtn, { signal: sig, onPress: () => this._emit('retry') });
         attachPress(this._replyBtn, { signal: sig, onPress: () => this._emit('reply') });
+        attachMessageSelectScope(doc, sig);
     }
     _emit(id) {
         const itemKey = this.dataset['key'] ?? (this.id || undefined);
@@ -241,7 +232,11 @@ export class ImpMessage extends HTMLElement {
         const taint = this.tainted, failed = st === 'failed', streaming = st === 'streaming', replies = this.replyCount;
         this._av.name = author || '–';
         this._av.src = this.avatar;
-        this._authorEl.textContent = author || 'Unknown';
+        this._authorEl = syncMessageAuthor(this, this._av, this._authorEl, author, this.authorInteractive, this._ac?.signal ?? null, () => this._emit('author'));
+        const badge = this.authorBadge.trim();
+        if (this._authorB.textContent !== badge)
+            this._authorB.textContent = badge;
+        this._authorB.hidden = !badge;
         const tm = normalizeMessageTime(this.timestamp);
         this._timeEl.textContent = tm.label;
         this._timeEl.hidden = !tm.label;

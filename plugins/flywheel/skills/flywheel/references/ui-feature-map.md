@@ -34,14 +34,16 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     `ui/components/split.ts` (`<imp-split>`), `ui/components/pane.ts`
     (`<imp-pane>`), `ui/components/stack.ts` (`<imp-stack>`),
     `ui/components/grid.ts` (`<imp-grid>`), `ui/components/scroll.ts`
-    (`<imp-scroll>`), `ui/components/toolbar.ts` (`<imp-toolbar>`),
+    (`<imp-scroll>`), `ui/components/scroll_helpers.ts`,
+    `ui/components/toolbar.ts` (`<imp-toolbar>`),
     `ui/components/statusbar.ts` (`<imp-statusbar>`), `ui/components/section.ts`
     (`<imp-section>`), `ui/components/nav_stack.ts` (`<imp-nav-stack>`).
 -   **Buttons, forms & controls**: `ui/components/button.ts` (`<imp-button>`),
     `ui/components/input.ts` (`<imp-input>`), `ui/components/textarea.ts`
     (`<imp-textarea>`), `ui/components/checkbox.ts` (`<imp-checkbox>`),
     `ui/components/switch.ts` (`<imp-switch>`), `ui/components/field.ts`
-    (`<imp-field>`), `ui/components/form.ts` (`<imp-form>`),
+    (`<imp-field>`), `ui/components/filter_box.ts` (`<imp-filter-box>`),
+    `ui/components/form.ts` (`<imp-form>`),
     `ui/components/select.ts` (`<imp-select>`), `ui/components/tabs.ts`
     (`<imp-tabs>`).
 -   **Top-Layer overlays**: `ui/components/menu.ts` (`<imp-menu>`),
@@ -50,7 +52,8 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     `ui/components/sheet.ts` (`<imp-sheet>`), `ui/components/drawer.ts`
     (`<imp-drawer>`), `ui/components/toast.ts` (`<imp-toast>`).
 -   **Content, data & safety**: `ui/components/markdown.ts` (`<imp-markdown>`),
-    `ui/components/code_block.ts` (`<imp-code-block>`), `ui/components/badge.ts`
+    `ui/components/code_block.ts` (`<imp-code-block>`),
+    `ui/components/diff_view.ts` (`<imp-diff-view>`), `ui/components/badge.ts`
     (`<imp-badge>`), `ui/components/chip.ts` (`<imp-chip>`),
     `ui/components/icon.ts` (`<imp-icon>`), `ui/components/avatar.ts`
     (`<imp-avatar>`), `ui/components/kbd.ts` (`<imp-kbd>`),
@@ -66,8 +69,10 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     (`<imp-plot>`), `ui/components/sparkline.ts` (`<imp-sparkline>`).
 -   **Chat, sandbox & media**: `ui/components/omnibox.ts` (`<imp-omnibox>`),
     `ui/components/omnibox_helpers.ts`, `ui/components/omnibox_markdown.ts`,
+    `ui/components/omnibox_search.ts`,
     `ui/components/feed.ts` (`<imp-feed>`), `ui/components/message.ts`
-    (`<imp-message>`), `ui/components/composer.ts` (`<imp-composer>`),
+    (`<imp-message>`), `ui/components/message_helpers.ts`,
+    `ui/components/composer.ts` (`<imp-composer>`),
     `ui/components/frame.ts` (`<imp-frame>`),
     `ui/components/canvas_annotator.ts` (`<imp-canvas-annotator>`).
 -   **CEM, `/llms.txt` & Component Gallery**: `ui/scripts/gen_cem.ts`
@@ -82,17 +87,38 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
 -   `plugins/workbench/ui/` (`boot.ts`, `index.ts`, `shell.{ts,css}`,
     `topbar.{ts,css}`, `bottombar.{ts,css}`, `omnibox.{ts,css}`,
     `feedback.{ts,css}`, `settings.{ts,css}`, `layouts/default.layout.json`) —
-    Canonical Workbench shell at `/`: 4-view deck (`chat`, `quota`, `agents`,
-    `settings`), collapsible `0 px` thread pane, topbar status slots, bottombar
-    omnibox/back/chat/feedback/settings strip, secret-masked feedback capture,
-    and rolled-up TOML/provenance Settings.
+    Canonical Workbench shell at `/`: 6-view deck (`chat`, `tasks`, `flywheel`,
+    `quota`, `agents`, `settings`), collapsible `0 px` thread & task detail
+    panes, topbar status slots, bottombar
+    omnibox/back/chat/tasks/agents/flywheel/quota/feedback/settings strip,
+    secret-masked feedback capture, and rolled-up TOML/provenance Settings.
+-   `plugins/flywheel/ui/` (`index.ts`, `flywheel_render.ts`, `flywheel.css`,
+    `tests/flywheel.test.ts`, `tests/flywheel_cdp.test.ts`) — Flywheel
+    bottom-nav/rail slot (`order: 35`, `icon: 'pinwheel'`) and
+    `flywheel.dashboard` (`/?view=flywheel`): async fetch/SSE controller
+    (`index.ts`) paired with pure synchronous keyed DOM renderer
+    (`flywheel_render.ts`), backed by SWR hot-path handlers
+    `ui/src/api_flywheel_hot.rs`, `ui/src/api_flywheel_health_hot.rs`,
+    `plugins/flywheel/src/triage_hot.rs`, and background indexer
+    `ui/src/flywheel_index.rs` + `ui/src/flywheel_snapshot.rs` (5-stage Pipeline
+    Status, executor/source/window filters, synced `<imp-plot>` queueing
+    pressure & landing throughput charts, stage dwell funnel, Project Health
+    Scorecard `/api/flywheel/health` & `/api/flywheel/health/run`, lane health,
+    paginated triage queue, and queue items).
+-   `plugins/tasks/ui/` (`index.ts`) — Tasks bottom-nav/rail slot (`order: 30`,
+    `icon: 'target'`), `[plugins.tasks.badge]` 6-preset (`needs_decision` /
+    `attention` / `active` / `open` / `custom` / `none`) numeric
+    `ChromeIndicator.count` + `cap` watcher consuming `GET /api/tasks/summary`
+    (`TaskBadgeSummary`, `?store_id=`-aware) with graceful `404` pre-M1.4
+    fallback.
 -   `plugins/models/ui/` (`index.ts`, `quota.{ts,css}`, `quota_drawer.ts`,
     `quota_guardrails.ts`, `quota_model.ts`, `quota_pill.ts`, `quota_query.ts`,
     `quota_schema.ts`, `quota_slots.ts`) — Model catalog, live quota buckets,
     bucket health/guardrails drawer, and topbar `quota` status slot.
 -   `plugins/speech2text/ui/` (`index.ts`, `dictation.ts`, `speech2text.css`) —
-    Omnibox streaming voice dictation controller, mic toggle, and
-    `/api/transcribe` fallback.
+    Shared streaming voice dictation controller, mic toggle (Omnibox and
+    registered dictation targets such as Feedback), and `/api/transcribe`
+    fallback.
 -   `plugins/swarm/ui/` (`index.ts`, `agents.{ts,css}`, `agent_detail.ts`,
     `agents_pet.{ts,css}`, `bus.ts`, `feed.{ts,css}`, `graph.ts`,
     `message_body.ts`, `mood.ts`, `thread.{ts,css}`, `tokens.ts`) —

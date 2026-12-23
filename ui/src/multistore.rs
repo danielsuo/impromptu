@@ -433,7 +433,7 @@ fn collect_federated_state_with_catalog(
         "feedback": &cat.feedback,
         "models": &obs.slim_models,
         "default_model": &obs.default_model,
-        "quota_buckets": &obs.quota_buckets,
+        "quota_buckets": &obs.slim_quota_buckets,
         "switch_plan": switch_plan,
         "usage_summary": &obs.usage_summary,
         "skills": &cat.skills,
@@ -863,6 +863,7 @@ pub(crate) async fn handle_post_store(
     let raw_path = req_str("path", req["path"].as_str().unwrap_or(""))?;
     let _guard = state.switch_lock.lock().await;
     let cfg = state.cfg.clone();
+    let active_auth_dir = state.auth_dir.clone();
     let opener = Arc::clone(&state.store_opener);
     let (path, store, sp, mut snapshot) = blocking(move || {
         let trimmed = raw_path.trim();
@@ -874,6 +875,10 @@ pub(crate) async fn handle_post_store(
             if !p.is_file() {
                 let st = if p.exists() { StatusCode::BAD_REQUEST } else { StatusCode::NOT_FOUND };
                 return Err(ApiErr(st, format!("store database unavailable: {}", p.display())));
+            }
+            if let Some(ref auth_dir) = active_auth_dir {
+                crate::auth::validate_auth_dir_outside_stores(auth_dir, [p.as_path()])
+                    .map_err(ApiErr::bad)?;
             }
             let target = StoreTarget::Sqlite(p.clone());
             (p, target)

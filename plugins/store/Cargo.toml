@@ -55,6 +55,15 @@ name = "scratch_test"
 path = "tests/scratch_test.rs"
 required-features = ["sqlite"]
 
+[[test]]
+name = "store_property_test"
+path = "tests/store_property_test.rs"
+required-features = ["sqlite"]
+
+[[test]]
+name = "typed_graph_test"
+path = "tests/typed_graph_test.rs"
+
 [dependencies]
 impromptu_turn.workspace = true
 base64.workspace = true
@@ -74,3 +83,5 @@ tokio-util.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 nix.workspace = true
+proptest = "1.11"
+stateright = "0.31"

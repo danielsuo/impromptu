@@ -207,23 +207,29 @@ function makeBus(opts?: { async?: boolean }) {
 }
 
 function makeLocks(): LockProvider {
-  const tails = new Map<string, Promise<void>>();
-  const enqueue = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
-    const prev = tails.get(name) ?? Promise.resolve();
-    const run = prev.then(fn, fn);
-    tails.set(name, run.then(() => {}, () => {}));
-    return run;
-  };
+  const held = new Set<string>();
+  const waiters = new Map<string, Array<() => void>>();
+  const toErr = () => Object.assign(new Error('Leader lock timeout'), { name: 'TimeoutError' });
   return {
     withLock(name, timeoutMs, fn) {
-      let timedOut = false;
       return new Promise<Awaited<ReturnType<typeof fn>>>((resolve, reject) => {
-        const t = setTimeout(() => { timedOut = true; fn().then(resolve, reject); }, timeoutMs);
-        void enqueue(name, async () => {
-          if (timedOut) return;
-          clearTimeout(t);
-          await fn().then(resolve, reject);
-        });
+        const grant = () => {
+          held.add(name);
+          Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+            held.delete(name);
+            waiters.get(name)?.shift()?.();
+          });
+        };
+        if (!held.has(name)) { grant(); return; }
+        if (timeoutMs <= 0) { reject(toErr()); return; }
+        const q = waiters.get(name) ?? waiters.set(name, []).get(name)!;
+        const entry = () => { clearTimeout(t); grant(); };
+        const t = setTimeout(() => {
+          const i = q.indexOf(entry);
+          if (i >= 0) q.splice(i, 1);
+          reject(toErr());
+        }, timeoutMs);
+        q.push(entry);
       });
     },
   };
@@ -1496,7 +1502,7 @@ try {
         return;
       }
       if (url.pathname === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(html); return; }
-      const f = ['reactive.js', 'queue.js', 'state.js'].find((n) => url.pathname === `/${n}`);
+      const f = ['reactive.js', 'queue.js', 'idb.js', 'state_ops.js', 'state.js'].find((n) => url.pathname === `/${n}`);
       if (f) { res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' }).end(readFileSync(join(distDir, f))); return; }
       res.writeHead(404).end();
     });

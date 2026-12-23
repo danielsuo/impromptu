@@ -24,12 +24,16 @@ pub const TAG_HUMAN: &str = "human";
 pub const TAG_AGENT: &str = "agent";
 pub const TAG_OFFLINE: &str = "offline";
 pub const TAG_STANDING: &str = "standing";
+pub const TAG_SERVICE: &str = "service";
 pub const TAG_USER_CREATED: &str = "user_created";
 pub const TAG_EPHEMERAL: &str = "ephemeral";
 pub const TAG_RETIRED: &str = "retired";
 pub const TAG_PREFIX_EPHEMERAL_FOR: &str = "ephemeral_for:";
 pub const TAG_PREFIX_MODEL: &str = "model:";
-pub const TAG_PREFIX_ROLE: &str = "role:";
+pub use crate::agent_types::{
+    AgentTypeId, DEFAULT_AGENT_TYPE_UI_ORDER, MAX_AGENT_TYPE_DEPTH, MAX_AGENT_TYPE_ID_LEN,
+    MAX_AGENT_TYPE_SEGMENT_LEN, RESERVED_AGENT_TYPE_IDS, TAG_PREFIX_ROLE,
+};
 pub const TAG_PREFIX_HOST: &str = "host:";
 pub const TAG_PREFIX_SPAWNED_BY: &str = "spawned_by:";
 pub const META_MANUALLY_STOPPED: &str = "manually_stopped";
@@ -38,47 +42,101 @@ pub const META_RETIRED: &str = "retired";
 pub const META_RETIRED_AT_MS: &str = "retired_at_ms";
 pub const META_RETIRED_REASON: &str = "retired_reason";
 
-/// Canonical agent roles supported by typed agent CRUD.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentRole {
-    Worker,
-    Lead,
-    Reviewer,
-    Chat,
-    Service,
+/// Metadata for a dynamically registered agent type surfaced by `/api/agents` and UI ordering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RegisteredAgentType {
+    pub id: AgentTypeId,
+    pub ui_order: i64,
+    pub supervisor: bool,
+    pub builtin: bool,
 }
 
-impl AgentRole {
-    pub const ALL: &'static [Self] =
-        &[Self::Worker, Self::Lead, Self::Reviewer, Self::Chat, Self::Service];
+/// Default UI sort rank when `ui_order` is omitted (`lead` sorts first at `0`, others at `100`).
+pub fn default_ui_order_for_type(id: &str) -> i64 {
+    if id.trim().eq_ignore_ascii_case(AgentTypeId::LEAD) {
+        0
+    } else {
+        DEFAULT_AGENT_TYPE_UI_ORDER
+    }
+}
 
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Worker => "worker",
-            Self::Lead => "lead",
-            Self::Reviewer => "reviewer",
-            Self::Chat => "chat",
-            Self::Service => "service",
+/// Collects root-visible registered agent types from built-in defaults, optional `config_path`
+/// (`[agents.*]`, exported nested sub-agents, and legacy `[roles.*]` / `[swarm.pools.*]`), and
+/// optional persisted actor rows, sorted by `(ui_order, id)`.
+///
+/// Private nested sub-agents (`agents/<parent>/agents/<child>/` without `exported = true`) are
+/// excluded so they do not clutter the root swarm UI picker (`specs/agent-types.md` §4.1).
+pub fn collect_registered_agent_types(
+    config_path: Option<&std::path::Path>,
+    actors: &[Actor],
+) -> Result<Vec<RegisteredAgentType>, String> {
+    let mut orders: BTreeMap<AgentTypeId, i64> = BTreeMap::new();
+    for &b in AgentTypeId::BUILTIN {
+        let id = AgentTypeId::parse(b).expect("built-in agent type id is valid");
+        orders.insert(id, default_ui_order_for_type(b));
+    }
+    let loaded_root = match config_path.filter(|p| p.is_file()) {
+        Some(p) => Some((p, impromptu_core::config::load_config_json(p)?)),
+        None => None,
+    };
+    if let Some((p, ref root)) = loaded_root {
+        let catalog = crate::agent_types::AgentCatalog::from_config_root(root, p)?;
+        for (id, entry) in &catalog.agents {
+            if !entry.is_root_visible() {
+                continue;
+            }
+            let mut ord = default_ui_order_for_type(id.as_str());
+            for aid in catalog.extends_order(id)? {
+                if let Some(u) = catalog.agents[&aid].config.ui_order {
+                    ord = u;
+                }
+            }
+            orders.insert(id.clone(), ord);
         }
     }
-
-    pub fn tag(self) -> String {
-        format!("{TAG_PREFIX_ROLE}{}", self.as_str())
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim() {
-            "worker" => Ok(Self::Worker),
-            "lead" => Ok(Self::Lead),
-            "reviewer" => Ok(Self::Reviewer),
-            "chat" => Ok(Self::Chat),
-            "service" => Ok(Self::Service),
-            other => Err(format!(
-                "unknown agent role '{other}'; expected one of: worker, lead, reviewer, chat, service"
-            )),
+    for actor in actors {
+        for raw_role in actor
+            .tags
+            .iter()
+            .filter_map(|t| t.strip_prefix(TAG_PREFIX_ROLE))
+            .chain(actor.spec.get("role").and_then(Value::as_str))
+        {
+            if let Ok(id) = AgentTypeId::parse(raw_role.trim()) {
+                let default_ord = default_ui_order_for_type(id.as_str());
+                orders.entry(id).or_insert(default_ord);
+            }
         }
     }
+    let mut out = Vec::with_capacity(orders.len());
+    for (id, ui_order) in orders {
+        let supervisor = match loaded_root {
+            Some((p, ref root)) => crate::spawn::SupervisorConfig::resolve_for_peer_role_from_root(
+                root,
+                p,
+                Some(id.as_str()),
+            )?,
+            None => crate::spawn::SupervisorConfig::legacy_defaults_for_role(Some(id.as_str())),
+        }
+        .is_supervisor();
+        let builtin = id.is_builtin();
+        out.push(RegisteredAgentType { id, ui_order, supervisor, builtin });
+    }
+    out.sort_by(|a, b| a.ui_order.cmp(&b.ui_order).then_with(|| a.id.cmp(&b.id)));
+    Ok(out)
+}
+
+/// Returns `true` for lifecycle-marker role names (`standing`, `service`) rather than task-facing
+/// agent types.
+pub(crate) fn is_lifecycle_role_name(role: &str) -> bool {
+    let r = role.trim();
+    r.eq_ignore_ascii_case(TAG_STANDING) || r.eq_ignore_ascii_case(TAG_SERVICE)
+}
+
+/// Returns `true` for tags marking an actor as a protected standing/service lifecycle instance.
+pub(crate) fn is_standing_lifecycle_tag(tag: &str) -> bool {
+    let low = tag.trim().to_ascii_lowercase();
+    let bare = low.strip_prefix(TAG_PREFIX_ROLE).unwrap_or(&low);
+    is_lifecycle_role_name(bare)
 }
 
 /// Identifiers reserved by Store principals, routing, or HTTP endpoints (`/api/agents/bulk`).
@@ -133,7 +191,7 @@ impl std::fmt::Display for AgentCrudError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCreateSpec {
     pub id: String,
-    pub role: AgentRole,
+    pub role: AgentTypeId,
     pub model: Option<String>,
     pub display_name: Option<String>,
     pub description: Option<String>,
@@ -148,7 +206,7 @@ pub struct AgentCreateSpec {
 /// `spec` fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentUpdatePatch {
-    pub role: Option<AgentRole>,
+    pub role: Option<AgentTypeId>,
     pub model: Option<String>,
     pub display_name: Option<String>,
     pub description: Option<String>,
@@ -188,9 +246,7 @@ pub fn validate_new_agent_id(raw: &str) -> Result<String, String> {
     }
     let bytes = raw.as_bytes();
     if !bytes[0].is_ascii_alphanumeric() {
-        return Err(format!(
-            "invalid agent id '{raw}': must start with an ASCII letter or digit"
-        ));
+        return Err(format!("invalid agent id '{raw}': must start with an ASCII letter or digit"));
     }
     if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
         return Err(format!(
@@ -373,6 +429,32 @@ impl Actor {
         out
     }
 
+    /// Returns all normalized role names carried by this actor across `handles_list()` (`role:*`)
+    /// and `spec.role`.
+    pub fn roles_list(&self) -> Vec<String> {
+        let mut roles = Vec::new();
+        let mut push_role = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if !roles.iter().any(|r: &String| r.eq_ignore_ascii_case(trimmed)) {
+                roles.push(trimmed.to_string());
+            }
+        };
+        for h in self.handles_list() {
+            if let Some(rest) =
+                h.get(..5).filter(|p| p.eq_ignore_ascii_case("role:")).map(|_| &h[5..])
+            {
+                push_role(rest);
+            }
+        }
+        if let Some(spec_role) = self.spec.get("role").and_then(Value::as_str) {
+            push_role(spec_role);
+        }
+        roles
+    }
+
     pub fn has_handle(&self, handle: &str) -> bool {
         let want = handle.trim();
         if want.is_empty() {
@@ -509,12 +591,10 @@ pub fn is_protected_standing_actor(actor: &Actor) -> bool {
         return true;
     }
     let markers = collect_actor_marker_tags(actor);
-    if markers.iter().any(|t| {
-        matches!(
-            t.trim().to_ascii_lowercase().as_str(),
-            TAG_STANDING | TAG_USER_CREATED | "service" | "role:standing" | "role:service"
-        )
-    }) {
+    if markers
+        .iter()
+        .any(|t| is_standing_lifecycle_tag(t) || t.trim().eq_ignore_ascii_case(TAG_USER_CREATED))
+    {
         return true;
     }
     if has_explicit_ephemeral_marker(actor) {
@@ -562,11 +642,9 @@ pub fn is_retired_actor(actor: &Actor) -> bool {
 
 fn has_active_human_escalation(actor: &Actor) -> bool {
     actor.meta.get("waiting_on_human").and_then(Value::as_bool) == Some(true)
-        || actor
-            .meta
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "blocked" | "needs_decision"))
+        || actor.meta.get("status").and_then(Value::as_str).is_some_and(|s| {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "blocked" | "needs_decision")
+        })
 }
 
 /// Returns `true` when `actor` is intentionally paged out / hibernated rather than retired.
@@ -616,19 +694,14 @@ pub fn is_roster_visible_actor(actor: &Actor, stale_secs: u64, now_ms: i64) -> b
     classify_actor_lifecycle(actor, stale_secs, now_ms) != ActorLifecycle::EphemeralRetired
 }
 
-pub fn actor_to_ui_json(
-    actor: &Actor,
-    stale_secs: u64,
-    now_ms: i64,
-) -> (bool, i64, String, Value) {
+pub fn actor_to_ui_json(actor: &Actor, stale_secs: u64, now_ms: i64) -> (bool, i64, String, Value) {
     let (online, stale, age_secs) = eval_actor_liveness(actor, stale_secs, now_ms);
     let ephemeral = is_ephemeral_actor(actor);
     let lifecycle = classify_actor_lifecycle(actor, stale_secs, now_ms);
     let retired = lifecycle == ActorLifecycle::EphemeralRetired;
     let online = online && !retired;
     let active_turn = actor.is_turn_active();
-    let parent_agent_id =
-        actor.parent_actor_id().map(|p| strip_actor_prefix(&p).to_string());
+    let parent_agent_id = actor.parent_actor_id().map(|p| strip_actor_prefix(&p).to_string());
     let depth = actor.meta.get("depth").and_then(Value::as_u64);
     let live_status = if retired {
         "retired"
@@ -651,6 +724,7 @@ pub fn actor_to_ui_json(
         "handles": actor.handles_list(),
         "endpoints": actor.endpoints,
         "working_on": actor.working_on,
+        "active_turn": active_turn,
         "live_status": live_status,
         "ephemeral": ephemeral,
         "retired": retired,
@@ -807,12 +881,8 @@ pub fn actor_delete_with_report(
     let mut deferred_by_src: BTreeMap<String, Vec<CommitOp>> = BTreeMap::new();
     let mut seen_edges = BTreeSet::new();
     let mut cleaned_edges = 0usize;
-    for kind in [
-        EDGE_KIND_WORKING_ON,
-        EDGE_KIND_ASSIGNED_TO,
-        EDGE_KIND_REVIEW_BY,
-        EDGE_KIND_CLAIMS,
-    ] {
+    for kind in [EDGE_KIND_WORKING_ON, EDGE_KIND_ASSIGNED_TO, EDGE_KIND_REVIEW_BY, EDGE_KIND_CLAIMS]
+    {
         let mut edges = store.edge_list_by_kind(Some(&actor_id), None, Some(kind))?;
         edges.extend(store.edge_list_by_kind(None, Some(&actor_id), Some(kind))?);
         for e in edges {
@@ -906,11 +976,7 @@ pub fn actor_handles_for(
     out
 }
 
-pub fn actor_upsert(
-    store: &Store,
-    caller: &Caller,
-    req: ActorUpsertReq,
-) -> Result<Actor, String> {
+pub fn actor_upsert(store: &Store, caller: &Caller, req: ActorUpsertReq) -> Result<Actor, String> {
     actor_upsert_inner(store, caller, req, &[])
 }
 
@@ -942,7 +1008,8 @@ fn actor_upsert_inner(
 
     for _ in 0..8 {
         let existing = store.node_get(&actor_id)?.filter(|n| !n.deleted);
-        let exp_ver = req.expected_version.unwrap_or_else(|| existing.as_ref().map_or(0, |n| n.version));
+        let exp_ver =
+            req.expected_version.unwrap_or_else(|| existing.as_ref().map_or(0, |n| n.version));
         if let Some(exp) = req.expected_version {
             let cur_v = existing.as_ref().map_or(0, |n| n.version);
             if cur_v != exp {
@@ -953,10 +1020,8 @@ fn actor_upsert_inner(
             build_actor_tags_and_handles(&actor_id, is_human, existing.as_ref(), &req)?;
         if !privileged_caller {
             if let Some(ref cur) = existing {
-                let dropped_model = cur
-                    .tags
-                    .iter()
-                    .any(|t| t.starts_with(TAG_PREFIX_MODEL) && !tags.contains(t));
+                let dropped_model =
+                    cur.tags.iter().any(|t| t.starts_with(TAG_PREFIX_MODEL) && !tags.contains(t));
                 if dropped_model {
                     let pinned = privileged_model_tags(store, &actor_id)?;
                     if !pinned.is_empty() {
@@ -982,7 +1047,13 @@ fn actor_upsert_inner(
         }];
         if let Some(raw_wo) = &req.working_on {
             let next_wo = opt_trimmed(Some(raw_wo));
-            append_working_on_ops(store, &caller_principal, &actor_id, next_wo.as_deref(), &mut ops)?;
+            append_working_on_ops(
+                store,
+                &caller_principal,
+                &actor_id,
+                next_wo.as_deref(),
+                &mut ops,
+            )?;
         }
 
         let pre = vec![Precondition::NodeVersion { id: actor_id.clone(), expected: exp_ver }];
@@ -1034,9 +1105,8 @@ fn build_actor_tags_and_handles(
     existing: Option<&Node>,
     req: &ActorUpsertReq,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut tag_set: BTreeSet<String> = existing
-        .map(|n| n.tags.iter().cloned().collect())
-        .unwrap_or_default();
+    let mut tag_set: BTreeSet<String> =
+        existing.map(|n| n.tags.iter().cloned().collect()).unwrap_or_default();
     tag_set.insert(TAG_ACTOR.into());
     tag_set.insert(if is_human { TAG_HUMAN } else { TAG_AGENT }.into());
     tag_set.remove(TAG_OFFLINE);
@@ -1314,9 +1384,7 @@ fn actor_patch_field(
                 let wo = working_on_for_actor(store, &aid)?;
                 return Ok(Some(Actor::from_node(&node, wo)));
             }
-            Err(CommitError::PreconditionFailed(_))
-                if expected_version.is_none() =>
-            {
+            Err(CommitError::PreconditionFailed(_)) if expected_version.is_none() => {
                 continue;
             }
             Err(e) => return Err(e.to_string()),
@@ -1385,9 +1453,7 @@ fn validate_optional_text(
         return Err(AgentCrudError::Invalid(format!("{field} must not contain NUL bytes")));
     }
     if s.chars().count() > max_len {
-        return Err(AgentCrudError::Invalid(format!(
-            "{field} exceeds {max_len} characters"
-        )));
+        return Err(AgentCrudError::Invalid(format!("{field} exceeds {max_len} characters")));
     }
     Ok(Some(s))
 }
@@ -1429,8 +1495,7 @@ pub fn actor_create_agent(
     let description = validate_optional_text("description", input.description.as_deref(), 500)?;
     let cwd = validate_optional_cwd(input.cwd.as_deref())?;
     let host = validate_optional_host(input.host.as_deref())?;
-    let custom_tags =
-        validate_custom_agent_tags(&input.tags).map_err(AgentCrudError::Invalid)?;
+    let custom_tags = validate_custom_agent_tags(&input.tags).map_err(AgentCrudError::Invalid)?;
 
     let low = id.to_ascii_lowercase();
     for existing in actor_list(store, None, None, None).map_err(AgentCrudError::Store)? {
@@ -1569,7 +1634,7 @@ pub fn actor_update_config(
         let mut add_tags = BTreeSet::new();
         let mut remove_tags = BTreeSet::new();
 
-        if let Some(role) = patch.role {
+        if let Some(ref role) = patch.role {
             let new_tag = role.tag();
             spec.insert("role".into(), json!(role.as_str()));
             for t in &cur.tags {
@@ -1689,14 +1754,8 @@ pub fn actor_merge_meta(
     value: Value,
 ) -> Result<bool, String> {
     let caller_principal = canonical_caller_principal(&caller.principal)?;
-    Ok(actor_patch_meta(
-        store,
-        caller,
-        &caller_principal,
-        [(key.to_owned(), Some(value))],
-        None,
-    )?
-    .is_some())
+    Ok(actor_patch_meta(store, caller, &caller_principal, [(key.to_owned(), Some(value))], None)?
+        .is_some())
 }
 
 pub fn touch_actor_heartbeat(store: &Store, id: &str) {
@@ -1706,11 +1765,7 @@ pub fn touch_actor_heartbeat(store: &Store, id: &str) {
 /// Refreshes `heartbeat_ms` for an actively running actor and clears any stale `offline` tag
 /// only while `still_running()` stays true across each Store read + CAS attempt (and never
 /// un-offlines a `paged_out` actor).
-pub fn touch_actor_heartbeat_online_if(
-    store: &Store,
-    id: &str,
-    still_running: impl Fn() -> bool,
-) {
+pub fn touch_actor_heartbeat_online_if(store: &Store, id: &str, still_running: impl Fn() -> bool) {
     touch_actor_heartbeat_inner(store, id, true, still_running);
 }
 
@@ -1736,7 +1791,12 @@ fn touch_actor_heartbeat_inner(
         }
         let had_offline = cur.has_tag(TAG_OFFLINE);
         let cur_actor = Actor::from_node(&cur, None);
-        if is_paged_out_actor(&cur_actor) || is_retired_actor(&cur_actor) {
+        let manually_stopped =
+            cur_actor.meta.get(META_MANUALLY_STOPPED).and_then(Value::as_bool) == Some(true);
+        if is_paged_out_actor(&cur_actor)
+            || is_retired_actor(&cur_actor)
+            || (clear_offline && manually_stopped)
+        {
             return;
         }
         let mut body: ActorBody = serde_json::from_value(cur.body).unwrap_or_default();
@@ -1805,43 +1865,50 @@ pub fn mark_actor_offline_as(store: &Store, caller: Option<&Caller>, id: &str) {
     let caller_principal = caller
         .and_then(|c| canonical_caller_principal(&c.principal).ok())
         .unwrap_or_else(|| aid.clone());
-    let Some(cur) = store.node_get(&aid).ok().flatten().filter(|n| !n.deleted && n.has_tag(TAG_ACTOR))
-    else {
-        return;
-    };
-    let was_offline = cur.has_tag(TAG_OFFLINE);
-    let mut body: ActorBody = serde_json::from_value(cur.body).unwrap_or_default();
-    let mut meta_changed = false;
-    if let Some(obj) = body.meta.as_object_mut() {
-        meta_changed = crate::activity::clear_active_turn_meta(obj);
-    }
-    let mut ops = Vec::new();
-    if caller_principal == aid || is_store_principal(&caller_principal) {
-        let _ = append_working_on_ops(store, &caller_principal, &aid, None, &mut ops);
-    }
-    if meta_changed {
-        if let Ok(val) = serde_json::to_value(&body) {
-            ops.push(CommitOp::PutNode {
-                id: Some(aid.clone()),
-                tags: Vec::new(),
-                owner: cur.owner.clone(),
-                body: val,
+    for _ in 0..4 {
+        let Some(cur) =
+            store.node_get(&aid).ok().flatten().filter(|n| !n.deleted && n.has_tag(TAG_ACTOR))
+        else {
+            return;
+        };
+        let was_offline = cur.has_tag(TAG_OFFLINE);
+        let mut body: ActorBody = serde_json::from_value(cur.body).unwrap_or_default();
+        let mut meta_changed = false;
+        if let Some(obj) = body.meta.as_object_mut() {
+            meta_changed = crate::activity::clear_active_turn_meta(obj);
+        }
+        let mut ops = Vec::new();
+        if caller_principal == aid || is_store_principal(&caller_principal) {
+            let _ = append_working_on_ops(store, &caller_principal, &aid, None, &mut ops);
+        }
+        if meta_changed {
+            if let Ok(val) = serde_json::to_value(&body) {
+                ops.push(CommitOp::PutNode {
+                    id: Some(aid.clone()),
+                    tags: Vec::new(),
+                    owner: cur.owner.clone(),
+                    body: val,
+                });
+            }
+        }
+        if !was_offline {
+            ops.push(CommitOp::AddTags {
+                id: aid.clone(),
+                tags: vec![TAG_OFFLINE.into()],
+                actor: caller_principal.clone(),
             });
         }
-    }
-    if !was_offline {
-        ops.push(CommitOp::AddTags {
-            id: aid.clone(),
-            tags: vec![TAG_OFFLINE.into()],
-            actor: caller_principal.clone(),
-        });
-    }
-    if !ops.is_empty() {
-        let _ = store.commit_as(
-            &Caller::raw(caller_principal),
-            &[Precondition::NodeVersion { id: aid, expected: cur.version }],
+        if ops.is_empty() {
+            return;
+        }
+        match store.commit_as(
+            &Caller::raw(caller_principal.clone()),
+            &[Precondition::NodeVersion { id: aid.clone(), expected: cur.version }],
             &ops,
-        );
+        ) {
+            Err(CommitError::PreconditionFailed(_)) => continue,
+            _ => return,
+        }
     }
 }
 
@@ -1953,35 +2020,33 @@ pub fn actor_active_node_ids(store: &Store, principal: &str) -> Vec<String> {
     let Ok(aid) = canonical_actor_id(principal) else {
         return Vec::new();
     };
-    let mut ids: BTreeSet<String> = working_on_for_actor(store, &aid)
-        .ok()
-        .flatten()
-        .into_iter()
-        .collect();
-    ids.extend(
-        store
-            .edge_list(None, Some(&aid))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| e.src),
-    );
+    let mut ids: BTreeSet<String> =
+        working_on_for_actor(store, &aid).ok().flatten().into_iter().collect();
+    ids.extend(store.edge_list(None, Some(&aid)).unwrap_or_default().into_iter().map(|e| e.src));
     ids.into_iter()
         .filter(|id| {
-            store
-                .node_get(id)
-                .ok()
-                .flatten()
-                .is_some_and(|n| !n.deleted && !n.has_tag(TAG_ACTOR))
+            store.node_get(id).ok().flatten().is_some_and(|n| !n.deleted && !n.has_tag(TAG_ACTOR))
         })
         .collect()
+}
+
+/// Allocates the next unused `agent:<prefix><N>` principal for `agent_type` (mapping `/` in nested
+/// types such as `cos/workflow-auditor` to `-`).
+pub fn next_agent_principal<'a>(
+    store: &Store,
+    agent_type: &AgentTypeId,
+    extra: impl IntoIterator<Item = &'a str>,
+) -> Result<String, String> {
+    let ag = agent_list(store, None, None)?;
+    let mut ids: Vec<&str> = extra.into_iter().map(strip_agent_prefix).collect();
+    ids.extend(ag.iter().map(Actor::short_id));
+    let prefix = agent_type.principal_prefix();
+    Ok(format!("agent:{}", next_numbered_id(&prefix, ids)))
 }
 
 pub fn next_worker_principal<'a>(
     store: &Store,
     extra: impl IntoIterator<Item = &'a str>,
 ) -> Result<String, String> {
-    let ag = agent_list(store, None, None)?;
-    let mut ids: Vec<&str> = extra.into_iter().map(strip_agent_prefix).collect();
-    ids.extend(ag.iter().map(Actor::short_id));
-    Ok(format!("agent:{}", next_numbered_id("worker", ids)))
+    next_agent_principal(store, &AgentTypeId::worker(), extra)
 }

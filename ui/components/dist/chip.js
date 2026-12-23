@@ -78,7 +78,7 @@ export class ImpChip extends HTMLElement {
             this._mo.observe(this, { childList: true });
         }
         const blocked = () => this.disabled || this.loading;
-        attachPress(this._btn, { signal: ac.signal, disabled: blocked, onPress: () => this.toggle() });
+        attachPress(this._btn, { signal: ac.signal, disabled: blocked, onPress: (ev) => this._toggle(undefined, ev.modality) });
         attachPress(this._rm, { signal: ac.signal, disabled: () => blocked() || !this.removable, onPress: () => this.requestRemove() });
         this.addEventListener('keydown', (e) => {
             if ((e.key === 'Backspace' || e.key === 'Delete') && this.removable && !blocked() && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -106,13 +106,15 @@ export class ImpChip extends HTMLElement {
         this._sync();
         this._drv?.bumpEpoch();
     } }
-    toggle(force) {
+    toggle(force) { return this._toggle(force); }
+    _toggle(force, modality) {
         if (this.disabled || this.loading)
             return this.selected;
         const next = force ?? !this.selected;
         if (next !== this.selected) {
             this.selected = next;
-            this.dispatchEvent(new CustomEvent('imp-change', { detail: { selected: next, value: this.value }, bubbles: true, composed: true }));
+            const detail = { selected: next, value: this.value, ...(modality ? { modality } : {}) };
+            this.dispatchEvent(new CustomEvent('imp-change', { detail, bubbles: true, composed: true }));
         }
         return next;
     }

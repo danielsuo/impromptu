@@ -1,4 +1,4 @@
-// Slide-over pool, shared-slot guardrail, provenance & member-model detail drawer (todo/WORKBENCH.md §4.2).
+// Slide-over pool, shared-slot guardrail, provenance & member-model detail drawer (specs/workbench.md §4.2).
 
 import type { DrivableSpec, JsonObject } from '@imp/core/drivable';
 import { MISSING_VALUE, formatNumber, formatPercent, formatRate, formatSI } from '@imp/core/format';
@@ -21,7 +21,7 @@ import {
   type QuotaSnapshot,
   type QuotaWindowId,
   type SlotMetricKey,
-  type SlotWindowKey,
+  type QuotaWindowKey,
   UNTRACKED_429_HINT,
   USAGE_5M_DANGER_PCT,
   USAGE_5M_WARN_PCT,
@@ -41,7 +41,7 @@ export interface ModelSetDefaultDetail {
   readonly previousModelId: string | null;
 }
 
-const WIN_META: readonly { readonly key: SlotWindowKey; readonly label: string }[] = [
+const WIN_META: readonly { readonly key: QuotaWindowKey; readonly label: string }[] = [
   { key: 'w5m', label: '5m' },
   { key: 'w1h', label: '1h' },
   { key: 'w6h', label: '6h' },

@@ -78,12 +78,14 @@ clap.workspace = true
 dirs.workspace = true
 flate2.workspace = true
 hex.workspace = true
+impromptu_codemode.workspace = true
 impromptu_compaction.workspace = true
 impromptu_core.workspace = true
 impromptu_cron.workspace = true
 impromptu_feedback.workspace = true
 impromptu_flywheel.workspace = true
 impromptu_fs.workspace = true
+impromptu_github.workspace = true
 impromptu_knowledge.workspace = true
 impromptu_mcp.workspace = true
 impromptu_models.workspace = true
@@ -95,6 +97,7 @@ impromptu_skills.workspace = true
 impromptu_store = { workspace = true, features = ["sqlite"] }
 impromptu_swarm = { workspace = true, features = ["store"] }
 impromptu_tape.workspace = true
+impromptu_tasks.workspace = true
 impromptu_telemetry.workspace = true
 impromptu_turn.workspace = true
 impromptu_ui = { workspace = true, optional = true }
@@ -114,11 +117,12 @@ toml_edit.workspace = true
 
 [dev-dependencies]
 agent_test_common.workspace = true
-impromptu_codemode.workspace = true
 impromptu_feedback.workspace = true
 impromptu_flywheel.workspace = true
+impromptu_github.workspace = true
 impromptu_knowledge.workspace = true
 impromptu_skills.workspace = true
+impromptu_tasks.workspace = true
 impromptu_ui.workspace = true
 impromptu_ui_assets.workspace = true
 

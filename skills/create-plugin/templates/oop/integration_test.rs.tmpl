@@ -1,0 +1,133 @@
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+const BIN_PATH: &str = env!("CARGO_BIN_EXE_{{BIN_NAME}}");
+const PLUGIN_NAME: &str = "{{NAME}}";
+const TOOL_NAME: &str = "{{TOOL_NAME}}";
+
+fn send_and_read(
+    stdin: &mut impl Write,
+    stdout: &mut impl BufRead,
+    request: &Value,
+) -> Value {
+    let mut encoded = serde_json::to_vec(request).expect("encode request");
+    encoded.push(b'\n');
+    stdin.write_all(&encoded).expect("write request");
+    stdin.flush().expect("flush request");
+
+    let mut line = String::new();
+    let n = stdout.read_line(&mut line).expect("read response");
+    assert!(n > 0, "unexpected EOF waiting for reply to {request}");
+    serde_json::from_str(&line).expect("decode JSON-RPC response")
+}
+
+#[test]
+fn {{SNAKE}}_rpc_handshake_tool_call_and_error_contracts() {
+    let mut child = Command::new(BIN_PATH)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn plugin binary");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+
+    let hello = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "plugin/hello",
+            "params": { "rpc_version": 1 }
+        }),
+    );
+    assert_eq!(hello["result"]["rpc_version"], 1);
+    assert_eq!(hello["result"]["name"], PLUGIN_NAME);
+    assert_eq!(hello["result"]["tools"][0]["name"], TOOL_NAME);
+
+    let bad_ver = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "plugin/hello",
+            "params": { "rpc_version": 99 }
+        }),
+    );
+    assert_eq!(bad_ver["error"]["code"], -32602);
+
+    let listed = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+    );
+    assert_eq!(listed["result"]["tools"][0]["name"], TOOL_NAME);
+    assert_eq!(listed["result"]["tools"][0]["door"], "read");
+
+    let called = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": TOOL_NAME, "args": { "name": "Ada" } }
+        }),
+    );
+    assert_eq!(
+        called["result"]["text"],
+        format!("Hello, Ada (from {PLUGIN_NAME})!")
+    );
+
+    let unknown = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "missing_tool", "args": {} }
+        }),
+    );
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    let bad_args = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": TOOL_NAME, "args": { "unexpected": true } }
+        }),
+    );
+    assert_eq!(bad_args["error"]["code"], -32602);
+
+    // Notifications (no `id`) must not emit a response before shutdown.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "method": "event/observe",
+            "params": { "kind": "app.start" }
+        })
+    )
+    .expect("write observe notification");
+    stdin.flush().expect("flush notification");
+
+    let bye = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": "plugin/shutdown", "params": {} }),
+    );
+    assert_eq!(bye["id"], 7);
+    assert_eq!(bye["result"]["ok"], true);
+
+    drop(stdin);
+    let status = child.wait().expect("wait for plugin exit");
+    assert!(status.success(), "plugin exited with {status}");
+}

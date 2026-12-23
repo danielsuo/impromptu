@@ -1,0 +1,135 @@
+//! Public-only media flywheel pipeline (`[flywheel.media]`).
+//!
+//! Fetches public technical media (YouTube channels/transcripts, RSS/Atom, Podcasts, Hacker News,
+//! arXiv, GitHub Releases, and manual URL drops), canonicalizes & clusters related items in Store,
+//! distills concrete improvement proposals via the host model capability with untrusted-input
+//! delimiter isolation + evidence-quote verification + leak firewall, and files idempotent GitHub
+//! issues via `github_issue_create`.
+
+pub mod config;
+pub mod distill;
+pub mod fetcher;
+pub mod http;
+pub mod pipeline;
+pub mod store;
+
+pub use config::{
+    ClusterStatus, ContentCompleteness, ContentSegment, DistillVerdict, DistilledProposal,
+    DistillationOutput, IssueGranularity, MediaAudioConfig, MediaBriefConfig, MediaBudgetConfig,
+    MediaConfig, MediaFeedConfig, MediaItem, MediaSinkMode, MediaSourceKind, NonAdopt,
+    ProposalKind, RejectionReason, RubricScores, SegmentRole, DEFAULT_MEDIA_LABEL,
+};
+pub use distill::{
+    build_distill_prompt, build_repo_brief, generate_nonce_hex_16, parse_distillation_json,
+    render_proposal_markdown, sanitize_untrusted_markdown, scan_for_leaks,
+    validate_and_finalize_proposals, verify_evidence_quote, DistillRequest, DistillResponse,
+    MediaDistiller, PeerModelDistiller, RepoBrief, ValidatedProposal, ValidatedProposalKind,
+};
+pub use fetcher::{
+    build_item_from_entry, extract_html_title, extract_yt_caption_tracks, format_timestamp_secs,
+    is_trusted_youtube_caption_url, parse_rfc2822_or_iso8601_ms, parse_rss_or_atom_feed,
+    parse_timedtext_xml, resolve_youtube_feed_url, select_best_caption_track, strip_html_to_text,
+    FetchedBatch, HttpMediaFetcher, MediaFetcher, ParsedFeedEntry,
+};
+pub use http::{
+    decode_bounded_encoding, parse_retry_after_secs, DnsLookupFn, MediaFetchOpts, MediaHttpError,
+    MediaHttpResponse, SafeMediaHttp, SafeMediaHttpConfig, DEFAULT_MAX_ARTICLE_BYTES,
+    DEFAULT_MAX_FEED_BYTES, DEFAULT_MAX_TRANSCRIPT_BYTES,
+};
+pub use pipeline::{
+    CreateMediaIssueReq, CreateMediaIssueRes, MediaFeedbackReq, MediaIngestReport, MediaIngestReq,
+    MediaIssueFiler, MediaPipeline, MediaPollReport, MediaPollReq, MediaPromoteReport,
+    MediaPromoteReq, MediaStatusReport, PeerToolIssueFiler,
+};
+pub use store::{
+    budget_node_id, calibration_node_id, canonicalize_url, cluster_node_id,
+    compute_prefilter_score, compute_simhash64, cursor_node_id, extract_github_repo_links,
+    full_item_text, hamming_distance_u64, is_self_loop_url, item_node_id, now_epoch_ms,
+    proposal_node_id, sha256_16, sha256_hex, utc_day_string, BudgetCheckResult, CanonicalUrlInfo,
+    IngestClusterOutcome, MediaBudgetRecord, MediaCalibrationRecord, MediaCluster, MediaCursor,
+    MediaProposalRecord, MediaStore, BUDGET_RETENTION_DAYS, CLUSTER_SETTLE_MINS, DEDUP_WINDOW_DAYS,
+    EDGE_DERIVED_FROM, EDGE_MEMBER_OF, EVENT_TRACE_MEDIA_BUDGET,
+    EVENT_TRACE_MEDIA_QUARANTINED, KIND_MEDIA_BUDGET, KIND_MEDIA_CALIBRATION, KIND_MEDIA_CLUSTER,
+    KIND_MEDIA_CURSOR, KIND_MEDIA_ITEM, KIND_MEDIA_PROPOSAL, MAX_REDISTILLS_PER_CLUSTER,
+    MAX_SEEN_GUIDS, MAX_SIMHASH_HAMMING_DUP, QUEUED_PROPOSAL_TTL_DAYS, TAG_FLYWHEEL_MEDIA,
+    TAG_UNTRUSTED,
+};
+
+pub const MEDIA_GROUP_NAME: &str = "media";
+pub const TOOL_FLYWHEEL_MEDIA_POLL: &str = "flywheel_media_poll";
+pub const TOOL_FLYWHEEL_MEDIA_INGEST: &str = "flywheel_media_ingest";
+pub const TOOL_FLYWHEEL_MEDIA_STATUS: &str = "flywheel_media_status";
+pub const TOOL_FLYWHEEL_MEDIA_FEEDBACK: &str = "flywheel_media_feedback";
+
+pub const METHOD_FLYWHEEL_MEDIA_POLL: &str = "flywheel/media_poll";
+pub const METHOD_FLYWHEEL_MEDIA_INGEST: &str = "flywheel/media_ingest";
+pub const METHOD_FLYWHEEL_MEDIA_STATUS: &str = "flywheel/media_status";
+pub const METHOD_FLYWHEEL_MEDIA_FEEDBACK: &str = "flywheel/media_feedback";
+pub const METHOD_FLYWHEEL_MEDIA_PROMOTE: &str = "flywheel/media_promote";
+
+use impromptu_core::plugin::PluginPeerSlot;
+use impromptu_store::{Caller, Store};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+/// Builds a live [`MediaPipeline`] backed by HTTP fetchers, `PeerModelDistiller`, and `PeerToolIssueFiler`.
+pub fn build_live_pipeline(
+    store: Store,
+    caller: Caller,
+    cfg: MediaConfig,
+    repo_root: Option<PathBuf>,
+    peer: PluginPeerSlot,
+) -> Result<MediaPipeline, String> {
+    let media_store = MediaStore::new(store, caller);
+    let fetcher = Arc::new(HttpMediaFetcher::from_config_with_peer(&cfg, peer.clone())?);
+    let distiller = Arc::new(PeerModelDistiller::new(peer.clone()));
+    let filer = Arc::new(PeerToolIssueFiler::new(peer.clone()));
+    Ok(
+        MediaPipeline::new(media_store, cfg, repo_root, fetcher, distiller, filer)
+            .with_peer(peer),
+    )
+}
+
+/// Spawns the background media poll timer loop on an isolated Tokio runtime thread so synchronous
+/// `Store` RPCs never block the host Store daemon's Tokio workers.
+pub fn spawn_media_poller_loop(
+    store: Store,
+    caller: Caller,
+    cfg: MediaConfig,
+    repo_root: Option<PathBuf>,
+    peer: PluginPeerSlot,
+    stop: CancellationToken,
+) {
+    let interval_secs = cfg
+        .feeds
+        .iter()
+        .filter(|f| f.enabled)
+        .map(|f| f.effective_poll_interval_secs())
+        .min()
+        .unwrap_or(3_600)
+        .max(60);
+    let done = crate::run_on_isolated_runtime("imp-fw-media", async move {
+        let Ok(pipeline) = build_live_pipeline(store, caller, cfg, repo_root, peer) else {
+            return;
+        };
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Let the first tick run after a brief startup settle, honoring early cancellation.
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+        }
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                _ = ticker.tick() => {
+                    let _ = pipeline.poll_once(&MediaPollReq::default(), now_epoch_ms()).await;
+                }
+            }
+        }
+    });
+    tokio::spawn(done);
+}

@@ -137,23 +137,6 @@ impl WorkspaceLockTable {
         Ok((lease, true))
     }
 
-    /// Releases only the specific `(host_id, workspace_path)` lock matching `lease_token`, without
-    /// running `prune_expired` against other synthetic-clock entries.
-    pub(crate) fn release_token_exact(
-        &mut self,
-        host_id: &str,
-        workspace_path: &str,
-        lease_token: &str,
-    ) -> bool {
-        let key = (host_id.to_string(), workspace_path.to_string());
-        if self.locks.get(&key).is_some_and(|l| l.lease_token == lease_token) {
-            self.locks.remove(&key);
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn release(
         &mut self,
         host_id: &str,

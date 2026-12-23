@@ -12,10 +12,10 @@ import { defineScroll } from '@imp/components/scroll.js';
 import { defineStack } from '@imp/components/stack.js';
 import { defineStateCard } from '@imp/components/state_card.js';
 import { formatDate, formatRelativeTime } from '@imp/core/format.js';
-import { ROLE_POOL_KEY_PREFIX, normalizePrincipal, shortMessageId, } from './graph.js';
-import { parsePoolDetailKey, projectRolePoolDetail } from './role_pool.js';
+import { ROLE_POOL_KEY_PREFIX, bindButtonRole, cleanPreviewText, compactWorkspacePath, normalizePrincipal, resolveAgentActiveThread, resolveWorkAssignee, setMentionText, shortMessageId, stripAgentPrincipal, } from './graph.js';
+import { matchDispatchedTask, parseEphemeralAgentHint, parsePoolDetailKey, projectRolePoolDetail, syncRowPartMentions, } from './role_pool.js';
 import { makeIconEl } from './message_body.js';
-export { parsePoolDetailKey };
+export { cleanPreviewText, compactWorkspacePath, parsePoolDetailKey };
 const DEFAULT_MAX_ACTIVITY = 20;
 const REVIEW_DEDUP_WINDOW_MS = 60_000;
 const REVIEW_AUDIT_RE = /^\[task\]\s+(\S+)\s+review:\s+(\S+)\s+by\s+/i;
@@ -55,12 +55,7 @@ function stripNodePrefix(raw) {
     return s.startsWith('node:') ? s.slice(5) : s;
 }
 /** Strips leading `@` and `agent:` prefix while preserving display casing. */
-export function stripAgentId(raw) {
-    const s = raw.trim().replace(/^@+/, '').trim();
-    if (/^agent:/i.test(s))
-        return s.slice(6).trim().replace(/^@+/, '');
-    return s;
-}
+export const stripAgentId = stripAgentPrincipal;
 /**
  * Normalizes `worker1`, `agent:worker1`, and `@worker1` into a canonical lowercase
  * agent matching key. Returns `''` for empty, `human:*`, `system:*`, or `store:*` principals.
@@ -80,35 +75,6 @@ export function normalizeAgentKey(raw) {
         return '';
     const id = norm.id.trim().replace(/^@+/, '');
     return id ? id.toLowerCase() : '';
-}
-/** Shortens a long filesystem path to its trailing segments (full path stays in `title`). */
-export function compactWorkspacePath(raw, maxChars = 38) {
-    const trimmed = raw.trim().replace(/\/+$/, '') || (raw.trim().startsWith('/') ? '/' : '');
-    if (!trimmed || trimmed.length <= maxChars)
-        return trimmed;
-    const parts = trimmed.split('/').filter(Boolean);
-    if (parts.length <= 2)
-        return trimmed;
-    const tail3 = `…/${parts.slice(-3).join('/')}`;
-    if (tail3.length <= maxChars)
-        return tail3;
-    return `…/${parts.slice(-2).join('/')}`;
-}
-/** Strips embedded widget blocks, raw HTML, and lightweight Markdown syntax for single-line previews. */
-export function cleanPreviewText(raw, max = 140) {
-    const plain = raw
-        .replace(/<html-(?:inline|widget)[\s\S]*?<\/html-(?:inline|widget)>/gi, ' [widget] ')
-        .replace(/```[^\n]*\n?/g, ' ')
-        .replace(/~~~[^\n]*\n?/g, ' ')
-        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-        .replace(/<\/?[a-z][a-z0-9-]*(?:\s[^>]*)?>/gi, ' ')
-        .replace(/(^|\n)\s{0,3}#{1,6}\s+/g, '$1')
-        .replace(/(^|\n)\s*[-*+]\s+/g, '$1')
-        .replace(/(\*\*|__|~~|`)/g, '')
-        .replace(/[\x00-\x1f\x7f]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-    return plain.length <= max ? plain : `${plain.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
 }
 function parseTimestamp(v) {
     const n = asNum(v);
@@ -162,22 +128,19 @@ function readActorExtras(node) {
     const cwd = asStr(pick('cwd') ?? pick('workdir') ?? pick('working_dir'));
     const rawErr = pick('last_turn_error') ?? pick('lastTurnError');
     const lastTurnError = cleanPreviewText(typeof rawErr === 'string' ? rawErr : (isObj(rawErr) ? asStr(rawErr['error'] ?? rawErr['message']) : ''), 160);
-    const tagRole = node.tags.find((t) => t.startsWith('role:'))?.slice(5) ?? '';
-    const tagHost = node.tags.find((t) => t.startsWith('host:'))?.slice(5) ?? '';
-    const lifecycle = asStr(pick('lifecycle')).toLowerCase();
-    const status = asStr(pick('status')).toLowerCase();
+    const tag = (p) => node.tags.find((t) => t.startsWith(p))?.slice(p.length) ?? '';
     const retired = node.tags.includes('retired')
         || asBool(pick('retired'))
-        || lifecycle === 'retired'
-        || status === 'retired';
+        || asStr(pick('lifecycle')).toLowerCase() === 'retired'
+        || asStr(pick('status')).toLowerCase() === 'retired';
     const lastTurnMs = parseTimestamp(pick('last_turn_ms') ?? pick('lastTurnMs') ?? pick('last_event_at') ?? pick('lastEventAt'));
     const hbMs = parseTimestamp(pick('heartbeat_ms') ?? pick('heartbeatMs'));
     const updMs = node.updated_at > 0 ? node.updated_at : null;
     return {
-        id: stripAgentId(asStr(b['name']) || node.id),
-        role: asStr(b['role'] ?? spec?.['role']) || tagRole || asStr(meta?.['role']),
+        id: stripAgentId(node.id || asStr(b['name'])),
+        role: asStr(b['role'] ?? spec?.['role']) || tag('role:') || asStr(meta?.['role']),
         model: asStr(b['model'] ?? spec?.['model'] ?? meta?.['model']),
-        host: asStr(pick('host')) || tagHost,
+        host: asStr(pick('host')) || tag('host:'),
         avatar: asStr(pick('avatar')),
         workspace,
         cwd,
@@ -189,7 +152,8 @@ function readActorExtras(node) {
         lastSeenMs: hbMs ?? lastTurnMs ?? updMs,
         lastTurnError,
         retired,
-        activeThreadId: stripNodePrefix(asStr(pick('thread_id') ?? pick('threadId') ?? pick('active_thread'))),
+        forkOf: stripAgentId(asStr(pick('fork_of') ?? pick('forkOf')) || tag('fork_of:')),
+        activeThreadId: stripNodePrefix(asStr(pick('thread_id') ?? pick('threadId') ?? pick('active_thread') ?? pick('fork_origin_thread'))),
         activeMessageId: stripNodePrefix(asStr(pick('message_id') ?? pick('messageId') ?? pick('active_message'))),
     };
 }
@@ -349,13 +313,16 @@ export function projectAgentDetail(input) {
     }
     // Parse all task nodes once (also maps task_id -> title/thread_id for review rows).
     const tasksById = new Map();
+    const dispOwned = new Set();
     const reviewNodes = [];
     for (const node of input.taskAndReviewNodes) {
         if (isTaskNode(node)) {
             if (tasksById.has(node.id))
                 continue;
             const b = node.body;
+            const status = normalizeTaskStatus(node);
             const rawOwner = asStr(b['owner']);
+            const displayOwner = resolveWorkAssignee(b, status, { preferReviewer: false });
             const reviewers = new Set();
             if (Array.isArray(b['reviewers'])) {
                 for (const r of b['reviewers']) {
@@ -364,7 +331,10 @@ export function projectAgentDetail(input) {
                         reviewers.add(rk);
                 }
             }
-            if (edgeReviewTasks.has(node.id))
+            const disp = matchDispatchedTask(b, key, normalizeAgentKey);
+            if (disp === 'worker')
+                dispOwned.add(node.id);
+            if (disp === 'reviewer' || edgeReviewTasks.has(node.id))
                 reviewers.add(key);
             const steps = summarizeSteps(b['steps']);
             const threadId = stripNodePrefix(asStr(b['thread_id'] ?? b['threadId']));
@@ -372,10 +342,10 @@ export function projectAgentDetail(input) {
             tasksById.set(node.id, {
                 id: node.id,
                 title: cleanPreviewText(asStr(b['title'] ?? b['summary']) || node.id, 140),
-                status: normalizeTaskStatus(node),
+                status,
                 ownerKey: normalizeAgentKey(rawOwner),
-                ownerLabel: rawOwner
-                    ? (normalizeAgentKey(rawOwner) ? stripAgentId(rawOwner) : normalizePrincipal(rawOwner, input.selfId).id)
+                ownerLabel: displayOwner
+                    ? (normalizeAgentKey(displayOwner) ? stripAgentId(displayOwner) : normalizePrincipal(displayOwner, input.selfId).id)
                     : '',
                 reviewers,
                 activeForm: cleanPreviewText(asStr(b['active_form'] ?? b['activeForm']), 140),
@@ -396,8 +366,8 @@ export function projectAgentDetail(input) {
     const completedTasks = [];
     let hasTaskHistory = false;
     for (const t of tasksById.values()) {
-        // Task `node.owner` is the creator; only `body.owner` (or assigned_to/working_on edge when unassigned) denotes assignee.
-        const isOwner = t.ownerKey === key || (!t.ownerKey && edgeOwnedTasks.has(t.id));
+        // Task `node.owner` is the creator; `body.owner`, dispatched worker, or assigned_to/working_on edge denotes assignee.
+        const isOwner = t.ownerKey === key || (!t.ownerKey && edgeOwnedTasks.has(t.id)) || dispOwned.has(t.id);
         const isReviewer = t.reviewers.has(key);
         if (isOwner) {
             hasTaskHistory = true;
@@ -491,6 +461,7 @@ export function projectAgentDetail(input) {
         });
     }
     let streamingMsg = null;
+    let hasAudit = false;
     for (const msg of input.messagesById.values()) {
         if (msg.authorKind !== 'agent' || normalizeAgentKey(msg.author) !== key)
             continue;
@@ -523,8 +494,10 @@ export function projectAgentDetail(input) {
             });
             continue;
         }
-        if (msg.isAudit)
+        if (msg.isAudit) {
+            hasAudit = true;
             continue;
+        }
         const preview = cleanPreviewText(msg.body, 140) || (msg.attachments.length > 0 ? 'Shared attachment' : 'Message');
         const threadNote = msg.rootId ? `Reply in #${shortMessageId(msg.rootId)}` : '';
         history.push({
@@ -555,27 +528,30 @@ export function projectAgentDetail(input) {
         });
     }
     history.sort((a, b) => ((b.timestampMs ?? 0) - (a.timestampMs ?? 0)) || a.key.localeCompare(b.key));
-    const hasHistory = hasTaskHistory || history.length > 0 || streamingMsg !== null;
+    const ephem = parseEphemeralAgentHint(displayFallback);
+    const hasHistory = hasTaskHistory || hasAudit || history.length > 0 || streamingMsg !== null;
     if (!liveAgent && !rawActor && !hasHistory) {
         if (input.offline)
             return emptyBase('offline');
         if (input.loading)
             return emptyBase('loading');
-        return emptyBase('not-found');
+        if (!ephem)
+            return emptyBase('not-found');
     }
     const state = liveAgent?.state ?? 'offline';
     const badge = resolveStatusBadge(state);
-    const retired = !liveAgent && Boolean(extras?.retired || rawActor);
-    const historicalOnly = !liveAgent && !rawActor && hasHistory;
+    const retired = !liveAgent && Boolean(extras?.retired || rawActor || (!hasHistory && ephem));
+    const historicalOnly = !liveAgent && !rawActor;
     const id = liveAgent?.id || extras?.id || displayFallback;
     const activeForm = liveAgent?.activeForm || extras?.activeForm || '';
     const activeTool = extras?.activeTool || '';
     const workingOnRef = liveAgent?.workingOn || extras?.workingOn || '';
     const activeThreadId = liveAgent?.activeThreadId || extras?.activeThreadId || '';
     const activeMessageId = liveAgent?.activeMessageId || extras?.activeMessageId || '';
-    const liveTarget = activeThreadId
+    const activeThread = resolveAgentActiveThread(state, workingOnRef, rawActor, input.messagesById, input.lookupNode);
+    const liveTarget = activeThread?.target ?? (activeThreadId
         ? { threadId: activeThreadId }
-        : (activeMessageId ? { focusId: activeMessageId } : null);
+        : (activeMessageId ? { focusId: activeMessageId } : null));
     // Live turn/tool/run progress row at the top of Recent activity.
     const isLiveRunning = state === 'working' && (Boolean(extras?.activeTurn) || Boolean(activeTool) || Boolean(activeForm) || Boolean(streamingMsg));
     const activity = [];
@@ -633,9 +609,14 @@ export function projectAgentDetail(input) {
     const lastSeenMs = liveAgent?.lastActiveMs ?? extras?.lastSeenMs ?? latestHistoryMs;
     const cwd = extras?.cwd ?? '';
     const attn = formatAttentionText(liveAgent, extras?.lastTurnError ?? '');
+    const forkOf = liveAgent?.forkOf || extras?.forkOf || ephem?.forkOf || '';
     const workingEmptyText = state === 'idle'
         ? 'Idle — no active tasks or pending reviews.'
-        : 'No active tasks or pending reviews.';
+        : (historicalOnly && ephem?.taskId
+            ? `Retired ephemeral ${ephem.role} for ${ephem.taskId}.`
+            : (retired && !rawActor && !hasHistory
+                ? 'Retired ephemeral agent — no active tasks or pending reviews.'
+                : 'No active tasks or pending reviews.'));
     return {
         kind: 'ready',
         key,
@@ -647,13 +628,14 @@ export function projectAgentDetail(input) {
         avatar: liveAgent?.avatar || extras?.avatar || '',
         retired,
         historicalOnly,
-        ...(liveAgent?.forkOf ? { forkOf: liveAgent.forkOf } : {}),
-        role: liveAgent?.role || extras?.role || '',
+        ...(forkOf ? { forkOf } : {}),
+        role: liveAgent?.role || extras?.role || ephem?.role || '',
         model: liveAgent?.model || extras?.model || '',
         host: liveAgent?.host || extras?.host || '',
         workspace: extras?.workspace ?? '',
         cwd,
         cwdCompact: compactWorkspacePath(cwd),
+        ...(activeThread ? { activeThread } : {}),
         lastSeenMs,
         attentionText: attn.text,
         attentionTone: attn.tone,
@@ -685,6 +667,8 @@ export function createAgentDetailView(doc, sig, cb) {
     defineRow();
     defineStateCard();
     const uid = ++detailSeq;
+    const linkOpts = { ...cb, signal: sig };
+    const agentLinkOpts = { ...linkOpts, forceAgent: true };
     const scroll = doc.createElement('imp-scroll');
     scroll.className = 'swarm-agent-detail';
     scroll.axis = 'y';
@@ -738,49 +722,75 @@ export function createAgentDetailView(doc, sig, cb) {
     metaEl.className = 'swarm-agent-detail-meta';
     metaEl.dataset['part'] = 'meta';
     summary.append(nameRow, metaEl);
+    let currentActiveTarget = null;
+    const activeEl = doc.createElement('p');
+    activeEl.className = 'swarm-agent-work';
+    activeEl.dataset['part'] = 'active-thread';
+    activeEl.hidden = true;
+    const activeLink = doc.createElement('span');
+    activeLink.className = 'swarm-agent-link';
+    activeLink.dataset['action'] = 'jump-active-thread';
+    bindButtonRole(activeLink, () => {
+        if (currentActiveTarget)
+            cb.onOpenTarget(currentActiveTarget);
+    }, false, sig);
+    activeEl.append(makeIconEl(doc, 'message-circle'), activeLink);
     const cwdEl = doc.createElement('p');
     cwdEl.className = 'swarm-agent-detail-cwd';
     cwdEl.dataset['part'] = 'cwd';
     cwdEl.hidden = true;
     const cwdText = doc.createElement('span');
     cwdEl.append(makeIconEl(doc, 'folder'), cwdText);
-    titles.append(summary, cwdEl);
+    titles.append(summary, activeEl, cwdEl);
     let currentAgentId = '';
-    const msgBtn = doc.createElement('imp-button');
-    msgBtn.variant = 'secondary';
-    msgBtn.size = 'sm';
-    msgBtn.className = 'swarm-agent-detail-msg';
-    msgBtn.dataset['action'] = 'message-agent';
-    const msgLabel = doc.createElement('span');
-    msgBtn.append(makeIconEl(doc, 'send'), msgLabel);
-    msgBtn.addEventListener('click', () => {
-        if (currentAgentId)
-            cb.onMessage(currentAgentId);
-    }, { signal: sig });
+    const setBtnLabel = (b, text) => {
+        if (!b || b.getAttribute('aria-label') === text)
+            return;
+        b.setAttribute('aria-label', text);
+        b.title = text;
+    };
     const mkHeadBtn = (action, icon, label, variant, fn) => {
         if (!fn)
             return null;
         const b = doc.createElement('imp-button');
         b.variant = variant;
         b.size = 'sm';
+        b.iconOnly = true;
         b.dataset['action'] = action;
-        b.append(makeIconEl(doc, icon), doc.createTextNode(label));
-        b.addEventListener('click', () => { if (currentAgentId)
+        setBtnLabel(b, label);
+        b.appendChild(makeIconEl(doc, icon));
+        b.addEventListener('imp-action', () => { if (currentAgentId && !b.disabled)
             fn(currentAgentId); }, { signal: sig });
         return b;
     };
-    const modelBtn = mkHeadBtn('detail-change-model', 'edit', 'Change model', 'secondary', cb.onChangeModel);
+    const msgBtn = mkHeadBtn('message-agent', 'send', 'Message', 'secondary', cb.onMessage);
+    msgBtn.className = 'swarm-agent-detail-msg';
+    const modelBtn = mkHeadBtn('detail-change-model', 'edit', 'Change model', 'ghost', cb.onChangeModel);
     const editBtn = mkHeadBtn('edit-agent', 'edit', 'Edit', 'ghost', cb.onEdit);
     const delBtn = mkHeadBtn('delete-agent', 'trash', 'Delete', 'ghost', cb.onDelete);
-    head.append(avatar, titles, msgBtn);
+    if (delBtn)
+        delBtn.tone = 'danger';
+    const settingsBtn = mkHeadBtn('open-settings', 'settings', 'Settings', 'secondary', cb.onOpenSettings ? () => cb.onOpenSettings() : undefined);
+    const actions = doc.createElement('imp-stack');
+    actions.className = 'swarm-agent-detail-actions';
+    actions.dataset['part'] = 'detail-actions';
+    actions.direction = 'row';
+    actions.gap = '1';
+    actions.align = 'center';
+    actions.appendChild(msgBtn);
+    if (settingsBtn) {
+        settingsBtn.hidden = true;
+        actions.appendChild(settingsBtn);
+    }
     if (modelBtn) {
         modelBtn.hidden = true;
-        head.appendChild(modelBtn);
+        actions.appendChild(modelBtn);
     }
     if (editBtn)
-        head.appendChild(editBtn);
+        actions.appendChild(editBtn);
     if (delBtn)
-        head.appendChild(delBtn);
+        actions.appendChild(delBtn);
+    head.append(avatar, titles, actions);
     const attnBanner = doc.createElement('imp-callout');
     attnBanner.dataset['part'] = 'attention-banner';
     attnBanner.hidden = true;
@@ -815,7 +825,7 @@ export function createAgentDetailView(doc, sig, cb) {
         list.className = 'swarm-agent-panel';
         list.dataset['part'] = `${partPrefix}-list`;
         sec.append(hdr, empty, list);
-        return { sec, count, empty, list };
+        return { sec, h, count, empty, list };
     };
     const workingSec = makeSection('working-on', 'Working on', 'working');
     const activitySec = makeSection('recent-activity', 'Recent activity', 'activity');
@@ -885,13 +895,8 @@ export function createAgentDetailView(doc, sig, cb) {
             if (curAt !== slot.el) {
                 container.insertBefore(slot.el, curAt ?? null);
             }
-            // Keep native tooltip on truncated title/subtitle spans for visual-rubric compliance.
-            const titleSpan = slot.el.querySelector('[data-part="title"]');
-            if (titleSpan && titleSpan.title !== sp.title)
-                titleSpan.title = sp.title;
-            const subSpan = slot.el.querySelector('[data-part="subtitle"]');
-            if (subSpan && subSpan.title !== sp.subtitle)
-                subSpan.title = sp.subtitle;
+            const curSlot = slot;
+            syncRowPartMentions(slot.el, sp.title, sp.subtitle, linkOpts, sig, () => curSlot.sig === nextSig);
         }
         for (const [k, slot] of slots) {
             if (!wanted.has(k)) {
@@ -902,19 +907,25 @@ export function createAgentDetailView(doc, sig, cb) {
     };
     let lastKey = '';
     let lastMetaSig = '';
+    let lastActiveSig = '';
     let lastCwdSig = '';
     let lastAttnSig = '';
     const update = (m, nowMs) => {
         const inShell = Boolean(scroll.closest('[data-widget="workbench.shell"]'));
+        const isHuman = m.isHuman === true;
+        const compactHead = inShell && !isHuman;
         scroll.dataset['inShell'] = inShell ? 'true' : 'false';
-        summary.direction = inShell ? 'row' : 'column';
-        summary.align = inShell ? 'center' : 'stretch';
-        summary.gap = inShell ? '2' : '1';
+        scroll.dataset['profileKind'] = isHuman ? 'human' : 'agent';
+        scroll.setAttribute('aria-label', isHuman ? 'Human profile' : 'Agent details');
+        summary.direction = compactHead ? 'row' : 'column';
+        summary.align = compactHead ? 'center' : 'stretch';
+        summary.gap = compactHead ? '2' : '1';
         const sameAgent = m.key === lastKey;
         const prevScrollTop = sameAgent ? scroll.scrollTop : 0;
         if (!sameAgent) {
             lastKey = m.key;
             lastMetaSig = '';
+            lastActiveSig = '';
             lastCwdSig = '';
             lastAttnSig = '';
             workingSlots.clear();
@@ -927,11 +938,8 @@ export function createAgentDetailView(doc, sig, cb) {
         scroll.dataset['agentId'] = m.id;
         scroll.dataset['state'] = m.kind === 'ready' ? m.state : m.kind;
         if (m.kind !== 'ready') {
-            head.hidden = true;
-            attnBanner.hidden = true;
+            head.hidden = attnBanner.hidden = workingSec.sec.hidden = activitySec.sec.hidden = true;
             lastAttnSig = '';
-            workingSec.sec.hidden = true;
-            activitySec.sec.hidden = true;
             if (m.kind === 'loading') {
                 nav.hidden = inShell;
                 stateCard.hidden = true;
@@ -939,71 +947,82 @@ export function createAgentDetailView(doc, sig, cb) {
             else {
                 nav.hidden = true;
                 stateCard.hidden = false;
+                const noun = isHuman ? 'Profile' : 'Agent';
                 if (m.kind === 'offline') {
                     stateCard.kind = 'offline';
                     stateCard.icon = 'wifi-off';
                     stateCard.title = 'Offline';
-                    stateCard.description = 'Agent details resume automatically when the connection returns.';
+                    stateCard.description = `${noun} details resume automatically when the connection returns.`;
                 }
                 else {
                     stateCard.kind = 'empty';
-                    stateCard.icon = 'bot';
-                    stateCard.title = 'Agent not found';
+                    stateCard.icon = isHuman ? 'user' : 'bot';
+                    stateCard.title = `${noun} not found`;
                     stateCard.description = m.id
-                        ? `No agent or recorded activity matches @${m.id}.`
-                        : 'No agent matches this link.';
+                        ? `No ${isHuman ? 'profile' : 'agent or recorded activity'} matches @${m.id}.`
+                        : `No ${noun.toLowerCase()} matches this link.`;
                 }
             }
             return;
         }
         nav.hidden = inShell;
-        nameEl.hidden = inShell;
+        nameEl.hidden = compactHead;
         stateCard.hidden = true;
-        head.hidden = false;
-        workingSec.sec.hidden = false;
-        activitySec.sec.hidden = false;
+        head.hidden = workingSec.sec.hidden = activitySec.sec.hidden = false;
         if (avatar.name !== m.id)
             avatar.name = m.id;
         if (m.avatar && avatar.src !== m.avatar)
             avatar.src = m.avatar;
         else if (!m.avatar && avatar.src)
             avatar.src = '';
-        if (avatar.status !== m.avatarStatus)
-            avatar.status = m.avatarStatus;
+        const wantAvStatus = isHuman ? undefined : m.avatarStatus;
+        if (avatar.status !== wantAvStatus)
+            avatar.status = wantAvStatus;
         const handle = `@${m.id}`;
         if (nameEl.textContent !== handle) {
             nameEl.textContent = handle;
             nameEl.title = handle;
         }
         const badgeText = m.statusText || m.statusLabel;
+        const wantVar = isHuman ? 'soft' : 'dot';
+        if (statusBadge.variant !== wantVar)
+            statusBadge.variant = wantVar;
         if (statusBadge.tone !== m.statusTone)
             statusBadge.tone = m.statusTone;
         if (statusBadge.textContent !== badgeText)
             statusBadge.textContent = badgeText;
         const isPool = m.isPool === true;
-        const subTag = isPool
-            ? (m.poolCommand
-                ? (m.poolLifecycle === 'oneshot' ? 'Oneshot command pool' : 'Command pool')
-                : (m.poolLifecycle === 'oneshot' ? 'Oneshot pool' : 'Ephemeral pool'))
-            : (m.forkOf
-                ? `Fork of @${m.forkOf}`
-                : (m.retired ? 'Retired' : (m.historicalOnly ? 'Historical' : '')));
+        const subTag = isHuman
+            ? (m.isSelf ? 'You' : '')
+            : (isPool
+                ? (m.poolCommand
+                    ? (m.poolLifecycle === 'oneshot' ? 'Oneshot command pool' : 'Command pool')
+                    : (m.poolLifecycle === 'oneshot' ? 'Oneshot pool' : 'Ephemeral pool'))
+                : (m.forkOf
+                    ? `Fork of @${m.forkOf}${m.retired || m.historicalOnly ? ' · Retired' : ''}`
+                    : (m.retired ? 'Retired' : (m.historicalOnly ? 'Historical' : ''))));
         retiredBadge.hidden = !subTag;
-        if (subTag && retiredBadge.textContent !== subTag)
-            retiredBadge.textContent = subTag;
-        const msgText = `Message ${handle}`;
-        if (msgLabel.textContent !== msgText) {
-            msgLabel.textContent = msgText;
-            msgBtn.setAttribute('aria-label', msgText);
-        }
-        msgBtn.hidden = m.historicalOnly || isPool;
+        setMentionText(retiredBadge, subTag, agentLinkOpts);
+        setBtnLabel(msgBtn, `Message ${handle}`);
+        setBtnLabel(editBtn, `Edit ${handle}`);
+        const poolDelLocked = isPool && m.poolWritable === false;
+        setBtnLabel(delBtn, poolDelLocked
+            ? `Delete ${handle} (${(!m.poolCommand && m.poolReadonlyReason) || 'config is read-only'})`
+            : `Delete ${handle}`);
+        const readOnly = m.historicalOnly || m.retired || isPool;
+        msgBtn.hidden = readOnly || (isHuman && Boolean(m.isSelf));
+        if (settingsBtn)
+            settingsBtn.hidden = !(isHuman && m.isSelf);
         if (modelBtn) {
             modelBtn.hidden = !isPool || m.poolModelEditable === false || m.poolWritable === false;
         }
         if (editBtn)
-            editBtn.hidden = m.historicalOnly || isPool;
-        if (delBtn)
-            delBtn.hidden = m.historicalOnly || isPool;
+            editBtn.hidden = readOnly || isHuman;
+        if (delBtn) {
+            delBtn.hidden = isHuman || (!isPool && readOnly);
+            delBtn.disabled = poolDelLocked;
+        }
+        actions.hidden = Array.from(actions.children).every((c) => c.hidden);
         const seenText = m.lastSeenMs !== null ? formatRelativeTime(m.lastSeenMs, { now: nowMs, style: 'short' }) : '';
         const seenTitle = m.lastSeenMs !== null ? formatDate(m.lastSeenMs) : '';
         const metaSig = `${m.role}\0${m.model}\0${m.host}\0${seenText}`;
@@ -1041,6 +1060,19 @@ export function createAgentDetailView(doc, sig, cb) {
             metaEl.replaceChildren(...parts);
             metaEl.hidden = parts.length === 0;
         }
+        const at = m.activeThread ?? null;
+        const activeSig = `${at?.text ?? ''}\0${at?.target.threadId ?? ''}\0${at?.target.focusId ?? ''}`;
+        if (activeSig !== lastActiveSig) {
+            lastActiveSig = activeSig;
+            currentActiveTarget = at?.target ?? null;
+            activeEl.hidden = !at;
+            setMentionText(activeLink, at?.text ?? '', linkOpts);
+            activeLink.title = at?.text ?? '';
+            if (at)
+                activeLink.setAttribute('aria-label', `Open active thread: ${at.text}`);
+            else
+                activeLink.removeAttribute('aria-label');
+        }
         const cwdSig = `${m.workspace}\0${m.cwd}`;
         if (cwdSig !== lastCwdSig) {
             lastCwdSig = cwdSig;
@@ -1056,53 +1088,30 @@ export function createAgentDetailView(doc, sig, cb) {
             attnBanner.hidden = !m.attentionText;
             if (m.attentionText) {
                 attnBanner.tone = m.attentionTone;
-                attnText.textContent = m.attentionText;
+                setMentionText(attnText, m.attentionText, linkOpts);
             }
         }
-        // Working on
-        const wCount = m.workingOn.length;
-        workingSec.count.textContent = wCount > 0 ? String(wCount) : '';
-        workingSec.count.hidden = wCount === 0;
-        workingSec.empty.hidden = wCount > 0;
-        if (wCount === 0 && workingSec.empty.textContent !== m.workingEmptyText) {
-            workingSec.empty.textContent = m.workingEmptyText;
-        }
-        workingSec.list.hidden = wCount === 0;
+        const syncSec = (s, heading, n, emptyText) => {
+            if (s.h.textContent !== heading)
+                s.h.textContent = heading;
+            s.count.textContent = n > 0 ? String(n) : '';
+            s.count.hidden = s.list.hidden = n === 0;
+            s.empty.hidden = n > 0;
+            if (n === 0 && s.empty.textContent !== emptyText)
+                s.empty.textContent = emptyText;
+        };
+        syncSec(workingSec, isHuman ? 'Active tasks & goals' : 'Working on', m.workingOn.length, m.workingEmptyText);
         reconcileRows(workingSec.list, workingSlots, m.workingOn.map((w) => ({
-            key: w.key,
-            kind: w.kind,
-            taskId: w.taskId,
-            title: w.title,
-            subtitle: w.subtitle,
-            icon: w.icon,
-            badgeLabel: w.badgeLabel,
-            badgeTone: w.badgeTone,
+            ...w,
             badgeDot: false,
             timeText: '',
             timeTitle: '',
-            target: w.target,
         })));
-        // Recent activity
-        const aCount = m.activity.length;
-        activitySec.count.textContent = aCount > 0 ? String(aCount) : '';
-        activitySec.count.hidden = aCount === 0;
-        activitySec.empty.hidden = aCount > 0;
-        if (aCount === 0 && activitySec.empty.textContent !== 'No recent activity yet.') {
-            activitySec.empty.textContent = 'No recent activity yet.';
-        }
-        activitySec.list.hidden = aCount === 0;
+        syncSec(activitySec, isHuman ? 'Recent messages' : 'Recent activity', m.activity.length, isHuman ? 'No recent messages yet.' : 'No recent activity yet.');
         reconcileRows(activitySec.list, activitySlots, m.activity.map((a) => ({
-            key: a.key,
-            kind: a.kind,
-            title: a.title,
-            subtitle: a.subtitle,
-            icon: a.icon,
-            badgeLabel: a.badgeLabel,
-            badgeTone: a.badgeTone,
-            badgeDot: a.badgeDot,
+            ...a,
             timeText: a.timestampMs !== null ? formatRelativeTime(a.timestampMs, { now: nowMs, style: 'short' }) : '',
             timeTitle: a.timestampMs !== null ? formatDate(a.timestampMs) : '',
-            target: a.target,
         })));
         if (sameAgent && prevScrollTop > 0 && scroll.scrollTop !== prevScrollTop) {
             scroll.scrollTop = prevScrollTop;
@@ -1110,7 +1119,7 @@ export function createAgentDetailView(doc, sig, cb) {
     };
     const focusHeading = () => {
         if (!head.hidden) {
-            if (scroll.dataset['inShell'] === 'true') {
+            if (nameEl.hidden) {
                 head.tabIndex = -1;
                 head.focus({ preventScroll: true });
             }
@@ -1128,8 +1137,10 @@ export function createAgentDetailView(doc, sig, cb) {
     const reset = () => {
         lastKey = '';
         currentAgentId = '';
+        currentActiveTarget = null;
         delete scroll.dataset['agentId'];
         delete scroll.dataset['state'];
+        delete scroll.dataset['profileKind'];
     };
     return { element: scroll, update, focusHeading, reset };
 }

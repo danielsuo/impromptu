@@ -193,10 +193,6 @@ function buildHtml(origin: string): string {
         transport: memMod.createMemoryTransport(),
       });
       const drafts = wb.createDraftStore({ loadSync: () => ({}), save: () => {} });
-      const outbox = wb.createMessageOutbox({
-        persistence: { loadSync: () => [], save: () => {} },
-        commit: async () => ({ ok: true, messageId: 'msg-1' }),
-      });
       const mentionsSig = reactive.signal(cfg.mentions ?? []);
       const extraProviders = reactive.signal(cfg.extraProviders ?? []);
       const disabledSig = reactive.signal(cfg.disabledPlugins ?? []);
@@ -205,7 +201,6 @@ function buildHtml(origin: string): string {
         thread: reactive.signal(''),
         chipDismissed: reactive.signal(false),
         drafts,
-        outbox,
         dispatcher,
         keyEngine,
         state: uiState,
@@ -227,7 +222,7 @@ function buildHtml(origin: string): string {
         dispose() {
           ac.abort();
           drafts.dispose();
-          outbox.dispose();
+          uiState.dispose();
           dock.replaceChildren();
         },
       };
@@ -766,7 +761,6 @@ describe('omnibox @mention deduplication & canonical icons (CDP)', { skip: SKIP_
         loadPlugins: false,
         url: T.wb.createMemoryUrlDriver(''),
         draftPersistence: { loadSync: () => ({}), save: () => {} },
-        outboxPersistence: { loadSync: () => [], save: () => {} },
         backend: {
           fetchBootstrap: async () => ({
             mentions: [

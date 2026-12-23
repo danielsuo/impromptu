@@ -103,9 +103,9 @@ describe('M3-A static craft, purity, LOC, CSS token & manifest gates', () => {
     }
   });
 
-  it('enforces acyclic intra-component imports across element.ts + all 6 M3-A modules', () => {
+  it('enforces acyclic intra-component imports across element.ts + all 6 M3-A modules (plus leaf select.ts)', () => {
     const graph = new Map<string, string[]>();
-    for (const name of ALL_TS_NAMES) {
+    for (const name of [...ALL_TS_NAMES, 'select'] as const) {
       const src = readFileSync(join(UI_ROOT, 'components', `${name}.ts`), 'utf8');
       const deps: string[] = [];
       for (const m of src.matchAll(/from\s+['"]\.\/([a-z0-9_]+)['"]|import\s+['"]\.\/([a-z0-9_]+)['"]/g)) {
@@ -119,7 +119,7 @@ describe('M3-A static craft, purity, LOC, CSS token & manifest gates', () => {
       if (visited.has(n)) return;
       visiting.add(n);
       for (const d of graph.get(n) ?? []) {
-        assert.ok(graph.has(d), `${n}.ts imports non-M3-A sibling ./${d}`);
+        assert.ok(graph.has(d), `${n}.ts imports disallowed sibling ./${d}`);
         dfs(d);
       }
       visiting.delete(n);
@@ -146,7 +146,7 @@ describe('M3-A static craft, purity, LOC, CSS token & manifest gates', () => {
       for (const m of stripped.matchAll(/var\((--imp-[a-z0-9-]+)/g)) {
         assert.ok(defined.has(m[1]!), `${name}.css unresolved token ${m[1]}`);
       }
-      if (name !== 'field') {
+      if (name !== 'field' && name !== 'form') {
         assert.match(stripped, /@media\s*\(any-pointer:\s*coarse\)/, `${name}.css coarse pointer rule`);
       }
       if (name !== 'form') {

@@ -6,6 +6,7 @@ import { defineCheckbox } from './checkbox';
 import { ImpElement, type PropSpec, defineComponent } from './element';
 import { type ImpField, defineField } from './field';
 import { defineInput } from './input';
+import { type ImpSelect, defineSelect } from './select';
 
 export const IMP_FORM_TAG = 'imp-form' as const;
 export type FormValidateOn = 'blur' | 'change' | 'submit';
@@ -29,7 +30,7 @@ export interface JsonSchema { readonly type?: 'object'; readonly title?: string;
 interface ControlEl extends HTMLElement {
   name?: string; value?: string | readonly string[]; checked?: boolean; indeterminate?: boolean; disabled?: boolean;
   required?: boolean; invalid?: boolean; type?: string; inputElement?: HTMLInputElement | null;
-  controlElement?: HTMLElement | null; toggleReveal?: (force?: boolean) => boolean;
+  controlElement?: HTMLElement | null; triggerElement?: HTMLElement | null; toggleReveal?: (force?: boolean) => boolean;
 }
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/, INPUT_FMTS = new Set(['email', 'url', 'password', 'search', 'tel']);
 const humanize = (k: string): string => k.replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase());
@@ -83,11 +84,10 @@ export class ImpForm extends ImpElement {
       const field = doc.createElement('imp-field') as ImpField;
       setAttrs(field, [['label', prop.title ?? humanize(name)], ['hint', prop.description], ['required', req]]);
       if (prop.enum) {
-        const sel = doc.createElement('select');
-        setAttrs(sel, [['name', name], ['data-imp-enum', true], ['required', req], ['disabled', prop.readOnly]]);
-        const addOpt = (v: string, t: string): void => { const o = doc.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o); };
-        addOpt('', prop.placeholder ?? 'Select…');
-        prop.enum.forEach((opt, i) => addOpt(String(opt), prop.enumLabels?.[i] ?? String(opt)));
+        const sel = doc.createElement('imp-select') as ImpSelect, ph = prop.placeholder ?? 'Select…';
+        setAttrs(sel, [['name', name], ['data-imp-enum', true], ['placeholder', ph], ['required', req], ['disabled', prop.readOnly]]);
+        const opts = prop.enum.map((opt, i) => ({ value: String(opt), label: prop.enumLabels?.[i] ?? String(opt) }));
+        sel.options = req || opts.some((o) => o.value === '') ? opts : [{ value: '', label: ph }, ...opts];
         sel.value = init !== undefined && init !== '' ? String(init) : '';
         field.appendChild(sel); box.appendChild(field);
       } else if (prop.type === 'boolean') {
@@ -227,7 +227,7 @@ export class ImpForm extends ImpElement {
     this.setErrors(found); return !Object.keys(found).length;
   }
   focusFirstInvalid(): HTMLElement | null {
-    for (const [n, l] of this.#groups()) if (Object.hasOwn(this.#errors, n)) { const el = l[0]!; el.focus(); return el.inputElement ?? el.controlElement ?? el; }
+    for (const [n, l] of this.#groups()) if (Object.hasOwn(this.#errors, n)) { const el = l[0]!; el.focus(); return el.inputElement ?? el.controlElement ?? el.triggerElement ?? el; }
     return null;
   }
   async requestSubmit(_submitter?: HTMLElement): Promise<boolean> {
@@ -291,7 +291,7 @@ export class ImpForm extends ImpElement {
     };
     for (const t of ['imp-input', 'imp-change', 'input', 'change']) this.addEventListener(t, onEdit, { signal });
     this.addEventListener('focusout', (ev) => {
-      if (this.validateOn === 'blur' && !this.disabled && !this.busy && !this.#submitValSeq) { const n = this.#targetName(ev.target); if (n) void this.validate(n).catch(() => {}); }
+      if (this.validateOn === 'blur' && !this.disabled && !this.busy && !this.#submitValSeq) { const n = this.#targetName(ev.target); if (n && n !== this.#targetName(ev.relatedTarget)) void this.validate(n).catch(() => {}); }
     }, { signal });
     this.addEventListener('click', (ev) => {
       const b = ev.target instanceof Element ? (ev.target.closest('button[type="submit"], button[type="reset"]') as HTMLButtonElement | null) : null;
@@ -330,5 +330,5 @@ export class ImpForm extends ImpElement {
   }
 }
 
-export const defineForm = (): typeof ImpForm => (defineField(), defineInput(), defineCheckbox(), defineComponent(IMP_FORM_TAG, ImpForm));
+export const defineForm = (): typeof ImpForm => (defineField(), defineInput(), defineCheckbox(), defineSelect(), defineComponent(IMP_FORM_TAG, ImpForm));
 defineForm();

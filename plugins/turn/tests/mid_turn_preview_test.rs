@@ -349,3 +349,34 @@ async fn urgent_interrupt_preempts_in_flight_tool_immediately() {
     let _ = tokio::time::timeout(Duration::from_secs(3), ctx.run()).await.unwrap();
     assert_eq!(*done_statuses.lock().unwrap(), vec!["preempted".to_string()]);
 }
+
+#[tokio::test]
+async fn consecutive_sub_minute_steps_emit_minute_coarsened_wire_now_stamp() {
+    let model = Arc::new(MockModel::scripted(vec![
+        reply_calls(vec![ToolCall {
+            id: "c1".into(),
+            name: "ping".into(),
+            args: json!({}),
+            signature: None,
+        }]),
+        reply_text("done"),
+    ]));
+    let mut ctx = Context::with_model(model.clone() as _);
+    Turn::default().register(&mut ctx);
+    ctx.tool(Func::tool(
+        json!({"name": "ping", "description": "ping", "parameters": {"type": "object"}}),
+        |_| async { Ok(Output::text("pong")) },
+    ));
+    ctx.source(|sink, _| async move {
+        sink.push(Event::new("external", json!({"source": "cli", "text": "hello"})));
+    });
+    let out = tokio::time::timeout(Duration::from_secs(5), ctx.run()).await.unwrap().unwrap();
+    assert_eq!(out.as_text(), Some("done"));
+
+    let reqs = model.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let now1 = trailing_now_line(&reqs[0].last().unwrap().content);
+    let now2 = trailing_now_line(&reqs[1].last().unwrap().content);
+    assert!(is_valid_now_line(now1) && now1.contains(":00Z ("), "expected :00Z coarsened stamp, got {now1:?}");
+    assert!(is_valid_now_line(now2) && now2.contains(":00Z ("), "expected :00Z coarsened stamp, got {now2:?}");
+}

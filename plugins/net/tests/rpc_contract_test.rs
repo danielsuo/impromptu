@@ -8,11 +8,10 @@ use impromptu_net::contract::{
     HelloParams, HelloReply, NetEmitParams, NetHeartbeatParams, NetPluginConfig, NetProbeParams,
     NetReconcileParams, NetWorkspaceLockParams, NetWorkspaceUnlockParams, DECLARED_SOURCES,
     EMITTED_EVENTS, EVENT_EXTERNAL, HOST_CAPABILITIES, METHOD_EVENT_EMIT, METHOD_PLUGIN_HELLO,
-    METHOD_PLUGIN_SHUTDOWN, PLUGIN_NAME, RPC_METHODS_METHOD, RPC_NET_EMIT,
-    RPC_NET_PLACEMENT_SNAPSHOT, RPC_NET_PLACE_EMIT, RPC_NET_PROBE, RPC_NET_SERVE, RPC_NET_WATCHDOG,
-    RPC_VERSION, SOURCE_LISTENER,
+    METHOD_PLUGIN_SHUTDOWN, PLUGIN_NAME, RPC_METHODS_METHOD, RPC_NET_EMIT, RPC_NET_PROBE,
+    RPC_NET_SERVE, RPC_NET_WATCHDOG, RPC_VERSION, SOURCE_LISTENER,
 };
-use impromptu_net::{plugin_builder, PlacementSnapshot, WatchdogSnapshot};
+use impromptu_net::{plugin_builder, WatchdogSnapshot};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -113,7 +112,7 @@ fn contract_catalog_config_bounds_and_plugin_toml_parity() {
     let plugin_side = net_plugin_methods();
     let host_side = net_host_methods();
     assert_eq!(all.len(), plugin_side.len() + host_side.len());
-    assert_eq!(net_rpc_methods().len(), 12);
+    assert_eq!(net_rpc_methods().len(), 8);
     assert_eq!(host_side.len(), 1);
     assert_eq!(host_side[0].method, METHOD_EVENT_EMIT);
     assert_eq!(HOST_CAPABILITIES, &["events.blocking", "events.emit"]);
@@ -380,32 +379,21 @@ async fn live_ndjson_net_binary_matches_contract_and_validates_config() {
     let ok_hello: HelloReply = serde_json::from_value(ok_hello_raw).unwrap();
     assert_eq!(ok_hello.name.as_deref(), Some(PLUGIN_NAME));
 
-    // Verify net/watchdog & net/placement_snapshot accept both {} and Value::Null.
+    // Verify net/watchdog accepts both {} and Value::Null.
     for param in [json!({}), Value::Null] {
         let wd_raw = peer
             .call(
                 RPC_NET_WATCHDOG,
-                param.clone(),
+                param,
                 Some(Duration::from_secs(5)),
                 None,
             )
             .await
             .expect("net/watchdog");
         let _wd: WatchdogSnapshot = serde_json::from_value(wd_raw).unwrap();
-
-        let pl_raw = peer
-            .call(
-                RPC_NET_PLACEMENT_SNAPSHOT,
-                param,
-                Some(Duration::from_secs(5)),
-                None,
-            )
-            .await
-            .expect("net/placement_snapshot");
-        let _pl: PlacementSnapshot = serde_json::from_value(pl_raw).unwrap();
     }
 
-    // Verify net/serve, net/emit, net/place_emit, and net/probe fail closed with -32602 on violated bounds.
+    // Verify net/serve, net/emit, and net/probe fail closed with -32602 on violated bounds.
     for (method, bad_params) in [
         (RPC_NET_SERVE, json!({ "bearer_token": "  " })),
         (RPC_NET_SERVE, json!({ "http_listen": "" })),
@@ -421,10 +409,6 @@ async fn live_ndjson_net_binary_matches_contract_and_validates_config() {
         (
             RPC_NET_EMIT,
             json!({ "target": "unix:///tmp/a", "kind": "external", "bearer_token": "" }),
-        ),
-        (
-            RPC_NET_PLACE_EMIT,
-            json!({ "kind": "   ", "dry_run": false }),
         ),
         (RPC_NET_PROBE, json!({ "url": "   " })),
     ] {

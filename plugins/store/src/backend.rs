@@ -2,8 +2,9 @@
 //! and [`StoreBackend`] trait.
 
 pub use crate::orm::{
-    validate_sql_ident, ColSpec, DeletedRowRef, IndexSpec, RowData, SqlVal, StoreRecord,
-    TableQuery, TableRowResult, TableSchema, TableSpec,
+    validate_non_empty_edge_kind, validate_sql_ident, ColSpec, DeletedRowRef, EdgeKind, IndexSpec,
+    NodeKind, RowData, SqlVal, StoreRecord, TableQuery, TableRowResult, TableSchema, TableSpec,
+    TypedEdge, TypedNode,
 };
 pub use crate::pubsub::{StoreNotification, StoreSubscription};
 pub use impromptu_core::config::opt_trimmed;
@@ -513,23 +514,38 @@ pub struct TagCount {
     pub created_at: i64,
 }
 
+/// Validates an optional edge kind for reads, deletes, and preconditions: allows `None` or empty
+/// `""` (so legacy untyped and pre-migration rows remain readable and deletable by
+/// [`crate::Store::backfill_typed_edges`]) and rejects whitespace, uppercase, or characters
+/// outside `[a-z0-9_.:-]` (`1..=64` bytes).
 pub fn validate_edge_kind(kind: Option<&str>) -> Result<String, String> {
     let Some(raw) = kind else {
         return Ok(String::new());
     };
-    let k = raw.trim();
-    if k.is_empty() {
+    if raw.is_empty() {
         return Ok(String::new());
     }
-    if k.len() > 64 {
-        return Err(format!("edge kind '{k}' exceeds 64 bytes"));
+    if raw.len() > 64 {
+        return Err(format!("edge kind '{raw}' exceeds 64 bytes"));
     }
-    if !k.bytes().all(|b| {
-        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b':')
-    }) {
-        return Err(format!("invalid edge kind '{k}': expected lowercase ASCII [a-z0-9_:-]"));
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    {
+        return Err(format!("edge kind '{raw}' must match [a-z][a-z0-9_.:-]*"));
     }
-    Ok(k.to_string())
+    Ok(raw.to_owned())
+}
+
+/// Validates an edge kind on a new `CommitOp::PutEdge`: rejects explicit empty `Some("")`,
+/// leading/trailing/embedded whitespace, uppercase, or any non-`[a-z][a-z0-9_.:-]*` string, while
+/// allowing legacy `None` unless [`crate::GraphSchemaRegistry::requires_non_empty_edge_kinds`] is
+/// active.
+pub fn validate_put_edge_kind(kind: Option<&str>) -> Result<String, String> {
+    let Some(raw) = kind else {
+        return Ok(String::new());
+    };
+    validate_non_empty_edge_kind(raw).map(str::to_owned)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -764,6 +780,42 @@ pub enum CommitOp {
 }
 
 impl CommitOp {
+    pub fn put_typed_node<T: TypedNode>(
+        id: Option<String>,
+        owner: &str,
+        value: &T,
+    ) -> Result<Self, String> {
+        if let Some(ref raw_id) = id {
+            validate_id("node id", raw_id)?;
+        }
+        let (raw_tags, body) = crate::orm::prepare_typed_node(value, &[])?;
+        let tags = normalize_tags(&raw_tags)?;
+        T::schema().validate(&tags, &body)?;
+        Ok(Self::PutNode {
+            id,
+            tags,
+            owner: owner.into(),
+            body,
+        })
+    }
+
+    /// Constructs a validated `CommitOp::PutEdge` from a [`TypedEdge`].
+    pub fn put_typed_edge<E: TypedEdge>(
+        actor: &str,
+        src: impl Into<String>,
+        dst: Handle,
+    ) -> Result<Self, String> {
+        let kind = crate::orm::validated_typed_edge_kind::<E>()?;
+        let src = src.into();
+        validate_id("edge src", &src)?;
+        Ok(Self::PutEdge {
+            actor: actor.into(),
+            src,
+            dst,
+            kind: Some(kind.into_inner()),
+        })
+    }
+
     pub fn table_put<R: StoreRecord>(
         actor: &str,
         record: &R,
@@ -1490,7 +1542,7 @@ pub fn validate_commit_inputs(pre: &[Precondition], ops: &[CommitOp]) -> Result<
             CommitOp::PutEdge { actor, src: id, kind, .. } => {
                 vid("id", id)?;
                 vid("actor", actor)?;
-                validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+                validate_put_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
             }
             CommitOp::DeleteEdge { actor, src: id, kind, .. } => {
                 vid("id", id)?;
@@ -1790,6 +1842,17 @@ pub trait StoreBackend: Send + Sync {
         Err("prune_events_through is not supported by this backend".into())
     }
     fn read(&self, req: StoreRead) -> Result<StoreReadResult, String>;
+    /// Cursor-paginated, index-driven read over `node_tag_index` for a single primary tag,
+    /// ordered by `(created_at DESC, node_id DESC)` with optional tag/outgoing-edge filters and
+    /// page-scoped edge, tag-entry, and incoming-subtree summary hydration.
+    fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
+        default_query_tagged_page(self, req)
+    }
+    /// Cursor-paginated read of the transitive incoming-edge subtree rooted at `req.root_id`,
+    /// ordered chronologically by `(edge.created_at ASC, src ASC)` with page-scoped node hydration.
+    fn query_incoming_tree(&self, req: &IncomingTreeQuery) -> Result<IncomingTreeResult, String> {
+        default_query_incoming_tree(self, req)
+    }
     /// Read from `schema.name` only if the table already exists or is registered,
     /// without executing any DDL. Returns `Ok(None)` when the table is absent.
     fn try_read_table(
@@ -2044,4 +2107,599 @@ pub enum StoreFileResult {
     },
     Deleted { deleted: bool },
     Exists { exists: bool },
+}
+
+/// Tag-based node exclusion predicate reused by [`TaggedPageQuery`], [`IncomingSummarySpec`], and
+/// [`IncomingTreeQuery`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TagExclusion {
+    /// Disqualify any node carrying at least one of these tags.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_tags: Vec<String>,
+    /// Optional exempting tag for `conditional_exclude_tags`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unless_tag: Option<String>,
+    /// Disqualify any node carrying at least one of these tags unless it also carries `unless_tag`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conditional_exclude_tags: Vec<String>,
+}
+
+impl TagExclusion {
+    pub fn normalized(&self) -> Result<Self, String> {
+        let exclude_tags = normalize_filter_tags(&self.exclude_tags)?;
+        let conditional_exclude_tags = normalize_filter_tags(&self.conditional_exclude_tags)?;
+        let unless_tag = match opt_trimmed(self.unless_tag.as_deref()) {
+            Some(t) => Some(normalize_tag(&t)?),
+            None => None,
+        };
+        Ok(Self { exclude_tags, unless_tag, conditional_exclude_tags })
+    }
+
+    pub fn excludes_node(&self, node: &Node) -> bool {
+        if node.deleted {
+            return true;
+        }
+        if self.exclude_tags.iter().any(|t| node.has_tag(t)) {
+            return true;
+        }
+        if !self.conditional_exclude_tags.is_empty()
+            && !self.unless_tag.as_deref().is_some_and(|u| node.has_tag(u))
+            && self.conditional_exclude_tags.iter().any(|t| node.has_tag(t))
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Excludes a candidate node when it has an outgoing edge to an existing distinct `node:<target>`
+/// whose `kind` is in `kinds` and whose target carries any tag in `target_any_tags` and none in
+/// `target_exclude_tags`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct OutEdgeTargetFilter {
+    pub kinds: Vec<String>,
+    pub target_any_tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub target_exclude_tags: Vec<String>,
+}
+
+impl OutEdgeTargetFilter {
+    pub fn normalized(&self) -> Result<Self, String> {
+        Ok(Self {
+            kinds: normalize_edge_kinds(&self.kinds)?,
+            target_any_tags: normalize_filter_tags(&self.target_any_tags)?,
+            target_exclude_tags: normalize_filter_tags(&self.target_exclude_tags)?,
+        })
+    }
+}
+
+/// Specification for computing page-scoped incoming-edge subtree summaries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct IncomingSummarySpec {
+    pub edge_kinds: Vec<String>,
+    pub exclusion: TagExclusion,
+    /// Maximum distinct descendant node owners to return (clamped to `0..=16`).
+    pub max_owners: usize,
+    /// Maximum descendants visited when a root has nested (depth >= 2) edges (`1..=10_000`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_descendants: Option<usize>,
+}
+
+/// Summary of the non-excluded incoming-edge subtree rooted at a single node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct IncomingSummary {
+    pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_created_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<String>,
+}
+
+/// Cursor-paginated query over `node_tag_index` for a single primary `tag`, ordered by
+/// `(created_at DESC, node_id DESC)` using the primary tag's immutable index timestamp.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TaggedPageQuery {
+    pub tag: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub require_tags: Vec<String>,
+    pub exclusion: TagExclusion,
+    /// Exclude nodes with an outgoing edge (in these kinds) to an existing distinct `node:<id>`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_out_edge_kinds: Vec<String>,
+    /// Exclude nodes with an outgoing edge matching any target-tag filter.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_out_edge_to_tagged: Vec<OutEdgeTargetFilter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_ts: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_id: Option<String>,
+    /// Maximum items to return (clamped to `1..=500`, default `100`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub include_out_edges: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub include_tag_entries: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incoming_summary: Option<IncomingSummarySpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TaggedPageItem {
+    pub created_at: i64,
+    pub node: Node,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_edges: Vec<Edge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tag_entries: Vec<NodeTagEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming_summary: Option<IncomingSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TaggedPageResult {
+    pub items: Vec<TaggedPageItem>,
+    pub exhausted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_before_ts: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_before_id: Option<String>,
+}
+
+/// Cursor-paginated query over the transitive incoming-edge subtree rooted at `root_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct IncomingTreeQuery {
+    pub root_id: String,
+    pub edge_kinds: Vec<String>,
+    pub exclusion: TagExclusion,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_ts: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_id: Option<String>,
+    /// Maximum items to return (clamped to `1..=500`, default `100`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Maximum descendants traversed when nested (depth >= 2) edges exist (`1..=10_000`, default `2000`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_nodes: Option<usize>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub include_tag_entries: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IncomingTreeItem {
+    pub edge: Edge,
+    pub node: Node,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct IncomingTreeResult {
+    /// Page items ordered chronologically by `(edge.created_at ASC, node.id ASC)`.
+    pub items: Vec<IncomingTreeItem>,
+    pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_before_ts: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_before_id: Option<String>,
+    /// `node_tag_index` entries for `root_id` and the returned page items when `include_tag_entries` is set.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tag_entries: Vec<NodeTagEntry>,
+}
+
+pub(crate) fn normalize_edge_kinds(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut set = BTreeSet::new();
+    for k in raw {
+        set.insert(validate_edge_kind(Some(k))?);
+    }
+    Ok(set.into_iter().collect())
+}
+
+pub(crate) fn validate_page_cursor(
+    before_ts: Option<i64>,
+    before_id: Option<&str>,
+) -> Result<(Option<i64>, Option<String>), String> {
+    let bid = opt_trimmed(before_id);
+    if before_ts.is_none() && bid.is_some() {
+        return Err("before_id requires before_ts".into());
+    }
+    Ok((before_ts, bid))
+}
+
+pub(crate) fn is_before_page_cursor(
+    ts: i64,
+    id: &str,
+    before_ts: Option<i64>,
+    before_id: Option<&str>,
+) -> bool {
+    match before_ts {
+        None => true,
+        Some(bts) => ts < bts || (ts == bts && before_id.is_some_and(|bid| id < bid)),
+    }
+}
+
+fn batch_backend_reads<B: StoreBackend + ?Sized>(
+    backend: &B,
+    reads: Vec<StoreRead>,
+) -> Result<Vec<StoreReadResult>, String> {
+    if reads.is_empty() {
+        return Ok(Vec::new());
+    }
+    if reads.len() == 1 {
+        return Ok(vec![backend.read(reads.into_iter().next().expect("len 1"))?]);
+    }
+    let mut out = Vec::with_capacity(reads.len());
+    for chunk in reads.chunks(MAX_SNAPSHOT_READS) {
+        match backend.read(StoreRead::Snapshot { reads: chunk.to_vec() })? {
+            StoreReadResult::Snapshot(snap) => out.extend(snap.results),
+            other => return Err(format!("unexpected Snapshot result: {other:?}")),
+        }
+    }
+    Ok(out)
+}
+
+fn batch_fetch_nodes<B: StoreBackend + ?Sized>(
+    backend: &B,
+    ids: &[String],
+    cache: &mut BTreeMap<String, Option<Node>>,
+) -> Result<(), String> {
+    let mut missing = Vec::new();
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        if !cache.contains_key(id) && seen.insert(id.as_str()) {
+            missing.push(id.clone());
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let reads = missing.iter().map(|id| StoreRead::Node { id: id.clone() }).collect();
+    let results = batch_backend_reads(backend, reads)?;
+    for (id, res) in missing.into_iter().zip(results) {
+        let node = match res {
+            StoreReadResult::Node(n) => n.filter(|n| !n.deleted),
+            other => return Err(format!("unexpected Node result: {other:?}")),
+        };
+        cache.insert(id, node);
+    }
+    Ok(())
+}
+
+fn batch_fetch_tag_entries<B: StoreBackend + ?Sized>(
+    backend: &B,
+    ids: &[String],
+) -> Result<BTreeMap<String, Vec<NodeTagEntry>>, String> {
+    let reads = ids
+        .iter()
+        .map(|id| StoreRead::NodeTagEntries {
+            id: Some(id.clone()),
+            tag: None,
+            before_ts: None,
+            before_id: None,
+            limit: None,
+        })
+        .collect();
+    let results = batch_backend_reads(backend, reads)?;
+    let mut out = BTreeMap::new();
+    for (id, res) in ids.iter().zip(results) {
+        match res {
+            StoreReadResult::NodeTagEntries(entries) => {
+                out.insert(id.clone(), entries);
+            }
+            other => return Err(format!("unexpected NodeTagEntries result: {other:?}")),
+        }
+    }
+    Ok(out)
+}
+
+fn collect_incoming_tree_default<B: StoreBackend + ?Sized>(
+    backend: &B,
+    root_id: &str,
+    kinds: &[String],
+    excl: &TagExclusion,
+    max_nodes: usize,
+) -> Result<Vec<(Edge, Node)>, String> {
+    if kinds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut visited = BTreeSet::new();
+    visited.insert(root_id.to_string());
+    let mut frontier = vec![root_id.to_string()];
+    let mut out = Vec::new();
+    let mut node_cache = BTreeMap::new();
+    while !frontier.is_empty() && out.len() < max_nodes {
+        let reads = frontier
+            .iter()
+            .map(|id| StoreRead::Edges { src: None, dst: Some(format!("node:{id}")), kind: None })
+            .collect();
+        let results = batch_backend_reads(backend, reads)?;
+        let mut cand_edges = Vec::new();
+        for res in results {
+            let StoreReadResult::Edges(edges) = res else {
+                return Err(format!("unexpected Edges result: {res:?}"));
+            };
+            for e in edges {
+                let Some(dst_id) = e.dst.strip_prefix("node:") else { continue };
+                if dst_id.is_empty() || dst_id == e.src {
+                    continue;
+                }
+                if !kinds.iter().any(|k| k == e.kind.trim()) {
+                    continue;
+                }
+                if visited.insert(e.src.clone()) {
+                    cand_edges.push(e);
+                }
+            }
+        }
+        if cand_edges.is_empty() {
+            break;
+        }
+        let ids: Vec<String> = cand_edges.iter().map(|e| e.src.clone()).collect();
+        batch_fetch_nodes(backend, &ids, &mut node_cache)?;
+        let mut next_frontier = Vec::new();
+        for e in cand_edges {
+            if out.len() >= max_nodes {
+                break;
+            }
+            let Some(Some(node)) = node_cache.get(&e.src) else { continue };
+            if excl.excludes_node(node) {
+                continue;
+            }
+            next_frontier.push(node.id.clone());
+            out.push((e, node.clone()));
+        }
+        frontier = next_frontier;
+    }
+    Ok(out)
+}
+
+/// Backend-agnostic fallback for [`StoreBackend::query_tagged_page`] using batched
+/// [`StoreRead::Snapshot`] calls.
+pub fn default_query_tagged_page<B: StoreBackend + ?Sized>(
+    backend: &B,
+    req: &TaggedPageQuery,
+) -> Result<TaggedPageResult, String> {
+    let (mut cur_ts, mut cur_id) = validate_page_cursor(req.before_ts, req.before_id.as_deref())?;
+    let tag = normalize_tag(&req.tag)?;
+    let mut req_tags = normalize_filter_tags(&req.require_tags)?;
+    req_tags.retain(|t| t != &tag);
+    let excl = req.exclusion.normalized()?;
+    if excl.exclude_tags.iter().any(|t| t == &tag || req_tags.contains(t)) {
+        return Ok(TaggedPageResult { exhausted: true, ..Default::default() });
+    }
+    let excl_kinds = normalize_edge_kinds(&req.exclude_out_edge_kinds)?;
+    let excl_tagged: Vec<OutEdgeTargetFilter> = req
+        .exclude_out_edge_to_tagged
+        .iter()
+        .map(OutEdgeTargetFilter::normalized)
+        .collect::<Result<_, _>>()?;
+    let lim = req.limit.unwrap_or(100).clamp(1, 500);
+    let want = lim + 1;
+    let batch_lim = (want * 2).clamp(64, 500);
+    let need_edges = req.include_out_edges || !excl_kinds.is_empty() || !excl_tagged.is_empty();
+    let mut node_cache: BTreeMap<String, Option<Node>> = BTreeMap::new();
+    let mut picked: Vec<(i64, Node, Vec<Edge>)> = Vec::with_capacity(want);
+    let mut stream_exhausted = false;
+
+    while picked.len() < want && !stream_exhausted {
+        let entries = match backend.read(StoreRead::NodeTagEntries {
+            id: None,
+            tag: Some(tag.clone()),
+            before_ts: cur_ts,
+            before_id: cur_id.clone(),
+            limit: Some(batch_lim),
+        })? {
+            StoreReadResult::NodeTagEntries(rows) => rows,
+            other => return Err(format!("unexpected NodeTagEntries result: {other:?}")),
+        };
+        if entries.len() < batch_lim {
+            stream_exhausted = true;
+        }
+        let Some(last) = entries.last() else { break };
+        cur_ts = Some(last.created_at);
+        cur_id = Some(last.node_id.clone());
+
+        let ids: Vec<String> = entries.iter().map(|e| e.node_id.clone()).collect();
+        batch_fetch_nodes(backend, &ids, &mut node_cache)?;
+        let mut survivors: Vec<(i64, Node)> = Vec::new();
+        for entry in entries {
+            let Some(Some(node)) = node_cache.get(&entry.node_id) else { continue };
+            if !req_tags.iter().all(|t| node.has_tag(t)) || excl.excludes_node(node) {
+                continue;
+            }
+            survivors.push((entry.created_at, node.clone()));
+        }
+        if survivors.is_empty() {
+            continue;
+        }
+        let mut edges_by_src: BTreeMap<String, Vec<Edge>> = BTreeMap::new();
+        if need_edges {
+            let reads = survivors
+                .iter()
+                .map(|(_, n)| StoreRead::Edges { src: Some(n.id.clone()), dst: None, kind: None })
+                .collect();
+            let results = batch_backend_reads(backend, reads)?;
+            let mut target_ids = Vec::new();
+            for ((_, n), res) in survivors.iter().zip(results) {
+                let StoreReadResult::Edges(edges) = res else {
+                    return Err(format!("unexpected Edges result: {res:?}"));
+                };
+                for e in &edges {
+                    let Some(tid) = e.dst.strip_prefix("node:") else { continue };
+                    if tid.is_empty() || tid == n.id {
+                        continue;
+                    }
+                    let k = e.kind.trim();
+                    if excl_kinds.iter().any(|ek| ek == k)
+                        || excl_tagged.iter().any(|f| f.kinds.iter().any(|fk| fk == k))
+                    {
+                        target_ids.push(tid.to_string());
+                    }
+                }
+                edges_by_src.insert(n.id.clone(), edges);
+            }
+            batch_fetch_nodes(backend, &target_ids, &mut node_cache)?;
+        }
+        for (ts, node) in survivors {
+            let out_edges = edges_by_src.remove(&node.id).unwrap_or_default();
+            let blocked = out_edges.iter().any(|e| {
+                let Some(tid) = e.dst.strip_prefix("node:") else { return false };
+                if tid.is_empty() || tid == node.id {
+                    return false;
+                }
+                let k = e.kind.trim();
+                let Some(Some(target)) = node_cache.get(tid) else { return false };
+                if excl_kinds.iter().any(|ek| ek == k) {
+                    return true;
+                }
+                excl_tagged.iter().any(|f| {
+                    f.kinds.iter().any(|fk| fk == k)
+                        && f.target_any_tags.iter().any(|t| target.has_tag(t))
+                        && !f.target_exclude_tags.iter().any(|t| target.has_tag(t))
+                })
+            });
+            if blocked {
+                continue;
+            }
+            picked.push((ts, node, if req.include_out_edges { out_edges } else { Vec::new() }));
+            if picked.len() >= want {
+                break;
+            }
+        }
+    }
+
+    let exhausted = picked.len() <= lim && stream_exhausted;
+    if picked.len() > lim {
+        picked.truncate(lim);
+    }
+    let next_before_ts = picked.last().map(|(ts, _, _)| *ts);
+    let next_before_id = picked.last().map(|(_, n, _)| n.id.clone());
+    let picked_ids: Vec<String> = picked.iter().map(|(_, n, _)| n.id.clone()).collect();
+    let mut tags_by_id = if req.include_tag_entries && !picked_ids.is_empty() {
+        batch_fetch_tag_entries(backend, &picked_ids)?
+    } else {
+        BTreeMap::new()
+    };
+    let summary_spec = match &req.incoming_summary {
+        Some(s) => Some((
+            normalize_edge_kinds(&s.edge_kinds)?,
+            s.exclusion.normalized()?,
+            s.max_owners.min(16),
+            s.max_descendants.unwrap_or(2000).clamp(1, 10_000),
+        )),
+        None => None,
+    };
+    let roots_with_incoming: BTreeSet<String> = if let Some((ref kinds, _, _, _)) = summary_spec {
+        if kinds.is_empty() || picked_ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            let reads = picked_ids
+                .iter()
+                .map(|id| StoreRead::Edges { src: None, dst: Some(format!("node:{id}")), kind: None })
+                .collect();
+            let results = batch_backend_reads(backend, reads)?;
+            let mut active = BTreeSet::new();
+            for (id, res) in picked_ids.iter().zip(results) {
+                if let StoreReadResult::Edges(edges) = res {
+                    if edges.iter().any(|e| e.src != *id && kinds.iter().any(|k| k == e.kind.trim())) {
+                        active.insert(id.clone());
+                    }
+                }
+            }
+            active
+        }
+    } else {
+        BTreeSet::new()
+    };
+    let mut items = Vec::with_capacity(picked.len());
+    for (created_at, node, out_edges) in picked {
+        let tag_entries = tags_by_id.remove(&node.id).unwrap_or_default();
+        let incoming_summary = if let Some((ref kinds, ref s_excl, max_owners, max_desc)) =
+            summary_spec
+        {
+            if !roots_with_incoming.contains(&node.id) {
+                None
+            } else {
+                let mut desc =
+                    collect_incoming_tree_default(backend, &node.id, kinds, s_excl, max_desc)?;
+                if desc.is_empty() {
+                    None
+                } else {
+                    desc.sort_by(|(ea, na), (eb, nb)| {
+                        ea.created_at.cmp(&eb.created_at).then_with(|| na.id.cmp(&nb.id))
+                    });
+                    let mut owners = Vec::new();
+                    for (_, dn) in &desc {
+                        if owners.len() >= max_owners {
+                            break;
+                        }
+                        if !dn.owner.is_empty() && !owners.contains(&dn.owner) {
+                            owners.push(dn.owner.clone());
+                        }
+                    }
+                    let last = desc.last().map(|(e, n)| (e.created_at, n.id.clone()));
+                    Some(IncomingSummary {
+                        count: desc.len(),
+                        last_created_at: last.as_ref().map(|(ts, _)| *ts),
+                        last_id: last.map(|(_, id)| id),
+                        owners,
+                    })
+                }
+            }
+        } else {
+            None
+        };
+        items.push(TaggedPageItem { created_at, node, out_edges, tag_entries, incoming_summary });
+    }
+    Ok(TaggedPageResult { items, exhausted, next_before_ts, next_before_id })
+}
+
+/// Backend-agnostic fallback for [`StoreBackend::query_incoming_tree`] using batched
+/// [`StoreRead::Snapshot`] calls.
+pub fn default_query_incoming_tree<B: StoreBackend + ?Sized>(
+    backend: &B,
+    req: &IncomingTreeQuery,
+) -> Result<IncomingTreeResult, String> {
+    let root_id = validate_id("root id", &req.root_id)?.to_string();
+    let kinds = normalize_edge_kinds(&req.edge_kinds)?;
+    let excl = req.exclusion.normalized()?;
+    let (before_ts, before_id) = validate_page_cursor(req.before_ts, req.before_id.as_deref())?;
+    let lim = req.limit.unwrap_or(100).clamp(1, 500);
+    let max_nodes = req.max_nodes.unwrap_or(2000).clamp(1, 10_000);
+    let mut all = collect_incoming_tree_default(backend, &root_id, &kinds, &excl, max_nodes)?;
+    all.retain(|(e, n)| is_before_page_cursor(e.created_at, &n.id, before_ts, before_id.as_deref()));
+    all.sort_by(|(ea, na), (eb, nb)| {
+        ea.created_at.cmp(&eb.created_at).then_with(|| na.id.cmp(&nb.id))
+    });
+    let has_more = all.len() > lim;
+    let start = all.len().saturating_sub(lim);
+    let items: Vec<IncomingTreeItem> =
+        all.drain(start..).map(|(edge, node)| IncomingTreeItem { edge, node }).collect();
+    let (next_before_ts, next_before_id) = if has_more {
+        match items.first() {
+            Some(first) => (Some(first.edge.created_at), Some(first.node.id.clone())),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    let tag_entries = if req.include_tag_entries {
+        let mut ids = Vec::with_capacity(items.len() + 1);
+        ids.push(root_id);
+        ids.extend(items.iter().map(|it| it.node.id.clone()));
+        let map = batch_fetch_tag_entries(backend, &ids)?;
+        map.into_values().flatten().collect()
+    } else {
+        Vec::new()
+    };
+    Ok(IncomingTreeResult { items, has_more, next_before_ts, next_before_id, tag_entries })
 }

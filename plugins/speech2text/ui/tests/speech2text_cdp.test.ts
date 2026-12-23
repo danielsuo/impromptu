@@ -188,15 +188,21 @@ async function startHarness(): Promise<LiveHarness> {
   let cdp: CdpSession | null = null;
 
   try {
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of Object.keys(childEnv)) {
+      if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete childEnv[k];
+    }
     srv = spawn(
       IMP_BIN,
-      ['ui', '--config', configPath, '--store', storePath, '--bind', '127.0.0.1', '--port', String(port)],
+      ['ui', '--config', configPath, '--store', storePath, '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
       {
         cwd: REPO_ROOT,
         env: {
-          ...process.env,
+          ...childEnv,
           HOME: join(tmpDir, 'home'),
           XDG_CONFIG_HOME: join(tmpDir, 'xdg'),
+          IMP_REPO_ROOT: REPO_ROOT,
+          IMP_UI_ASSETS_ROOT: REPO_ROOT,
           IMP_STORE_NO_DAEMON: '1',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -607,6 +613,8 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
         inpRight: number;
         placeholder: string;
         hasFmtChrome: boolean;
+        hasAttach: boolean;
+        attachLeft: number | null;
         mic: { w: number; h: number; left: number; right: number; cy: number; hidden: boolean; display: string; borderW: number; icon: string | null };
         send: { w: number; h: number; left: number; right: number; cy: number; display: string; disabled: boolean };
         gap: number;
@@ -625,6 +633,8 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
         const mCs = getComputedStyle(mic);
         const sCs = getComputedStyle(send);
         const icon = mic.querySelector('imp-icon');
+        const attach = box.querySelector('.imp-wb-attach-btn');
+        const hasAttach = Boolean(attach && !attach.hidden && getComputedStyle(attach).display !== 'none');
         return {
           barH: bR.height,
           barW: bR.width,
@@ -633,6 +643,8 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
           inpRight: iR.right,
           placeholder: inp.placeholder,
           hasFmtChrome: Boolean(box.querySelector('[data-part="fmt-toggle"], [data-part="fmt-bar"]')),
+          hasAttach,
+          attachLeft: hasAttach ? attach.getBoundingClientRect().left : null,
           mic: { w: mR.width, h: mR.height, left: mR.left, right: mR.right, cy: mR.top + mR.height / 2, hidden: mic.hidden, display: mCs.display, borderW: parseFloat(mCs.borderTopWidth) || 0, icon: icon ? icon.getAttribute('name') : null },
           send: { w: sR.width, h: sR.height, left: sR.left, right: sR.right, cy: sR.top + sR.height / 2, display: sCs.display, disabled: send.disabled },
           gap: sR.left - mR.right,
@@ -685,7 +697,15 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
           assert.equal(m.placeholder, 'Message \u00b7 ? \u00b7 / \u00b7 @', `${tag}: succinct trigger placeholder with zero >`);
           assert.equal(m.placeholder.includes('>'), false, `${tag}: zero > in placeholder`);
           assert.ok(m.docOverflow <= 1, `${tag}: zero horizontal overflow, got ${m.docOverflow}`);
-          assert.ok(m.inpW >= (vp.w === 360 ? 200 : vp.w === 390 ? 230 : 270), `${tag}: input width, got ${m.inpW}`);
+          // Account for the optional 44px attachment button (+ 4px gap) when rendered left of Mic on mobile.
+          const attachReserve = vp.mobile && m.hasAttach ? 48 : 0;
+          assert.ok(
+            m.inpW >= (vp.w === 360 ? 200 : vp.w === 390 ? 230 : 270) - attachReserve,
+            `${tag}: input width, got ${m.inpW} (hasAttach=${m.hasAttach})`,
+          );
+          if (m.attachLeft !== null) {
+            assert.ok(m.inpRight <= m.attachLeft + 0.5, `${tag}: input/placeholder must terminate left of Attach (${m.inpRight} <= ${m.attachLeft})`);
+          }
           assert.ok(m.inpRight <= m.mic.left + 0.5, `${tag}: input/placeholder must terminate left of Mic (${m.inpRight} <= ${m.mic.left})`);
           assert.ok(m.gap >= 3.5, `${tag}: clean separation between Mic and Send, got ${m.gap}px`);
           assert.notEqual(m.mic.display, 'none', `${tag}: empty state must show Mic`);
@@ -900,5 +920,638 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
     assert.equal(threadM.send.disabled, true);
 
     assert.deepEqual(h.pageErrors, [], `unexpected page errors: ${h.pageErrors.join('; ')}`);
+  });
+
+  it('mounts shared [Cancel] [Mic] [Send] dictation controls in Feedback across fields, cancel/Escape/close/submit, viewports, and disablement', async () => {
+    h.pageErrors.length = 0;
+    const consoleErrors: string[] = [];
+    const badHttp: Array<{ url: string; status: number }> = [];
+    await h.cdp.send('Network.enable');
+    const offConsole = h.cdp.on('Runtime.consoleAPICalled', (p) => {
+      if (p['type'] === 'error') consoleErrors.push(JSON.stringify(p['args']));
+    });
+    const offNet = h.cdp.on('Network.responseReceived', (p) => {
+      const resp = p['response'] as { status?: number; url?: string } | undefined;
+      if (resp && typeof resp.status === 'number' && resp.status >= 400) {
+        badHttp.push({ url: String(resp.url ?? ''), status: resp.status });
+      }
+    });
+
+    const fbSubmits: Array<{ title?: string; body?: string; images?: unknown[] }> = [];
+    let interceptFb = true;
+    const offFetch = h.cdp.on('Fetch.requestPaused', (params) => {
+      if (!interceptFb) return;
+      const requestId = String(params['requestId'] ?? '');
+      const req = (params['request'] ?? {}) as { url?: string; method?: string; postData?: string };
+      if ((req.method ?? '').toUpperCase() === 'POST' && (req.url ?? '').includes('/api/feedback')) {
+        try {
+          fbSubmits.push(JSON.parse(req.postData ?? '{}') as { title?: string; body?: string; images?: unknown[] });
+        } catch {
+          fbSubmits.push({});
+        }
+        const payload = JSON.stringify({ ok: true, id: `fb-s2t-${fbSubmits.length}` });
+        void h.cdp.send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from(payload, 'utf8').toString('base64'),
+        });
+        return;
+      }
+      void h.cdp.send('Fetch.continueRequest', { requestId });
+    });
+    await h.cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/feedback*', requestStage: 'Request' }] });
+
+    const shotDir = process.env['S2T_SCREENSHOT_DIR'];
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      const data = (await h.cdp.send('Page.captureScreenshot', { format: 'png' }))['data'] as string;
+      writeFileSync(join(shotDir, name), Buffer.from(data, 'base64'));
+    };
+
+    const setVp = async (w: number, hPx: number, mobile: boolean, dpr = mobile ? 2 : 1): Promise<void> => {
+      await h.cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: hPx, deviceScaleFactor: dpr, mobile });
+      await h.cdp.send('Emulation.setTouchEmulationEnabled', mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+      await h.cdp.send('Emulation.setEmulatedMedia', {
+        features: [
+          { name: 'prefers-color-scheme', value: 'dark' },
+          { name: 'any-pointer', value: mobile ? 'coarse' : 'fine' },
+        ],
+      });
+      await h.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    };
+
+    const pressKey = async (key: string, code: string, vk: number): Promise<void> => {
+      await h.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk });
+      await h.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk });
+    };
+
+    const openFeedback = async (): Promise<void> => {
+      await h.evalJs(`(async () => {
+        for (const t of document.querySelectorAll('imp-toast')) t.remove();
+        document.querySelector('#imp-wb-feedback-btn').click();
+        for (let i = 0; i < 120; i++) {
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          const surf = dlg?.querySelector('.imp-dialog-surface');
+          if (dlg?.open && surf) {
+            const anims = surf.getAnimations().filter((a) => a.playState === 'running');
+            const cs = getComputedStyle(surf);
+            if (anims.length === 0 && parseFloat(cs.opacity) >= 0.999 && (cs.transform === 'none' || cs.transform === 'matrix(1, 0, 0, 1, 0, 0)')) {
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              return;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error('Timed out waiting for settled feedback dialog');
+      })()`);
+    };
+
+    const waitFeedbackClosed = async (): Promise<void> => {
+      await h.evalJs(`(async () => {
+        for (let i = 0; i < 100; i++) {
+          if (!document.querySelector('imp-dialog[data-widget="workbench.feedback"]')) return;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error('Feedback dialog did not close');
+      })()`);
+    };
+
+    const measureFb = async () =>
+      await h.evalJs<{
+        parts: string[];
+        dictating: boolean;
+        statusText: string;
+        statusHidden: boolean;
+        metaHidden: boolean;
+        cancel: { icon: string | null; size: string | null; label: string | null; left: number; right: number; w: number; h: number; kbdVis: boolean; iconVis: boolean; borderW: number };
+        mic: { present: boolean; hidden: boolean; display: string; icon: string | null; size: string | null; label: string | null; pressed: string | null; rec: string | null; left: number; right: number; w: number; h: number; borderW: number };
+        send: { icon: string | null; size: string | null; label: string | null; disabled: boolean; ready: boolean; left: number; right: number; w: number; h: number; kbdVis: boolean; iconVis: boolean; borderW: number; bottom: number };
+        omniIcons: { mic: string | null; send: string | null };
+        footerOverflow: number;
+        surfaceOverflow: number;
+        startRight: number;
+        surfaceRight: number;
+        surfaceBottom: number;
+        docOverflow: number;
+        preserveOverlays: boolean;
+      }>(`(() => {
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        const surf = dlg.querySelector('.imp-dialog-surface');
+        const footer = dlg.querySelector('.imp-wb-fb-footer');
+        const actions = dlg.querySelector('.imp-wb-fb-actions');
+        const cancel = actions.querySelector('[data-part="cancel"]');
+        const mic = actions.querySelector('[data-part="mic"]');
+        const send = actions.querySelector('[data-part="send"]');
+        const meta = dlg.querySelector('.imp-wb-fb-meta');
+        const status = dlg.querySelector('[data-part="speech-status"]');
+        const vis = (el) => {
+          if (!el) return false;
+          const cs = getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+        };
+        const readAction = (el) => {
+          const ic = el.querySelector('imp-icon');
+          const kbd = el.querySelector('kbd');
+          const r = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          return {
+            icon: ic?.getAttribute('name') ?? null,
+            size: ic?.getAttribute('size') ?? null,
+            label: el.getAttribute('aria-label'),
+            left: r.left,
+            right: r.right,
+            w: r.width,
+            h: r.height,
+            kbdVis: vis(kbd),
+            iconVis: vis(ic) && Boolean(ic?.querySelector('svg')),
+            borderW: parseFloat(cs.borderTopWidth) || 0,
+            bottom: r.bottom,
+          };
+        };
+        const c = readAction(cancel);
+        const s = readAction(send);
+        const mR = mic ? mic.getBoundingClientRect() : null;
+        const mCs = mic ? getComputedStyle(mic) : null;
+        const mIc = mic ? mic.querySelector('imp-icon') : null;
+        const sR = surf.getBoundingClientRect();
+        const om = document.querySelector('imp-omnibox');
+        return {
+          parts: Array.from(actions.children).map((el) => el.getAttribute('data-part') || ''),
+          dictating: dlg.hasAttribute('data-dictating'),
+          statusText: status?.textContent ?? '',
+          statusHidden: status ? Boolean(status.hidden) : true,
+          metaHidden: Boolean(meta?.hidden),
+          cancel: c,
+          mic: mic ? {
+            present: true,
+            hidden: Boolean(mic.hidden),
+            display: mCs.display,
+            icon: mIc?.getAttribute('name') ?? null,
+            size: mIc?.getAttribute('size') ?? null,
+            label: mic.getAttribute('aria-label'),
+            pressed: mic.getAttribute('aria-pressed'),
+            rec: mic.getAttribute('data-recording'),
+            left: mR.left,
+            right: mR.right,
+            w: mR.width,
+            h: mR.height,
+            borderW: parseFloat(mCs.borderTopWidth) || 0,
+          } : {
+            present: false, hidden: true, display: 'none', icon: null, size: null,
+            label: null, pressed: null, rec: null, left: 0, right: 0, w: 0, h: 0, borderW: 0,
+          },
+          send: { ...s, disabled: Boolean(send.disabled), ready: send.hasAttribute('data-ready') },
+          omniIcons: {
+            mic: om?.querySelector('[data-part="mic"] imp-icon')?.getAttribute('name') ?? null,
+            send: om?.querySelector('[data-part="send"] imp-icon')?.getAttribute('name') ?? null,
+          },
+          footerOverflow: footer.scrollWidth - footer.clientWidth,
+          surfaceOverflow: surf.scrollWidth - surf.clientWidth,
+          startRight: footer.querySelector('.imp-wb-fb-footer-start').getBoundingClientRect().right,
+          surfaceRight: sR.right,
+          surfaceBottom: sR.bottom,
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          preserveOverlays: dlg.hasAttribute('data-imp-preserve-overlays'),
+        };
+      })()`);
+
+    try {
+      // 1. Desktop 1440x900 (terminal-one-dark): mutual exclusion, icon parity, 0px X shift,
+      //    multi-field dictation, error toast, Cancel dictation vs Cancel feedback, and :focus-visible.
+      await setVp(1440, 900, false, 1);
+      await h.cdp.send('Page.navigate', { url: `${h.baseUrl}/` });
+      await h.waitMicReady();
+      await h.evalJs(`(() => {
+        document.documentElement.dataset.theme = 'terminal-one-dark';
+        document.documentElement.dataset.scheme = 'dark';
+        document.documentElement.style.colorScheme = 'dark';
+        document.querySelector('imp-omnibox [data-part="mic"]').click();
+      })()`);
+
+      await openFeedback();
+      const dEmpty = await measureFb();
+      assert.deepEqual(dEmpty.parts, ['cancel', 'mic', 'send']);
+      assert.equal(dEmpty.preserveOverlays, true);
+      assert.equal(dEmpty.cancel.icon, 'x');
+      assert.equal(dEmpty.cancel.size, 'md');
+      assert.equal(dEmpty.cancel.iconVis, true);
+      assert.equal(dEmpty.cancel.kbdVis, true);
+      assert.equal(dEmpty.cancel.borderW, 0);
+      assert.equal(dEmpty.cancel.label, 'Cancel feedback (Escape)');
+      assert.equal(dEmpty.mic.present, true);
+      assert.equal(dEmpty.mic.hidden, false);
+      assert.equal(dEmpty.mic.icon, 'mic');
+      assert.equal(dEmpty.mic.size, 'md');
+      assert.equal(dEmpty.mic.borderW, 0);
+      assert.equal(dEmpty.mic.label, 'Dictate');
+      assert.equal(dEmpty.mic.pressed, 'false');
+      assert.equal(dEmpty.send.icon, 'arrow-up');
+      assert.equal(dEmpty.send.icon, dEmpty.omniIcons.send);
+      assert.equal(dEmpty.send.size, 'md');
+      assert.equal(dEmpty.send.iconVis, true);
+      assert.equal(dEmpty.send.kbdVis, true);
+      assert.equal(dEmpty.send.borderW, 0);
+      assert.equal(dEmpty.send.disabled, true);
+      assert.equal(dEmpty.send.ready, false);
+      assert.equal(dEmpty.metaHidden, true);
+      assert.ok(dEmpty.footerOverflow <= 0 && dEmpty.surfaceOverflow <= 0 && dEmpty.docOverflow <= 0);
+
+      // Clicking disabled empty Send is a silent no-op (matching omnibox).
+      const emptyClickErr = await h.evalJs<string>(`(() => {
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        dlg.querySelector('[data-part="send"]').click();
+        return dlg.querySelector('[data-part="error"]')?.textContent?.trim() ?? '';
+      })()`);
+      assert.equal(emptyClickErr, '');
+      assert.equal(fbSubmits.length, 0);
+
+      // Starting Feedback mic stops active Omnibox mic (instance 0).
+      const omStopped = await h.evalJs<{ omStopped: boolean; omRec: string | null; count: number }>(`(async () => {
+        document.querySelector('#workbench-feedback-dialog [data-part="mic"]').click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          omStopped: Boolean(window.__fakeSpeechInstances[0]?.stopped),
+          omRec: document.querySelector('imp-omnibox [data-part="mic"]').getAttribute('data-recording'),
+          count: window.__fakeSpeechInstances.length,
+        };
+      })()`);
+      assert.equal(omStopped.omStopped, true);
+      assert.equal(omStopped.omRec, 'false');
+      assert.equal(omStopped.count, 2);
+
+      const dRecEmpty = await measureFb();
+      assert.equal(dRecEmpty.dictating, true);
+      assert.equal(dRecEmpty.mic.icon, 'square');
+      assert.equal(dRecEmpty.mic.rec, 'true');
+      assert.equal(dRecEmpty.mic.pressed, 'true');
+      assert.equal(dRecEmpty.mic.label, 'Stop dictation');
+      assert.equal(dRecEmpty.cancel.label, 'Cancel dictation (Escape)');
+      assert.equal(dRecEmpty.send.disabled, true);
+      assert.equal(dRecEmpty.metaHidden, false);
+      assert.match(dRecEmpty.statusText, /Listening/);
+
+      // Stream into Summary (default) -> enables Send; switch to Details -> preserves both.
+      await h.evalJs(`(async () => {
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        const det = dlg.querySelector('imp-textarea[aria-label="Details"] textarea');
+        det.value = 'Existing note';
+        det.setSelectionRange(det.value.length, det.value.length);
+        det.dispatchEvent(new Event('input', { bubbles: true }));
+        window.__emitSpeechResult(1, [{ isFinal: false, transcript: 'Button clips' }], 0);
+        det.focus();
+        window.__emitSpeechResult(1, [{ isFinal: true, transcript: 'Button clips on scroll' }], 0);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      })()`);
+      const dRecText = await measureFb();
+      assert.equal(dRecText.send.disabled, false);
+      assert.equal(dRecText.send.ready, true);
+      assert.equal(dRecText.mic.icon, 'square');
+      assert.ok(dRecText.footerOverflow <= 0 && dRecText.surfaceOverflow <= 0 && dRecText.docOverflow <= 0);
+      await saveShot('feedback_1440_listening_text.png');
+
+      // Stop via mic keeps text without submitting, and verify 0px X shift across all 4 states.
+      await h.evalJs(`(async () => {
+        document.querySelector('#workbench-feedback-dialog [data-part="mic"]').click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      })()`);
+      const dIdleText = await measureFb();
+      assert.equal(dIdleText.dictating, false);
+      assert.equal(dIdleText.mic.icon, 'mic');
+      assert.equal(dIdleText.mic.icon, dIdleText.omniIcons.mic);
+      assert.equal(dIdleText.cancel.label, 'Cancel feedback (Escape)');
+      assert.equal(dIdleText.send.ready, true);
+      assert.equal(fbSubmits.length, 0);
+      for (const [tag, st] of [['recEmpty', dRecEmpty], ['recText', dRecText], ['idleText', dIdleText]] as const) {
+        assert.ok(Math.abs(st.cancel.left - dEmpty.cancel.left) < 0.5, `1440 ${tag} Cancel X shift`);
+        assert.ok(Math.abs(st.mic.left - dEmpty.mic.left) < 0.5, `1440 ${tag} Mic X shift`);
+        assert.ok(Math.abs(st.send.left - dEmpty.send.left) < 0.5, `1440 ${tag} Send X shift`);
+      }
+
+      // Keyboard :focus-visible ring on Cancel, Mic, Send via Tab from context checkbox.
+      await h.evalJs(`document.querySelector('#workbench-feedback-dialog .imp-wb-fb-context input').focus()`);
+      for (const part of ['cancel', 'mic', 'send'] as const) {
+        await pressKey('Tab', 'Tab', 9);
+        const fv = await h.evalJs<{ part: string | null; matches: boolean; outlineStyle: string }>(`(() => {
+          const ae = document.activeElement;
+          return {
+            part: ae?.getAttribute('data-part') ?? null,
+            matches: Boolean(ae?.matches(':focus-visible')),
+            outlineStyle: ae ? getComputedStyle(ae).outlineStyle : 'none',
+          };
+        })()`);
+        assert.equal(fv.part, part);
+        assert.equal(fv.matches, true, `${part} must match :focus-visible on Tab`);
+        assert.notEqual(fv.outlineStyle, 'none', `${part} must render a visible focus outline`);
+      }
+
+      // Start again (targets last-focused Details), then press Cancel (x) -> cancels dictation, keeps modal & text.
+      const afterCancelBtn = await h.evalJs<{
+        open: boolean; aborted: boolean; sum: string; det: string; rec: string | null; cancelLabel: string | null;
+      }>(`(async () => {
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        const idx = window.__fakeSpeechInstances.length;
+        dlg.querySelector('[data-part="mic"]').click();
+        window.__emitSpeechResult(idx, [{ isFinal: true, transcript: 'again' }], 0);
+        dlg.querySelector('[data-part="cancel"]').click();
+        window.__emitSpeechResult(idx, [{ isFinal: true, transcript: 'late ghost' }], 0);
+        await new Promise((r) => requestAnimationFrame(r));
+        return {
+          open: dlg.open,
+          aborted: Boolean(window.__fakeSpeechInstances[idx]?.aborted),
+          sum: dlg.querySelector('imp-input[aria-label="Summary"]').value,
+          det: dlg.querySelector('imp-textarea[aria-label="Details"]').value,
+          rec: dlg.querySelector('[data-part="mic"]').getAttribute('data-recording'),
+          cancelLabel: dlg.querySelector('[data-part="cancel"]').getAttribute('aria-label'),
+        };
+      })()`);
+      assert.equal(afterCancelBtn.open, true);
+      assert.equal(afterCancelBtn.aborted, true);
+      assert.equal(afterCancelBtn.sum, 'Button clips');
+      assert.equal(afterCancelBtn.det, 'Existing note on scroll again');
+      assert.equal(afterCancelBtn.rec, 'false');
+      assert.equal(afterCancelBtn.cancelLabel, 'Cancel feedback (Escape)');
+
+      // Error toast surfaces cleanly above Feedback and keeps status hidden.
+      const fbErr = await h.evalJs<{ toastText: string; metaHidden: boolean }>(`(async () => {
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        const idx = window.__fakeSpeechInstances.length;
+        dlg.querySelector('[data-part="mic"]').click();
+        window.__emitSpeechError(idx, 'not-allowed');
+        await new Promise((r) => setTimeout(r, 60));
+        return {
+          toastText: document.querySelector('imp-toast')?.textContent ?? '',
+          metaHidden: Boolean(dlg.querySelector('.imp-wb-fb-meta')?.hidden),
+        };
+      })()`);
+      assert.match(fbErr.toastText, /allow microphone access/i);
+      assert.equal(fbErr.metaHidden, true);
+
+      // Send while listening: 0ms dismiss, stops synchronously, submits once, ignores late ghost.
+      const sendMid = await h.evalJs<{ stopped: boolean; openRightAfter: boolean; dismissKind: string }>(`(() => {
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        const idx = window.__fakeSpeechInstances.length;
+        dlg.querySelector('[data-part="mic"]').click();
+        dlg.querySelector('[data-part="send"]').click();
+        const openRightAfter = dlg.open;
+        window.__emitSpeechResult(idx, [{ isFinal: true, transcript: 'post-send ghost' }], 0);
+        return {
+          stopped: Boolean(window.__fakeSpeechInstances[idx]?.stopped),
+          openRightAfter,
+          dismissKind: dlg.dataset.dismissKind || '',
+        };
+      })()`);
+      assert.equal(sendMid.stopped, true);
+      assert.equal(sendMid.openRightAfter, false);
+      assert.equal(sendMid.dismissKind, 'send');
+      await waitFeedbackClosed();
+      for (let i = 0; i < 60 && fbSubmits.length < 1; i++) await new Promise((r) => setTimeout(r, 25));
+      assert.equal(fbSubmits.length, 1);
+      assert.equal(fbSubmits[0]!.title, 'Button clips');
+      assert.equal(fbSubmits[0]!.body, 'Existing note on scroll again');
+
+      // Capture clean empty desktop 1440x900, verify retake keeps empty Send disabled,
+      // and verify header × and backdrop dismiss abort active dictation immediately.
+      await openFeedback();
+      await saveShot('feedback_1440_empty.png');
+      const retakeKeptDisabled = await h.evalJs<boolean>(`(async () => {
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        const retake = dlg.querySelector('[data-action="retake"]');
+        retake.click();
+        for (let i = 0; i < 80; i++) {
+          if (!retake.disabled) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        return Boolean(dlg.querySelector('[data-part="send"]').disabled);
+      })()`);
+      assert.equal(retakeKeptDisabled, true, 'retake must not enable Send while summary is empty');
+      const closeAborted = await h.evalJs<boolean>(`(() => {
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        const idx = window.__fakeSpeechInstances.length;
+        dlg.querySelector('[data-part="mic"]').click();
+        dlg.querySelector('.imp-dialog-close').click();
+        return Boolean(window.__fakeSpeechInstances[idx]?.aborted);
+      })()`);
+      assert.equal(closeAborted, true);
+      await waitFeedbackClosed();
+
+      await openFeedback();
+      const backdropIdx = await h.evalJs<number>(`(() => {
+        const idx = window.__fakeSpeechInstances.length;
+        document.querySelector('#workbench-feedback-dialog [data-part="mic"]').click();
+        return idx;
+      })()`);
+      await h.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 8, y: 8, button: 'left', buttons: 1, clickCount: 1 });
+      await h.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 8, y: 8, button: 'left', buttons: 0, clickCount: 1 });
+      await waitFeedbackClosed();
+      assert.equal(
+        await h.evalJs<boolean>(`Boolean(window.__fakeSpeechInstances[${backdropIdx}]?.aborted)`),
+        true,
+        'backdrop dismiss must abort active dictation',
+      );
+
+      // 2. Mobile 443x862 (terminal-one-dark): >=44x44 icon-only, 0px shift, soft-keyboard inset,
+      //    annotation preservation, nested zoomPopover Escape ordering, and keyboard Enter on Cancel.
+      await setVp(443, 862, true, 2);
+      await openFeedback();
+      const m443Empty = await measureFb();
+      assert.deepEqual(m443Empty.parts, ['cancel', 'mic', 'send']);
+      for (const [name, b] of [['cancel', m443Empty.cancel], ['mic', m443Empty.mic], ['send', m443Empty.send]] as const) {
+        assert.ok(b.w >= 44 && b.h >= 44, `443 ${name} touch target < 44px: ${b.w}x${b.h}`);
+      }
+      assert.equal(m443Empty.cancel.iconVis, true);
+      assert.equal(m443Empty.cancel.kbdVis, false);
+      assert.equal(m443Empty.cancel.label, 'Cancel feedback');
+      assert.equal(m443Empty.send.iconVis, true);
+      assert.equal(m443Empty.send.kbdVis, false);
+      assert.equal(m443Empty.send.label, 'Send feedback');
+      assert.equal(m443Empty.send.disabled, true);
+      assert.ok(m443Empty.footerOverflow <= 0 && m443Empty.surfaceOverflow <= 0 && m443Empty.docOverflow <= 0);
+      assert.ok(m443Empty.send.right <= m443Empty.surfaceRight);
+      await saveShot('feedback_443_empty.png');
+
+      await h.evalJs(`(async () => {
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        const idx = window.__fakeSpeechInstances.length;
+        dlg.querySelector('[data-part="mic"]').click();
+        window.__emitSpeechResult(idx, [{ isFinal: false, transcript: 'Mobile voice note' }], 0);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      })()`);
+      const m443Rec = await measureFb();
+      assert.equal(m443Rec.mic.icon, 'square');
+      assert.equal(m443Rec.cancel.label, 'Cancel dictation');
+      assert.equal(m443Rec.send.disabled, false);
+      assert.equal(m443Rec.send.ready, true);
+      assert.equal(m443Rec.statusText, 'Listening…');
+      assert.ok(Math.abs(m443Rec.cancel.left - m443Empty.cancel.left) < 0.5, '443 Cancel X shift');
+      assert.ok(Math.abs(m443Rec.mic.left - m443Empty.mic.left) < 0.5, '443 Mic X shift');
+      assert.ok(Math.abs(m443Rec.send.left - m443Empty.send.left) < 0.5, '443 Send X shift');
+      assert.ok(m443Rec.footerOverflow <= 0 && m443Rec.surfaceOverflow <= 0 && m443Rec.docOverflow <= 0);
+      await saveShot('feedback_443_listening_text.png');
+
+      // Soft-keyboard inset (320px) keeps footer actions visible above keyboard with 0px overflow.
+      await h.evalJs(`(async () => {
+        document.documentElement.style.setProperty('--imp-inset-kb', '320px');
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      })()`);
+      const m443Kb = await measureFb();
+      assert.ok(m443Kb.footerOverflow <= 0 && m443Kb.surfaceOverflow <= 0 && m443Kb.docOverflow <= 0);
+      assert.ok(m443Kb.surfaceBottom <= 862 - 320 + 1, `dialog bottom ${m443Kb.surfaceBottom} exceeded keyboard inset`);
+      assert.ok(m443Kb.send.bottom <= m443Kb.surfaceBottom, 'send button clipped below dialog surface');
+      await saveShot('feedback_443_kb_listening.png');
+      await h.evalJs(`(async () => {
+        document.documentElement.style.removeProperty('--imp-inset-kb');
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      })()`);
+
+      // 3. Narrow phone 375x812 while listening with text: >=44x44 targets, no row wrap, 0px X shift, 0px overflow.
+      await setVp(375, 812, true, 2);
+      const m375Rec = await measureFb();
+      for (const [name, b] of [['cancel', m375Rec.cancel], ['mic', m375Rec.mic], ['send', m375Rec.send]] as const) {
+        assert.ok(b.w >= 44 && b.h >= 44, `375 ${name} touch target < 44px: ${b.w}x${b.h}`);
+      }
+      assert.ok(m375Rec.footerOverflow <= 0 && m375Rec.surfaceOverflow <= 0 && m375Rec.docOverflow <= 0);
+      assert.ok(
+        m375Rec.cancel.left >= m375Rec.startRight - 0.5,
+        `375 actions must stay pinned right of footer-start (${m375Rec.cancel.left} < ${m375Rec.startRight})`,
+      );
+      assert.ok(m375Rec.send.right <= m375Rec.surfaceRight);
+      await saveShot('feedback_375_listening_text.png');
+      await h.evalJs(`(async () => {
+        document.querySelector('#workbench-feedback-dialog [data-part="mic"]').click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      })()`);
+      const m375Idle = await measureFb();
+      assert.equal(m375Idle.metaHidden, true);
+      assert.ok(Math.abs(m375Rec.cancel.left - m375Idle.cancel.left) < 0.5, '375 Cancel X shift');
+      assert.ok(Math.abs(m375Rec.mic.left - m375Idle.mic.left) < 0.5, '375 Mic X shift');
+      assert.ok(Math.abs(m375Rec.send.left - m375Idle.send.left) < 0.5, '375 Send X shift');
+      await h.evalJs(`(async () => {
+        document.querySelector('#workbench-feedback-dialog [data-part="mic"]').click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      })()`);
+
+      // Expand screenshot, add annotation, open nested zoomPopover -> 1st Escape closes popover only,
+      // 2nd Escape cancels dictation keeping modal + text + annotation intact.
+      await setVp(443, 862, true, 2);
+      await h.evalJs(`(async () => {
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        dlg.querySelector('[data-action="toggle-screenshot"]').click();
+        let annot = null;
+        for (let i = 0; i < 100; i++) {
+          annot = dlg.querySelector('imp-canvas-annotator');
+          if (annot && annot.naturalWidth > 0) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        if (!annot || !annot.naturalWidth) throw new Error('annotator failed to load');
+        annot.addShape({ kind: 'box', x: 20, y: 20, w: 80, h: 50, color: 'red' });
+        dlg.querySelector('.imp-wb-fb-zoom-toggle').click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        if (!dlg.querySelector('.imp-wb-fb-zoom-popover')?.open) throw new Error('zoomPopover did not open');
+      })()`);
+      await pressKey('Escape', 'Escape', 27);
+      const afterPopEsc = await h.evalJs<{ popOpen: boolean; dlgOpen: boolean; rec: string | null }>(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        return {
+          popOpen: Boolean(dlg.querySelector('.imp-wb-fb-zoom-popover')?.open),
+          dlgOpen: Boolean(dlg.open),
+          rec: dlg.querySelector('[data-part="mic"]').getAttribute('data-recording'),
+        };
+      })()`);
+      assert.deepEqual(afterPopEsc, { popOpen: false, dlgOpen: true, rec: 'true' });
+
+      await pressKey('Escape', 'Escape', 27);
+      const afterDictEsc = await h.evalJs<{ dlgOpen: boolean; rec: string | null; sum: string; shapes: number; aborted: boolean }>(`(async () => {
+        await new Promise((r) => requestAnimationFrame(r));
+        const dlg = document.querySelector('#workbench-feedback-dialog');
+        const last = window.__fakeSpeechInstances.at(-1);
+        return {
+          dlgOpen: Boolean(dlg.open),
+          rec: dlg.querySelector('[data-part="mic"]').getAttribute('data-recording'),
+          sum: dlg.querySelector('imp-input[aria-label="Summary"]').value,
+          shapes: dlg.querySelector('imp-canvas-annotator')?.annotations?.length ?? 0,
+          aborted: Boolean(last?.aborted),
+        };
+      })()`);
+      assert.deepEqual(afterDictEsc, { dlgOpen: true, rec: 'false', sum: 'Mobile voice note', shapes: 1, aborted: true });
+
+      // 4. Hot-disable via PATCH /api/settings while recording aborts & hides mic; reload omits mic cleanly.
+      await h.evalJs(`document.querySelector('#workbench-feedback-dialog [data-part="mic"]').click()`);
+      const snapOff = (await (await fetch(`${h.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
+      const resOff = await fetch(`${h.baseUrl}/api/settings`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          baseHash: snapOff.file.baseHash,
+          ops: [{ op: 'set', path: 'plugins.speech2text.enabled', value: false }],
+        }),
+      });
+      assert.equal(resOff.status, 200);
+      const hotOff = await h.evalJs<{ aborted: boolean; cancelLabel: string | null }>(`(async () => {
+        for (let i = 0; i < 60; i++) {
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          const mic = dlg?.querySelector('[data-part="mic"]');
+          if (mic && mic.hidden) {
+            return {
+              aborted: Boolean(window.__fakeSpeechInstances.at(-1)?.aborted),
+              cancelLabel: dlg.querySelector('[data-part="cancel"]').getAttribute('aria-label'),
+            };
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error('Feedback mic did not hide after disabling speech2text');
+      })()`);
+      assert.deepEqual(hotOff, { aborted: true, cancelLabel: 'Cancel feedback' });
+
+      // Keyboard Enter on idle Cancel closes Feedback modal cleanly.
+      await h.evalJs(`document.querySelector('#workbench-feedback-dialog [data-part="cancel"]').focus()`);
+      await pressKey('Enter', 'Enter', 13);
+      await waitFeedbackClosed();
+
+      // Fresh load with speech2text disabled omits the mic button cleanly.
+      await h.cdp.send('Page.navigate', { url: `${h.baseUrl}/` });
+      await h.evalJs(`(async () => {
+        for (let i = 0; i < 120; i++) {
+          if (document.querySelector('#imp-wb-feedback-btn') && document.querySelector('imp-omnibox [data-part="send"]')) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      })()`);
+      await openFeedback();
+      const mDisabled = await measureFb();
+      assert.equal(mDisabled.mic.display, 'none');
+      assert.equal(mDisabled.cancel.icon, 'x');
+      assert.equal(mDisabled.send.icon, 'arrow-up');
+      assert.ok(mDisabled.footerOverflow <= 0 && mDisabled.surfaceOverflow <= 0);
+      await saveShot('feedback_443_s2t_disabled.png');
+      await h.evalJs(`document.querySelector('#workbench-feedback-dialog [data-part="cancel"]').click()`);
+      await waitFeedbackClosed();
+
+      // Restore speech2text.enabled = true.
+      const snapOn = (await (await fetch(`${h.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
+      const resOn = await fetch(`${h.baseUrl}/api/settings`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          baseHash: snapOn.file.baseHash,
+          ops: [{ op: 'set', path: 'plugins.speech2text.enabled', value: true }],
+        }),
+      });
+      assert.equal(resOn.status, 200);
+
+      assert.deepEqual(h.pageErrors, [], `unexpected page errors: ${h.pageErrors.join('; ')}`);
+      assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
+      assert.deepEqual(badHttp, [], `unexpected HTTP >= 400: ${JSON.stringify(badHttp)}`);
+    } finally {
+      interceptFb = false;
+      offFetch();
+      offConsole();
+      offNet();
+      await h.cdp.send('Fetch.disable').catch(() => {});
+    }
   });
 });

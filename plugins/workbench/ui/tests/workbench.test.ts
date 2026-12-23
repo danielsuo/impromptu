@@ -1,4 +1,4 @@
-// W2 (task-6135) Node unit & structural verification for plugins/workbench/ui (`todo/WORKBENCH.md` §§1-3.4, §6.2 #1-#4, #6d/e).
+// W2 (task-6135) Node unit & structural verification for plugins/workbench/ui (`specs/workbench.md` §§1-3.4, §6.2 #1-#4, #6d/e).
 // Covers: URL/deep-link parser & serializer, deterministic Omni/Thread target & per-target draft store + LRU + persistence,
 // code-fence & inline-code @mention exclusion, offline FIFO message outbox with clientOpId deduplication, strict 2-shortcut
 // default keymap (Linux/Win Ctrl + macOS Cmd) + live [ui.shortcuts].bindings override/unbind/reset, topbar <=2 slot cap,
@@ -6,6 +6,7 @@
 // architectural hygiene (0 Shadow DOM, 0 innerHTML/eval/any/@ts-*, 0 cross-plugin imports, 0 raw CSS colors, 0 inline style attrs).
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { dirname, extname, resolve } from 'node:path';
@@ -50,10 +51,12 @@ const [
   keyMod,
   wb,
   shellMod,
+  feedbackMod,
 ] = await Promise.all([
   import('@imp/core/key'),
   import('../index.ts'),
   import('../shell.ts'),
+  import('../feedback.ts'),
 ]);
 
 const { createKeyEngine } = keyMod;
@@ -98,13 +101,15 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(def.view, 'chat');
     assert.equal(def.thread, '');
     assert.equal(def.tab, '');
+    assert.equal(def.window, '');
 
-    // Bare ?view=quota leaves tab empty (never fabricating tab='models') so models.quota can
-    // select its capability-driven default (e.g. Slots when shared-slot buckets exist), while
-    // explicit tab=models / tab=all / tab=slots round-trip verbatim.
+    // Bare ?view=quota leaves tab and window empty (never fabricating tab='models' or window='24h')
+    // so models.quota owns its defaults (Slots when shared-slot buckets exist, 5m window), while
+    // explicit tab and window params round-trip verbatim.
     const bareQuota = wb.parseWorkbenchParams(new URLSearchParams('?view=quota&channel=imp%3A%3Aflywheel'));
     assert.equal(bareQuota.view, 'quota');
     assert.equal(bareQuota.tab, '');
+    assert.equal(bareQuota.window, '');
     assert.equal(bareQuota.channel, 'imp::flywheel');
     assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), bareQuota).toString(), 'view=quota&channel=imp%3A%3Aflywheel');
     for (const explicitTab of ['models', 'all', 'slots', 'guardrails']) {
@@ -112,6 +117,16 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(parsed.tab, explicitTab);
       assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), parsed).get('tab'), explicitTab);
     }
+    for (const explicitWin of ['5m', '1h', '6h', '24h', '7d']) {
+      const parsed = wb.parseWorkbenchParams(new URLSearchParams(`?view=quota&window=${explicitWin}`));
+      assert.equal(parsed.window, explicitWin);
+      assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), parsed).get('window'), explicitWin);
+    }
+    const clearedWin = wb.serializeWorkbenchParams(
+      new URLSearchParams('view=quota&window=6h'),
+      { ...bareQuota, window: '' },
+    );
+    assert.equal(clearedWin.has('window'), false);
 
     const rich = wb.parseWorkbenchParams(
       new URLSearchParams(
@@ -141,6 +156,11 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
 
     // ?view=agents&agent=<name> deep-link round-trips cleanly and omits empty agent (task-6315).
     const ad = wb.parseWorkbenchParams(new URLSearchParams('?view=agents&agent=worker1&status=working'));
+    const cf = wb.parseWorkbenchParams(new URLSearchParams('?q=%40worker&filter=unread,working'));
+    assert.equal(cf.q, '@worker');
+    assert.equal(cf.filter, 'unread,working');
+    assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), cf).get('filter'), 'unread,working');
+    assert.equal(wb.serializeWorkbenchParams(new URLSearchParams('filter=unread'), { ...cf, filter: '' }).has('filter'), false);
     assert.equal(ad.view, 'agents');
     assert.equal(ad.agent, 'worker1');
     assert.equal(ad.status, 'working');
@@ -152,11 +172,21 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(adCleared.has('agent'), false);
     assert.equal(adCleared.get('status'), 'working');
 
+    // ?view=agents&human=<id> deep-link round-trips cleanly and omits empty human (task-138).
+    const hp = wb.parseWorkbenchParams(new URLSearchParams('?view=agents&human=alice'));
+    assert.equal(hp.view, 'agents');
+    assert.equal(hp.human, 'alice');
+    assert.equal(hp.agent, '');
+    const hpSer = wb.serializeWorkbenchParams(new URLSearchParams(), hp);
+    assert.equal(hpSer.toString(), 'view=agents&human=alice');
+    assert.equal(wb.serializeWorkbenchParams(hpSer, { ...hp, human: '' }).has('human'), false);
+
     // Invalid view falls back to default (or configured default_view) without throwing.
     const bad = wb.parseWorkbenchParams(new URLSearchParams('?layout=mvp&view=channels'));
     assert.equal(bad.view, 'chat');
     assert.equal(wb.parseWorkbenchParams(new URLSearchParams('?layout=mvp'), 'quota').view, 'quota');
     assert.equal(wb.isWorkbenchViewId('chat'), true);
+    assert.equal(wb.isWorkbenchViewId('tasks'), true);
     assert.equal(wb.isWorkbenchViewId('quota'), true);
     assert.equal(wb.isWorkbenchViewId('agents'), true);
     assert.equal(wb.isWorkbenchViewId('settings'), true);
@@ -462,14 +492,29 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.deepEqual(bootNoViewer.messages.map((m) => m.author), ['lead', 'user', 'alice', 'cron']);
   });
 
-  it('4. replays offline FIFO MessageOutbox in strict order with stable clientOpId and 0 duplicates (§6.2 #3)', async () => {
-    let saved: readonly import('../index.ts').OutboxRecord[] = [];
-    const persistence: import('../index.ts').OutboxPersistence = {
-      loadSync: () => [...saved],
-      save: (records) => {
-        saved = [...records];
-      },
-    };
+  it('4. replays offline FIFO reply.send via unified ui/core outbox with stable clientOpId and 0 duplicates (§6.2 #3)', async () => {
+    const [{ createState }, { createMemoryTransport }] = await Promise.all([
+      import('@imp/core/state'),
+      import('@imp/core/transports/memory'),
+    ]);
+    let saved: readonly import('@imp/core/state').OutboxEntry[] = [];
+    const makeStorage = (): import('@imp/core/state').StateStorage => ({
+      load: async () => ({
+        meta: null,
+        nodes: [],
+        rows: [],
+        edges: [],
+        outbox: structuredClone([...saved]),
+        localPersisted: {},
+      }),
+      loadOutbox: async () => structuredClone([...saved]),
+      saveCheckpoint: async () => {},
+      saveOutbox: async (entries) => { saved = structuredClone([...entries]); },
+      saveLocal: async () => {},
+      clearRemoteCache: async () => {},
+      purge: async () => { saved = []; },
+      close: () => {},
+    });
 
     let online = false;
     let commitAttempts = 0;
@@ -489,16 +534,30 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       return { ok: true, messageId: `msg-${committed.length}` };
     };
 
-    const outbox = wb.createMessageOutbox({ persistence, commit, retryMs: 10 });
-    outbox.setOffline(true);
-    void outbox.enqueue({
+    const tr1 = createMemoryTransport();
+    tr1.setFaults({ offline: true });
+    const st1 = createState({
+      storeId: 'default',
+      instanceId: 'inst_wb_t4',
+      principalHash: 'p4',
+      transport: tr1,
+      storage: makeStorage(),
+      channelFactory: null,
+      retryBaseMs: 10,
+    });
+    st1.registerActionExecutor(
+      wb.ACTION_REPLY_SEND,
+      wb.createReplySendExecutor({ commit, getLastSeq: () => st1.sync.peek().lastSeq }),
+    );
+    await st1.ready;
+    await wb.enqueueReplySend(st1, {
       clientOpId: 'op-1',
       target: { kind: 'omni' },
       body: 'first offline',
       mentions: [],
       attachments: [],
     });
-    void outbox.enqueue({
+    await wb.enqueueReplySend(st1, {
       clientOpId: 'op-2',
       target: { kind: 'thread', threadId: 'msg-42', shortId: '42' },
       body: 'second offline',
@@ -506,31 +565,51 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       attachments: [],
     });
     assert.deepEqual(
-      outbox.items.value.map((r) => r.clientOpId),
+      wb.projectReplyOutbox(st1.outbox.value).map((r) => r.clientOpId),
       ['op-1', 'op-2'],
     );
 
-    // Explicit `setOffline(true)` must suppress retry timers and retain FIFO persistence.
+    // Offline phase suppresses drain/retry and retains FIFO persistence.
     await new Promise((r) => setTimeout(r, 35));
-    await outbox.flush();
+    st1.retryNow();
+    await new Promise((r) => setTimeout(r, 20));
     assert.equal(commitAttempts, 0);
     assert.equal(committed.length, 0);
-    assert.equal(outbox.items.value.length, 2);
+    assert.equal(st1.outbox.value.length, 2);
     assert.equal(saved.length, 2);
-    outbox.dispose();
+    st1.dispose();
 
-    // Reconnect (including simulated restart hydrating from persistence) drains in exact order with 0 duplicates.
+    // Reconnect (simulated restart hydrating from persistence) drains in exact order with 0 duplicates.
     online = true;
-    const restarted = wb.createMessageOutbox({ persistence, commit });
-    assert.equal(restarted.items.value.length, 2);
-    await Promise.all([restarted.flush(), restarted.flush()]);
+    const tr2 = createMemoryTransport();
+    const st2 = createState({
+      storeId: 'default',
+      instanceId: 'inst_wb_t4',
+      principalHash: 'p4',
+      transport: tr2,
+      storage: makeStorage(),
+      channelFactory: null,
+      retryBaseMs: 10,
+    });
+    st2.registerActionExecutor(
+      wb.ACTION_REPLY_SEND,
+      wb.createReplySendExecutor({ commit, getLastSeq: () => st2.sync.peek().lastSeq }),
+    );
+    await st2.ready;
+    st2.retryNow();
+    st2.retryNow();
+    const dl = Date.now() + 2_000;
+    while (Date.now() < dl && (st2.outbox.value.length > 0 || saved.length > 0)) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
     assert.deepEqual(committed, [
       { clientOpId: 'op-1', text: 'first offline', threadId: null },
       { clientOpId: 'op-2', text: 'second offline', threadId: 'msg-42' },
     ]);
-    assert.equal(restarted.items.value.length, 0);
+    assert.equal(commitAttempts, 2);
+    assert.equal(st2.outbox.value.length, 0);
     assert.equal(saved.length, 0);
-    restarted.dispose();
+    st2.dispose();
   });
 
   it('5. enforces strict 2-shortcut default keymap (Linux/Win + macOS) and live [ui.shortcuts].bindings override/unbind/reset (§6.2 #2)', () => {
@@ -826,7 +905,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
   it('7. passes static architectural hygiene gates across plugins/workbench/ui/*.{ts,css} & default.layout.json', () => {
     const tsFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.ts')).sort();
     const cssFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.css')).sort();
-    assert.deepEqual(tsFiles, ['boot.ts', 'bottombar.ts', 'feedback.ts', 'index.ts', 'omnibox.ts', 'settings.ts', 'shell.ts', 'topbar.ts']);
+    assert.deepEqual(tsFiles, ['boot.ts', 'bottombar.ts', 'feedback.ts', 'index.ts', 'ios_shell_warm.ts', 'offline_cache.ts', 'omnibox.ts', 'settings.ts', 'shell.ts', 'topbar.ts']);
     assert.deepEqual(cssFiles, ['bottombar.css', 'feedback.css', 'omnibox.css', 'settings.css', 'shell.css', 'topbar.css']);
 
     for (const file of tsFiles) {
@@ -856,6 +935,14 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(/\brgba?\s*\(|\bhsla?\s*\(/.test(css), false, `${file}: forbidden raw rgb/hsl color (use --imp-* tokens)`);
       assert.equal(/!important/.test(css), false, `${file}: forbidden !important`);
     }
+
+    const defaultLayout = JSON.parse(readFileSync(resolve(WB_UI, 'layouts/default.layout.json'), 'utf8')) as {
+      document: { params: Record<string, { default: string; url: boolean }> };
+    };
+    assert.equal(defaultLayout.document.params['channel']?.default, '');
+    assert.equal(defaultLayout.document.params['channel']?.url, true);
+    assert.equal(defaultLayout.document.params['tab']?.default, '');
+    assert.equal(defaultLayout.document.params['window']?.default, '');
 
     // Verify ui/dist/asset_manifest.json remains 100% free of plugin assets.
     const manifest = JSON.parse(readFileSync(resolve(REPO_ROOT, 'ui/dist/asset_manifest.json'), 'utf8')) as {
@@ -1493,7 +1580,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.match(shellSrc, /hasDetailRoute/);
     assert.match(shellSrc, /p\.view === 'quota' && \(p\.focus\.length > 0 \|\| p\.pool\.length > 0 \|\| p\.model\.length > 0\)/);
     assert.match(shellSrc, /p\.view === 'settings' && p\.section\.length > 0/);
-    assert.match(agentsCss, /@media\s*\(max-width:\s*47\.99rem\)[\s\S]*?:scope\[data-mode='detail'\][\s\S]*?padding-block-start:\s*var\(--imp-space-2\)/);
+    assert.match(agentsCss, /@media\s*\(max-width:\s*47\.99rem\)[\s\S]*?\.swarm-agent-detail > imp-stack\s*\{[^}]*padding-block-start:\s*var\(--imp-space-2\)/);
     assert.match(agentsCss, /@media\s*\(max-width:\s*47\.99rem\)[\s\S]*?\.swarm-agent-detail > imp-stack > nav\s*\{\s*display:\s*none;\s*\}/);
     assert.match(agentsPetSrc, /agent:\s*'',\s*\n\s*focus:\s*''/);
     assert.match(quotaCss, /:scope\[data-detail-open='true'\] > :not\(imp-models-quota-drawer\)\s*\{\s*display:\s*none;\s*\}/);
@@ -1501,7 +1588,79 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.match(quotaDrawerSrc, /resolveViewportTier/);
   });
 
-  it('13. builds accessible clickable breadcrumbs for all detail & list routes with stale-override rejection (task-6326)', () => {
+  it('12b. enforces unified full-bleed scroll planes, --imp-surface-2 primary panes, 16px gutters & reserve-bottom clearance (task-218)', () => {
+    const readCss = (rel: string): string =>
+      readFileSync(resolve(REPO_ROOT, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const listCss = readCss('ui/components/list.css');
+    const shellCss = readCss('plugins/workbench/ui/shell.css');
+    const bottombarCss = readCss('plugins/workbench/ui/bottombar.css');
+    const settingsCss = readCss('plugins/workbench/ui/settings.css');
+    const agentsCss = readCss('plugins/swarm/ui/agents.css');
+    const feedCss = readCss('plugins/swarm/ui/feed.css');
+    const threadCss = readCss('plugins/swarm/ui/thread.css');
+    const tasksCss = readCss('plugins/tasks/ui/tasks.css');
+    const flywheelCss = readCss('plugins/flywheel/ui/flywheel.css');
+    const quotaCss = readCss('plugins/models/ui/quota.css');
+
+    // <imp-list> is a chromeless full-bleed scroller matching <imp-scroll>/<imp-feed>.
+    const listScope = /@scope\s*\(imp-list\)\s*\{\s*:scope\s*\{([^}]*)\}/.exec(listCss)?.[1] ?? '';
+    assert.match(listScope, /border:\s*0;/);
+    assert.match(listScope, /background-color:\s*transparent;/);
+    assert.match(listScope, /scrollbar-gutter:\s*stable;/);
+    assert.match(listScope, /scroll-padding-block-end:\s*var\(--imp-reserve-bottom,\s*0px\);/);
+
+    // All 6 primary Workbench panes (no dead #pane-agents) share --imp-surface-2; hidden mobile rail collapses to 0px.
+    assert.doesNotMatch(shellCss, /#pane-agents\b/);
+    assert.match(
+      shellCss,
+      /#pane-feed,\s*#pane-tasks,\s*#flywheel,\s*#quota,\s*#agents,\s*#settings\s*\{\s*background:\s*var\(--imp-surface-2\);\s*\}/,
+    );
+    assert.match(shellCss, /\.imp-wb-views \.imp-wb-slot > \*\s*\{[^}]*inline-size:\s*100%;[^}]*block-size:\s*100%;/s);
+    assert.match(shellCss, /#pane-thread \.imp-wb-slot > \*\s*\{\s*border-inline-start:\s*0;\s*\}/);
+    assert.match(
+      shellCss,
+      /\.imp-wb-chat-split\[data-mobile-thread='true'\] > #pane-thread,\s*\.imp-wb-tasks-split\[data-mobile-task='true'\] > #pane-task-detail\s*\{[^}]*background:\s*var\(--imp-surface-2\);/s,
+    );
+    assert.match(bottombarCss, /#pane-rail\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+
+    // .swarm-agents has zero outer padding/gap boxing its <imp-list> or <imp-scroll>.
+    const agentsScope = /@scope\s*\(\.swarm-agents\)\s*\{\s*:scope\s*\{([^}]*)\}/.exec(agentsCss)?.[1] ?? '';
+    assert.doesNotMatch(agentsScope, /\bpadding(?:-[a-z-]+)?\s*:/);
+    assert.doesNotMatch(agentsScope, /\bgap\s*:/);
+    assert.doesNotMatch(agentsCss, /@media\s*\(max-width:\s*47\.99rem\)\s*\{[^}]*:scope\s*\{\s*padding:/);
+    assert.match(agentsCss, /\.swarm-agents-list\s*\{[^}]*padding:\s*var\(--imp-space-1\)\s+0\s+calc\(var\(--imp-space-6\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
+    assert.match(agentsCss, /\.swarm-agent-detail > imp-stack\s*\{[^}]*padding:\s*var\(--imp-space-3\)\s+var\(--imp-space-4\)\s+calc\(var\(--imp-space-6\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
+
+    // Unpadded-parent state cards keep >= 16px inline margin on narrow screens.
+    for (const [label, css] of [['feed', feedCss], ['thread', threadCss], ['agents', agentsCss]] as const) {
+      assert.match(css, /:scope > imp-state-card\s*\{[^}]*max-inline-size:\s*calc\(100%\s*-\s*var\(--imp-space-8\)\);/, label);
+    }
+
+    // Settings, Tasks, Flywheel, and Quota share full-bleed scrollers, --imp-surface-2, 16px gutters, and --imp-reserve-bottom.
+    const settingsHeadInner = /\.imp-wb-settings-head-inner\s*\{([^}]*)\}/.exec(settingsCss)?.[1] ?? '';
+    const settingsBody = /\.imp-wb-settings-body\s*\{([^}]*)\}/.exec(settingsCss)?.[1] ?? '';
+    assert.match(settingsHeadInner, /max-inline-size:\s*52rem;/);
+    assert.match(settingsHeadInner, /padding:\s*var\(--imp-space-2\)\s+var\(--imp-space-4\);/);
+    assert.match(settingsBody, /max-inline-size:\s*52rem;/);
+    assert.match(settingsBody, /padding:\s*var\(--imp-space-3\)\s+var\(--imp-space-4\)\s+calc\(var\(--imp-space-6\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
+
+    assert.match(tasksCss, /\.imp-tasks-scroll\s*\{[^}]*scrollbar-gutter:\s*stable;[^}]*padding:\s*var\(--imp-space-3\)\s+var\(--imp-space-4\)\s+calc\(var\(--imp-space-6\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/s);
+    assert.match(tasksCss, /\.imp-tasks-empty-state\s*\{[^}]*margin:\s*auto;[^}]*border:\s*var\(--imp-border-width\)\s+solid\s+var\(--imp-border-subtle\);/s);
+    assert.doesNotMatch(tasksCss, /\.imp-tasks-achieved\s*\{[^}]*background:/);
+
+    assert.match(flywheelCss, /\.fw-scroll\s*\{[^}]*scrollbar-gutter:\s*stable;[^}]*scroll-padding-block-end:[^;]*var\(--imp-reserve-bottom,\s*0px\)/s);
+    assert.match(flywheelCss, /\.fw-wrap\s*\{[^}]*max-inline-size:\s*75rem;[^}]*padding:\s*var\(--imp-space-3\)\s+var\(--imp-space-4\)\s+calc\(var\(--imp-space-6\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/s);
+
+    const quotaScope = /@scope\s*\(imp-models-quota-view\)[^{]*\{\s*:scope\s*\{([^}]*)\}/.exec(quotaCss)?.[1] ?? '';
+    assert.match(quotaScope, /max-inline-size:\s*100%;/);
+    assert.match(quotaScope, /background-color:\s*var\(--imp-surface-2\);/);
+    assert.match(quotaScope, /var\(--imp-reserve-bottom,\s*0px\)/);
+    assert.doesNotMatch(quotaScope, /--imp-inset-bottom/);
+    assert.match(quotaCss, /:scope:not\(imp-shell \*\)\s*\{[^}]*--imp-inset-bottom/);
+    assert.match(quotaCss, /:scope > :not\(imp-models-quota-drawer\)\s*\{[^}]*max-inline-size:\s*calc\(75rem\s*-\s*var\(--imp-space-8\)\);/);
+  });
+
+  it('13. builds accessible clickable breadcrumbs for all detail & list routes with stale-override rejection (task-6326)', async () => {
     const popped: wb.WorkbenchViewId[] = [];
     const patched: Array<Partial<wb.WorkbenchParams>> = [];
     const actions = {
@@ -1512,7 +1671,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       Object.freeze({ ...wb.DEFAULT_WORKBENCH_PARAMS, ...patch });
 
     // List views emit single-segment captions with zero parent button.
-    for (const [view, label] of [['chat', 'Chat'], ['quota', 'Quota'], ['agents', 'Agents'], ['settings', 'Settings']] as const) {
+    for (const [view, label] of [['chat', 'Chat'], ['tasks', 'Tasks'], ['quota', 'Quota'], ['agents', 'Agents'], ['settings', 'Settings']] as const) {
       const crumbs = wb.buildWorkbenchBreadcrumbs(mk({ view }), {}, null, actions);
       assert.equal(crumbs.length, 1);
       assert.equal(crumbs[0]!.label, label);
@@ -1532,6 +1691,27 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       actions,
     );
     assert.deepEqual(staleAgent.map((c) => c.label), ['Agents', '@worker2']);
+
+    // Human profile: Profile > @<id>, rejects colliding agent override, accepts human: alias override, suppresses agent prefill.
+    const humanCrumbs = wb.buildWorkbenchBreadcrumbs(
+      mk({ view: 'agents', human: 'human:alice' }),
+      { agents: { view: 'agents', keys: ['alice', '@alice'], segments: [{ label: '@stale-agent' }] } },
+      null,
+      actions,
+    );
+    assert.deepEqual(humanCrumbs.map((c) => c.label), ['Profile', '@alice']);
+    humanCrumbs[0]!.onActivate?.();
+    assert.deepEqual(popped, ['agents', 'agents']);
+    const humanAlias = wb.buildWorkbenchBreadcrumbs(
+      mk({ view: 'agents', human: 'owner' }),
+      { agents: { view: 'agents', keys: ['human:alex', 'human:owner'], segments: [{ label: '@alex' }] } },
+      null,
+      actions,
+    );
+    assert.deepEqual(humanAlias.map((c) => c.label), ['Profile', '@alex']);
+    const omni = await import('../omnibox.ts');
+    assert.equal(omni.resolveAgentMentionPrefill('human:alice'), '');
+    assert.equal(omni.resolveAgentMentionPrefill('lead'), '@lead ');
 
     // Quota detail: resolves human displayName + 3-segment Pool -> Model breadcrumb with middle patch action.
     const quotaCrumbs = wb.buildWorkbenchBreadcrumbs(
@@ -1578,7 +1758,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const secCrumbs = wb.buildWorkbenchBreadcrumbs(mk({ view: 'settings', section: 'models' }), {}, snap, actions);
     assert.deepEqual(secCrumbs.map((c) => c.label), ['Settings', 'Models & Providers']);
     secCrumbs[0]!.onActivate?.();
-    assert.deepEqual(popped, ['agents', 'settings']);
+    assert.deepEqual(popped, ['agents', 'agents', 'settings']);
 
     // Multi-channel Chat breadcrumbs: `Chat > main`, `Chat > imp::flywheel`, and
     // `Chat > imp::flywheel > <thread>` (middle segment returns to `imp::flywheel`, root to `main`).
@@ -1590,6 +1770,61 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       actions,
     );
     assert.deepEqual(mainChCrumbs.map((c) => c.label), ['Chat', 'main']);
+    const badgedChCrumbs = wb.buildWorkbenchBreadcrumbs(
+      mk({ view: 'chat', channel: '' }),
+      { chat: { view: 'chat', keys: ['channel:main'], segments: [{ label: 'main', badge: 4.7 }] } },
+      null,
+      actions,
+    );
+    assert.equal(badgedChCrumbs[1]!.badge, 4);
+    const zeroBadged = wb.buildWorkbenchBreadcrumbs(
+      mk({ view: 'chat', channel: '' }),
+      { chat: { view: 'chat', keys: ['channel:main'], segments: [{ label: 'main', badge: 0 }] } },
+      null,
+      actions,
+    );
+    assert.equal(zeroBadged[1]!.badge, undefined);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeCount: 3.9 })?.badgeCount, 3);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeCount: 0 })?.badgeCount, undefined);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeCount: 3, mentionBadgeCount: 9 })?.mentionBadgeCount, 3);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeCount: 3, mentionBadgeCount: 1.8 })?.mentionBadgeCount, 1);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeCount: 0, mentionBadgeCount: 2 })?.mentionBadgeCount, undefined);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, indicatorCount: 4, indicatorMentions: 7 })?.indicatorMentions, 4);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, indicatorCount: 0, indicatorMentions: 2 })?.indicatorMentions, undefined);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, indicatorCount: 4, indicatorMentions: -1 })?.indicatorMentions, undefined);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, pressed: true })?.pressed, true);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, pressed: false })?.pressed, false);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, pressed: 'true' })?.pressed, undefined);
+
+    const leafToggle = wb.parseWorkbenchViewAction({
+      onActivate: () => {},
+      pressed: false,
+      ariaLabel: 'main, filter unread',
+      title: 'main · Filter unread',
+      focusKey: 'swarm-channel-unread',
+    })!;
+    const actionLeafCrumbs = wb.buildWorkbenchBreadcrumbs(
+      mk({ view: 'chat', channel: '' }),
+      { chat: { view: 'chat', keys: ['channel:main'], segments: [{ label: 'main', action: leafToggle }] } },
+      null,
+      actions,
+    );
+    assert.equal(actionLeafCrumbs[1]!.action, leafToggle, 'leaf segment forwards validated action');
+    const midActionCrumbs = wb.buildWorkbenchBreadcrumbs(
+      mk({ view: 'chat', channel: '', thread: 't1' }),
+      {
+        chat: {
+          view: 'chat',
+          keys: ['t1'],
+          segments: [{ label: 'main', patch: { channel: '', thread: '' }, action: leafToggle }, { label: 'Thread 1' }],
+        },
+      },
+      null,
+      actions,
+    );
+    assert.equal(midActionCrumbs[1]!.action, undefined, 'non-leaf ancestor ignores leaf action');
+    assert.equal(typeof midActionCrumbs[1]!.onActivate, 'function', 'non-leaf ancestor keeps patch navigation');
+    assert.equal(midActionCrumbs[2]!.action, undefined, 'plain thread leaf stays non-interactive');
 
     const pluginChCrumbs = wb.buildWorkbenchBreadcrumbs(
       mk({ view: 'chat', channel: 'imp::flywheel' }),
@@ -1600,6 +1835,15 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.deepEqual(pluginChCrumbs.map((c) => c.label), ['Chat', 'imp::flywheel']);
     pluginChCrumbs[0]!.onActivate?.();
     assert.deepEqual(patched, [{ channel: '', thread: '' }]);
+
+    // Fallback channel breadcrumb avoids flashing bare `Chat` while an override is still stale/pending.
+    const pendingChCrumbs = wb.buildWorkbenchBreadcrumbs(
+      mk({ view: 'chat', channel: 'design' }),
+      { chat: { view: 'chat', keys: ['channel:main'], segments: [{ label: 'main' }] } },
+      null,
+      actions,
+    );
+    assert.deepEqual(pendingChCrumbs.map((c) => c.label), ['Chat', 'design']);
 
     const pluginThreadCrumbs = wb.buildWorkbenchBreadcrumbs(
       mk({ view: 'chat', channel: 'imp::flywheel', thread: 'msg-fw-1' }),
@@ -1945,6 +2189,14 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(touch.cancelAriaLabel, 'Cancel feedback');
     assert.equal(touch.cancelTitle, 'Cancel feedback');
 
+    const dictDesktop = fb.getFeedbackActionAffordances('other', false, true);
+    assert.equal(dictDesktop.cancelAriaLabel, 'Cancel dictation (Escape)');
+    assert.equal(dictDesktop.cancelTitle, 'Cancel dictation (Esc)');
+    assert.equal(dictDesktop.submitAriaLabel, 'Send feedback (Ctrl+Enter)');
+    const dictTouch = fb.getFeedbackActionAffordances('mac', true, true);
+    assert.equal(dictTouch.cancelAriaLabel, 'Cancel dictation');
+    assert.equal(dictTouch.cancelTitle, 'Cancel dictation');
+
     const base = {
       key: 'Enter',
       metaKey: false,
@@ -1972,6 +2224,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const css = readFileSync(resolve(WB_UI, 'feedback.css'), 'utf8');
     assert.equal(css.includes(`@media ${fb.FEEDBACK_TOUCH_ACTIONS_MEDIA}`), true, 'feedback.css must match FEEDBACK_TOUCH_ACTIONS_MEDIA');
     assert.equal(css.includes('imp-wb-fb-submit-ext'), false, 'legacy imp-wb-fb-submit-ext rule should be deleted');
+    assert.equal(css.includes('imp-wb-fb-action-label'), false, 'legacy imp-wb-fb-action-label text-button rule should be deleted');
   });
 
   it('17. renders always-visible icon-only topbar Refresh button with update-ready indicator, SW observer, a11y & double-tap guard (task-18)', async () => {
@@ -2178,6 +2431,34 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(btn2.disabled, true);
     assert.equal(btn2.getAttribute('aria-busy'), 'true');
     ac2.abort();
+
+    // Native switcher.v1 mounts a Switch server button; onReload resolving false clears busy state.
+    const root3 = doc.createElement('div');
+    const ac3 = new AbortController();
+    let switched = 0;
+    wb.mountWorkbenchTopbar(root3 as unknown as HTMLElement, {
+      view: signal('chat'),
+      slots: signal([]),
+      navigateView: () => {},
+      dispatcher: { dispatch: async () => ({ ok: true }) } as unknown as import('@imp/core/dispatch').Dispatcher,
+      onOpenSwitcher: () => { switched += 1; },
+      onReload: async () => false,
+      signal: ac3.signal,
+    });
+    const right3 = root3.children[0]!.children[1]!;
+    const swBtn = right3.children[1]!;
+    const relBtn3 = right3.children[2]!;
+    assert.equal(swBtn.dataset['action'], 'open-instance-switcher');
+    assert.equal(swBtn.getAttribute('aria-label'), 'Switch server');
+    swBtn.fireClick(1);
+    assert.equal(switched, 1);
+    relBtn3.fireClick(1);
+    assert.equal(relBtn3.disabled, true);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(relBtn3.disabled, false);
+    assert.equal(relBtn3.getAttribute('aria-busy'), null);
+    ac3.abort();
 
     // Hot-reload controller clears a server-reported update if server reverts to loadedBuildId,
     // without clearing an independent Service Worker update indicator.
@@ -2781,6 +3062,147 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(right.children.length, 2);
     assert.equal(right.hidden, false);
     assert.equal(bar.children.length, 2);
+
+    // Leaf & depth-1 root-action breadcrumb unread badge updates in place (preserveDom, 99+ cap, hidden at 0).
+    const crumbList = bar.children[0]!.children[0]!;
+    const setCrumbs = (next: readonly import('../topbar.ts').BreadcrumbSegment[]): void => {
+      (breadcrumbs as unknown as { value: readonly import('../topbar.ts').BreadcrumbSegment[] }).value = next;
+    };
+    const rootAct = { onActivate: () => {}, hasPopup: 'dialog' as const, expanded: false, indicator: false, indicatorCount: 0 };
+    setCrumbs([{ label: 'Chat', action: rootAct }, { label: 'main', badge: 1 }]);
+    const leafLi = crumbList.children[1]!;
+    const leafCur = leafLi.children[0]!;
+    const leafBadge = leafLi.children[1]!;
+    assert.equal(leafCur.textContent, 'main');
+    assert.equal(leafBadge.tagName, 'IMP-BADGE');
+    assert.equal(leafBadge.dataset['part'], 'breadcrumb-badge');
+    assert.equal((leafBadge as unknown as { tone: string; variant: string }).tone, 'accent');
+    assert.equal((leafBadge as unknown as { tone: string; variant: string }).variant, 'soft');
+    assert.equal(leafBadge.textContent, '1');
+    assert.equal(leafBadge.getAttribute('aria-label'), '1 unread');
+    assert.equal(leafBadge.hidden, false);
+    setCrumbs([{ label: 'Chat', action: rootAct }, { label: 'main', badge: 120 }]);
+    assert.equal(crumbList.children[1], leafLi, 'leaf li preserved on badge update');
+    assert.equal(leafLi.children[1], leafBadge, 'badge node preserved on badge update');
+    assert.equal(leafBadge.textContent, '99+');
+    assert.equal(leafBadge.getAttribute('aria-label'), '120 unread');
+    // Distinct @mention + remaining unread badges on leaf, depth-1 root, and other-channel indicator (task-197).
+    setCrumbs([
+      { label: 'Chat', action: { ...rootAct, indicator: true, indicatorCount: 3 } },
+      { label: 'main', badge: 5, mentionBadge: 2 },
+    ]);
+    const leafMention = leafLi.children[1]!;
+    assert.equal(leafMention.dataset['part'], 'breadcrumb-mention-badge');
+    assert.equal((leafMention as unknown as { tone: string; variant: string }).tone, 'warn');
+    assert.equal((leafMention as unknown as { tone: string; variant: string }).variant, 'solid');
+    assert.equal(leafMention.textContent, '@2');
+    assert.equal(leafMention.getAttribute('aria-label'), '2 unread mentions');
+    assert.equal(leafLi.children[2], leafBadge, 'unread badge DOM node preserved after mention badge');
+    assert.equal(leafBadge.textContent, '3');
+    assert.equal(leafBadge.getAttribute('aria-label'), '3 other unread');
+    const rootBtn = crumbList.children[0]!.children[0]!;
+    const rootDot = rootBtn.children[1]!;
+    assert.equal(rootDot.hidden, false);
+    assert.equal(rootDot.textContent, '');
+    assert.equal(rootDot.getAttribute('data-kind'), 'unread');
+    assert.equal(rootBtn.getAttribute('data-has-mention-indicator'), null);
+    setCrumbs([
+      { label: 'Chat', action: { ...rootAct, indicator: true, indicatorCount: 3, indicatorMentions: 1 } },
+      { label: 'main', badge: 2, mentionBadge: 2 },
+    ]);
+    assert.equal(leafLi.children[1], leafMention, 'mention badge DOM node preserved');
+    assert.equal(leafMention.textContent, '@2');
+    assert.equal(leafBadge.hidden, true, 'mention-only hides redundant unread pill');
+    assert.equal(rootDot.textContent, '@');
+    assert.equal(rootDot.getAttribute('data-kind'), 'mention');
+    assert.equal(rootBtn.getAttribute('data-indicator-mentions'), '1');
+    assert.notEqual(rootBtn.getAttribute('data-has-mention-indicator'), null);
+    // Standalone thread mentionBadge (when badge is omitted) renders @M without clamping to 0.
+    setCrumbs([{ label: 'Chat', action: rootAct }, { label: 'main', mentionBadge: 1 }]);
+    assert.equal(leafMention.hidden, false);
+    assert.equal(leafMention.textContent, '@1');
+    assert.equal(leafMention.getAttribute('aria-label'), '1 unread mention');
+    assert.equal(leafBadge.hidden, true);
+    assert.equal(rootDot.hidden, true);
+    assert.equal(rootDot.textContent, '');
+    assert.equal(rootDot.getAttribute('data-kind'), null);
+    assert.equal(rootBtn.getAttribute('data-has-mention-indicator'), null);
+    assert.equal(rootBtn.getAttribute('data-indicator-mentions'), null);
+    setCrumbs([{ label: 'Chat', action: rootAct }, { label: 'main' }]);
+    assert.equal(leafMention.hidden, true);
+    assert.equal(leafMention.textContent, '');
+    assert.equal(leafMention.getAttribute('aria-label'), null);
+    assert.equal(leafBadge.hidden, true);
+    assert.equal(leafBadge.textContent, '');
+    assert.equal(leafBadge.getAttribute('aria-label'), null);
+    setCrumbs([{ label: 'Chat', action: { ...rootAct, badgeCount: 2 } }]);
+    const rootLi = crumbList.children[0]!;
+    const rootBadge = rootLi.children.find((c) => c.dataset['part'] === 'breadcrumb-badge')!;
+    assert.equal(rootBadge.textContent, '2');
+    assert.equal(rootBadge.hidden, false);
+    setCrumbs([{ label: 'Chat', action: { ...rootAct, badgeCount: 2, mentionBadgeCount: 1 } }]);
+    const rootMention = rootLi.children.find((c) => c.dataset['part'] === 'breadcrumb-mention-badge')!;
+    assert.equal(rootMention.textContent, '@1');
+    assert.equal(rootBadge.textContent, '1');
+    assert.equal(rootBadge.getAttribute('aria-label'), '1 other unread');
+    setCrumbs([{ label: 'Chat', action: rootAct }, { label: 'main' }]);
+    assert.equal(rootBadge.hidden, true, 'root badge hides when expanding back to depth 2');
+    assert.equal(rootMention.hidden, true, 'root mention badge hides when expanding back to depth 2');
+
+    // Interactive leaf breadcrumb toggle updates aria-pressed/title/callback in place (preserveDom) and stays leaf-only (task-233).
+    const leafCalls: string[] = [];
+    const mkLeafAct = (pressed: boolean, tag: string) => ({
+      onActivate: () => { leafCalls.push(tag); },
+      pressed,
+      ariaLabel: 'main, filter unread',
+      title: pressed ? 'main · Unread filter on' : 'main · Filter unread',
+      focusKey: 'swarm-channel-unread',
+    });
+    setCrumbs([{ label: 'Chat', action: rootAct }, { label: 'main', badge: 2, action: mkLeafAct(false, 'first') }]);
+    const toggleLi = crumbList.children[1]!;
+    const toggleBtn = toggleLi.children[0]!;
+    const toggleBadge = toggleLi.children[1]!;
+    assert.equal(toggleBtn.tagName, 'BUTTON');
+    assert.equal(toggleBtn.type, 'button');
+    assert.equal(toggleBtn.dataset['part'], 'breadcrumb-current');
+    assert.equal(toggleBtn.getAttribute('aria-current'), 'page');
+    assert.equal(toggleBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(toggleBtn.getAttribute('aria-label'), 'main, filter unread');
+    assert.equal(toggleBtn.getAttribute('data-focus-key'), 'swarm-channel-unread');
+    assert.equal(toggleBtn.title, 'main · Filter unread');
+    assert.equal(toggleBtn.textContent, 'main');
+    toggleBtn.fireClick();
+    setCrumbs([{ label: 'Chat', action: rootAct }, { label: 'main', badge: 3, action: mkLeafAct(true, 'second') }]);
+    assert.equal(crumbList.children[1], toggleLi, 'leaf li preserved across pressed toggle');
+    assert.equal(toggleLi.children[0], toggleBtn, 'leaf button preserved across pressed toggle (keeps focus)');
+    assert.equal(toggleLi.children[1], toggleBadge, 'leaf badge preserved across pressed toggle');
+    assert.equal(toggleBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(toggleBtn.title, 'main · Unread filter on');
+    assert.equal(toggleBadge.textContent, '3');
+    toggleBtn.fireClick();
+    assert.deepEqual(leafCalls, ['first', 'second']);
+    // Non-interactive thread leaf and plain view leaf remain <span>; ancestor stays navigation button.
+    let ancestorClicks = 0;
+    setCrumbs([
+      { label: 'Chat', action: rootAct },
+      { label: 'main', onActivate: () => { ancestorClicks++; } },
+      { label: 'Thread A' },
+    ]);
+    assert.equal(crumbList.children[1]!.children[0]!.dataset['part'], 'breadcrumb-ancestor');
+    assert.equal(crumbList.children[1]!.children[0]!.getAttribute('aria-pressed'), null);
+    crumbList.children[1]!.children[0]!.fireClick();
+    assert.equal(ancestorClicks, 1);
+    assert.deepEqual(leafCalls, ['first', 'second']);
+    assert.equal(crumbList.children[2]!.children[0]!.tagName, 'SPAN');
+    // Also works without a root action, and reverts to <span> when cleared.
+    setCrumbs([{ label: 'Chat', onActivate: () => {} }, { label: 'imp::flywheel', action: mkLeafAct(true, 'plain-root') }]);
+    const plainRootLeaf = crumbList.children[1]!.children[0]!;
+    assert.equal(plainRootLeaf.tagName, 'BUTTON');
+    assert.equal(plainRootLeaf.getAttribute('aria-pressed'), 'true');
+    plainRootLeaf.fireClick();
+    assert.deepEqual(leafCalls, ['first', 'second', 'plain-root']);
+    setCrumbs([{ label: 'Settings' }]);
+    assert.equal(crumbList.children[0]!.children[0]!.tagName, 'SPAN');
     ac.abort();
   });
 
@@ -2802,7 +3224,8 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(wb.parseWorkbenchViewUnreadCount(Number.POSITIVE_INFINITY), undefined);
     assert.equal(wb.parseWorkbenchViewUnreadCount('3'), undefined);
 
-    // Shell-level fallback unread tracker: dedupes replays/edits, ignores own/outbound/pinned/other-channel posts, clears cleanly.
+    // Shell-level fallback unread tracker: dedupes replays/edits, counts visible other channels & thread replies,
+    // ignores own/outbound/pinned/hidden-channel posts, and clears per-channel/thread or all cleanly.
     const tracker = wb.createShellUnreadTracker();
     const away = { activeChannel: '', viewerUserName: 'alex', isReadingAtBottom: false };
     const pinned = { activeChannel: '', viewerUserName: 'alex', isReadingAtBottom: true };
@@ -2819,13 +3242,37 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(tracker.observe(mkMsg('m-owner', { author: 'human:owner', text: 'mine' }), away), 1, 'generic human owner ignored');
     tracker.noteOutbound('op-1');
     assert.equal(tracker.observe(mkMsg('m-op', { author: 'agent:relay', text: 'echo', client_op_id: 'op-1' }), away), 1, 'own outbound clientOpId ignored');
-    assert.equal(tracker.observe(mkMsg('m-fw', { author: 'agent:worker', text: 'audit', channel: 'imp::flywheel' }, { tags: ['message', 'channel:imp::flywheel'] }), away), 1, 'inactive plugin channel ignored');
-    assert.equal(tracker.observe(mkMsg('m-empty', { author: 'agent:lead', text: '   ' }), away), 1, 'empty message ignored');
-    assert.equal(tracker.observe(mkMsg('m-pend', { author: 'agent:lead', text: 'wait', pending: true }), away), 1, 'pending message ignored');
-    assert.equal(tracker.observe(mkMsg('m3', { author: 'agent:worker', text: 'new 2' }), away), 2);
-    assert.equal(tracker.observe(mkMsg('m3', { author: 'agent:worker', text: 'new 2' }, { deleted: true }), away), 1, 'deleted message removed');
+    assert.equal(tracker.observe(mkMsg('m-hid', { author: 'agent:worker', text: 'hidden', channel: 'imp::hidden' }, { tags: ['message', 'channel:imp::hidden'] }), { ...away, isChannelVisible: (c) => c !== 'imp::hidden' }), 1, 'hidden plugin channel ignored');
+    assert.equal(tracker.observe(mkMsg('m-fw', { author: 'agent:worker', text: 'audit', channel: 'imp::flywheel' }, { tags: ['message', 'channel:imp::flywheel'] }), { ...pinned, isChannelVisible: () => true }), 2, 'visible non-active channel counted even while pinned on main');
+    assert.equal(tracker.observe(mkMsg('m-rep', { author: 'agent:lead', text: 'reply', reply_to: 'm1' }), pinned), 3, 'unopened thread reply counted while pinned on main');
+    assert.equal(tracker.observe(mkMsg('m-rep-open', { author: 'agent:lead', text: 'live reply', reply_to: 'm1' }), { ...pinned, activeThread: 'm1' }), 3, 'open pinned thread reply is read');
+    assert.equal(tracker.observe(mkMsg('m-empty', { author: 'agent:lead', text: '   ' }), away), 3, 'empty message ignored');
+    assert.equal(tracker.observe(mkMsg('m-pend', { author: 'agent:lead', text: 'wait', pending: true }), away), 3, 'pending message ignored');
+    assert.equal(tracker.observe(mkMsg('m3', { author: 'agent:worker', text: 'new 2' }), away), 4);
+    assert.equal(tracker.observe(mkMsg('m3', { author: 'agent:worker', text: 'new 2' }, { deleted: true }), away), 3, 'deleted message removed');
+    assert.equal(tracker.clearChannel('main'), 2, 'clearing main keeps other-channel and thread-reply unreads');
+    assert.equal(tracker.clearChannel('main', 'm1'), 1, 'opening thread m1 clears its reply unread');
     assert.equal(tracker.clear(), 0);
     assert.equal(tracker.observe(mkMsg('m2', { author: 'agent:lead', text: 'new 1' }), away), 0, 'cleared message stays deduped');
+    assert.equal(tracker.mentionCount, 0);
+
+    // Shell-level fallback mention rollup: excludes code spans/fences, embeds, emails, self, audit, roles, and other humans.
+    tracker.observe(mkMsg('mm-hit', { author: 'agent:lead', text: 'Hey @alex, @alex ready?' }), away);
+    assert.equal(tracker.mentionCount, 1, 'repeated @alex in one message counts once');
+    tracker.observe(mkMsg('mm-to', { author: 'agent:lead', text: 'Heads up', to: ['human:owner'], reply_to: 'm1' }), away);
+    assert.equal(tracker.mentionCount, 2, 'explicit to: human:owner counts as direct mention');
+    tracker.observe(mkMsg('mm-code', { author: 'agent:lead', text: 'Use `@alex`\n```\n@alex\n```\n<html-inline>@alex</html-inline>' }), away);
+    tracker.observe(mkMsg('mm-email', { author: 'agent:lead', text: 'Mail a@alex or @alex@example.com or https://x.test/@alex' }), away);
+    tracker.observe(mkMsg('mm-other', { author: 'agent:lead', text: 'Hi @sam @role:alex @user', to: ['human:sam', 'agent:alex', 'role:lead'] }), away);
+    tracker.observe(mkMsg('mm-audit', { author: 'system', text: 'Ping @alex' }, { tags: ['message', 'audit'] }), away);
+    tracker.observe(mkMsg('mm-self', { author: 'human:alex', text: 'Note to @alex' }), away);
+    assert.equal(tracker.count, 6);
+    assert.equal(tracker.mentionCount, 2);
+    tracker.clearChannel('main');
+    assert.equal(tracker.count, 1);
+    assert.equal(tracker.mentionCount, 1, 'thread reply mention remains until thread is cleared');
+    tracker.clearChannel('main', 'm1');
+    assert.equal(tracker.mentionCount, 0);
 
     // Bottombar DOM contract across mobile bottom row (<600px) and desktop rail (>=600px).
     type Listener = (ev: unknown) => void;
@@ -2900,6 +3347,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const canGoBack = signal(false);
     const unreadMention = signal(false);
     const unreadCount = signal(0);
+    const unreadMentionCount = signal(0);
     const pendingRestartCount = signal(0);
     const keyboardOpen = signal(false);
     const ac = new AbortController();
@@ -2909,6 +3357,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       canGoBack,
       unreadMention,
       unreadCount,
+      unreadMentionCount,
       pendingRestartCount,
       keyboardOpen,
       navigateView: () => {},
@@ -2923,11 +3372,12 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const badge = wrap.children[1]!;
     assert.equal(wrap.className, 'imp-wb-icon-wrap');
     assert.equal(badge.tagName, 'IMP-BADGE');
-    assert.equal(badge.variant, 'solid');
+    assert.equal(badge.variant, 'soft');
     assert.equal(badge.tone, 'accent');
     assert.equal(badge.size, 'sm');
     assert.equal(badge.dataset['corner'], 'top-end');
     assert.equal(badge.dataset['part'], 'count');
+    assert.equal(badge.dataset['kind'], undefined);
     assert.equal(badge.getAttribute('aria-hidden'), 'true');
     assert.equal(badge.hidden, true);
     assert.equal(badge.textContent, '');
@@ -2935,18 +3385,44 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal((mounted.navElement as unknown as FakeEl).parentNode, rail, 'desktop >=600px hosts unified nav in rail');
 
     unreadMention.value = true;
+    assert.equal(pip.hidden, false);
+    assert.equal(pip.dataset['tone'], 'warn');
+    assert.equal(pip.dataset['glyph'], 'diamond');
+    assert.equal(chatBtn.getAttribute('aria-label'), 'Chat \u00b7 unread mention');
     unreadCount.value = 1;
     assert.equal(badge.hidden, false);
     assert.equal(badge.textContent, '1');
+    assert.equal(badge.tone, 'accent');
+    assert.equal(badge.variant, 'soft');
+    assert.equal(badge.dataset['kind'], 'unread');
     assert.equal(pip.hidden, true, 'mention pip stays hidden when numeric unread badge is shown');
     assert.equal(chatBtn.getAttribute('aria-label'), 'Chat \u00b7 1 unread message');
     assert.equal(wrap.children[1], badge, 'badge DOM node preserved in place');
+
+    // Direct @mentions upgrade the same badge node to high-signal warn solid @M with distinct aria-label (task-197).
+    unreadMentionCount.value = 1;
+    assert.equal(badge.textContent, '@1');
+    assert.equal(badge.tone, 'warn');
+    assert.equal(badge.variant, 'solid');
+    assert.equal(badge.dataset['kind'], 'mention');
+    assert.equal(chatBtn.getAttribute('aria-label'), 'Chat \u00b7 1 unread mention');
+    unreadCount.value = 4;
+    assert.equal(badge.textContent, '@1');
+    assert.equal(chatBtn.getAttribute('aria-label'), 'Chat \u00b7 1 unread mention, 3 other unread messages');
+    unreadCount.value = 142;
+    unreadMentionCount.value = 120;
+    assert.equal(badge.textContent, '@99+');
+    assert.equal(chatBtn.getAttribute('aria-label'), 'Chat \u00b7 120 unread mentions, 22 other unread messages');
+    unreadMentionCount.value = 0;
 
     // Remains visible while on Chat if scrolled up (unreadCount > 0), and caps at 99+.
     view.value = 'chat';
     unreadCount.value = 142;
     assert.equal(badge.hidden, false);
     assert.equal(badge.textContent, '99+');
+    assert.equal(badge.tone, 'accent');
+    assert.equal(badge.variant, 'soft');
+    assert.equal(badge.dataset['kind'], 'unread');
     assert.equal(chatBtn.getAttribute('aria-label'), 'Chat \u00b7 142 unread messages');
 
     // Resize to mobile bottom bar preserves the exact same badge node & position contract.
@@ -2958,6 +3434,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     unreadCount.value = 0;
     assert.equal(badge.hidden, true);
     assert.equal(badge.textContent, '');
+    assert.equal(badge.dataset['kind'], undefined);
     assert.equal(chatBtn.getAttribute('aria-label'), 'Chat');
     ac.abort();
 
@@ -3092,7 +3569,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.deepEqual(calls.slice(1), [
       '/api/feed?channel=main&limit=50&before_ts=100&before_id=m-B',
       '/api/feed?thread_root_id=t-1&limit=25',
-      '/api/feed?thread_root_id=missing&limit=50',
+      '/api/feed?thread_root_id=missing&limit=75',
     ]);
   });
 
@@ -3169,5 +3646,2141 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       }),
       null,
     );
+  });
+
+  it('recovers lazy screenshot annotator loads across rotated asset_manifest_hash, transient failures, and errored CSS links', async () => {
+    const { buildAnnotatorAssetUrls, createAnnotatorLoader, ensureAnnotatorStylesheet } = feedbackMod;
+    const h1 = '4a9ce9d18a479fba';
+    const h2 = 'ec3ba375eb8608ab';
+    const h3 = '1122334455667788';
+    const fakeMod = { IMP_CANVAS_ANNOTATOR_TAG: 'imp-canvas-annotator', ImpCanvasAnnotator: class {} };
+    const isValid = (m: unknown): m is typeof fakeMod =>
+      Boolean(m && typeof m === 'object' && 'IMP_CANVAS_ANNOTATOR_TAG' in m && 'ImpCanvasAnnotator' in m);
+
+    // (a) Strict same-origin URL construction & rejection of malformed/cross-origin bases or hashes.
+    assert.deepEqual(buildAnnotatorAssetUrls(h2.toUpperCase(), ''), {
+      hash: h2,
+      jsUrl: `/assets/${h2}/ui/components/canvas_annotator.js`,
+      cssUrl: `/assets/${h2}/ui/components/canvas_annotator.css`,
+    });
+    assert.deepEqual(buildAnnotatorAssetUrls(h2, '/imp/'), {
+      hash: h2,
+      jsUrl: `/imp/assets/${h2}/ui/components/canvas_annotator.js`,
+      cssUrl: `/imp/assets/${h2}/ui/components/canvas_annotator.css`,
+    });
+    assert.equal(
+      buildAnnotatorAssetUrls(h2, 'https://app.example/sub/', 'https://app.example')?.jsUrl,
+      `/sub/assets/${h2}/ui/components/canvas_annotator.js`,
+    );
+    for (const [hash, base, origin] of [
+      ['not-a-hash', '', undefined],
+      ['../etc/passwd000', '', undefined],
+      [h2, '//evil.example', 'https://app.example'],
+      [h2, 'https://evil.example/sub', 'https://app.example'],
+      [h2, 'https://app.example/sub', undefined],
+      [h2, '/sub/../other', undefined],
+      [h2, '/sub?x=1', undefined],
+      [h2, 'relative/path', undefined],
+    ] as const) {
+      assert.equal(buildAnnotatorAssetUrls(hash, base, origin), null, `expected null for (${hash}, ${base})`);
+    }
+
+    // (b) Fresh bundle: single-flight importPrimary(), zero /api/version probes, cached afterward.
+    {
+      let primaryCalls = 0;
+      let probes = 0;
+      const urls: string[] = [];
+      const cssCalls: string[] = [];
+      const loader = createAnnotatorLoader({
+        importPrimary: async () => {
+          primaryCalls++;
+          await new Promise((r) => setTimeout(r, 5));
+          return fakeMod;
+        },
+        importUrl: async (u) => { urls.push(u); return fakeMod; },
+        loadCss: async (u) => { cssCalls.push(u); return true; },
+        isValidModule: isValid,
+      });
+      const req = {
+        cssUrl: `/assets/${h1}/ui/components/canvas_annotator.css`,
+        assetBase: '',
+        bootHash: h1,
+        isBundleStale: () => false,
+        resolveLatestHash: async () => { probes++; return h1; },
+      };
+      const [a, b] = await Promise.all([loader.load(req), loader.load(req)]);
+      const c = await loader.load(req);
+      assert.equal(a, fakeMod);
+      assert.equal(b, fakeMod);
+      assert.equal(c, fakeMod);
+      assert.equal(primaryCalls, 1);
+      assert.equal(probes, 0);
+      assert.deepEqual(urls, []);
+      assert.deepEqual(cssCalls, [req.cssUrl, req.cssUrl]);
+    }
+
+    // (c) Unannounced manifest rotation (primary 404 after hot swap/restart): probes latest hash & recovers with base_path.
+    {
+      let primaryCalls = 0;
+      const probeForces: boolean[] = [];
+      const urls: string[] = [];
+      const cssCalls: string[] = [];
+      const loader = createAnnotatorLoader({
+        importPrimary: async () => {
+          primaryCalls++;
+          throw new TypeError(`Failed to fetch dynamically imported module: /imp/assets/${h1}/ui/components/canvas_annotator.js`);
+        },
+        importUrl: async (u) => { urls.push(u); return fakeMod; },
+        loadCss: async (u) => { cssCalls.push(u); return u.includes(h2); },
+        isValidModule: isValid,
+      });
+      const mod = await loader.load({
+        cssUrl: `/imp/assets/${h1}/ui/components/canvas_annotator.css`,
+        assetBase: '/imp',
+        bootHash: h1,
+        isBundleStale: () => false,
+        resolveLatestHash: async (force) => { probeForces.push(force); return h2; },
+      });
+      assert.equal(mod, fakeMod);
+      assert.equal(primaryCalls, 1);
+      assert.deepEqual(probeForces, [true]);
+      assert.deepEqual(urls, [`/imp/assets/${h2}/ui/components/canvas_annotator.js`]);
+      assert.deepEqual(cssCalls, [
+        `/imp/assets/${h1}/ui/components/canvas_annotator.css`,
+        `/imp/assets/${h2}/ui/components/canvas_annotator.css`,
+      ]);
+      // Subsequent open re-ensures the recovered h2 stylesheet, not stale h1.
+      await loader.load({
+        cssUrl: `/imp/assets/${h1}/ui/components/canvas_annotator.css`,
+        assetBase: '/imp',
+        bootHash: h1,
+      });
+      assert.equal(cssCalls.at(-1), `/imp/assets/${h2}/ui/components/canvas_annotator.css`);
+    }
+
+    // (d) Known-stale bundle (deferred reload / CSS-only swap): skips 404ing primary, and recovers on double rotation.
+    {
+      let primaryCalls = 0;
+      const urls: string[] = [];
+      const loader = createAnnotatorLoader({
+        importPrimary: async () => { primaryCalls++; throw new Error('must not fetch stale primary'); },
+        importUrl: async (u) => {
+          urls.push(u);
+          if (u.includes(h2)) throw new TypeError('404 rotated again');
+          return fakeMod;
+        },
+        loadCss: async () => true,
+        isValidModule: isValid,
+      });
+      const mod = await loader.load({
+        cssUrl: `/assets/${h1}/ui/components/canvas_annotator.css`,
+        assetBase: '',
+        bootHash: h1,
+        isBundleStale: () => true,
+        resolveLatestHash: async (force) => (force ? h3 : h2),
+      });
+      assert.equal(mod, fakeMod);
+      assert.equal(primaryCalls, 0);
+      assert.deepEqual(urls, [
+        `/assets/${h2}/ui/components/canvas_annotator.js`,
+        `/assets/${h3}/ui/components/canvas_annotator.js`,
+      ]);
+    }
+
+    // (e) Plugin-only ui_version bump (same asset_manifest_hash): stays on importPrimary().
+    {
+      let primaryCalls = 0;
+      const urls: string[] = [];
+      const loader = createAnnotatorLoader({
+        importPrimary: async () => { primaryCalls++; return fakeMod; },
+        importUrl: async (u) => { urls.push(u); return fakeMod; },
+        loadCss: async () => true,
+        isValidModule: isValid,
+      });
+      const mod = await loader.load({
+        cssUrl: `/assets/${h1}/ui/components/canvas_annotator.css`,
+        assetBase: '',
+        bootHash: h1,
+        isBundleStale: () => true,
+        resolveLatestHash: async () => h1,
+      });
+      assert.equal(mod, fakeMod);
+      assert.equal(primaryCalls, 1);
+      assert.deepEqual(urls, []);
+    }
+
+    // (f) Offline failure + user Retry, transient same-hash ?retry=N, timeout, and invalid module export.
+    {
+      let online = false;
+      const urls: string[] = [];
+      const loader = createAnnotatorLoader({
+        importPrimary: async () => { throw new TypeError('offline'); },
+        importUrl: async (u) => {
+          urls.push(u);
+          if (!online) throw new TypeError('still offline');
+          return fakeMod;
+        },
+        loadCss: async () => online,
+        isValidModule: isValid,
+      });
+      const req = {
+        cssUrl: `/assets/${h1}/ui/components/canvas_annotator.css`,
+        assetBase: '',
+        bootHash: h1,
+        resolveLatestHash: async () => (online ? h1 : null),
+      };
+      await assert.rejects(() => loader.load(req), /offline/);
+      online = true;
+      assert.equal(await loader.load(req), fakeMod);
+      assert.deepEqual(urls, [`/assets/${h1}/ui/components/canvas_annotator.js?retry=1`]);
+
+      const timeoutLoader = createAnnotatorLoader({
+        importPrimary: () => new Promise(() => {}),
+        importUrl: async () => ({} as typeof fakeMod),
+        loadCss: async () => true,
+        isValidModule: isValid,
+        timeoutMs: 15,
+      });
+      await assert.rejects(
+        () => timeoutLoader.load({ cssUrl: '', assetBase: '', bootHash: h1, resolveLatestHash: async () => h2 }),
+        /Invalid screenshot annotator module/,
+      );
+    }
+
+    // (g) Cached JS + 404 CSS after rotation refreshes CSS from the latest hash without blocking JS return.
+    {
+      const cssCalls: string[] = [];
+      const loader = createAnnotatorLoader({
+        importPrimary: async () => fakeMod,
+        importUrl: async () => fakeMod,
+        loadCss: async (u) => { cssCalls.push(u); return u.includes(h2); },
+        isValidModule: isValid,
+      });
+      const mod = await loader.load({
+        cssUrl: `/assets/${h1}/ui/components/canvas_annotator.css`,
+        assetBase: '',
+        bootHash: h1,
+        resolveLatestHash: async () => h2,
+      });
+      assert.equal(mod, fakeMod);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(cssCalls, [
+        `/assets/${h1}/ui/components/canvas_annotator.css`,
+        `/assets/${h2}/ui/components/canvas_annotator.css`,
+      ]);
+    }
+
+    // (h) ensureAnnotatorStylesheet replaces errored or stale-href <link> tags and reuses loaded (?v=) ones.
+    {
+      interface FakeLink {
+        rel: string;
+        sheet: object | null;
+        dataset: Record<string, string>;
+        attrs: Map<string, string>;
+        listeners: Map<string, Set<() => void>>;
+        removed: boolean;
+        getAttribute(k: string): string | null;
+        setAttribute(k: string, v: string): void;
+        addEventListener(k: string, fn: () => void): void;
+        removeEventListener(k: string, fn: () => void): void;
+        remove(): void;
+        fire(k: string): void;
+      }
+      const headLinks: FakeLink[] = [];
+      const makeLink = (): FakeLink => {
+        const l: FakeLink = {
+          rel: '',
+          sheet: null,
+          dataset: {},
+          attrs: new Map(),
+          listeners: new Map(),
+          removed: false,
+          getAttribute: (k) => l.attrs.get(k) ?? null,
+          setAttribute: (k, v) => { l.attrs.set(k, v); },
+          addEventListener: (k, fn) => {
+            let s = l.listeners.get(k);
+            if (!s) { s = new Set(); l.listeners.set(k, s); }
+            s.add(fn);
+          },
+          removeEventListener: (k, fn) => { l.listeners.get(k)?.delete(fn); },
+          remove: () => {
+            l.removed = true;
+            const idx = headLinks.indexOf(l);
+            if (idx >= 0) headLinks.splice(idx, 1);
+          },
+          fire: (k) => { for (const fn of [...(l.listeners.get(k) ?? [])]) fn(); },
+        };
+        return l;
+      };
+      const fakeDoc = {
+        defaultView: {},
+        head: { append: (el: FakeLink) => { headLinks.push(el); } },
+        createElement: () => makeLink(),
+        querySelector: () => headLinks.find((l) => l.dataset['impLazy'] === 'canvas-annotator') ?? null,
+      } as unknown as Document;
+
+      const css1 = `/assets/${h1}/ui/components/canvas_annotator.css`;
+      const css2 = `/assets/${h2}/ui/components/canvas_annotator.css`;
+      const p1 = ensureAnnotatorStylesheet(fakeDoc, css1);
+      const first = headLinks[0]!;
+      first.fire('error');
+      assert.equal(await p1, false);
+      assert.equal(first.dataset['impLazyState'], 'error');
+
+      // Retry with same URL replaces the errored link instead of waiting for timeout.
+      const p2 = ensureAnnotatorStylesheet(fakeDoc, css1);
+      const second = headLinks[0]!;
+      assert.equal(first.removed, true);
+      assert.notEqual(second, first);
+
+      // Replacing an in-flight stale link with rotated h2 cancels p2 cleanly and loads h2.
+      const p3 = ensureAnnotatorStylesheet(fakeDoc, css2);
+      const third = headLinks[0]!;
+      assert.equal(second.removed, true);
+      assert.equal(await p2, false);
+      third.sheet = {};
+      third.fire('load');
+      assert.equal(await p3, true);
+      assert.equal(third.dataset['impLazyState'], 'loaded');
+
+      // Cache-busted (?v=...) loaded link is reused without re-appending.
+      third.setAttribute('href', `${css2}?v=deadbeef`);
+      assert.equal(await ensureAnnotatorStylesheet(fakeDoc, css2), true);
+      assert.equal(headLinks.length, 1);
+      assert.equal(headLinks[0], third);
+    }
+  });
+
+  it('26. Tasks M2.1 URL routing, breadcrumbs, WORKBENCH_VIEW_IDS order, and slot ordering (task-6477)', () => {
+    assert.deepEqual(wb.WORKBENCH_VIEW_IDS, ['chat', 'tasks', 'flywheel', 'agents', 'quota', 'settings']);
+
+    const fwParsed = wb.parseWorkbenchParams(
+      new URLSearchParams('?view=flywheel&window=24h&executor=alpha&source=feedback'),
+    );
+    assert.equal(fwParsed.view, 'flywheel');
+    assert.equal(fwParsed.executor, 'alpha');
+    assert.equal(fwParsed.source, 'feedback');
+    assert.equal(fwParsed.window, '24h');
+    const fwSer = wb.serializeWorkbenchParams(new URLSearchParams(''), fwParsed);
+    assert.equal(fwSer.toString(), 'view=flywheel&executor=alpha&source=feedback&window=24h');
+
+    const parsed = wb.parseWorkbenchParams(new URLSearchParams('?view=tasks&focus=inbox&task=t-42'));
+    assert.equal(parsed.view, 'tasks');
+    assert.equal(parsed.focus, 'inbox');
+    assert.equal(parsed.task, 't-42');
+
+    const ser = wb.serializeWorkbenchParams(new URLSearchParams(''), parsed);
+    assert.equal(ser.toString(), 'view=tasks&task=t-42&focus=inbox');
+
+    const popped: wb.WorkbenchViewId[] = [];
+    const patched: Array<Partial<wb.WorkbenchParams>> = [];
+    const actions = {
+      onPopDetail: (v: wb.WorkbenchViewId) => { popped.push(v); },
+      onPatchParams: (p: Partial<wb.WorkbenchParams>) => { patched.push(p); },
+    };
+    const crumbs = wb.buildWorkbenchBreadcrumbs(parsed, {}, null, actions);
+    assert.deepEqual(crumbs.map((c) => c.label), ['Tasks', 'inbox', 't-42']);
+    crumbs[0]!.onActivate?.();
+    assert.deepEqual(popped, ['tasks']);
+    crumbs[1]!.onActivate?.();
+    assert.deepEqual(patched, [{ focus: 'inbox', task: '' }]);
+
+    assert.equal(wb.formatNavBadgeCount(0), '');
+    assert.equal(wb.formatNavBadgeCount(1), '1');
+    assert.equal(wb.formatNavBadgeCount(99), '99');
+    assert.equal(wb.formatNavBadgeCount(100), '99+');
+    assert.equal(wb.formatNavBadgeCount(10, 9), '9+');
+    assert.equal(wb.formatNavBadgeCount(1000, 999), '999+');
+
+    const iconSrc = readFileSync(resolve(REPO_ROOT, 'ui/components/icon.ts'), 'utf8');
+    assert.match(iconSrc, /'check-square'\s*:\s*\[/, 'check-square icon must exist in ui/components/icon.ts');
+    const badgeCss = readFileSync(resolve(REPO_ROOT, 'ui/components/badge.css'), 'utf8');
+    assert.match(
+      badgeCss,
+      /:scope\[data-tone='warn'\]:not\(\[data-variant='dot'\]\):not\(\[data-variant='solid'\]\)/,
+      'solid warn badge must keep cutout ring instead of dashed border',
+    );
+  });
+
+  it('reserves shell, topbar, and settings geometry for zero-CLS loading and single-pass reveal', () => {
+    const shellCss = readFileSync(resolve(WB_UI, 'shell.css'), 'utf8');
+    const shellTs = readFileSync(resolve(WB_UI, 'shell.ts'), 'utf8');
+    const topbarCss = readFileSync(resolve(WB_UI, 'topbar.css'), 'utf8');
+    const settingsCss = readFileSync(resolve(WB_UI, 'settings.css'), 'utf8');
+    const settingsTs = readFileSync(resolve(WB_UI, 'settings.ts'), 'utf8');
+
+    // Plugin-populated chrome stays visibility:hidden (preserving geometry) until plugins settle.
+    assert.match(
+      shellCss,
+      /\[data-plugins-pending='true'\]\s*:is\(\.imp-wb-nav,\s*\.imp-wb-topbar-right,\s*\.imp-omnibox-actions\)\s*\{\s*visibility:\s*hidden;/,
+    );
+    assert.match(shellCss, /#pane-thread\[data-boot-thread='true'\]\s*>\s*\.imp-wb-slot\s*>\s*\*\s*\{\s*animation:\s*none;/);
+    // Thread pane must unhide before applying split sizes, and desktop split transitions restore feed scroll.
+    const hideIdx = shellTs.indexOf('threadPane.hidden = hideThread;');
+    const sizesIdx = shellTs.indexOf('chatSplit.sizes = [a, b];');
+    assert.ok(hideIdx > 0 && sizesIdx > hideIdx, 'threadPane.hidden must update before chatSplit.sizes');
+    assert.match(shellTs, /desktopSplit !== lastDesktopSplit && lastVisibleFeedKey === feedKey/);
+
+    // Topbar title keeps stable block-size and inline-start offset across root-action/depth hydration.
+    assert.match(topbarCss, /\.imp-wb-topbar-title\s*\{[^}]*min-block-size:\s*var\(--imp-control-md\);[^}]*margin-inline-start:\s*calc\(0px - var\(--imp-space-2\)\);/s);
+    assert.match(topbarCss, /\.imp-wb-topbar-tab-count\s*\{[^}]*min-inline-size:\s*1ch;[^}]*font-variant-numeric:\s*tabular-nums lining-nums;/s);
+
+    // Settings reserves scrollbar gutter, single-line meta row, first category visibility, and opacity-only reveal.
+    assert.match(settingsCss, /scrollbar-gutter:\s*stable;/);
+    assert.match(settingsCss, /flex-wrap:\s*nowrap;[^}]*min-block-size:\s*calc\(var\(--imp-fs-xs\) \* var\(--imp-lh-control\)\);/s);
+    assert.match(settingsCss, /section\.imp-wb-settings-cat:first-of-type\s*\{\s*content-visibility:\s*visible;/);
+    assert.match(settingsCss, /\.imp-wb-settings-loading\[hidden\],\s*\.imp-wb-settings-cat\[hidden\]\s*\{\s*display:\s*none;/);
+    assert.match(
+      settingsCss,
+      /\.imp-wb-settings-body > \[data-reveal='ready'\]\s*\{[^}]*transition:\s*opacity var\(--imp-duration-normal\) var\(--imp-ease-standard\);[^}]*@starting-style\s*\{\s*opacity:\s*0;/s,
+    );
+    assert.match(settingsTs, /performance\.now\(\) - loadingSince >= LOADING_DELAY_MS/);
+    assert.match(settingsTs, /tierDurationMs\('normal', content\) > 0/);
+    assert.match(settingsTs, /delete content\.dataset\['reveal'\]/);
+  });
+
+  it('27. Mobile M1.3a: Paired Devices helpers, ImpClient API wrapper, ISO/IEC 18004 QR encoder & zero-persistence hygiene (task-131)', async () => {
+    const { createImpClient } = await import('@imp/core/client');
+    type Dev = import('../index.ts').PairedDeviceSummary;
+    const mkDev = (over: Partial<Dev> & { device_id: string }): Dev => ({
+      label: over.device_id,
+      platform: 'ios',
+      app_version: '1.0.0',
+      principal: 'human:owner',
+      scopes: ['owner'],
+      created_at_ms: 1_700_000_000_000,
+      last_seen_ms: 1_700_000_010_000,
+      refresh_expires_at_ms: 1_702_592_000_000,
+      revoked_at_ms: null,
+      revoke_reason: null,
+      current: false,
+      ...over,
+    });
+
+    // Capability gating (strictly auth.device_tokens).
+    assert.equal(wb.hasDeviceAuthCapability(null), false);
+    assert.equal(wb.hasDeviceAuthCapability({}), false);
+    assert.equal(wb.hasDeviceAuthCapability({ capabilities: ['ops.dedupe_v1'], auth_modes: ['device_pair'] }), false);
+    assert.equal(wb.hasDeviceAuthCapability({ capabilities: ['ops.dedupe_v1', 'auth.device_tokens'] }), true);
+
+    // Scope & caller permissions.
+    assert.equal(wb.primaryDeviceScope(['read_only']), 'read_only');
+    assert.equal(wb.primaryDeviceScope(['read_only', 'owner']), 'owner');
+    const ownerSelf = mkDev({ device_id: 'dev_a', current: true, scopes: ['owner'], created_at_ms: 100 });
+    const roSelf = mkDev({ device_id: 'dev_ro', current: true, scopes: ['read_only'], created_at_ms: 100 });
+    const otherNew = mkDev({ device_id: 'dev_b', created_at_ms: 300 });
+    const otherOld = mkDev({ device_id: 'dev_c', created_at_ms: 200 });
+    const revoked = mkDev({ device_id: 'dev_r', created_at_ms: 999, revoked_at_ms: 1000, revoke_reason: 'revoked' });
+
+    assert.equal(wb.isReadOnlyDeviceCaller([]), false);
+    assert.equal(wb.isReadOnlyDeviceCaller([otherNew]), false);
+    assert.equal(wb.isReadOnlyDeviceCaller([ownerSelf, otherNew]), false);
+    assert.equal(wb.isReadOnlyDeviceCaller([roSelf, otherNew]), true);
+
+    assert.equal(wb.canRevokePairedDevice(otherNew, false), true);
+    assert.equal(wb.canRevokePairedDevice(otherNew, true), false);
+    assert.equal(wb.canRevokePairedDevice(roSelf, true), true);
+    assert.equal(wb.canRevokePairedDevice(revoked, false), false);
+
+    assert.deepEqual(
+      wb.sortPairedDevices([revoked, otherOld, otherNew, ownerSelf]).map((d) => d.device_id),
+      ['dev_a', 'dev_b', 'dev_c', 'dev_r'],
+    );
+
+    // Filter matching.
+    const labeled = mkDev({ device_id: 'dev_px', label: 'Pixel 9', platform: 'android', scopes: ['read_only'] });
+    assert.equal(wb.matchesPairedDevicesFilter('', false, '', [labeled]), true);
+    assert.equal(wb.matchesPairedDevicesFilter('', true, '', [labeled]), false);
+    assert.equal(wb.matchesPairedDevicesFilter('', false, 'paired-devices', []), true);
+    assert.equal(wb.matchesPairedDevicesFilter('', false, 'devices', []), true);
+    assert.equal(wb.matchesPairedDevicesFilter('', false, 'general', []), true);
+    assert.equal(wb.matchesPairedDevicesFilter('', false, 'models', []), false);
+    assert.equal(wb.matchesPairedDevicesFilter('qr code', false, '', []), true);
+    assert.equal(wb.matchesPairedDevicesFilter('pixel', false, '', [labeled]), true);
+    assert.equal(wb.matchesPairedDevicesFilter('android', false, '', [labeled]), true);
+    assert.equal(wb.matchesPairedDevicesFilter('nonexistent-xyz', false, '', [labeled]), false);
+
+    // Countdown & clock-skew-safe deadline.
+    assert.equal(wb.computePairingDeadlineMs({ expires_in: 300, expires_at_ms: 999 }, 10_000), 310_000);
+    assert.equal(wb.computePairingDeadlineMs({ expires_in: 0, expires_at_ms: 999_999 }, 10_000), 10_000);
+    assert.equal(wb.computePairingDeadlineMs({ expires_in: Number.NaN, expires_at_ms: 55_000 }, 10_000), 55_000);
+    assert.equal(wb.computePairingDeadlineMs({ expires_in: Number.NaN, expires_at_ms: Number.NaN }, 10_000), 10_000);
+    assert.equal(wb.formatPairingCountdown(-500), '0:00');
+    assert.equal(wb.formatPairingCountdown(1), '0:01');
+    assert.equal(wb.formatPairingCountdown(300_000), '5:00');
+    assert.equal(wb.formatPairingCountdown(3_600_000), '1:00:00');
+
+    // ISO/IEC 18004 byte-mode ECC-M QR golden vectors (verified against python-qrcode) & bounds.
+    const qrHash = (q: import('../index.ts').QrMatrix) =>
+      createHash('sha256').update(Array.from(q.modules).join('')).digest('hex');
+    const qHello = wb.encodeQrMatrix('hello');
+    assert.ok(qHello);
+    assert.equal(qHello.version, 1);
+    assert.equal(qHello.size, 21);
+    assert.equal(qHello.mask, 0);
+    assert.equal(qrHash(qHello), '99ccedcf0d82e92a63894c8b42e405a3ac50eafa33ee2ce68fa895813fdcb386');
+
+    const pairUri =
+      'impromptu://pair?v=1&url=https%3A%2F%2Fbox.example.ts.net%2Fimp&code=K7M4P9Q2abcdefghijklmn&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2';
+    const qPair = wb.encodeQrMatrix(pairUri);
+    assert.ok(qPair);
+    assert.equal(qPair.version, 8);
+    assert.equal(qPair.size, 49);
+    assert.equal(qPair.mask, 2);
+    assert.equal(qrHash(qPair), '18b02e3b3a816677f66845fa59183d5c4bfa9b6f194bea295566a3ccd50f8790');
+
+    const pathD = wb.qrMatrixToSvgPath(qPair, 4);
+    let pathDark = 0;
+    for (const m of pathD.matchAll(/M(\d+) (\d+)h(\d+)v1h-\3z/g)) {
+      assert.ok(Number(m[1]) >= 4 && Number(m[2]) >= 4);
+      pathDark += Number(m[3]);
+    }
+    const matrixDark = qPair.modules.reduce((acc, v) => acc + v, 0);
+    assert.equal(pathDark, matrixDark);
+    assert.equal(wb.encodeQrMatrix(''), null);
+    assert.equal(wb.encodeQrMatrix('x'.repeat(450))?.version, 16);
+    assert.equal(wb.encodeQrMatrix('x'.repeat(451)), null);
+    assert.equal(wb.encodeQrMatrix('café-日本語')?.version, 2);
+
+    // ImpClient-backed HTTP wrapper (subpath baseUrl, cache: no-store, URI sanitization, encoding, status).
+    const calls: Array<{ url: string; method: string; cache: string | undefined; body: string | null }> = [];
+    const jsonResp = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    let nextPairUri: unknown = pairUri;
+    let revokeStatus = 200;
+    const client = createImpClient({
+      baseUrl: '/imp',
+      fetch: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        calls.push({ url, method, cache: init?.cache, body: typeof init?.body === 'string' ? init.body : null });
+        if (url === '/imp/api/hello') {
+          return jsonResp(200, { instance_id: 'inst_1', auth_modes: ['device_pair'], capabilities: ['auth.device_tokens'] });
+        }
+        if (url === '/imp/api/auth/devices') {
+          return jsonResp(200, { ok: true, devices: [labeled, { bad: true }] });
+        }
+        if (url === '/imp/api/auth/pair/start') {
+          return jsonResp(200, {
+            pairing_id: 'pair_1',
+            code: 'K7M4-P9Q2',
+            qr_code: 'K7M4P9Q2abcdefghijklmn',
+            qr_uri: nextPairUri,
+            instance_id: 'inst_1',
+            principal: 'human:owner',
+            scopes: ['read_only'],
+            label: 'Tablet',
+            expires_in: 300,
+            expires_at_ms: 1_700_000_300_000,
+          });
+        }
+        if (url.startsWith('/imp/api/auth/devices/') && method === 'DELETE') {
+          if (revokeStatus !== 200) return jsonResp(revokeStatus, { ok: false, error: 'forbidden' });
+          return jsonResp(200, { ok: true, device_id: 'dev/1', revoked: true, already_revoked: false });
+        }
+        return jsonResp(404, { ok: false, error: 'not found' });
+      },
+    });
+    const backend = wb.createHttpWorkbenchBackend(client);
+    const hello = await backend.settings.getHello!();
+    assert.equal(wb.hasDeviceAuthCapability(hello), true);
+    const listed = await backend.settings.listDevices!();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]?.device_id, 'dev_px');
+    const offerOk = await backend.settings.startPairing!({ scope: 'read_only', label: '  Tablet  ' });
+    assert.equal(offerOk.qr_uri, pairUri);
+    for (const badUri of ['javascript:alert(1)', 'https://evil.example/pair', 'impromptu://pair?v=1 bad', 'impromptu://pair?v=1\n']) {
+      nextPairUri = badUri;
+      const offerBad = await backend.settings.startPairing!({ scope: 'owner' });
+      assert.equal(offerBad.qr_uri, null, `must reject unsafe qr_uri: ${badUri}`);
+    }
+    const rev = await backend.settings.revokeDevice!('dev/1');
+    assert.equal(rev.revoked, true);
+    revokeStatus = 403;
+    await assert.rejects(
+      () => backend.settings.revokeDevice!('dev_other'),
+      (err: unknown) => (err as { status?: number }).status === 403,
+    );
+    assert.ok(calls.every((c) => c.cache === 'no-store'));
+    assert.equal(calls[2]?.body, JSON.stringify({ scope: 'read_only', label: 'Tablet' }));
+    assert.equal(calls[7]?.url, '/imp/api/auth/devices/dev%2F1');
+
+    // Static zero-persistence & no-bare-fetch hygiene in settings.ts.
+    const settingsSrc = readFileSync(resolve(WB_UI, 'settings.ts'), 'utf8');
+    assert.equal(/\b(?:localStorage|sessionStorage|indexedDB)\b/.test(settingsSrc), false, 'settings.ts must not touch browser storage');
+    assert.equal(/(?<![.\w])fetch\s*\(/.test(settingsSrc), false, 'settings.ts must route HTTP calls through ImpClient');
+  });
+
+  it('28. Mobile M1.3a: mountWorkbenchSettings Paired Devices gating, preserveDom, read_only, revoke gate, pairing secret wipe & offline/error states (task-131)', async (t) => {
+    const { signal } = await import('@imp/core/reactive');
+    const { formatDate } = await import('@imp/core/format');
+    type Dev = import('../index.ts').PairedDeviceSummary;
+    type Offer = import('../index.ts').PairStartOffer;
+    type Listener = (ev: unknown) => void;
+
+    const baseNow = 1_700_000_000_000;
+    t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: baseNow });
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+
+    class FakeText {
+      readonly nodeType = 3;
+      data: string;
+      parentNode: FakeEl | null = null;
+      constructor(data: string) { this.data = data; }
+      get textContent(): string { return this.data; }
+      set textContent(v: string) { this.data = v; }
+      remove(): void {
+        if (!this.parentNode) return;
+        this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this);
+        this.parentNode = null;
+      }
+    }
+    type FakeNode = FakeEl | FakeText;
+    class FakeEl {
+      readonly nodeType = 1;
+      readonly tagName: string;
+      readonly ownerDocument: FakeDoc;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly listeners = new Map<string, Set<{ fn: Listener; once: boolean }>>();
+      readonly classList = { add: (_c: string) => {}, remove: (_c: string) => {}, toggle: (_c: string) => false };
+      readonly style = { setProperty: (_k: string, _v: string) => {} };
+      childNodes: FakeNode[] = [];
+      parentNode: FakeEl | null = null;
+      className = '';
+      id = '';
+      type = '';
+      size = '';
+      variant = '';
+      tone = '';
+      kind = '';
+      title = '';
+      description = '';
+      placeholder = '';
+      value = '';
+      confirmLabel = '';
+      cancelLabel = '';
+      reversibility = '';
+      options: unknown[] = [];
+      onConfirm: unknown = null;
+      onCancel: unknown = null;
+      hidden = false;
+      disabled = false;
+      loading = false;
+      clearable = false;
+      open = false;
+      dismissed = false;
+      clientHeight = 600;
+      clientWidth = 800;
+      scrollHeight = 600;
+      scrollTop = 0;
+      constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get isConnected(): boolean {
+        let cur: FakeEl | null = this;
+        while (cur) {
+          if (cur === this.ownerDocument.body) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+      get children(): FakeEl[] { return this.childNodes.filter((n): n is FakeEl => n instanceof FakeEl); }
+      get textContent(): string { return this.childNodes.map((n) => n.textContent).join(''); }
+      set textContent(v: string) {
+        for (const c of this.childNodes) c.parentNode = null;
+        this.childNodes = v ? [new FakeText(v)] : [];
+        for (const c of this.childNodes) c.parentNode = this;
+      }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      append(...nodes: FakeNode[]): void {
+        for (const n of nodes) {
+          if (n.parentNode) n.remove();
+          n.parentNode = this;
+          this.childNodes.push(n);
+        }
+      }
+      appendChild<T extends FakeNode>(n: T): T { this.append(n); return n; }
+      insertBefore(n: FakeNode, ref: FakeNode | null): FakeNode {
+        if (n === ref) return n;
+        if (n.parentNode) n.remove();
+        n.parentNode = this;
+        if (!ref) { this.childNodes.push(n); return n; }
+        const idx = this.childNodes.indexOf(ref);
+        if (idx < 0) this.childNodes.push(n);
+        else this.childNodes.splice(idx, 0, n);
+        return n;
+      }
+      replaceChildren(...nodes: FakeNode[]): void {
+        for (const c of this.childNodes) c.parentNode = null;
+        this.childNodes = [];
+        this.append(...nodes);
+      }
+      remove(): void {
+        if (!this.parentNode) return;
+        this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this);
+        this.parentNode = null;
+      }
+      contains(other: unknown): boolean {
+        let cur = other instanceof FakeEl ? other : null;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+      closest(_sel: string): FakeEl | null { return null; }
+      querySelector(sel: string): FakeEl | null { return this.querySelectorAll(sel)[0] ?? null; }
+      querySelectorAll(sel: string): FakeEl[] {
+        const out: FakeEl[] = [];
+        const match = (el: FakeEl): boolean => {
+          if (sel === 'imp-select[open]') return el.tagName === 'IMP-SELECT' && el.open;
+          if (sel === 'imp-toast') return el.tagName === 'IMP-TOAST';
+          if (sel === '[data-imp-toast-region]') return el.hasAttribute('data-imp-toast-region');
+          return false;
+        };
+        const walk = (el: FakeEl): void => {
+          for (const c of el.children) {
+            if (match(c)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      }
+      addEventListener(type: string, fn: Listener, opts?: { once?: boolean; signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let set = this.listeners.get(type);
+        if (!set) { set = new Set(); this.listeners.set(type, set); }
+        const rec = { fn, once: Boolean(opts?.once) };
+        set.add(rec);
+        opts?.signal?.addEventListener('abort', () => set?.delete(rec), { once: true });
+      }
+      removeEventListener(type: string, fn: Listener): void {
+        const set = this.listeners.get(type);
+        if (!set) return;
+        for (const rec of [...set]) if (rec.fn === fn) set.delete(rec);
+      }
+      dispatchEvent(ev: { type: string; detail?: unknown }): boolean {
+        const set = this.listeners.get(ev.type);
+        if (!set) return true;
+        for (const rec of [...set]) {
+          if (rec.once) set.delete(rec);
+          rec.fn(ev);
+        }
+        return true;
+      }
+      click(): void { if (!this.disabled) this.dispatchEvent({ type: 'click' }); }
+      focus(): void { this.ownerDocument.activeElement = this; }
+      show(): void { this.open = true; }
+      close(): void {
+        if (!this.open) return;
+        this.open = false;
+        this.dispatchEvent({ type: 'imp-close', detail: { reason: 'programmatic' } });
+      }
+    }
+    class FakeDoc {
+      readonly documentElement = { dir: 'ltr', clientWidth: 1440, clientHeight: 900 };
+      readonly body: FakeEl;
+      readonly defaultView = {
+        innerWidth: 1440,
+        innerHeight: 900,
+        navigator: { onLine: true },
+        matchMedia: () => ({ matches: false }),
+        getComputedStyle: () => ({ direction: 'ltr', getPropertyValue: () => '' }),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+      activeElement: FakeEl | null = null;
+      constructor() { this.body = new FakeEl('body', this); }
+      createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+      createElementNS(_ns: string, tag: string): FakeEl { return new FakeEl(tag, this); }
+      createTextNode(data: string): FakeText { return new FakeText(data); }
+      addEventListener(): void {}
+      removeEventListener(): void {}
+      querySelector(sel: string): FakeEl | null { return this.body.querySelector(sel); }
+      querySelectorAll(sel: string): FakeEl[] { return this.body.querySelectorAll(sel); }
+    }
+    const findAll = (root: FakeEl, pred: (el: FakeEl) => boolean): FakeEl[] => {
+      const out: FakeEl[] = [];
+      const walk = (el: FakeEl): void => {
+        if (pred(el)) out.push(el);
+        for (const c of el.children) walk(c);
+      };
+      walk(root);
+      return out;
+    };
+    const byPart = (root: FakeEl, part: string): FakeEl | undefined =>
+      findAll(root, (el) => el.dataset['part'] === part)[0];
+    const byAction = (root: FakeEl, action: string): FakeEl | undefined =>
+      findAll(root, (el) => el.dataset['action'] === action)[0];
+
+    const mkSnap = (deviceAuth: boolean) =>
+      makeSnapshot([{
+        id: 'ui',
+        title: 'UI',
+        category: 'general',
+        order: 1,
+        fields: [makeField({
+          path: 'ui.device_auth',
+          key: 'device_auth',
+          control: 'boolean',
+          effectiveValue: deviceAuth,
+          defaultValue: false,
+          reload: 'restart',
+          door: 'one-way',
+        })],
+      }]);
+    const mkDev = (over: Partial<Dev> & { device_id: string }): Dev => ({
+      label: over.device_id,
+      platform: 'ios',
+      app_version: '1.2.0',
+      principal: 'human:owner',
+      scopes: ['owner'],
+      created_at_ms: baseNow - 60_000,
+      last_seen_ms: baseNow - 5_000,
+      refresh_expires_at_ms: baseNow + 2_592_000_000,
+      revoked_at_ms: null,
+      revoke_reason: null,
+      current: false,
+      ...over,
+    });
+
+    // (a) Disabled capability hides section with 0 listDevices calls; ui.device_auth=true shows restart notice.
+    {
+      const doc = new FakeDoc();
+      const root = doc.createElement('div');
+      doc.body.append(root);
+      const ac = new AbortController();
+      const snap = signal<import('../index.ts').SettingsSnapshot | null>(mkSnap(false));
+      let listCalls = 0;
+      wb.mountWorkbenchSettings(root as unknown as HTMLElement, {
+        api: {
+          getSettings: async () => snap.peek()!,
+          getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
+          patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: snap.peek()! }),
+          requestRestart: async () => false,
+          getHello: async () => ({ capabilities: ['ops.dedupe_v1'] }),
+          listDevices: async () => { listCalls++; return []; },
+        },
+        snapshot: snap,
+        query: signal(''),
+        modifiedOnly: signal(false),
+        section: signal(''),
+        setQuery: () => {},
+        setModifiedOnly: () => {},
+        onSnapshotCommitted: () => {},
+        signal: ac.signal,
+      });
+      await flush();
+      const sec = byPart(root, 'paired-devices')!;
+      assert.equal(sec.hidden, true);
+      assert.equal(listCalls, 0);
+
+      snap.value = mkSnap(true);
+      await flush();
+      assert.equal(sec.hidden, false);
+      assert.equal(byPart(sec, 'devices-notice')!.hidden, false);
+      assert.match(byPart(sec, 'devices-notice')!.title, /Restart required/);
+      assert.equal(listCalls, 0);
+      assert.equal(byPart(root, 'offline-shell'), undefined);
+      ac.abort();
+    }
+
+    // (a2) Native offlineShell section gates clearShellCache on online state and invokes it synchronously on click.
+    {
+      const doc = new FakeDoc();
+      const root = doc.createElement('div');
+      doc.body.append(root);
+      const ac = new AbortController();
+      const snap = signal<import('../index.ts').SettingsSnapshot | null>(mkSnap(false));
+      const offline = signal(true);
+      const warmState = signal<import('../index.ts').ShellWarmState>({ phase: 'ready', warmedUiVersion: 'v1' });
+      let inClick = false;
+      let syncCalls = 0;
+      let failNext = true;
+      wb.mountWorkbenchSettings(root as unknown as HTMLElement, {
+        api: {
+          getSettings: async () => snap.peek()!,
+          getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
+          patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: snap.peek()! }),
+          requestRestart: async () => false,
+        },
+        snapshot: snap,
+        query: signal(''),
+        modifiedOnly: signal(false),
+        section: signal(''),
+        offline,
+        offlineShell: {
+          state: warmState,
+          clearShellCache: () => {
+            if (inClick) syncCalls += 1;
+            if (failNext) {
+              failNext = false;
+              return Promise.reject(new Error('User gesture required'));
+            }
+            return Promise.resolve();
+          },
+        },
+        setQuery: () => {},
+        setModifiedOnly: () => {},
+        onSnapshotCommitted: () => {},
+        signal: ac.signal,
+      });
+      await flush();
+      const sec = byPart(root, 'offline-shell')!;
+      const clearBtn = byAction(sec, 'clear-shell-cache')!;
+      const notice = byPart(sec, 'offline-shell-notice')!;
+      assert.equal(sec.hidden, false);
+      assert.equal(clearBtn.disabled, true);
+      const fire = () => {
+        inClick = true;
+        clearBtn.dispatchEvent({ type: 'click', preventDefault() {} } as unknown as { type: string });
+        inClick = false;
+      };
+      fire();
+      assert.equal(syncCalls, 0);
+      offline.value = false;
+      await flush();
+      assert.equal(clearBtn.disabled, false);
+      fire();
+      assert.equal(syncCalls, 1);
+      await flush();
+      assert.equal(notice.hidden, false);
+      fire();
+      assert.equal(syncCalls, 2);
+      await flush();
+      assert.equal(notice.hidden, true);
+      ac.abort();
+    }
+
+    // (b) Enabled lifecycle: empty -> list + Intl timestamps -> preserveDom SSE -> pairing QR/countdown/expiry/consume/close -> revoke gate -> self-revoke.
+    {
+      const doc = new FakeDoc();
+      const root = doc.createElement('div');
+      doc.body.append(root);
+      const ac = new AbortController();
+      const snap = signal<import('../index.ts').SettingsSnapshot | null>(mkSnap(true));
+      const secSig = signal('');
+      const syncPhase = signal<import('../index.ts').SettingsSyncPhase>('live');
+      const urlMutations: string[] = [];
+      let serverDevices: Dev[] = [];
+      let listCalls = 0;
+      const startReqs: Array<import('../index.ts').PairStartRequest> = [];
+      const revokedIds: string[] = [];
+      let nextOffer: () => Promise<Offer> = async () => ({
+        pairing_id: 'pair_1',
+        code: 'k7m4p9q2',
+        qr_code: 'secretqr12345678901234',
+        qr_uri: 'impromptu://pair?v=1&url=https%3A%2F%2Fbox.example.ts.net&code=secretqr12345678901234&iid=inst_1',
+        instance_id: 'inst_1',
+        principal: 'human:owner',
+        scopes: ['read_only'],
+        label: 'Tablet',
+        expires_in: 5,
+        expires_at_ms: Date.now() + 5_000,
+      });
+
+      const mounted = wb.mountWorkbenchSettings(root as unknown as HTMLElement, {
+        api: {
+          getSettings: async () => snap.peek()!,
+          getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
+          patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: snap.peek()! }),
+          requestRestart: async () => false,
+          getHello: async () => ({ capabilities: ['auth.device_tokens'] }),
+          listDevices: async () => { listCalls++; return serverDevices.map((d) => ({ ...d })); },
+          startPairing: async (req) => { startReqs.push(req); return nextOffer(); },
+          revokeDevice: async (id) => {
+            revokedIds.push(id);
+            serverDevices = serverDevices.map((d) =>
+              d.device_id === id ? { ...d, revoked_at_ms: Date.now(), revoke_reason: 'revoked' } : d,
+            );
+            return { ok: true, device_id: id, revoked: true, already_revoked: false };
+          },
+        },
+        snapshot: snap,
+        query: signal(''),
+        modifiedOnly: signal(false),
+        section: secSig,
+        syncPhase,
+        setQuery: (q) => urlMutations.push(`q=${q}`),
+        setModifiedOnly: (m) => urlMutations.push(`m=${m}`),
+        setSection: (s) => urlMutations.push(`s=${s}`),
+        onSnapshotCommitted: () => {},
+        signal: ac.signal,
+      });
+      await flush();
+
+      const sec = byPart(root, 'paired-devices')!;
+      assert.equal(sec.hidden, false);
+      assert.equal(byPart(sec, 'devices-state')!.hidden, false);
+      assert.equal(byPart(sec, 'devices-state')!.kind, 'empty');
+      assert.equal(byAction(sec, 'pair-device')!.hidden, true);
+      assert.equal(byAction(sec, 'pair-device-empty')!.hidden, false);
+
+      // Deep-link section=paired-devices hides empty settings content pane.
+      secSig.value = 'paired-devices';
+      assert.equal(sec.hidden, false);
+      assert.equal(byPart(root, 'sections')!.hidden, true);
+      secSig.value = '';
+      assert.equal(byPart(root, 'sections')!.hidden, false);
+
+      // Populate active + current + revoked devices and verify rendering + Intl.DateTimeFormat output.
+      serverDevices = [
+        mkDev({ device_id: 'dev_rev', label: 'Old Phone', revoked_at_ms: baseNow - 1000, revoke_reason: 'refresh_token_reuse' }),
+        mkDev({ device_id: 'dev_cur', label: 'My Phone', platform: 'ios', app_version: '1.2.0', current: true, scopes: ['owner'] }),
+        mkDev({ device_id: 'dev_other', label: 'Desk Tablet', platform: 'android', app_version: null, scopes: ['read_only'] }),
+      ];
+      await mounted.refreshDevices();
+      await flush();
+
+      const listEl = byPart(sec, 'devices-list')!;
+      assert.equal(listEl.hidden, false);
+      assert.deepEqual(listEl.children.map((r) => r.dataset['deviceId']), ['dev_cur', 'dev_other', 'dev_rev']);
+      const curRow = listEl.children[0]!;
+      const otherRow = listEl.children[1]!;
+      const revRow = listEl.children[2]!;
+      const curRevokeBtn = byAction(curRow, 'revoke-device')!;
+      assert.equal(byPart(curRow, 'device-current')!.hidden, false);
+      assert.equal(byPart(curRow, 'device-scope')!.textContent, 'owner');
+      assert.equal(byPart(curRow, 'device-platform')!.textContent, 'iOS v1.2.0');
+      const createdTime = byPart(curRow, 'device-created')!.children[0]!;
+      assert.equal(createdTime.textContent, formatDate(baseNow - 60_000, { style: 'medium' }));
+      assert.equal(createdTime.getAttribute('datetime'), new Date(baseNow - 60_000).toISOString());
+      assert.equal(byPart(otherRow, 'device-scope')!.textContent, 'read_only');
+      assert.equal(byPart(otherRow, 'device-platform')!.textContent, 'Android');
+      assert.equal(byPart(revRow, 'device-revoked')!.hidden, false);
+      assert.match(byPart(revRow, 'device-revoked-at')!.textContent, /refresh token reuse detected/);
+      assert.equal(byAction(revRow, 'revoke-device')!.hidden, true);
+      assert.equal(byAction(sec, 'pair-device')!.hidden, false);
+
+      // Open pairing dialog, generate read_only code, verify secret box + QR + countdown + preserveDom on SSE.
+      byAction(sec, 'pair-device')!.click();
+      const dlg = findAll(doc.body, (el) => el.id === 'workbench-settings-pair-dialog')[0]!;
+      assert.ok(dlg && dlg.open);
+      byPart(dlg, 'pair-scope')!.value = 'read_only';
+      byPart(dlg, 'pair-label')!.value = 'Tablet';
+      byAction(dlg, 'pair-generate')!.click();
+      await flush();
+
+      assert.deepEqual(startReqs[0], { scope: 'read_only', label: 'Tablet' });
+      assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'active');
+      assert.equal(byPart(dlg, 'pair-secret')!.hasAttribute('data-imp-secret'), true);
+      assert.equal(byPart(dlg, 'pair-code')!.textContent, 'K7M4-P9Q2');
+      assert.match(byPart(dlg, 'pair-uri')!.textContent, /^impromptu:\/\/pair\?v=1/);
+      const qrPath = findAll(byPart(dlg, 'pair-qr')!, (el) => el.tagName === 'PATH')[0]!;
+      assert.ok((qrPath.getAttribute('d') ?? '').length > 100);
+      assert.equal(byPart(dlg, 'pair-countdown')!.textContent, 'Expires in 0:05');
+      assert.equal(byPart(dlg, 'pair-countdown')!.dataset['urgent'], 'true');
+
+      // SSE snapshot update + silent device refresh preserve DOM node identity and open dialog.
+      serverDevices = serverDevices.map((d) =>
+        d.device_id === 'dev_cur' ? { ...d, last_seen_ms: baseNow + 2_000 } : d,
+      );
+      snap.value = mkSnap(true);
+      await mounted.refreshDevices({ silent: true });
+      await flush();
+      assert.equal(byPart(root, 'paired-devices'), sec);
+      assert.equal(listEl.children[0], curRow);
+      assert.equal(byAction(curRow, 'revoke-device'), curRevokeBtn);
+      assert.equal(byPart(curRow, 'device-last-seen')!.children[0]!.textContent, formatDate(baseNow + 2_000, { style: 'medium' }));
+      assert.equal(dlg.open, true);
+
+      // Tick 1s -> countdown decrements; tick 4s -> TTL expires and wipes code/URI/QR.
+      t.mock.timers.tick(1000);
+      assert.equal(byPart(dlg, 'pair-countdown')!.textContent, 'Expires in 0:04');
+      t.mock.timers.tick(4000);
+      await flush();
+      assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'expired');
+      assert.equal(byPart(dlg, 'pair-code')!.textContent, '');
+      assert.equal(byPart(dlg, 'pair-uri')!.textContent, '');
+      assert.equal(qrPath.getAttribute('d'), '');
+      assert.equal(byPart(dlg, 'pair-qr')!.children.length, 0);
+      assert.match(byPart(dlg, 'pair-status')!.title, /expired/i);
+
+      // Generate new code -> consumed detection ignores pre-offer device, wipes on newly paired device.
+      byAction(dlg, 'pair-new')!.click();
+      assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'form');
+      const offer2Start = Date.now();
+      nextOffer = async () => ({
+        pairing_id: 'pair_2',
+        code: 'ABCD-2345',
+        qr_code: 'secondqr12345678901234',
+        qr_uri: 'impromptu://pair?v=1&url=https%3A%2F%2Fbox.example.ts.net&code=secondqr12345678901234',
+        instance_id: 'inst_1',
+        principal: 'human:owner',
+        scopes: ['read_only'],
+        label: 'Tablet',
+        expires_in: 300,
+        expires_at_ms: offer2Start + 300_000,
+      });
+      byAction(dlg, 'pair-generate')!.click();
+      await flush();
+      assert.equal(byPart(dlg, 'pair-code')!.textContent, 'ABCD-2345');
+
+      serverDevices.push(mkDev({ device_id: 'dev_stale', label: 'Earlier', scopes: ['read_only'], created_at_ms: offer2Start - 1000 }));
+      await mounted.refreshDevices({ silent: true });
+      assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'active');
+
+      serverDevices.push(mkDev({ device_id: 'dev_new', label: 'Tablet', scopes: ['read_only'], created_at_ms: offer2Start + 500 }));
+      t.mock.timers.tick(wb.PAIR_POLL_INTERVAL_MS);
+      await flush();
+      assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'consumed');
+      assert.equal(byPart(dlg, 'pair-code')!.textContent, '');
+      assert.equal(byPart(dlg, 'pair-uri')!.textContent, '');
+      assert.equal(byPart(dlg, 'pair-qr')!.children.length, 0);
+      assert.match(byPart(dlg, 'pair-status')!.title, /Device paired/);
+
+      // Already-expired offer (expires_in: 0) is never rendered; active offer wiped on closePairingDialog().
+      byAction(dlg, 'pair-new')!.click();
+      nextOffer = async () => ({
+        pairing_id: 'pair_3',
+        code: 'DEAD-0000',
+        qr_code: 'deadqr0000000000000000',
+        qr_uri: 'impromptu://pair?v=1&url=https%3A%2F%2Fbox.example.ts.net&code=deadqr0000000000000000',
+        instance_id: 'inst_1',
+        principal: 'human:owner',
+        scopes: ['owner'],
+        label: null,
+        expires_in: 0,
+        expires_at_ms: Date.now() + 60_000,
+      });
+      byAction(dlg, 'pair-generate')!.click();
+      await flush();
+      assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'expired');
+      assert.equal(byPart(dlg, 'pair-code')!.textContent, '');
+
+      byAction(dlg, 'pair-new')!.click();
+      nextOffer = async () => ({
+        pairing_id: 'pair_4',
+        code: 'LIVE-9999',
+        qr_code: 'liveqr9999999999999999',
+        qr_uri: 'impromptu://pair?v=1&url=https%3A%2F%2Fbox.example.ts.net&code=liveqr9999999999999999',
+        instance_id: 'inst_1',
+        principal: 'human:owner',
+        scopes: ['owner'],
+        label: null,
+        expires_in: 300,
+        expires_at_ms: Date.now() + 300_000,
+      });
+      byAction(dlg, 'pair-generate')!.click();
+      await flush();
+      assert.equal(byPart(dlg, 'pair-code')!.textContent, 'LIVE-9999');
+      mounted.closePairingDialog();
+      assert.equal(byPart(dlg, 'pair-code')!.textContent, '');
+      assert.equal(byPart(dlg, 'pair-uri')!.textContent, '');
+      assert.equal(dlg.parentNode, null);
+      assert.deepEqual(urlMutations, []);
+
+      // Offline after load retains rows, warns, and disables mutating actions; coming back live re-enables.
+      syncPhase.value = 'offline';
+      await flush();
+      assert.equal(listEl.hidden, false);
+      assert.equal(byPart(sec, 'devices-notice')!.title, 'Offline');
+      assert.equal(byAction(sec, 'pair-device')!.disabled, true);
+      assert.equal(byAction(otherRow, 'revoke-device')!.disabled, true);
+      syncPhase.value = 'live';
+      await flush();
+      assert.equal(byAction(sec, 'pair-device')!.disabled, false);
+
+      // One-way revoke confirmation gate: cancel -> no-op; confirm -> DELETE; self-revoke -> session notice, no re-list.
+      const gate = findAll(root, (el) => el.id === 'workbench-settings-confirm')[0]!;
+      byAction(otherRow, 'revoke-device')!.click();
+      assert.equal(gate.open, true);
+      assert.equal(gate.reversibility, 'one-way');
+      assert.equal(gate.tone, 'danger');
+      gate.open = false;
+      gate.dispatchEvent({ type: 'imp-close', detail: { confirmed: false } });
+      await flush();
+      assert.deepEqual(revokedIds, []);
+
+      byAction(otherRow, 'revoke-device')!.click();
+      gate.open = false;
+      gate.dispatchEvent({ type: 'imp-close', detail: { confirmed: true } });
+      await flush();
+      assert.deepEqual(revokedIds, ['dev_other']);
+      assert.equal(otherRow.dataset['revoked'], 'true');
+
+      const listsBeforeSelf = listCalls;
+      curRevokeBtn.click();
+      assert.match(gate.title, /Revoke this device/);
+      gate.open = false;
+      gate.dispatchEvent({ type: 'imp-close', detail: { confirmed: true } });
+      await flush();
+      assert.deepEqual(revokedIds, ['dev_other', 'dev_cur']);
+      assert.equal(listCalls, listsBeforeSelf);
+      assert.equal(byPart(sec, 'devices-notice')!.title, 'This device was revoked');
+      assert.equal(byAction(sec, 'pair-device')!.hidden, true);
+      ac.abort();
+    }
+
+    // (c) read_only caller (no pair-start, self-only revoke), all-revoked notice, 403 latch, offline/error initial states & abort wipe.
+    {
+      const doc = new FakeDoc();
+      const root = doc.createElement('div');
+      doc.body.append(root);
+      const ac = new AbortController();
+      const snap = signal<import('../index.ts').SettingsSnapshot | null>(mkSnap(true));
+      const syncPhase = signal<import('../index.ts').SettingsSyncPhase>('offline');
+      let listMode: 'err' | 'ro' | 'all_revoked' | 'owner_403' = 'err';
+      let startMode: '403' | 'ok' = '403';
+
+      const mounted = wb.mountWorkbenchSettings(root as unknown as HTMLElement, {
+        api: {
+          getSettings: async () => snap.peek()!,
+          getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
+          patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: snap.peek()! }),
+          requestRestart: async () => false,
+          getHello: async () => ({ capabilities: ['auth.device_tokens'] }),
+          listDevices: async () => {
+            if (listMode === 'err') throw Object.assign(new Error('storage down'), { status: 500 });
+            if (listMode === 'ro') {
+              return [
+                mkDev({ device_id: 'dev_ro', label: 'Viewer', scopes: ['read_only'], current: true }),
+                mkDev({ device_id: 'dev_peer', label: 'Peer', scopes: ['owner'], current: false }),
+              ];
+            }
+            if (listMode === 'all_revoked') {
+              return [mkDev({ device_id: 'dev_gone', label: 'Gone', revoked_at_ms: baseNow - 500 })];
+            }
+            return [mkDev({ device_id: 'dev_static', label: 'Static Peer', scopes: ['owner'], current: false })];
+          },
+          startPairing: async () => {
+            if (startMode === '403') throw Object.assign(new Error('owner scope required'), { status: 403 });
+            return {
+              pairing_id: 'pair_ab',
+              code: 'ABRT-1234',
+              qr_code: 'abrtqr1234567890123456',
+              qr_uri: 'impromptu://pair?v=1&url=https%3A%2F%2Fbox.example.ts.net&code=abrtqr1234567890123456',
+              instance_id: 'inst_1',
+              principal: 'human:owner',
+              scopes: ['owner'],
+              label: null,
+              expires_in: 300,
+              expires_at_ms: Date.now() + 300_000,
+            };
+          },
+          revokeDevice: async (id) => ({ ok: true, device_id: id, revoked: true, already_revoked: false }),
+        },
+        snapshot: snap,
+        query: signal(''),
+        modifiedOnly: signal(false),
+        section: signal(''),
+        syncPhase,
+        setQuery: () => {},
+        setModifiedOnly: () => {},
+        onSnapshotCommitted: () => {},
+        signal: ac.signal,
+      });
+      await flush();
+      const sec = byPart(root, 'paired-devices')!;
+      assert.equal(sec.hidden, false);
+      assert.equal(byPart(sec, 'devices-state')!.kind, 'offline');
+
+      // Reconnect -> 500 error card -> Retry loads read_only caller view.
+      syncPhase.value = 'live';
+      await flush();
+      assert.equal(byPart(sec, 'devices-state')!.kind, 'error');
+      assert.equal(byAction(sec, 'retry-devices')!.hidden, false);
+
+      listMode = 'ro';
+      byAction(sec, 'retry-devices')!.click();
+      await flush();
+      assert.equal(byAction(sec, 'pair-device')!.hidden, true);
+      assert.equal(byAction(sec, 'pair-device-empty')!.hidden, true);
+      assert.match(byPart(sec, 'devices-notice')!.title, /Read-only/);
+      const roRows = byPart(sec, 'devices-list')!.children;
+      assert.equal(byAction(roRows[0]!, 'revoke-device')!.hidden, false);
+      assert.equal(byAction(roRows[1]!, 'revoke-device')!.hidden, true);
+
+      // All-revoked list shows calm notice and zero revoke buttons.
+      listMode = 'all_revoked';
+      await mounted.refreshDevices();
+      await flush();
+      assert.equal(byPart(sec, 'devices-notice')!.title, 'No active paired devices');
+      assert.equal(byAction(byPart(sec, 'devices-list')!.children[0]!, 'revoke-device')!.hidden, true);
+
+      // Abort signal clears an active pairing secret and removes dialog; 403 latches pairForbidden.
+      listMode = 'owner_403';
+      startMode = 'ok';
+      await mounted.refreshDevices();
+      byAction(sec, 'pair-device')!.click();
+      const dlg1 = findAll(doc.body, (el) => el.id === 'workbench-settings-pair-dialog')[0]!;
+      byAction(dlg1, 'pair-generate')!.click();
+      await flush();
+      assert.equal(byPart(dlg1, 'pair-code')!.textContent, 'ABRT-1234');
+      mounted.closePairingDialog();
+
+      startMode = '403';
+      byAction(sec, 'pair-device')!.click();
+      const dlg2 = findAll(doc.body, (el) => el.id === 'workbench-settings-pair-dialog')[0]!;
+      byAction(dlg2, 'pair-generate')!.click();
+      await flush();
+      assert.match(byPart(dlg2, 'pair-status')!.title, /Permission denied/);
+      assert.equal(byAction(sec, 'pair-device')!.hidden, true);
+      ac.abort();
+      assert.equal(dlg2.parentNode, null);
+    }
+  });
+
+  it('Offline M1: offline_cache page/blob LRU, redaction, delete stripping, legacy migration, offline-safe refresh & sign-out wipe', async () => {
+    const idbMod = await import('@imp/core/idb');
+    const ocMod = await import('../offline_cache.ts');
+    const mkStorage = () => {
+      const m = new Map<string, string>();
+      return {
+        get length() { return m.size; },
+        key: (i: number) => [...m.keys()][i] ?? null,
+        getItem: (k: string) => m.get(k) ?? null,
+        setItem: (k: string, v: string) => { m.set(k, String(v)); },
+        removeItem: (k: string) => { m.delete(k); },
+        clear: () => { m.clear(); },
+      } as Storage;
+    };
+
+    // SHA-256 principalHash is 32 lowercase hex chars with zero raw handle leakage.
+    const ph = ocMod.computePrincipalHash('alice@example.com', true);
+    assert.match(ph, /^[0-9a-f]{32}$/);
+    assert.notEqual(ph, ocMod.computePrincipalHash('bob', true));
+    assert.equal(ocMod.computePrincipalHash('', false), ocMod.sha256HexSync('anon').slice(0, 32));
+
+    // Settings redaction scrubs secret controls defensively.
+    const redacted = ocMod.redactSettingsForCache({
+      sections: [{
+        id: 'auth',
+        fields: [
+          { path: 'auth.token', control: 'secret', effectiveValue: 's3cr3t', defaultValue: 'def' },
+          { path: 'ui.theme', control: 'string', effectiveValue: 'dark' },
+        ],
+      }],
+    });
+    assert.equal(redacted.sections[0]!.fields[0]!.effectiveValue, '[REDACTED]');
+    assert.equal(redacted.sections[0]!.fields[0]!.defaultValue, '[REDACTED]');
+    assert.equal(redacted.sections[0]!.fields[1]!.effectiveValue, 'dark');
+
+    // Page cache: per-scope cap, snap-last eviction, pinned exemption, markPagesStale, and stripDeletedNode.
+    let now = 1_000;
+    let online = true;
+    const idb = idbMod.createIdbStorage({ instanceId: 'inst_wb', principalHash: ph, storeId: 'default', indexedDB: null });
+    const created: string[] = [];
+    const revoked: string[] = [];
+    const pngId = 'a'.repeat(64);
+    const svgId = 'b'.repeat(64);
+    const cId = 'c'.repeat(64);
+    const pinId = 'd'.repeat(64);
+    const missId = 'e'.repeat(64);
+    let blobFetches = 0;
+    const cache = ocMod.createOfflineCache({
+      idb,
+      now: () => ++now,
+      isOnline: () => online,
+      maxPages: 4,
+      maxPagesPerScope: 2,
+      maxBlobs: 2,
+      createObjectUrl: (b) => { const u = `blob:test/${created.length + 1}:${b.type}`; created.push(u); return u; },
+      revokeObjectUrl: (u) => { revoked.push(u); },
+      client: {
+        fetch: async (input) => {
+          blobFetches++;
+          const url = String(input);
+          if (url.endsWith(pngId)) return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/png' } });
+          if (url.endsWith(svgId)) return new Response('<svg/>', { status: 200, headers: { 'content-type': 'image/svg+xml' } });
+          return new Response('x', { status: 200, headers: { 'content-type': 'image/png' } });
+        },
+      },
+    });
+    const scope = ocMod.feedChannelScopeKey('main');
+    await cache.putPage({ key: ocMod.feedChannelPageKey('main', 75), scopeKey: scope, kind: 'feed', payload: { posts: [{ id: 'm1' }, { id: 'm2' }], edges: [{ src: 'm2', dst: 'node:m1', kind: 'reply_to' }] } });
+    await cache.putPage({ key: ocMod.feedChannelPageKey('main', 75, { beforeTs: 10, beforeId: 'm1' }), scopeKey: scope, kind: 'feed', payload: { posts: [{ id: 'm0' }] } });
+    await cache.putPage({ key: ocMod.feedChannelPageKey('main', 75, { beforeTs: 5, beforeId: 'm0' }), scopeKey: scope, kind: 'feed', payload: { posts: [{ id: 'm-1' }] } });
+    assert.equal(await cache.getPage(ocMod.feedChannelPageKey('main', 75)), null, 'per-scope cap evicts oldest page');
+
+    await cache.putPage({ key: ocMod.snapPageKey('mvp_plugins'), scopeKey: 'snap', kind: 'snap', pinned: 1, payload: { enabled: [] } });
+    await cache.putPage({ key: ocMod.snapPageKey('settings'), scopeKey: 'snap', kind: 'snap', payload: { sections: [] } });
+    const headKey = ocMod.feedChannelPageKey('ops', 75);
+    await cache.putPage({ key: headKey, scopeKey: ocMod.feedChannelScopeKey('ops'), kind: 'feed', payload: { posts: [{ id: 'del-me' }, { id: 'keep' }] } });
+    assert.ok(await cache.getPage(ocMod.snapPageKey('mvp_plugins')));
+    assert.ok(await cache.getPage(ocMod.snapPageKey('settings')), 'snap evicted after feed pages');
+    assert.equal(await cache.stripDeletedNode('del-me'), 1);
+    const opsHit = await cache.getPage<{ posts: Array<{ id: string }> }>(headKey);
+    assert.deepEqual(opsHit?.payload.posts.map((p) => p.id), ['keep']);
+    assert.ok((await cache.markPagesStale()) >= 2);
+    assert.equal((await cache.getPage(headKey))?.stale, true);
+
+    // At most 2 pinned versioned snap:mvp_plugins:<uiVersion> manifests are retained (live + staged).
+    for (const v of ['v1', 'v2', 'v3']) {
+      await cache.putPage({ key: ocMod.snapPageKey(`mvp_plugins:${v}`), scopeKey: 'snap', kind: 'snap', pinned: 1, payload: { ui_version: v, enabled: [] } });
+    }
+    assert.equal(await cache.getPage(ocMod.snapPageKey('mvp_plugins:v1')), null);
+    assert.ok(await cache.getPage(ocMod.snapPageKey('mvp_plugins:v2')));
+    assert.ok(await cache.getPage(ocMod.snapPageKey('mvp_plugins:v3')));
+    assert.ok(await cache.getPage(ocMod.snapPageKey('mvp_plugins')));
+
+    // Blob cache: ref-counted blob: URLs, SVG forced to octet-stream (safeInline=false), pinned exempt from LRU, E_OFFLINE_UNCACHED.
+    await cache.putBlob(pinId, new Blob(['staged'], { type: 'image/png' }), { state: 'staged', pinned: 1, pinRefs: ['op:1'] });
+    const l1 = await cache.acquireBlobUrl(pngId);
+    const l2 = await cache.acquireBlobUrl(pngId);
+    assert.equal(l1.url, l2.url);
+    assert.equal(l1.safeInline, true);
+    assert.equal(blobFetches, 1);
+    l1.release();
+    assert.equal(revoked.length, 0);
+    l2.release();
+    assert.equal(revoked.length, 1);
+
+    const svgLease = await cache.acquireBlobUrl(svgId);
+    assert.equal(svgLease.safeInline, false);
+    assert.equal(svgLease.mime, 'application/octet-stream');
+    svgLease.release();
+
+    await cache.putBlob(cId, new Blob(['c'], { type: 'image/png' }), { mime: 'image/png' });
+    assert.equal(await cache.getBlob(pngId), null, 'oldest unpinned blob evicted');
+    assert.ok(await cache.getBlob(pinId), 'pinned staged blob exempt from LRU');
+
+    online = false;
+    const offHit = await cache.acquireBlobUrl(cId);
+    assert.equal(offHit.safeInline, true);
+    await assert.rejects(cache.acquireBlobUrl(missId), (e: unknown) => (e as { code?: string }).code === 'E_OFFLINE_UNCACHED');
+
+    // Workbench IDB adapter: legacy imp.wb.local.v1 migration + lastTxSeq normalization (strips synthetic txOffset) + boot snapshot.
+    const ls = mkStorage(), ss = mkStorage();
+    ls.setItem('imp.wb.local.v1', JSON.stringify({ 'swarm.feed.lastReadSeq': 42, 'ui.density': 'compact' }));
+    const adapter = ocMod.createWorkbenchIdbStateStorage({ idb, localStorage: ls, getActiveViewId: () => 'chat' });
+    const d0 = await adapter.load('chat');
+    assert.equal(d0.localPersisted['ui.density'], 'compact');
+    assert.deepEqual(d0.localPersisted['swarm.read.v1'], { main: 42 });
+    assert.equal(ls.getItem('imp.wb.local.v1'), null);
+    await adapter.saveCheckpoint({
+      meta: { storeId: 'default', storeUid: 'u1', schemaVersion: 2, lastSeq: 15, lastTxSeq: 99, updatedAt: 2000 },
+      nodes: [{ id: 'm1', tags: ['message'], owner: 'human:a', body: { text: 'hi' }, version: 1, updated_at: 2000 }],
+      rows: [],
+      edges: [],
+    });
+    const d1 = await adapter.load('chat');
+    assert.equal(d1.fromBootSnapshot, true);
+    assert.equal(d1.meta?.lastTxSeq, 15);
+
+    // Offline-safe Refresh never deletes SW caches; online staged Refresh activates staged version.
+    const deletedCaches: string[] = [];
+    const activated: string[] = [];
+    let offlineCalls = 0;
+    let reloads = 0;
+    const fakeCs = {
+      keys: async () => ['imp-sw-v2:inst_wb:ver:v1', 'imp-sw-v2:inst_other:ver:v1', 'imp-sw-v1:old'],
+      delete: async (k: string) => { deletedCaches.push(k); return true; },
+    } as unknown as CacheStorage;
+    await shellMod.clearSwCachesAndReload({
+      caches: fakeCs,
+      offline: true,
+      onOffline: () => { offlineCalls++; },
+      reload: () => { reloads++; },
+      instanceId: 'inst_wb',
+    });
+    assert.equal(offlineCalls, 1);
+    assert.equal(reloads, 0);
+    assert.deepEqual(deletedCaches, []);
+
+    await shellMod.clearSwCachesAndReload({
+      caches: fakeCs,
+      stagedVersion: 'v2',
+      activateVersion: async (v) => { activated.push(v); },
+      reload: () => { reloads++; },
+      instanceId: 'inst_wb',
+    });
+    assert.deepEqual(activated, ['v2']);
+    assert.equal(reloads, 1);
+    assert.deepEqual(deletedCaches, ['imp-sw-v1:old']);
+
+    // Atomic sign-out wipes only inst_wb storage/SW caches, revokes active blob URLs, and succeeds offline.
+    deletedCaches.length = 0;
+    ocMod.writeBootSession(ls, 'inst_wb', { principalHash: ph, userName: 'alice', storeId: 'default', schemaVersion: 2, uiVersion: 'v1', authRequired: true, bootUrl: '/plugin-assets/workbench/0000000000000000/ui/dist/boot.js' });
+    ls.setItem('imp.wb.v2:inst_other:session', '{"keep":true}');
+    ss.setItem('imp.wb.v2:inst_other:k', '1');
+    let fenced = false;
+    await ocMod.performInstanceSignOut({
+      instanceId: 'inst_wb',
+      indexedDB: null,
+      localStorage: ls,
+      sessionStorage: ss,
+      serviceWorker: null,
+      caches: fakeCs,
+      offlineCache: cache,
+      onFenceAndClear: () => { fenced = true; },
+      logoutFetch: async () => { throw new TypeError('offline'); },
+    });
+    assert.equal(fenced, true);
+    assert.ok(revoked.includes(offHit.url));
+    assert.equal(ocMod.readBootSession(ls, 'inst_wb'), null);
+    assert.equal(ls.getItem('imp.wb.v2:inst_other:session'), '{"keep":true}');
+    assert.equal(ss.getItem('imp.wb.v2:inst_other:k'), '1');
+    assert.deepEqual(deletedCaches.sort(), ['imp-sw-v1:old', 'imp-sw-v2:inst_wb:ver:v1']);
+    idb.close();
+
+    // Version-coherent static-shell loader refuses mixed-version offline plugin imports (specs/offline.md §4.1).
+    const sbMod = await import('../../../../ui/shell/shell_boot.ts');
+    const v1Boot = '/imp/plugin-assets/workbench/1111111111111111/ui/dist/boot.js';
+    const v2Boot = '/imp/plugin-assets/workbench/2222222222222222/ui/dist/boot.js';
+    const v1Mf = { ui_version: 'v1', asset_manifest_hash: 'h1', enabled: [{ name: 'workbench', bootUrl: v1Boot }] };
+    const v2Mf = { ui_version: 'v2', asset_manifest_hash: 'h2', enabled: [{ name: 'workbench', bootUrl: v2Boot }] };
+    const hitV2 = sbMod.resolveCachedShellBoot({
+      versionedManifest: v2Mf,
+      fallbackManifest: v1Mf,
+      session: { uiVersion: 'v1', bootUrl: v1Boot },
+      shellUiVersion: 'v2',
+      shellManifestHash: 'h2',
+      origin: 'https://lab.example.com',
+      basePath: '/imp',
+    });
+    assert.equal(hitV2.bootUrl, v2Boot);
+    assert.equal(hitV2.manifest, v2Mf);
+    assert.equal(hitV2.mismatch, false);
+    const badVer = sbMod.resolveCachedShellBoot({
+      versionedManifest: null,
+      fallbackManifest: v1Mf,
+      session: { uiVersion: 'v1', bootUrl: v1Boot },
+      shellUiVersion: 'v2',
+      shellManifestHash: 'h2',
+      origin: 'https://lab.example.com',
+      basePath: '/imp',
+    });
+    assert.equal(badVer.bootUrl, '');
+    assert.equal(badVer.manifest, null);
+    assert.equal(badVer.mismatch, true);
+    const badHash = sbMod.resolveCachedShellBoot({
+      versionedManifest: { ...v2Mf, asset_manifest_hash: 'stale' },
+      fallbackManifest: null,
+      session: null,
+      shellUiVersion: 'v2',
+      shellManifestHash: 'h2',
+      origin: 'https://lab.example.com',
+      basePath: '/imp',
+    });
+    assert.equal(badHash.bootUrl, '');
+    assert.equal(badHash.manifest, null);
+    assert.equal(badHash.mismatch, true);
+  });
+
+  it('task-142: keeps exact agent node.id over generic body.name and parses dotted/UUID mentions', async () => {
+    const uuidPm = 'pm-01a29bbc-c311-728e-82ac-3c5eadad9c14';
+    assert.deepEqual(
+      wb.extractMentions(`Ping @lead-f-2db5ef, @${uuidPm}. and @worker.v2_1-a3!`),
+      ['lead-f-2db5ef', uuidPm, 'worker.v2_1-a3'],
+    );
+    const fakeFetch = (async () => new Response(JSON.stringify({
+      Snapshot: {
+        results: [{
+          Nodes: [
+            { id: 'agent:lead-f-2db5ef', tags: ['actor', 'agent', 'role:lead'], body: { name: 'lead', meta: { status: 'working' } } },
+            { id: `agent:${uuidPm}`, tags: ['actor', 'agent', 'role:pm'], body: { name: 'pm', meta: { status: 'working' } } },
+          ],
+        }],
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+    const boot = await wb.createHttpWorkbenchBackend(fakeFetch).fetchBootstrap({ includeMessages: false });
+    assert.deepEqual(boot.mentions.filter((m) => m.kind === 'agent').map((m) => m.id), ['lead-f-2db5ef', uuidPm]);
+  });
+
+  it('task-181: preserves isolated per-view & per-channel filters across nav, detail, reload, deep links, clear & wipe', async () => {
+    const { createState } = await import('../../../../ui/core/state.ts');
+    const { createMemoryTransport } = await import('../../../../ui/core/transports/memory.ts');
+    const { onCrossTabPurge, purgeAll } = await import('../../../../ui/core/idb.ts');
+    const backing = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => { backing.set(k, v); },
+      removeItem: (k: string) => { backing.delete(k); },
+    };
+    const same = (a: import('../index.ts').WorkbenchParams, b: import('../index.ts').WorkbenchParams): boolean =>
+      (Object.keys(wb.DEFAULT_WORKBENCH_PARAMS) as Array<keyof import('../index.ts').WorkbenchParams>)
+        .every((k) => a[k] === b[k]);
+
+    const openSession = (opts: {
+      search?: string;
+      instanceId?: string;
+      principal?: string;
+      storeUid?: string;
+    } = {}) => {
+      let principal = opts.principal ?? 'alice';
+      const writes: Array<{ mode: 'push' | 'replace'; qs: string }> = [];
+      const baseUrl = wb.createMemoryUrlDriver(opts.search ?? '');
+      const url: import('../index.ts').WorkbenchUrlDriver = {
+        read: () => baseUrl.read(),
+        write(p, mode) {
+          writes.push({ mode, qs: p.toString() });
+          baseUrl.write(p, mode);
+        },
+        subscribe: (fn, sig) => baseUrl.subscribe(fn, sig),
+        href: () => baseUrl.href(),
+      };
+      const initialSearch = url.read();
+      let current = wb.parseWorkbenchParams(initialSearch);
+      const navStack: Array<import('../index.ts').WorkbenchParams> = [];
+      const ac = new AbortController();
+      let clearFn: (() => void) | null = null;
+      const state = createState({
+        storeId: 'default',
+        transport: createMemoryTransport({ storeId: 'default', storeUid: opts.storeUid ?? 'uid-1' }),
+        storage: wb.createWorkbenchLocalStateStorage(fakeStorage),
+        channelFactory: null,
+        url: null,
+        onPurge: () => { clearFn?.(); },
+      });
+      const store = wb.createWorkbenchViewFilterStore({
+        state,
+        instanceId: opts.instanceId ?? 'inst-a',
+        getPrincipal: () => principal,
+      });
+      store.resolveInitial(current, initialSearch);
+      const applySilent = (next: import('../index.ts').WorkbenchParams | null): void => {
+        if (!next || same(current, next)) return;
+        current = next;
+        url.write(wb.serializeWorkbenchParams(url.read(), next), 'replace');
+      };
+      clearFn = () => {
+        store.clearAll();
+        applySilent(wb.stripWorkbenchViewFilters(current));
+      };
+      onCrossTabPurge((dbName) => {
+        if (dbName === null && !ac.signal.aborted) clearFn?.();
+      }, ac.signal);
+      const apply = (
+        patch: Partial<import('../index.ts').WorkbenchParams>,
+        mode: 'push' | 'replace' = 'push',
+        resetDetail = false,
+      ): void => {
+        const tr = store.resolveTransition(current, patch, { resetDetail });
+        if (same(current, tr.next)) {
+          if (tr.explicitFilter) store.commit(tr.next, tr);
+          return;
+        }
+        if (mode === 'push') navStack.push(current);
+        store.commit(tr.next, tr);
+        current = tr.next;
+        url.write(wb.serializeWorkbenchParams(url.read(), tr.next), mode);
+      };
+      return {
+        state,
+        store,
+        writes,
+        get current() { return current; },
+        get qs() { return url.read().toString(); },
+        async ready() {
+          await state.ready;
+          applySilent(store.hydrate(current));
+          if (opts.storeUid !== undefined) applySilent(store.bindStoreUid(opts.storeUid, current));
+        },
+        setParams: (patch: Partial<import('../index.ts').WorkbenchParams>, mode: 'push' | 'replace' = 'push') =>
+          apply(patch, mode, false),
+        navigateView: (
+          view: import('../index.ts').WorkbenchViewId,
+          extra?: Partial<import('../index.ts').WorkbenchParams>,
+          mode: 'push' | 'replace' = 'push',
+        ) => apply({ ...extra, view }, mode, !extra),
+        goBack() {
+          const prev = navStack.pop();
+          if (prev) {
+            store.record(prev);
+            current = prev;
+            url.write(wb.serializeWorkbenchParams(url.read(), prev), 'push');
+            return;
+          }
+          if (current.view === 'agents' && current.human) {
+            apply({ view: 'chat', agent: '', human: '', focus: '' }, 'push', true);
+          }
+        },
+        popstate(search: string) {
+          const parsed = wb.parseWorkbenchParams(new URLSearchParams(search));
+          store.record(parsed);
+          current = parsed;
+          baseUrl.write(new URLSearchParams(search), 'replace');
+        },
+        setPrincipal(next: string) {
+          principal = next;
+          applySilent(store.syncPrincipal(current));
+        },
+        bindUid(uid: string) {
+          applySilent(store.bindStoreUid(uid, current));
+        },
+        clear: () => clearFn?.(),
+        close() {
+          ac.abort();
+          state.dispose();
+        },
+      };
+    };
+
+    // 1. Cross-view round-trip (Chat <-> Tasks <-> Agents <-> Flywheel <-> Settings <-> Quota)
+    //    with strict isolation, single pushState per switch, and no-op repeat tab click.
+    const s1 = openSession({ storeUid: 'uid-1' });
+    await s1.ready();
+    assert.equal(s1.writes.length, 0, 'clean bare boot must not rewrite URL');
+
+    s1.setParams({ filter: 'unread,working', q: '@lead' }, 'replace');
+    s1.navigateView('tasks');
+    assert.equal(s1.current.q, '');
+    assert.equal(s1.current.filter, '');
+    assert.equal(s1.current.status, 'all');
+    s1.setParams({ tab: 'global', scope: 'area:ui', status: 'in_progress', q: 'router' }, 'replace');
+
+    // Kept-alive widget param isolation: Tasks status='in_progress' never reaches swarm.agents,
+    // while hidden tasks.board / flywheel.dashboard keep their own remembered filters.
+    const agentsWhileOnTasks = s1.store.projectWidgetParams(s1.current, 'swarm.agents', 'alice');
+    assert.equal(agentsWhileOnTasks['view'], 'tasks');
+    assert.equal(agentsWhileOnTasks['status'], undefined);
+    assert.equal(agentsWhileOnTasks['q'], undefined);
+    assert.equal(agentsWhileOnTasks['selfId'], 'alice');
+
+    s1.navigateView('agents');
+    assert.equal(s1.current.q, '');
+    assert.equal(s1.current.status, 'all');
+    assert.equal(s1.current.scope, '');
+    s1.setParams({ status: 'working', q: 'builder' }, 'replace');
+
+    const tasksWhileOnAgents = s1.store.projectWidgetParams(s1.current, 'tasks.board', 'alice');
+    assert.equal(tasksWhileOnAgents['view'], 'agents');
+    assert.equal(tasksWhileOnAgents['status'], 'in_progress');
+    assert.equal(tasksWhileOnAgents['scope'], 'area:ui');
+    assert.equal(tasksWhileOnAgents['q'], 'router');
+    assert.equal(tasksWhileOnAgents['tab'], 'global');
+
+    s1.navigateView('flywheel');
+    s1.setParams({ window: '4d', executor: 'alpha', source: 'github' }, 'replace');
+    s1.navigateView('settings');
+    assert.equal(s1.current.window, '');
+    s1.setParams({ q: 'theme', modified: '1' }, 'replace');
+
+    // Quota remembers only `window` so bare `navigateView('quota')` preserves default-Slots landing.
+    s1.navigateView('quota', { tab: 'models', q: 'alpha-pro', window: '24h' });
+    s1.navigateView('quota');
+    assert.equal(s1.current.tab, '');
+    assert.equal(s1.current.q, '');
+    assert.equal(s1.current.window, '24h');
+
+    const pushesBefore = s1.writes.filter((w) => w.mode === 'push').length;
+    s1.navigateView('chat');
+    assert.equal(s1.current.filter, 'unread,working');
+    assert.equal(s1.current.q, '@lead');
+    assert.equal(s1.current.status, 'all');
+    assert.equal(s1.current.window, '');
+    assert.equal(s1.current.modified, '');
+    assert.equal(s1.writes.filter((w) => w.mode === 'push').length, pushesBefore + 1);
+    // Repeat bare Chat tab click while already on filtered Chat root pushes zero duplicate entries.
+    s1.navigateView('chat');
+    assert.equal(s1.writes.filter((w) => w.mode === 'push').length, pushesBefore + 1);
+
+    s1.navigateView('tasks');
+    assert.deepEqual(
+      { tab: s1.current.tab, scope: s1.current.scope, status: s1.current.status, q: s1.current.q, filter: s1.current.filter },
+      { tab: 'global', scope: 'area:ui', status: 'in_progress', q: 'router', filter: '' },
+    );
+    assert.equal(s1.writes.filter((w) => w.mode === 'push').length, pushesBefore + 2);
+
+    // 2. Detail drill-in & return (thread, task detail, @agent profile, cross-view setParams openThread).
+    s1.setParams({ task: 'task-42' });
+    assert.equal(s1.current.status, 'in_progress');
+    s1.navigateView('tasks'); // bare tab tap closes detail while keeping filter
+    assert.equal(s1.current.task, '');
+    assert.equal(s1.current.status, 'in_progress');
+    assert.equal(s1.current.q, 'router');
+    // Direct cross-view setParams (openThread/jumpToChat) must not leak Tasks filters into Chat.
+    s1.setParams({ view: 'chat', thread: 'msg-9' });
+    assert.equal(s1.current.thread, 'msg-9');
+    assert.equal(s1.current.filter, 'unread,working');
+    assert.equal(s1.current.q, '@lead');
+    assert.equal(s1.current.status, 'all');
+    s1.navigateView('chat');
+    assert.equal(s1.current.thread, '');
+    assert.equal(s1.current.filter, 'unread,working');
+    // Following @agent link preserves both Chat's and Agents' filters.
+    s1.navigateView('agents', { agent: 'lead', human: '', focus: '' });
+    assert.equal(s1.current.agent, 'lead');
+    assert.equal(s1.current.status, 'working');
+    assert.equal(s1.current.q, 'builder');
+    s1.setParams({ agent: '', human: '', focus: '' });
+    assert.equal(s1.current.q, 'builder');
+    s1.goBack();
+    s1.goBack();
+    assert.equal(s1.current.view, 'chat');
+    assert.equal(s1.current.filter, 'unread,working');
+
+    // 3. Per-channel Chat switch & return (main -> imp::flywheel -> main).
+    s1.setParams({ view: 'chat', channel: 'imp::flywheel', thread: '' });
+    assert.equal(s1.current.filter, '');
+    assert.equal(s1.current.q, '');
+    s1.setParams({ filter: 'working' }, 'replace');
+    s1.setParams({ channel: '', thread: '' });
+    assert.equal(s1.current.filter, 'unread,working');
+    assert.equal(s1.current.q, '@lead');
+    s1.setParams({ channel: 'imp::flywheel', thread: '' });
+    assert.equal(s1.current.filter, 'working');
+    assert.equal(s1.current.q, '');
+    // Toggle off last shortcut on imp::flywheel -> stays cleared without affecting main.
+    s1.setParams({ filter: '' }, 'replace');
+    s1.setParams({ channel: 'main', thread: '' });
+    assert.equal(s1.current.filter, 'unread,working');
+    s1.setParams({ channel: 'imp::flywheel', thread: '' });
+    assert.equal(s1.current.filter, '');
+    s1.close();
+
+    // 4. Reload on bare `/` restores main Chat filter via `replace` (0 pushState), plus sibling views.
+    const s2 = openSession({ search: '', storeUid: 'uid-1' });
+    await s2.ready();
+    assert.equal(s2.current.filter, 'unread,working');
+    assert.equal(s2.current.q, '@lead');
+    assert.deepEqual(s2.writes.map((w) => w.mode), ['replace']);
+    s2.navigateView('flywheel');
+    assert.deepEqual(
+      { window: s2.current.window, executor: s2.current.executor, source: s2.current.source },
+      { window: '4d', executor: 'alpha', source: 'github' },
+    );
+    s2.navigateView('settings');
+    assert.equal(s2.current.q, 'theme');
+    assert.equal(s2.current.modified, '1');
+    s2.close();
+
+    // 5. Explicit deep link on boot replaces ONLY that view's filter (preserving exact URL & sibling views).
+    const s3 = openSession({ search: '?view=chat&channel=main&thread=msg-42&q=alpha', storeUid: 'uid-1' });
+    await s3.ready();
+    assert.equal(s3.writes.length, 0, 'explicit deep-link boot must not rewrite URL');
+    assert.equal(s3.current.q, 'alpha');
+    assert.equal(s3.current.filter, '');
+    assert.ok(s3.qs.includes('channel=main'));
+    // Cross-view deep link replaces prior Agents status+q instead of merging stale status.
+    s3.navigateView('agents', { q: 'model:sonnet' });
+    assert.equal(s3.current.status, 'all');
+    assert.equal(s3.current.q, 'model:sonnet');
+    // Sibling Tasks filter survived the pre-hydrate Chat deep link.
+    s3.navigateView('tasks');
+    assert.equal(s3.current.status, 'in_progress');
+    // Browser Back/Forward (popstate) respects exact history entry without writing history.
+    const writesBeforePop = s3.writes.length;
+    s3.popstate('?view=tasks');
+    assert.equal(s3.writes.length, writesBeforePop);
+    assert.equal(s3.current.status, 'all');
+    assert.deepEqual(s3.store.get('tasks'), {});
+    s3.popstate('?view=tasks&tab=attention');
+    assert.equal(s3.writes.length, writesBeforePop);
+    assert.deepEqual(s3.store.get('tasks'), { tab: 'attention' });
+    // Explicit clear on Chat stays cleared across view switches & reload; whitespace-only q is not persisted.
+    s3.navigateView('chat');
+    assert.equal(s3.current.q, 'alpha');
+    s3.setParams({ q: '   ', filter: '' }, 'replace');
+    assert.deepEqual(s3.store.get('chat'), {});
+    s3.navigateView('tasks');
+    s3.navigateView('chat');
+    assert.equal(s3.current.q, '');
+    assert.equal(s3.current.filter, '');
+    // Cold human-profile back fallback isolates Agents filter from Chat.
+    s3.close();
+
+    const sHuman = openSession({ search: '?view=agents&human=bob', storeUid: 'uid-1' });
+    await sHuman.ready();
+    assert.equal(sHuman.current.q, 'model:sonnet');
+    sHuman.goBack();
+    assert.equal(sHuman.current.view, 'chat');
+    assert.equal(sHuman.current.q, '');
+    sHuman.close();
+
+    // 6. Principal, instance & storeUid isolation + late anon -> principal hydration.
+    const sBob = openSession({ principal: 'bob', instanceId: 'inst-a', storeUid: 'uid-1' });
+    await sBob.ready();
+    sBob.navigateView('tasks');
+    assert.equal(sBob.current.tab, '', 'bob must not see alice persisted tasks filter');
+    sBob.setParams({ status: 'blocked' }, 'replace');
+    sBob.close();
+
+    const sOtherInst = openSession({ principal: 'alice', instanceId: 'inst-b', storeUid: 'uid-1' });
+    await sOtherInst.ready();
+    sOtherInst.navigateView('tasks');
+    assert.equal(sOtherInst.current.tab, '', 'inst-b must not see inst-a persisted tasks filter');
+    sOtherInst.close();
+
+    const sAnon = openSession({ search: '?view=chat&filter=unread', principal: '', instanceId: 'inst-a', storeUid: 'uid-1' });
+    await sAnon.ready();
+    sAnon.setPrincipal('carol');
+    sAnon.navigateView('tasks');
+    assert.equal(sAnon.current.tab, '');
+    sAnon.navigateView('chat');
+    assert.equal(sAnon.current.filter, 'unread', 'explicit boot filter carries from anon to resolved principal');
+    // storeUid rotation drops stale auto-restored & active filters for carol.
+    sAnon.bindUid('uid-2');
+    assert.equal(sAnon.current.filter, '');
+    assert.deepEqual(sAnon.store.get('chat'), {});
+    sAnon.close();
+
+    // Cold boot against a rotated storeUid strips auto-restored filter from alice without touching bob.
+    const sRotated = openSession({ search: '?view=tasks', principal: 'alice', instanceId: 'inst-a', storeUid: 'uid-9' });
+    await sRotated.ready();
+    assert.equal(sRotated.current.tab, '');
+    assert.deepEqual(sRotated.store.get('tasks'), {});
+    sRotated.close();
+
+    // 7. Sign-out / auth-expiry, cross-tab purgeAll, state.purgeAll & clearing last entry remove storage.
+    const sAuth = openSession({ search: '?view=tasks', principal: 'bob', instanceId: 'inst-a', storeUid: 'uid-1' });
+    await sAuth.ready();
+    assert.equal(sAuth.current.status, 'blocked');
+    const authAc = new AbortController();
+    const order: string[] = [];
+    const onAuth = wb.createAuthRequiredHandler({
+      signal: authAc.signal,
+      fetchFn: (async () => new Response('{}', { status: 401 })) as typeof fetch,
+      resumeAuth: () => {},
+      onAuthExpired: () => { order.push('expired'); sAuth.clear(); },
+      reload: () => { order.push('reload'); },
+    });
+    onAuth();
+    await new Promise<void>((r) => setTimeout(r, 15));
+    authAc.abort();
+    assert.deepEqual(order, ['expired', 'reload']);
+    assert.equal(sAuth.current.status, 'all');
+    assert.equal(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY), false, 'auth expiry removes persisted filter storage');
+
+    // Cross-tab idb purgeAll() clears in-memory, URL, and persisted filters.
+    sAuth.setParams({ status: 'done' }, 'replace');
+    assert.equal(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY), true);
+    await purgeAll({ indexedDB: null, clearLocal: false, clearSession: false });
+    assert.equal(sAuth.current.status, 'all');
+    assert.equal(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY), false);
+
+    // state.purgeAll() clears in-memory, URL, and persisted filters.
+    sAuth.setParams({ q: 'wipe-me' }, 'replace');
+    assert.equal(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY), true);
+    await sAuth.state.purgeAll();
+    assert.equal(sAuth.current.q, '');
+    assert.equal(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY), false);
+    sAuth.close();
+
+    // 8. Malformed / proto-key persisted payload is ignored safely and explicit empty clear deletes storage.
+    backing.set(
+      wb.WORKBENCH_LOCAL_STORAGE_KEY,
+      JSON.stringify({
+        [wb.WORKBENCH_VIEW_FILTERS_KEY]: {
+          v: 1,
+          s: {
+            'inst-a:alice': {
+              b: {
+                chat: { q: 'ok', filter: 'unread', status: 'leaked' },
+                agents: { status: 'bogus' },
+                'chat:main': { q: 'bad-canonical' },
+                constructor: { q: 'bad' },
+              },
+            },
+          },
+        },
+      }),
+    );
+    const sClean = openSession({ search: '?view=chat&q=', principal: 'alice', instanceId: 'inst-a' });
+    await sClean.ready();
+    assert.equal(sClean.current.q, '');
+    assert.equal(sClean.current.filter, '');
+    assert.equal(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY), false);
+    // Invalid agents status is never persisted; external state.local clear syncs immediately without resurrection.
+    sClean.navigateView('agents', { status: 'not-a-status' });
+    assert.deepEqual(sClean.store.get('agents'), {});
+    sClean.setParams({ status: 'idle' }, 'replace');
+    assert.deepEqual(sClean.store.get('agents'), { status: 'idle' });
+    sClean.state.local('persisted', wb.WORKBENCH_VIEW_FILTERS_KEY, null).value = null;
+    assert.deepEqual(sClean.store.get('agents'), {});
+    sClean.close();
+  });
+
+  it('renders plugin nav primary top-end and secondary bottom-end badges independently with preserveDom (task-215)', async () => {
+    const { signal } = await import('@imp/core/reactive');
+    type Listener = (ev: unknown) => void;
+    class FakeEl {
+      readonly tagName: string;
+      readonly ownerDocument: FakeDoc;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      children: FakeEl[] = [];
+      parentNode: FakeEl | null = null;
+      className = '';
+      id = '';
+      type = '';
+      name = '';
+      size = '';
+      variant = '';
+      tone = '';
+      textContent = '';
+      hidden = false;
+      disabled = false;
+      inert = false;
+      tabIndex = 0;
+      constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      append(...nodes: FakeEl[]): void {
+        for (const n of nodes) {
+          if (n.parentNode) n.remove();
+          n.parentNode = this;
+          this.children.push(n);
+        }
+      }
+      insertBefore(node: FakeEl, ref: FakeEl | null): FakeEl {
+        if (node.parentNode) node.remove();
+        node.parentNode = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        return node;
+      }
+      replaceChildren(...nodes: FakeEl[]): void {
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+      }
+      remove(): void {
+        if (!this.parentNode) return;
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+        this.parentNode = null;
+      }
+      addEventListener(): void {}
+    }
+    class FakeDoc {
+      readonly documentElement = { dir: 'ltr' };
+      readonly defaultView = {
+        innerWidth: 1440,
+        listeners: new Map<string, Set<Listener>>(),
+        addEventListener(type: string, fn: Listener): void {
+          let set = this.listeners.get(type);
+          if (!set) { set = new Set(); this.listeners.set(type, set); }
+          set.add(fn);
+        },
+      };
+      activeElement: FakeEl | null = null;
+      createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+    }
+
+    const doc = new FakeDoc();
+    const root = doc.createElement('div');
+    const rail = doc.createElement('div');
+    const indicator = signal<wb.ChromeIndicator | null>({
+      tone: 'accent',
+      count: 0,
+      cap: 99,
+      tooltip: 'Tasks',
+      ariaLabel: 'Tasks',
+    });
+    const slots = signal<readonly wb.ChromeSlotContribution[]>([{
+      id: 'tasks',
+      plugin: 'tasks',
+      region: 'bottom-nav',
+      order: 30,
+      icon: 'check-square',
+      ariaLabel: 'Tasks',
+      action: { kind: 'view', viewId: 'tasks' },
+      indicator,
+    }]);
+    const ac = new AbortController();
+    const mounted = wb.mountWorkbenchBottombar(root as unknown as HTMLElement, {
+      view: signal('chat'),
+      canGoBack: signal(false),
+      unreadMention: signal(false),
+      unreadCount: signal(0),
+      pendingRestartCount: signal(0),
+      keyboardOpen: signal(false),
+      slots,
+      navigateView: () => {},
+      dispatcher: { dispatch: async () => ({ ok: true, value: undefined }) } as unknown as Parameters<typeof wb.mountWorkbenchBottombar>[1]['dispatcher'],
+      signal: ac.signal,
+      railRoot: rail as unknown as HTMLElement,
+    });
+
+    const nav = mounted.navElement as unknown as FakeEl;
+    const tasksBtn = nav.children.find((c) => c.dataset['slotId'] === 'tasks')!;
+    const tasksTip = nav.children.find((c) => c.tagName === 'IMP-TOOLTIP' && c.getAttribute('anchor') === tasksBtn.id)!;
+    const wrap = tasksBtn.children[0]!;
+    const primary = wrap.children[1]!;
+    const secondary = wrap.children[2]!;
+    assert.equal(primary.dataset['corner'], 'top-end');
+    assert.equal(primary.dataset['part'], 'count');
+    assert.equal(primary.variant, 'solid');
+    assert.equal(primary.tone, 'accent');
+    assert.equal(primary.hidden, true);
+    assert.equal(secondary.dataset['corner'], 'bottom-end');
+    assert.equal(secondary.dataset['part'], 'secondary-count');
+    assert.equal(secondary.variant, 'solid');
+    assert.equal(secondary.tone, 'danger');
+    assert.equal(secondary.size, 'sm');
+    assert.equal(secondary.getAttribute('aria-hidden'), 'true');
+    assert.equal(secondary.hidden, true);
+    assert.equal(wrap.dataset['dualBadge'], undefined);
+    assert.equal(tasksBtn.getAttribute('aria-label'), 'Tasks');
+    // Chat button keeps its single corner badge untouched.
+    assert.equal((mounted.buttons.chat as unknown as FakeEl).children[0]!.children.length, 2);
+
+    // Primary (in_progress) solo.
+    indicator.value = { tone: 'accent', count: 4, cap: 99, tooltip: 'Tasks · 4 in progress', ariaLabel: 'Tasks · 4 in progress' };
+    assert.equal(primary.hidden, false);
+    assert.equal(primary.textContent, '4');
+    assert.equal(primary.tone, 'accent');
+    assert.equal(secondary.hidden, true);
+    assert.equal(wrap.dataset['dualBadge'], undefined);
+    assert.equal(tasksBtn.getAttribute('aria-label'), 'Tasks · 4 in progress');
+
+    // Secondary (blocked) solo.
+    indicator.value = {
+      tone: 'accent',
+      count: 0,
+      cap: 99,
+      secondary: { tone: 'danger', count: 2, cap: 99 },
+      tooltip: 'Tasks · 2 blocked',
+      ariaLabel: 'Tasks · 2 blocked',
+    };
+    assert.equal(primary.hidden, true);
+    assert.equal(primary.textContent, '');
+    assert.equal(secondary.hidden, false);
+    assert.equal(secondary.textContent, '2');
+    assert.equal(secondary.tone, 'danger');
+    assert.equal(wrap.dataset['dualBadge'], undefined);
+    assert.equal(tasksBtn.getAttribute('aria-label'), 'Tasks · 2 blocked');
+
+    // Both simultaneously with 99+ cap, exact aria-label, and preserved DOM nodes across rail -> mobile resize.
+    indicator.value = {
+      tone: 'accent',
+      count: 130,
+      cap: 99,
+      secondary: { tone: 'danger', count: 101 },
+      tooltip: 'Tasks · 130 in progress, 101 blocked',
+      ariaLabel: 'Tasks · 130 in progress, 101 blocked',
+    };
+    assert.equal(primary.hidden, false);
+    assert.equal(primary.textContent, '99+');
+    assert.equal(secondary.hidden, false);
+    assert.equal(secondary.textContent, '99+');
+    assert.equal(wrap.dataset['dualBadge'], 'true');
+    assert.equal(tasksBtn.getAttribute('aria-label'), 'Tasks · 130 in progress, 101 blocked');
+    assert.equal(tasksTip.getAttribute('text'), 'Tasks · 130 in progress, 101 blocked');
+    assert.equal(nav.parentNode, rail);
+
+    doc.defaultView.innerWidth = 375;
+    for (const fn of doc.defaultView.listeners.get('resize') ?? []) fn({});
+    assert.equal(nav.parentNode, mounted.element as unknown as FakeEl);
+    assert.equal(wrap.children[1], primary, 'primary badge DOM node preserved');
+    assert.equal(wrap.children[2], secondary, 'secondary badge DOM node preserved');
+
+    // Secondary count=0 hides cleanly and clears data-dual-badge.
+    indicator.value = {
+      tone: 'accent',
+      count: 1,
+      cap: 99,
+      secondary: { tone: 'danger', count: 0 },
+      tooltip: 'Tasks · 1 in progress',
+      ariaLabel: 'Tasks · 1 in progress',
+    };
+    assert.equal(secondary.hidden, true);
+    assert.equal(secondary.textContent, '');
+    assert.equal(wrap.dataset['dualBadge'], undefined);
+    ac.abort();
+
+    const badgeCss = readFileSync(resolve(REPO_ROOT, 'ui/components/badge.css'), 'utf8');
+    const bottombarCss = readFileSync(resolve(WB_UI, 'bottombar.css'), 'utf8');
+    assert.match(badgeCss, /:scope\[data-corner='bottom-end'\]\s*\{[\s\S]*?inset-block-end:\s*calc\(0px - var\(--imp-space-1\) - var\(--imp-space-0h\)\);/);
+    assert.match(bottombarCss, /\.imp-wb-icon-wrap\[data-dual-badge='true'\]\s*>\s*\.imp-wb-nav-badge\[data-corner='top-end'\]/);
+    assert.match(bottombarCss, /\.imp-wb-icon-wrap\[data-dual-badge='true'\]\s*>\s*\.imp-wb-nav-badge\[data-corner='bottom-end'\]/);
   });
 });

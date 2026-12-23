@@ -4,18 +4,19 @@ use crate::backend::{
     apply_json_merge_patch, build_event_with_op_id, build_node, cas_conflict,
     compute_commit_request_hash, decode_commit_outcome, edge_event_payload,
     encode_bounded_commit_outcome, encode_bounded_op_outcome, epoch_now_ms, generate_store_uid,
-    has_create_if_absent_node_pre, id_event_payload, is_valid_store_uid, next_node_id,
-    node_put_event_payload, node_tags_delta_payload as node_tags_event_payload,
-    normalize_filter_tags as normalize_tag_filter, normalize_tag, normalize_tags, opt_trimmed,
-    resolve_op_status, table_event_payload, table_event_target, validate_boot_id,
-    validate_client_op_id, validate_commit_inputs, validate_edge_kind, validate_id,
-    validate_noncore_table, validate_request_hash, validate_sibling_filename,
-    validate_snapshot_reads,
-    ClockFn, CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, Node, NodeTagEntry,
-    OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord, Precondition,
-    StoreBackend, StoreEvent, StoreEventKind, StoreFileAction, StoreFileResult, StoreRead,
-    StoreReadResult, StoreSnapshot, StoreSyncMeta, TagCount, DEFAULT_HUMAN_PRINCIPAL,
-    OMITTED_ACTOR, OP_DEDUPE_PRUNE_BATCH,
+    has_create_if_absent_node_pre, id_event_payload, is_before_page_cursor, is_valid_store_uid,
+    next_node_id, node_put_event_payload, node_tags_delta_payload as node_tags_event_payload,
+    normalize_edge_kinds, normalize_filter_tags as normalize_tag_filter, normalize_tag,
+    normalize_tags, opt_trimmed, resolve_op_status, table_event_payload, table_event_target,
+    validate_boot_id, validate_client_op_id, validate_commit_inputs, validate_edge_kind,
+    validate_id, validate_noncore_table, validate_page_cursor, validate_request_hash,
+    validate_sibling_filename, validate_snapshot_reads, ClockFn, CommitError, CommitMeta, CommitOp,
+    CommitResult, Edge, Handle, IncomingSummary, IncomingTreeItem, IncomingTreeQuery,
+    IncomingTreeResult, Node, NodeTagEntry, OpCompletion, OpDedupeLimits, OpReserveResult,
+    OpStatusKind, OpStatusRecord, OutEdgeTargetFilter, Precondition, StoreBackend, StoreEvent,
+    StoreEventKind, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, StoreSnapshot,
+    StoreSyncMeta, TagCount, TagExclusion, TaggedPageItem, TaggedPageQuery, TaggedPageResult,
+    DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, OP_DEDUPE_PRUNE_BATCH,
 };
 use crate::orm::{validate_sql_ident, DeletedRowRef, TableSchema, TableSpec};
 use crate::pubsub::{notify_events, PublishHub, StoreSubscription};
@@ -33,7 +34,7 @@ use rusqlite::{
     Transaction, TransactionBehavior,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -54,6 +55,7 @@ CREATE INDEX IF NOT EXISTS idx_nodes_owner_v3 ON nodes(owner, deleted, updated_a
 CREATE INDEX IF NOT EXISTS idx_nodes_active_updated ON nodes(updated_at DESC, id ASC) WHERE deleted = 0;
 CREATE TABLE IF NOT EXISTS node_tag_index (tag TEXT NOT NULL, node_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (tag, node_id));
 CREATE INDEX IF NOT EXISTS idx_node_tag_index_node ON node_tag_index(node_id);
+CREATE INDEX IF NOT EXISTS idx_node_tag_index_node_tag ON node_tag_index(node_id, tag);
 CREATE INDEX IF NOT EXISTS idx_node_tag_index_feed ON node_tag_index(tag, created_at DESC, node_id DESC);
 CREATE TABLE IF NOT EXISTS edges (src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (src, dst, kind));
 CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, actor TEXT NOT NULL, target TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, client_op_id TEXT);
@@ -66,6 +68,10 @@ CREATE INDEX IF NOT EXISTS idx_op_dedupe_created_at ON op_dedupe(created_at ASC,
 DROP INDEX IF EXISTS idx_events_target_seq;
 DROP INDEX IF EXISTS idx_events_kind_seq;";
 const NODE_COLS: &str = "id,tags,owner,body,version,updated_at,deleted";
+const SPARSE_NODES_DRIVE_LIMIT: usize = 512;
+const SPARSE_ANY_TAGS_DRIVE_LIMIT: usize = 512;
+const SPARSE_TAG_PAGE_ALWAYS_DRIVE: usize = 512;
+const SPARSE_TAG_PAGE_DRIVE_LIMIT: usize = 4096;
 pub(crate) fn csq<E: std::fmt::Display>(op: &'static str) -> impl FnOnce(E) -> CommitError {
     move |e| CommitError::Backend(sq(op)(e))
 }
@@ -118,13 +124,628 @@ fn query_rows<T>(
     lbl: &'static str,
     map: fn(&Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>, String> {
-    c.prepare(sql)
+    c.prepare_cached(sql)
         .map_err(sq(lbl))?
         .query_map(params_from_iter(args), map)
         .map_err(sq(lbl))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sq(lbl))
 }
+fn push_text_in(args: &mut Vec<Sv>, vals: &[String]) -> String {
+    let mut ph = String::with_capacity(vals.len() * 4);
+    for (i, v) in vals.iter().enumerate() {
+        if i > 0 {
+            ph.push(',');
+        }
+        args.push(Sv::Text(v.clone()));
+        ph.push_str(&format!("?{}", args.len()));
+    }
+    ph
+}
+
+fn count_tag_capped(c: &Connection, tag: &str, cap: usize) -> Result<usize, String> {
+    let mut stmt = c
+        .prepare_cached(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM node_tag_index WHERE tag = ?1 LIMIT ?2)",
+        )
+        .map_err(sq("count_tag_capped"))?;
+    let n: i64 = stmt
+        .query_row(params![tag, (cap.saturating_add(1)) as i64], |r| r.get(0))
+        .map_err(sq("count_tag_capped"))?;
+    Ok(n.max(0) as usize)
+}
+
+fn append_tag_set_match(
+    sql: &mut String,
+    args: &mut Vec<Sv>,
+    alias: &str,
+    node_expr: &str,
+    tags: &[String],
+) {
+    if tags.len() == 1 {
+        args.push(Sv::Text(tags[0].clone()));
+        sql.push_str(&format!(
+            "EXISTS (SELECT 1 FROM node_tag_index {alias} WHERE {alias}.tag = ?{} AND {alias}.node_id = {node_expr})",
+            args.len()
+        ));
+    } else {
+        // Unary `+` keeps SQLite on a single covering-index seek over `idx_node_tag_index_node_tag`
+        // by `node_id` instead of probing once per excluded tag in the `IN` list.
+        let ph = push_text_in(args, tags);
+        sql.push_str(&format!(
+            "EXISTS (SELECT 1 FROM node_tag_index {alias} WHERE {alias}.node_id = {node_expr} AND +{alias}.tag IN ({ph}))"
+        ));
+    }
+}
+
+fn append_tag_exclusion_sql(
+    sql: &mut String,
+    args: &mut Vec<Sv>,
+    node_expr: &str,
+    excl: &TagExclusion,
+) {
+    if !excl.exclude_tags.is_empty() {
+        sql.push_str(" AND NOT ");
+        append_tag_set_match(sql, args, "x", node_expr, &excl.exclude_tags);
+    }
+    if !excl.conditional_exclude_tags.is_empty() {
+        if let Some(ref unless) = excl.unless_tag {
+            args.push(Sv::Text(unless.clone()));
+            let u_i = args.len();
+            sql.push_str(&format!(
+                " AND (EXISTS (SELECT 1 FROM node_tag_index u WHERE u.tag = ?{u_i} AND u.node_id = {node_expr}) OR NOT "
+            ));
+            append_tag_set_match(sql, args, "cx", node_expr, &excl.conditional_exclude_tags);
+            sql.push(')');
+        } else {
+            sql.push_str(" AND NOT ");
+            append_tag_set_match(sql, args, "cx", node_expr, &excl.conditional_exclude_tags);
+        }
+    }
+}
+
+fn append_out_edge_exclusions_sql(
+    sql: &mut String,
+    args: &mut Vec<Sv>,
+    node_expr: &str,
+    excl_kinds: &[String],
+    excl_tagged: &[OutEdgeTargetFilter],
+) {
+    // `'node:' < dst < 'node;'` (ASCII 58/59) matches every non-empty `node:<id>` handle using the
+    // `edges` `(src, dst, kind)` primary-key range scan.
+    if !excl_kinds.is_empty() {
+        let kph = push_text_in(args, excl_kinds);
+        sql.push_str(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.src = {node_expr} AND e.dst > 'node:' AND e.dst < 'node;' AND e.dst != 'node:' || {node_expr} AND +e.kind IN ({kph}) AND EXISTS (SELECT 1 FROM nodes p WHERE p.id = substr(e.dst, 6) AND p.deleted = 0))"
+        ));
+    }
+    for f in excl_tagged {
+        if f.kinds.is_empty() || f.target_any_tags.is_empty() {
+            continue;
+        }
+        let kph = push_text_in(args, &f.kinds);
+        sql.push_str(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.src = {node_expr} AND e.dst > 'node:' AND e.dst < 'node;' AND e.dst != 'node:' || {node_expr} AND +e.kind IN ({kph}) AND "
+        ));
+        append_tag_set_match(sql, args, "pt", "substr(e.dst, 6)", &f.target_any_tags);
+        if !f.target_exclude_tags.is_empty() {
+            sql.push_str(" AND NOT ");
+            append_tag_set_match(sql, args, "px", "substr(e.dst, 6)", &f.target_exclude_tags);
+        }
+        sql.push(')');
+    }
+}
+
+fn sqlite_load_node(c: &Connection, id: &str) -> Result<Option<Node>, String> {
+    let mut stmt = c
+        .prepare_cached(
+            "SELECT id,tags,owner,body,version,updated_at,deleted FROM nodes WHERE id=?1 AND deleted=0",
+        )
+        .map_err(sq("load_node"))?;
+    stmt.query_row(params![id], row_to_node).optional().map_err(sq("load_node"))
+}
+
+fn sqlite_load_tag_entries(c: &Connection, id: &str) -> Result<Vec<NodeTagEntry>, String> {
+    query_rows(
+        c,
+        "SELECT tag, node_id, source, created_at FROM node_tag_index WHERE node_id = ?1 ORDER BY created_at DESC, node_id DESC, tag ASC",
+        vec![Sv::Text(id.to_string())],
+        "load_tag_entries",
+        |r| {
+            Ok(NodeTagEntry {
+                tag: r.get(0)?,
+                node_id: r.get(1)?,
+                source: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        },
+    )
+}
+
+fn sqlite_has_nested_incoming(
+    c: &Connection,
+    root_id: &str,
+    kinds: &[String],
+) -> Result<bool, String> {
+    let mut args = vec![Sv::Text(format!("node:{root_id}")), Sv::Text(root_id.to_string())];
+    let k1 = push_text_in(&mut args, kinds);
+    let k2 = push_text_in(&mut args, kinds);
+    let sql = format!(
+        "SELECT 1 FROM edges e1 JOIN edges e2 ON e2.dst = 'node:' || e1.src \
+         WHERE e1.dst = ?1 AND e1.src != ?2 AND e1.kind IN ({k1}) \
+         AND e2.kind IN ({k2}) AND e2.src != e1.src LIMIT 1"
+    );
+    let mut stmt = c.prepare_cached(&sql).map_err(sq("has_nested_incoming"))?;
+    let hit: Option<i64> =
+        stmt.query_row(params_from_iter(args), |r| r.get(0)).optional().map_err(sq("has_nested_incoming"))?;
+    Ok(hit.is_some())
+}
+
+fn sqlite_collect_incoming_edges_bfs(
+    c: &Connection,
+    root_id: &str,
+    kinds: &[String],
+    excl: &TagExclusion,
+    max_nodes: usize,
+) -> Result<Vec<Edge>, String> {
+    let mut base_args: Vec<Sv> = vec![Sv::Null, Sv::Null];
+    let kph = push_text_in(&mut base_args, kinds);
+    let mut sql = format!(
+        "SELECT e.src, e.dst, e.kind, e.created_at FROM edges e \
+         WHERE e.dst = ?1 AND e.src != ?2 AND e.kind IN ({kph})"
+    );
+    append_tag_exclusion_sql(&mut sql, &mut base_args, "e.src", excl);
+    sql.push_str(
+        " AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = e.src AND n.deleted = 0) \
+          ORDER BY e.created_at ASC, e.src ASC, e.kind ASC",
+    );
+    let mut stmt = c.prepare_cached(&sql).map_err(sq("incoming_bfs"))?;
+    let mut visited = HashSet::new();
+    visited.insert(root_id.to_string());
+    let mut queue = VecDeque::new();
+    queue.push_back(root_id.to_string());
+    let mut out = Vec::new();
+    while let Some(target_id) = queue.pop_front() {
+        if out.len() >= max_nodes {
+            break;
+        }
+        base_args[0] = Sv::Text(format!("node:{target_id}"));
+        base_args[1] = Sv::Text(target_id);
+        let rows = stmt
+            .query_map(params_from_iter(base_args.iter()), row_to_edge)
+            .map_err(sq("incoming_bfs"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sq("incoming_bfs"))?;
+        for e in rows {
+            if !visited.insert(e.src.clone()) {
+                continue;
+            }
+            queue.push_back(e.src.clone());
+            out.push(e);
+            if out.len() >= max_nodes {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn sqlite_incoming_summary(
+    c: &Connection,
+    root_id: &str,
+    kinds: &[String],
+    excl: &TagExclusion,
+    max_owners: usize,
+    max_desc: usize,
+) -> Result<Option<IncomingSummary>, String> {
+    if kinds.is_empty() {
+        return Ok(None);
+    }
+    let dst = format!("node:{root_id}");
+    let has_any: Option<i64> = c
+        .prepare_cached("SELECT 1 FROM edges WHERE dst = ?1 LIMIT 1")
+        .map_err(sq("incoming_any"))?
+        .query_row(params![&dst], |r| r.get(0))
+        .optional()
+        .map_err(sq("incoming_any"))?;
+    if has_any.is_none() {
+        return Ok(None);
+    }
+    if sqlite_has_nested_incoming(c, root_id, kinds)? {
+        let mut edges = sqlite_collect_incoming_edges_bfs(c, root_id, kinds, excl, max_desc)?;
+        if edges.is_empty() {
+            return Ok(None);
+        }
+        edges.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.src.cmp(&b.src)));
+        let mut owners = Vec::new();
+        if max_owners > 0 {
+            let mut owner_stmt = c
+                .prepare_cached("SELECT owner FROM nodes WHERE id = ?1 AND deleted = 0")
+                .map_err(sq("incoming_owner"))?;
+            for e in &edges {
+                if owners.len() >= max_owners {
+                    break;
+                }
+                if let Some(owner) = owner_stmt
+                    .query_row(params![&e.src], |r| r.get::<_, String>(0))
+                    .optional()
+                    .map_err(sq("incoming_owner"))?
+                {
+                    if !owner.is_empty() && !owners.contains(&owner) {
+                        owners.push(owner);
+                    }
+                }
+            }
+        }
+        let last = edges.last().map(|e| (e.created_at, e.src.clone()));
+        return Ok(Some(IncomingSummary {
+            count: edges.len(),
+            last_created_at: last.as_ref().map(|(ts, _)| *ts),
+            last_id: last.map(|(_, id)| id),
+            owners,
+        }));
+    }
+
+    let mut cnt_args = vec![Sv::Text(dst.clone()), Sv::Text(root_id.to_string())];
+    let kph = push_text_in(&mut cnt_args, kinds);
+    let mut cnt_sql = format!(
+        "SELECT COUNT(DISTINCT e.src) FROM edges e \
+         WHERE e.dst = ?1 AND e.src != ?2 AND e.kind IN ({kph})"
+    );
+    append_tag_exclusion_sql(&mut cnt_sql, &mut cnt_args, "e.src", excl);
+    cnt_sql.push_str(" AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = e.src AND n.deleted = 0)");
+    let count: i64 = c
+        .prepare_cached(&cnt_sql)
+        .map_err(sq("incoming_count"))?
+        .query_row(params_from_iter(cnt_args), |r| r.get(0))
+        .map_err(sq("incoming_count"))?;
+    if count <= 0 {
+        return Ok(None);
+    }
+
+    let mut last_args = vec![Sv::Text(dst.clone()), Sv::Text(root_id.to_string())];
+    let lk = push_text_in(&mut last_args, kinds);
+    let mut last_sql = format!(
+        "SELECT e.created_at, e.src FROM edges e \
+         WHERE e.dst = ?1 AND e.src != ?2 AND +e.kind IN ({lk})"
+    );
+    append_tag_exclusion_sql(&mut last_sql, &mut last_args, "e.src", excl);
+    let dk = push_text_in(&mut last_args, kinds);
+    last_sql.push_str(&format!(
+        " AND NOT EXISTS (SELECT 1 FROM edges ep WHERE ep.src = e.src AND ep.dst = e.dst AND +ep.kind IN ({dk}) \
+          AND (ep.created_at < e.created_at OR (ep.created_at = e.created_at AND ep.kind < e.kind))) \
+          AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = e.src AND n.deleted = 0) \
+          ORDER BY e.created_at DESC, e.src DESC LIMIT 1"
+    ));
+    let last: Option<(i64, String)> = c
+        .prepare_cached(&last_sql)
+        .map_err(sq("incoming_last"))?
+        .query_row(params_from_iter(last_args), |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(sq("incoming_last"))?;
+
+    let mut owners = Vec::new();
+    if max_owners > 0 {
+        let mut ow_args = vec![Sv::Text(dst), Sv::Text(root_id.to_string())];
+        let ok = push_text_in(&mut ow_args, kinds);
+        let mut ow_sql = format!(
+            "SELECT n.owner FROM edges e \
+             JOIN nodes n ON n.id = e.src AND n.deleted = 0 \
+             WHERE e.dst = ?1 AND e.src != ?2 AND +e.kind IN ({ok})"
+        );
+        append_tag_exclusion_sql(&mut ow_sql, &mut ow_args, "e.src", excl);
+        ow_args.push(Sv::Integer(max_desc as i64));
+        ow_sql.push_str(&format!(
+            " ORDER BY e.created_at ASC, e.src ASC LIMIT ?{}",
+            ow_args.len()
+        ));
+        let mut stmt = c.prepare_cached(&ow_sql).map_err(sq("incoming_owners"))?;
+        let mut rows = stmt.query(params_from_iter(ow_args)).map_err(sq("incoming_owners"))?;
+        while let Some(row) = rows.next().map_err(sq("incoming_owners"))? {
+            let owner: String = row.get(0).map_err(sq("incoming_owners"))?;
+            if !owner.is_empty() && !owners.contains(&owner) {
+                owners.push(owner);
+                if owners.len() >= max_owners {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(IncomingSummary {
+        count: count as usize,
+        last_created_at: last.as_ref().map(|(ts, _)| *ts),
+        last_id: last.map(|(_, id)| id),
+        owners,
+    }))
+}
+
+fn sqlite_query_tagged_page(
+    c: &Connection,
+    req: &TaggedPageQuery,
+) -> Result<TaggedPageResult, String> {
+    let (mut cur_ts, mut cur_id) = validate_page_cursor(req.before_ts, req.before_id.as_deref())?;
+    let tag = normalize_tag(&req.tag)?;
+    let mut req_tags = normalize_tag_filter(&req.require_tags)?;
+    req_tags.retain(|t| t != &tag);
+    let excl = req.exclusion.normalized()?;
+    if excl.exclude_tags.iter().any(|t| t == &tag || req_tags.contains(t)) {
+        return Ok(TaggedPageResult { exhausted: true, ..Default::default() });
+    }
+    let excl_kinds = normalize_edge_kinds(&req.exclude_out_edge_kinds)?;
+    let excl_tagged: Vec<OutEdgeTargetFilter> = req
+        .exclude_out_edge_to_tagged
+        .iter()
+        .map(OutEdgeTargetFilter::normalized)
+        .collect::<Result<_, _>>()?;
+    let lim = req.limit.unwrap_or(100).clamp(1, 500);
+    let want = lim + 1;
+
+    if count_tag_capped(c, &tag, 0)? == 0 {
+        return Ok(TaggedPageResult { exhausted: true, ..Default::default() });
+    }
+    let mut driven_req_idx: Option<usize> = None;
+    if !req_tags.is_empty() {
+        let mut best: Option<(usize, usize)> = None;
+        for (i, rt) in req_tags.iter().enumerate() {
+            let cnt = count_tag_capped(c, rt, SPARSE_TAG_PAGE_DRIVE_LIMIT)?;
+            if cnt == 0 {
+                return Ok(TaggedPageResult { exhausted: true, ..Default::default() });
+            }
+            if cnt <= SPARSE_TAG_PAGE_DRIVE_LIMIT && best.is_none_or(|(_, bc)| cnt < bc) {
+                best = Some((i, cnt));
+            }
+        }
+        if let Some((i, cnt)) = best {
+            if cnt <= SPARSE_TAG_PAGE_ALWAYS_DRIVE
+                || count_tag_capped(c, &tag, cnt.saturating_mul(2))? > cnt.saturating_mul(2)
+            {
+                driven_req_idx = Some(i);
+            }
+        }
+    }
+
+    let run_slice = |eq_ts: Option<(i64, &str)>,
+                     lt_ts: Option<i64>,
+                     combined_cur: Option<(i64, Option<&str>)>,
+                     take: usize|
+     -> Result<Vec<(i64, String)>, String> {
+        let mut args: Vec<Sv> = Vec::new();
+        let mut sql = if let Some(idx) = driven_req_idx {
+            args.push(Sv::Text(tag.clone()));
+            let p_i = args.len();
+            args.push(Sv::Text(req_tags[idx].clone()));
+            let d_i = args.len();
+            format!(
+                "SELECT m.created_at, m.node_id FROM node_tag_index d \
+                 CROSS JOIN node_tag_index m ON m.tag = ?{p_i} AND m.node_id = d.node_id \
+                 WHERE d.tag = ?{d_i}"
+            )
+        } else {
+            args.push(Sv::Text(tag.clone()));
+            format!(
+                "SELECT m.created_at, m.node_id FROM node_tag_index m WHERE m.tag = ?{}",
+                args.len()
+            )
+        };
+        if let Some((ts, bid)) = eq_ts {
+            args.push(Sv::Integer(ts));
+            let ts_i = args.len();
+            args.push(Sv::Text(bid.to_string()));
+            let bid_i = args.len();
+            sql.push_str(&format!(" AND m.created_at = ?{ts_i} AND m.node_id < ?{bid_i}"));
+        } else if let Some(ts) = lt_ts {
+            args.push(Sv::Integer(ts));
+            sql.push_str(&format!(" AND m.created_at < ?{}", args.len()));
+        } else if let Some((ts, bid)) = combined_cur {
+            args.push(Sv::Integer(ts));
+            let ts_i = args.len();
+            if let Some(bid) = bid {
+                args.push(Sv::Text(bid.to_string()));
+                let bid_i = args.len();
+                sql.push_str(&format!(
+                    " AND (m.created_at < ?{ts_i} OR (m.created_at = ?{ts_i} AND m.node_id < ?{bid_i}))"
+                ));
+            } else {
+                sql.push_str(&format!(" AND m.created_at < ?{ts_i}"));
+            }
+        }
+        for (i, rt) in req_tags.iter().enumerate() {
+            if driven_req_idx == Some(i) {
+                continue;
+            }
+            args.push(Sv::Text(rt.clone()));
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM node_tag_index r WHERE r.tag = ?{} AND r.node_id = m.node_id)",
+                args.len()
+            ));
+        }
+        append_tag_exclusion_sql(&mut sql, &mut args, "m.node_id", &excl);
+        append_out_edge_exclusions_sql(&mut sql, &mut args, "m.node_id", &excl_kinds, &excl_tagged);
+        args.push(Sv::Integer(take as i64));
+        sql.push_str(&format!(
+            " ORDER BY m.created_at DESC, m.node_id DESC LIMIT ?{}",
+            args.len()
+        ));
+        query_rows(c, &sql, args, "tagged_page", |r| Ok((r.get(0)?, r.get(1)?)))
+    };
+
+    let mut picked: Vec<(i64, Node)> = Vec::with_capacity(want);
+    let mut stream_exhausted = false;
+    while picked.len() < want && !stream_exhausted {
+        let need = want - picked.len();
+        let rows = if driven_req_idx.is_some() {
+            let cur = cur_ts.map(|ts| (ts, cur_id.as_deref()));
+            run_slice(None, None, cur, need)?
+        } else {
+            match (cur_ts, cur_id.as_deref()) {
+                (Some(ts), Some(bid)) => {
+                    let mut r = run_slice(Some((ts, bid)), None, None, need)?;
+                    if r.len() < need {
+                        r.extend(run_slice(None, Some(ts), None, need - r.len())?);
+                    }
+                    r
+                }
+                (Some(ts), None) => run_slice(None, Some(ts), None, need)?,
+                (None, _) => run_slice(None, None, None, need)?,
+            }
+        };
+        if rows.len() < need {
+            stream_exhausted = true;
+        }
+        let Some(last) = rows.last() else { break };
+        cur_ts = Some(last.0);
+        cur_id = Some(last.1.clone());
+        for (ts, nid) in rows {
+            if let Some(node) = sqlite_load_node(c, &nid)? {
+                picked.push((ts, node));
+            }
+        }
+    }
+
+    let exhausted = picked.len() <= lim && stream_exhausted;
+    if picked.len() > lim {
+        picked.truncate(lim);
+    }
+    let next_before_ts = picked.last().map(|(ts, _)| *ts);
+    let next_before_id = picked.last().map(|(_, n)| n.id.clone());
+    let summary_spec = match &req.incoming_summary {
+        Some(s) => Some((
+            normalize_edge_kinds(&s.edge_kinds)?,
+            s.exclusion.normalized()?,
+            s.max_owners.min(16),
+            s.max_descendants.unwrap_or(2000).clamp(1, 10_000),
+        )),
+        None => None,
+    };
+    let mut items = Vec::with_capacity(picked.len());
+    for (created_at, node) in picked {
+        let out_edges = if req.include_out_edges {
+            query_rows(
+                c,
+                "SELECT src,dst,kind,created_at FROM edges WHERE src = ?1 ORDER BY created_at ASC, src ASC, dst ASC, kind ASC",
+                vec![Sv::Text(node.id.clone())],
+                "tagged_page_edges",
+                row_to_edge,
+            )?
+        } else {
+            Vec::new()
+        };
+        let tag_entries = if req.include_tag_entries {
+            sqlite_load_tag_entries(c, &node.id)?
+        } else {
+            Vec::new()
+        };
+        let incoming_summary = match &summary_spec {
+            Some((kinds, s_excl, max_owners, max_desc)) => {
+                sqlite_incoming_summary(c, &node.id, kinds, s_excl, *max_owners, *max_desc)?
+            }
+            None => None,
+        };
+        items.push(TaggedPageItem { created_at, node, out_edges, tag_entries, incoming_summary });
+    }
+    Ok(TaggedPageResult { items, exhausted, next_before_ts, next_before_id })
+}
+
+fn sqlite_query_incoming_tree(
+    c: &Connection,
+    req: &IncomingTreeQuery,
+) -> Result<IncomingTreeResult, String> {
+    let root_id = validate_id("root id", &req.root_id)?.to_string();
+    let kinds = normalize_edge_kinds(&req.edge_kinds)?;
+    let excl = req.exclusion.normalized()?;
+    let (before_ts, before_id) = validate_page_cursor(req.before_ts, req.before_id.as_deref())?;
+    let lim = req.limit.unwrap_or(100).clamp(1, 500);
+    let max_nodes = req.max_nodes.unwrap_or(2000).clamp(1, 10_000);
+
+    let (page_edges, has_more) = if kinds.is_empty() {
+        (Vec::new(), false)
+    } else if sqlite_has_nested_incoming(c, &root_id, &kinds)? {
+        let mut all = sqlite_collect_incoming_edges_bfs(c, &root_id, &kinds, &excl, max_nodes)?;
+        all.retain(|e| is_before_page_cursor(e.created_at, &e.src, before_ts, before_id.as_deref()));
+        all.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.src.cmp(&b.src)));
+        let more = all.len() > lim;
+        let start = all.len().saturating_sub(lim);
+        (all.drain(start..).collect(), more)
+    } else {
+        let dst = format!("node:{root_id}");
+        let run_slice = |eq_ts: Option<(i64, &str)>,
+                         lt_ts: Option<i64>,
+                         take: usize|
+         -> Result<Vec<Edge>, String> {
+            let mut args = vec![Sv::Text(dst.clone()), Sv::Text(root_id.clone())];
+            let kph = push_text_in(&mut args, &kinds);
+            let mut sql = format!(
+                "SELECT e.src, e.dst, e.kind, e.created_at FROM edges e \
+                 WHERE e.dst = ?1 AND e.src != ?2 AND +e.kind IN ({kph})"
+            );
+            if let Some((ts, bid)) = eq_ts {
+                args.push(Sv::Integer(ts));
+                let ts_i = args.len();
+                args.push(Sv::Text(bid.to_string()));
+                let bid_i = args.len();
+                sql.push_str(&format!(" AND e.created_at = ?{ts_i} AND e.src < ?{bid_i}"));
+            } else if let Some(ts) = lt_ts {
+                args.push(Sv::Integer(ts));
+                sql.push_str(&format!(" AND e.created_at < ?{}", args.len()));
+            }
+            append_tag_exclusion_sql(&mut sql, &mut args, "e.src", &excl);
+            let dk = push_text_in(&mut args, &kinds);
+            sql.push_str(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM edges ep WHERE ep.src = e.src AND ep.dst = e.dst AND +ep.kind IN ({dk}) \
+                  AND (ep.created_at < e.created_at OR (ep.created_at = e.created_at AND ep.kind < e.kind))) \
+                  AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = e.src AND n.deleted = 0)"
+            ));
+            args.push(Sv::Integer(take as i64));
+            sql.push_str(&format!(
+                " ORDER BY e.created_at DESC, e.src DESC, e.kind ASC LIMIT ?{}",
+                args.len()
+            ));
+            query_rows(c, &sql, args, "incoming_tree_flat", row_to_edge)
+        };
+        let want = lim + 1;
+        let mut desc = match (before_ts, before_id.as_deref()) {
+            (Some(ts), Some(bid)) => {
+                let mut r = run_slice(Some((ts, bid)), None, want)?;
+                if r.len() < want {
+                    r.extend(run_slice(None, Some(ts), want - r.len())?);
+                }
+                r
+            }
+            (Some(ts), None) => run_slice(None, Some(ts), want)?,
+            (None, _) => run_slice(None, None, want)?,
+        };
+        let more = desc.len() > lim;
+        if more {
+            desc.truncate(lim);
+        }
+        desc.reverse();
+        (desc, more)
+    };
+
+    let mut items = Vec::with_capacity(page_edges.len());
+    for edge in page_edges {
+        if let Some(node) = sqlite_load_node(c, &edge.src)? {
+            items.push(IncomingTreeItem { edge, node });
+        }
+    }
+    let (next_before_ts, next_before_id) = if has_more {
+        match items.first() {
+            Some(first) => (Some(first.edge.created_at), Some(first.node.id.clone())),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    let mut tag_entries = Vec::new();
+    if req.include_tag_entries {
+        tag_entries.extend(sqlite_load_tag_entries(c, &root_id)?);
+        for it in &items {
+            tag_entries.extend(sqlite_load_tag_entries(c, &it.node.id)?);
+        }
+    }
+    Ok(IncomingTreeResult { items, has_more, next_before_ts, next_before_id, tag_entries })
+}
+
 pub(crate) fn query_events_since(
     c: &Connection,
     since: u64,
@@ -321,6 +942,7 @@ fn migrate_edges_kind(conn: &mut Connection) -> rusqlite::Result<()> {
     }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst, kind, src);
+         CREATE INDEX IF NOT EXISTS idx_edges_dst_created ON edges(dst, created_at DESC, src DESC, kind);
          CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind, src, dst);",
     )?;
     tx.commit()
@@ -345,6 +967,7 @@ fn migrate_v3_tags_and_actors(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS node_tag_index (tag TEXT NOT NULL, node_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (tag, node_id));
          CREATE INDEX IF NOT EXISTS idx_node_tag_index_node ON node_tag_index(node_id);
+         CREATE INDEX IF NOT EXISTS idx_node_tag_index_node_tag ON node_tag_index(node_id, tag);
          CREATE INDEX IF NOT EXISTS idx_node_tag_index_feed ON node_tag_index(tag, created_at DESC, node_id DESC);
          CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          INSERT OR IGNORE INTO store_meta (key, value) VALUES ('after_cursor', '0');",
@@ -987,6 +1610,7 @@ impl SqliteBackend {
         ensure_sqlite_parent_dir(path)?;
         let mut conn =
             path.map_or_else(Connection::open_in_memory, Connection::open).map_err(sq("open"))?;
+        conn.set_prepared_statement_cache_capacity(64);
         let sql = sqlite_wal_init_sql(path.is_some(), SCHEMA_SQL);
         retry_if(|| conn.execute_batch(&sql), is_sqlite_lock_err).map_err(sq("schema init"))?;
         retry_if(|| migrate_edges_kind(&mut conn), is_sqlite_lock_err)
@@ -1051,34 +1675,79 @@ impl SqliteBackend {
         match req {
             StoreRead::Node { id } => {
                 let id = validate_id("node id", &id)?;
-                let q = format!("SELECT {NODE_COLS} FROM nodes WHERE id=?1 AND deleted=0");
-                c.query_row(&q, params![id], row_to_node).optional().map_err(sq("node")).map(R::Node)
+                let mut stmt = c
+                    .prepare_cached(
+                        "SELECT id,tags,owner,body,version,updated_at,deleted FROM nodes WHERE id=?1 AND deleted=0",
+                    )
+                    .map_err(sq("node"))?;
+                stmt.query_row(params![id], row_to_node).optional().map_err(sq("node")).map(R::Node)
             }
             StoreRead::Nodes { owner, tags, any_tags, exclude_tags, limit } => {
                 let req_tags = normalize_tag_filter(&tags)?;
                 let any_tags = normalize_tag_filter(&any_tags)?;
                 let excl_tags = normalize_tag_filter(&exclude_tags)?;
-                let mut s =
-                    "SELECT n.id,n.tags,n.owner,n.body,n.version,n.updated_at,n.deleted FROM nodes n WHERE n.deleted=0"
-                        .to_string();
                 let mut a: Vec<Sv> = Vec::new();
+                let mut driven_req_idx: Option<usize> = None;
+                let mut drive_any = false;
+                if opt_trimmed(owner.as_deref()).is_none() {
+                    if !req_tags.is_empty() {
+                        let mut best: Option<(usize, usize)> = None;
+                        for (i, t) in req_tags.iter().enumerate() {
+                            let cnt = count_tag_capped(c, t, SPARSE_NODES_DRIVE_LIMIT)?;
+                            if cnt == 0 {
+                                return Ok(R::Nodes(Vec::new()));
+                            }
+                            if cnt <= SPARSE_NODES_DRIVE_LIMIT
+                                && best.is_none_or(|(_, bc)| cnt < bc)
+                            {
+                                best = Some((i, cnt));
+                            }
+                        }
+                        driven_req_idx = best.map(|(i, _)| i);
+                    } else if !any_tags.is_empty() && any_tags.len() <= 8 {
+                        let mut sum = 0usize;
+                        for t in &any_tags {
+                            let rem = SPARSE_ANY_TAGS_DRIVE_LIMIT.saturating_sub(sum);
+                            let cnt = count_tag_capped(c, t, rem)?;
+                            sum += cnt;
+                            if sum > SPARSE_ANY_TAGS_DRIVE_LIMIT {
+                                break;
+                            }
+                        }
+                        if sum == 0 {
+                            return Ok(R::Nodes(Vec::new()));
+                        }
+                        drive_any = sum <= SPARSE_ANY_TAGS_DRIVE_LIMIT;
+                    }
+                }
+                let mut s = if let Some(idx) = driven_req_idx {
+                    a.push(Sv::Text(req_tags[idx].clone()));
+                    format!(
+                        "SELECT n.id,n.tags,n.owner,n.body,n.version,n.updated_at,n.deleted FROM node_tag_index d CROSS JOIN nodes n ON n.id = d.node_id AND n.deleted=0 WHERE d.tag = ?{}",
+                        a.len()
+                    )
+                } else if drive_any {
+                    let ph = push_text_in(&mut a, &any_tags);
+                    format!(
+                        "SELECT n.id,n.tags,n.owner,n.body,n.version,n.updated_at,n.deleted FROM (SELECT DISTINCT node_id FROM node_tag_index WHERE tag IN ({ph})) d CROSS JOIN nodes n ON n.id = d.node_id AND n.deleted=0 WHERE 1=1"
+                    )
+                } else {
+                    "SELECT n.id,n.tags,n.owner,n.body,n.version,n.updated_at,n.deleted FROM nodes n WHERE n.deleted=0"
+                        .to_string()
+                };
                 push_eq(&mut s, &mut a, "n.owner", owner.as_deref());
-                for t in &req_tags {
+                for (i, t) in req_tags.iter().enumerate() {
+                    if driven_req_idx == Some(i) {
+                        continue;
+                    }
                     a.push(Sv::Text(t.clone()));
                     s.push_str(&format!(
                         " AND EXISTS (SELECT 1 FROM node_tag_index nti WHERE nti.tag = ?{} AND nti.node_id = n.id)",
                         a.len()
                     ));
                 }
-                if !any_tags.is_empty() {
-                    let mut ph = String::new();
-                    for (i, t) in any_tags.iter().enumerate() {
-                        if i > 0 {
-                            ph.push(',');
-                        }
-                        a.push(Sv::Text(t.clone()));
-                        ph.push_str(&format!("?{}", a.len()));
-                    }
+                if !any_tags.is_empty() && !drive_any {
+                    let ph = push_text_in(&mut a, &any_tags);
                     s.push_str(&format!(
                         " AND EXISTS (SELECT 1 FROM node_tag_index nti WHERE nti.node_id = n.id AND nti.tag IN ({ph}))"
                     ));
@@ -2008,6 +2677,30 @@ impl StoreBackend for SqliteBackend {
             }
             single => self.with_conn(|c| self.read_single_conn(c, single.clone())),
         }
+    }
+    fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
+        retry_if(
+            || {
+                let mut conn = lock_or_recover(&self.conn);
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Deferred)
+                    .map_err(sq("tagged_page tx"))?;
+                sqlite_query_tagged_page(&tx, req)
+            },
+            |e: &String| is_sqlite_busy(e),
+        )
+    }
+    fn query_incoming_tree(&self, req: &IncomingTreeQuery) -> Result<IncomingTreeResult, String> {
+        retry_if(
+            || {
+                let mut conn = lock_or_recover(&self.conn);
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Deferred)
+                    .map_err(sq("incoming_tree tx"))?;
+                sqlite_query_incoming_tree(&tx, req)
+            },
+            |e: &String| is_sqlite_busy(e),
+        )
     }
     fn try_read_table_spec(
         &self,

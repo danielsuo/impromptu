@@ -1,10 +1,9 @@
 //! Non-native `impromptu-net` ingress plugin (`plugin.toml`), `core::rpc` handlers, and
 //! `unix://` / `http(s)://` `core::emit` `Func` & serve helpers (`register_emit_handlers`,
-//! `emit_event_tool`, `NetEventsConfig`, `wire_client`, `place_and_emit`).
+//! `emit_event_tool`, `NetEventsConfig`, `wire_client`).
 
 pub mod client;
 pub mod contract;
-pub mod placement;
 mod plugin;
 pub mod policy;
 pub mod server;
@@ -22,12 +21,6 @@ pub use contract::{
     NetPluginConfig, NetProbeParams, NetReconcileParams, NetReconcileResult, NetServeParams,
     NetServeResult, NetUnlockResult, NetWatchdogEventPayload, NetWorkspaceLockParams,
     NetWorkspaceUnlockParams,
-};
-pub use placement::{
-    place_and_emit, place_and_emit_with, redact_target_string, select_host_target, HostEndpoint,
-    HostPool, HostRoutingPolicy, NetPlaceEmitParams, NetPlaceEmitResult, PlacementReason,
-    PlacementRegistry, PlacementReservationGuard, PlacementSnapshot, PlacementSummary,
-    PlacementTarget, SelectedHostTarget, UnavailablePreferredPolicy, DEFAULT_STALE_WINDOW_SECS,
 };
 pub use workspace_lock::{
     normalize_workspace_path, WorkspaceLeaseLock, WorkspaceLockTable, DEFAULT_LEASE_TTL_MS,
@@ -186,14 +179,14 @@ where
         };
 
     let serve_handle: Arc<Mutex<Option<ServeHandle>>> = Arc::new(Mutex::new(initial_handle));
-    let placement = PlacementRegistry::new();
+    let locks = Arc::new(std::sync::Mutex::new(WorkspaceLockTable::default()));
     let res = plugin::net_plugin_builder(
         has_bg,
         slot.clone(),
         peer_ready.clone(),
         watchdog.clone(),
         serve_handle.clone(),
-        placement,
+        locks,
     )
     .serve_io(reader, writer)
     .await;
@@ -214,8 +207,8 @@ pub fn plugin_builder() -> PluginBuilder {
     let peer_ready = Arc::new(AtomicBool::new(false));
     let watchdog = Arc::new(SourceWatchdog::new(SourceWatchdogConfig::default()));
     let serve_handle: Arc<Mutex<Option<ServeHandle>>> = Arc::new(Mutex::new(None));
-    let placement = PlacementRegistry::new();
-    plugin::net_plugin_builder(false, slot, peer_ready, watchdog, serve_handle, placement)
+    let locks = Arc::new(std::sync::Mutex::new(WorkspaceLockTable::default()));
+    plugin::net_plugin_builder(false, slot, peer_ready, watchdog, serve_handle, locks)
 }
 
 /// Runs the `core::rpc` NDJSON loop for `impromptu-net` over an arbitrary async reader/writer.

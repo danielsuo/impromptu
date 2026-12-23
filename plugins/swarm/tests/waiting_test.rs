@@ -1,0 +1,2725 @@
+//! Behavioral tests for the unified `waiting:<target>` node-tag contract,
+//! `set_waiting_on` tool, `WakeRouter` wake delivery, convenience wiring
+//! (`store_reply`, `task_*`, `goal_upsert`), review/terminal auto-clear, and
+//! SQLite restart durability.
+
+use impromptu_core::{Context, Event, Input};
+use impromptu_store::tags::{query_tags, QueryTagsReq};
+use impromptu_store::{
+    in_memory_store, normalize_tag, open_store_path, Caller, NodePutReq, NodeQuery, Store,
+    StoreEvent, StoreRouter, MAX_TAG_LEN,
+};
+use impromptu_tasks::{review_task_in_store as task_review, DefectClass, ReviewVerdict, TaskReviewReq};
+use impromptu_tasks::{
+    create_task_in_store, update_task_in_store, TaskCreateReq, TaskStatus, TaskUpdateReq,
+    TasksConfig,
+};
+use impromptu_swarm::{
+    actor_upsert, configure_swarm_store, goal_upsert, register_swarm_domain_tools, reply_in_store,
+    set_waiting_on, ActorUpsertReq, AttentionCap, GoalStatus, GoalUpsertReq, ReplyReq,
+    SetWaitingOnReq, Swarm, WaitTarget, WaitTargetKind, WakeRouter, EVENT_WAIT_OPENED,
+    EVENT_WAIT_RESOLVED, EVENT_WAKE_DELIVER, WAITING_TAG_PREFIX, WAIT_REASON_CLOSED,
+    WAIT_REASON_REPLIED, WAIT_REASON_REVIEWED,
+};
+use serde_json::{json, Value};
+
+fn agent(id: &str) -> Caller {
+    Caller::new(id)
+}
+
+fn human(id: &str) -> Caller {
+    Caller::human(id).expect("valid human caller")
+}
+
+fn setup_store(st: Store) -> Store {
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&WakeRouter::default()).unwrap();
+    st.install_hook_plugin(&AttentionCap {
+        enabled: true,
+        window_ms: 0,
+        max_open_ideas_per_scope: 20,
+        deliver_leading_edge: true,
+    })
+    .unwrap();
+    st
+}
+
+fn register_agent(st: &Store, id: &str, roles: &[&str]) {
+    let mut handles = vec![format!("agent:{id}")];
+    handles.extend(roles.iter().map(|r| format!("role:{r}")));
+    actor_upsert(
+        st,
+        &human("admin"),
+        ActorUpsertReq { id: Some(id.into()), handles, ..Default::default() },
+    )
+    .unwrap();
+}
+
+fn register_human(st: &Store, id: &str) {
+    actor_upsert(
+        st,
+        &human(id),
+        ActorUpsertReq {
+            id: Some(format!("human:{id}")),
+            handles: vec![format!("human:{id}")],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+fn wakes(evs: &[StoreEvent]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = evs
+        .iter()
+        .filter(|e| e.kind == EVENT_WAKE_DELIVER)
+        .map(|e| (e.target.clone(), e.payload["reason"].as_str().unwrap_or("").to_string()))
+        .collect();
+    out.sort();
+    out
+}
+
+fn events_of<'a>(evs: &'a [StoreEvent], kind: &str) -> Vec<&'a StoreEvent> {
+    evs.iter().filter(|e| e.kind == kind).collect()
+}
+
+#[test]
+fn wait_target_validation_and_lossless_round_trip() {
+    let valid = [
+        ("human:owner", WaitTargetKind::Human, true),
+        ("human:alice_1.dev", WaitTargetKind::Human, true),
+        ("agent:worker-1", WaitTargetKind::Agent, true),
+        ("agent:default", WaitTargetKind::Agent, true),
+        ("role:reviewer", WaitTargetKind::Role, true),
+        ("role:eng/security-reviewer", WaitTargetKind::Role, true),
+        ("external:ci", WaitTargetKind::External, false),
+        ("external:github/pr-42", WaitTargetKind::External, false),
+    ];
+    for (raw, kind, wakes_on_open) in valid {
+        let parsed = WaitTarget::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+        assert_eq!(parsed.kind(), kind);
+        assert_eq!(parsed.wakes_on_open(), wakes_on_open);
+        let tag = parsed.to_tag();
+        assert_eq!(tag, format!("{WAITING_TAG_PREFIX}{raw}"));
+        assert_eq!(normalize_tag(&tag).unwrap(), tag);
+        assert_eq!(WaitTarget::from_tag(&tag).unwrap(), parsed);
+    }
+
+    let too_long = format!("external:{}", "a".repeat(MAX_TAG_LEN));
+    let invalid = [
+        "",
+        "   ",
+        "owner",
+        "human:",
+        "agent:",
+        "role:",
+        "external:",
+        "waiting:human:owner",
+        "wl:blocked",
+        "status:done",
+        "store:root",
+        "human:store",
+        "human:me",
+        "human:all",
+        "human:agent",
+        "human:agent:worker1",
+        "agent:human",
+        "agent:owner",
+        "agent:store",
+        "agent:human:owner",
+        "agent:a/b",
+        "human:a/b",
+        "human:Alice",
+        "human:alice-",
+        "human:-alice",
+        "human:alice bob",
+        "human:a..b",
+        "role:a//b",
+        "role:/lead",
+        "role:lead/",
+        "role:../admin",
+        "role:role",
+        "role:all",
+        "external:ci:1",
+        "external:ci*",
+        too_long.as_str(),
+    ];
+    for raw in invalid {
+        assert!(WaitTarget::parse(raw).is_err(), "expected '{raw}' to be rejected");
+    }
+}
+
+#[test]
+fn set_waiting_on_multi_target_cas_idempotency_and_wakes() {
+    let st = setup_store(in_memory_store());
+    register_human(&st, "alice");
+    register_agent(&st, "lead", &["lead"]);
+    register_agent(&st, "rev1", &["eng/reviewer"]);
+
+    let doc = st
+        .node_put(
+            &agent("lead"),
+            NodePutReq {
+                id: Some("doc-1".into()),
+                tags: vec!["knowledge".into(), "spec".into(), "wl:keep".into()],
+                body: json!({ "title": "RFC" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // Add human, nested role, and external targets simultaneously.
+    let before = st.head_seq().unwrap();
+    let r1 = set_waiting_on(
+        &st,
+        &agent("lead"),
+        SetWaitingOnReq {
+            node_id: "doc-1".into(),
+            add: vec!["human:alice".into(), "role:eng/reviewer".into(), "external:ci".into()],
+            reason: Some("need sign-off".into()),
+            expected_version: Some(doc.version),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(r1.changed);
+    assert_eq!(r1.waiting_on, vec!["external:ci", "human:alice", "role:eng/reviewer"]);
+    let evs = st.events_since(before, None).unwrap();
+    assert_eq!(events_of(&evs, EVENT_WAIT_OPENED).len(), 3);
+    // `external:ci` emits no wake; `human:alice` and `role:eng/reviewer` wake.
+    assert_eq!(
+        wakes(&evs),
+        vec![
+            ("agent:rev1".into(), "wait_opened".into()),
+            ("human:alice".into(), "wait_opened".into()),
+        ]
+    );
+
+    // Queryable via `tags_query(prefix="waiting:")` and `node_query`.
+    let tq =
+        query_tags(&st, QueryTagsReq { prefix: Some("waiting:".into()), ..Default::default() })
+            .unwrap();
+    assert_eq!(tq.tags.len(), 3);
+    let nq = st
+        .node_query(NodeQuery { tags: vec!["waiting:human:alice".into()], ..Default::default() })
+        .unwrap();
+    assert_eq!(nq.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec!["doc-1"]);
+
+    // Idempotent re-add: no commit, no duplicate `wait.opened`, no wake.
+    let before = st.head_seq().unwrap();
+    let r2 = set_waiting_on(
+        &st,
+        &agent("lead"),
+        SetWaitingOnReq {
+            node_id: "doc-1".into(),
+            add: vec!["human:alice".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!r2.changed);
+    assert_eq!(r2.version, r1.version);
+    assert!(st.events_since(before, None).unwrap().is_empty());
+
+    // Stale CAS version fails cleanly.
+    let cas_err = set_waiting_on(
+        &st,
+        &agent("lead"),
+        SetWaitingOnReq {
+            node_id: "doc-1".into(),
+            remove: vec!["external:ci".into()],
+            expected_version: Some(doc.version),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(cas_err.contains("PreconditionFailed"), "{cas_err}");
+
+    // Human clears their own wait -> wakes requester `agent:lead`, leaves other waits intact.
+    let before = st.head_seq().unwrap();
+    let r3 = set_waiting_on(
+        &st,
+        &human("alice"),
+        SetWaitingOnReq {
+            node_id: "doc-1".into(),
+            remove: vec!["human:alice".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r3.removed, vec!["human:alice"]);
+    assert_eq!(r3.waiting_on, vec!["external:ci", "role:eng/reviewer"]);
+    let evs = st.events_since(before, None).unwrap();
+    assert_eq!(events_of(&evs, EVENT_WAIT_RESOLVED).len(), 1);
+    assert_eq!(wakes(&evs), vec![("agent:lead".into(), "wait_resolved".into())]);
+
+    // Requester clears remaining waits -> no self-wake loop; non-waiting tags untouched.
+    let before = st.head_seq().unwrap();
+    let r4 = set_waiting_on(
+        &st,
+        &agent("lead"),
+        SetWaitingOnReq { node_id: "doc-1".into(), clear: true, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(r4.removed, vec!["external:ci", "role:eng/reviewer"]);
+    assert!(r4.waiting_on.is_empty());
+    let evs = st.events_since(before, None).unwrap();
+    assert_eq!(events_of(&evs, EVENT_WAIT_RESOLVED).len(), 2);
+    assert!(wakes(&evs).is_empty(), "requester must not self-wake: {evs:?}");
+
+    let final_doc = st.node_get("doc-1").unwrap().unwrap();
+    assert_eq!(final_doc.tags, vec!["knowledge", "spec", "wl:keep"]);
+
+    // `set` replaces cleanly and rejects conflicting flag combos.
+    assert!(set_waiting_on(
+        &st,
+        &agent("lead"),
+        SetWaitingOnReq {
+            node_id: "doc-1".into(),
+            set: Some(vec!["external:ci".into()]),
+            clear: true,
+            ..Default::default()
+        },
+    )
+    .is_err());
+    let before = st.head_seq().unwrap();
+    let r5 = set_waiting_on(
+        &st,
+        &agent("lead"),
+        SetWaitingOnReq {
+            node_id: "doc-1".into(),
+            set: Some(vec!["external:ci".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r5.waiting_on, vec!["external:ci"]);
+    assert!(wakes(&st.events_since(before, None).unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn authorization_and_domain_tool_registration() {
+    let st = setup_store(in_memory_store());
+    register_human(&st, "owner");
+    register_agent(&st, "worker1", &["worker"]);
+    register_agent(&st, "worker2", &["worker"]);
+
+    // Human-authored message: agent can attach a wait, cannot clear a human-placed wait on
+    // someone else, while the targeted agent CAN clear a human-placed wait on itself.
+    st.node_put(
+        &human("owner"),
+        NodePutReq {
+            id: Some("msg-h".into()),
+            tags: vec!["message".into(), "channel:main".into()],
+            body: json!({ "body": "please check" }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    set_waiting_on(
+        &st,
+        &human("owner"),
+        SetWaitingOnReq {
+            node_id: "msg-h".into(),
+            add: vec!["agent:worker1".into(), "human:owner".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(set_waiting_on(
+        &st,
+        &agent("worker2"),
+        SetWaitingOnReq {
+            node_id: "msg-h".into(),
+            remove: vec!["agent:worker1".into()],
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(set_waiting_on(
+        &st,
+        &agent("worker1"),
+        SetWaitingOnReq {
+            node_id: "msg-h".into(),
+            remove: vec!["human:owner".into()],
+            ..Default::default()
+        },
+    )
+    .is_err());
+    let cleared = set_waiting_on(
+        &st,
+        &agent("worker1"),
+        SetWaitingOnReq {
+            node_id: "msg-h".into(),
+            remove: vec!["agent:worker1".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cleared.waiting_on, vec!["human:owner"]);
+
+    // Internal store-owned, inbox, and other actor nodes are rejected for agents.
+    st.node_put(
+        &Caller::store(),
+        NodePutReq {
+            id: Some("sys-1".into()),
+            tags: vec!["internal".into()],
+            body: json!({}),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    st.node_put(
+        &agent("worker1"),
+        NodePutReq {
+            id: Some("inbox-1".into()),
+            tags: vec!["inbox".into(), "waiting:human:owner".into()],
+            body: json!({ "status": "pending" }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    for forbidden in ["sys-1", "inbox-1", "agent:worker2"] {
+        assert!(
+            set_waiting_on(
+                &st,
+                &agent("worker1"),
+                SetWaitingOnReq {
+                    node_id: forbidden.into(),
+                    add: vec!["external:ci".into()],
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+            "expected {forbidden} to be rejected"
+        );
+    }
+
+    // Store-owned collaborative goal IS allowed, and `set_waiting_on` tool works via Context.
+    st.node_put(
+        &Caller::store(),
+        NodePutReq {
+            id: Some("goal-auto".into()),
+            tags: vec!["goal".into(), "status:active".into()],
+            body: json!({ "title": "Auto", "status": "active" }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let mut ctx = Context::new();
+    register_swarm_domain_tools(&mut ctx, &StoreRouter::new(st.clone(), agent("worker1")));
+    let tool = ctx.funcs.iter().find(|f| f.name == "set_waiting_on").expect("registered");
+    let out = tool
+        .invoke(
+            Input::new(
+                "set_waiting_on",
+                Event::new("tool.call", json!({ "node_id": "goal-auto", "add": ["human:owner"] })),
+                1,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    let val: Value = serde_json::from_str(out.as_text().expect("tool text")).unwrap();
+    assert_eq!(val["waiting_on"], json!(["human:owner"]));
+    // Rejects non-waiting / reserved tag spoofing via tool boundary.
+    assert!(tool
+        .invoke(
+            Input::new(
+                "set_waiting_on",
+                Event::new("tool.call", json!({ "node_id": "goal-auto", "add": ["wl:forged"] })),
+                1,
+            ),
+            None,
+        )
+        .await
+        .is_err());
+    // Rejects `store` principal via tool boundary.
+    let mut store_ctx = Context::new();
+    register_swarm_domain_tools(&mut store_ctx, &StoreRouter::new(st, Caller::store()));
+    let store_tool = store_ctx.funcs.iter().find(|f| f.name == "set_waiting_on").unwrap();
+    assert!(store_tool
+        .invoke(
+            Input::new(
+                "set_waiting_on",
+                Event::new("tool.call", json!({ "node_id": "goal-auto", "clear": true })),
+                1,
+            ),
+            None,
+        )
+        .await
+        .is_err());
+}
+
+#[test]
+fn store_reply_waiting_on_and_human_reply_wakes_requester() {
+    let st = setup_store(in_memory_store());
+    register_human(&st, "alice");
+    register_agent(&st, "worker1", &["worker"]);
+
+    let before = st.head_seq().unwrap();
+    let asked = reply_in_store(
+        &st,
+        &agent("worker1"),
+        ReplyReq {
+            body: "Should we enable strict mode?".into(),
+            waiting_on: vec!["human:alice".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(asked.message.has_tag("waiting:human:alice"));
+    assert_eq!(asked.event.kind, "message");
+    assert!(wakes(&st.events_since(before, None).unwrap())
+        .contains(&("human:alice".into(), "wait_opened".into())));
+
+    // Human replies to the message -> clears `waiting:human:alice` and wakes `agent:worker1`.
+    let before = st.head_seq().unwrap();
+    reply_in_store(
+        &st,
+        &human("alice"),
+        ReplyReq {
+            body: "Yes, enable it.".into(),
+            thread_id: Some(asked.message.id.clone()),
+            node_id: Some(asked.message.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let refreshed = st.node_get(&asked.message.id).unwrap().unwrap();
+    assert!(!refreshed.has_tag("waiting:human:alice"));
+    let evs = st.events_since(before, None).unwrap();
+    let resolved = events_of(&evs, EVENT_WAIT_RESOLVED);
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].payload["reason"], json!(WAIT_REASON_REPLIED));
+    assert_eq!(resolved[0].payload["requester"], json!("agent:worker1"));
+    assert!(wakes(&evs).contains(&("agent:worker1".into(), "wait_resolved".into())));
+}
+
+#[test]
+fn task_goal_review_lifecycle_and_terminal_auto_clear() {
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    register_human(&st, "owner");
+    register_agent(&st, "lead", &["lead"]);
+    register_agent(&st, "worker1", &["worker"]);
+    register_agent(&st, "rev1", &["reviewer"]);
+    register_agent(&st, "rev2", &["reviewer"]);
+
+    let tcfg = TasksConfig::default();
+    // Task created via canonical `plugins/tasks` (never emits `waiting:*`); raw `waiting:*` in
+    // `tags` is stripped as managed, and `set_waiting_on` owns `waiting:*` tags explicitly.
+    let created = create_task_in_store(
+        &st,
+        &agent("lead"),
+        TaskCreateReq {
+            title: "Ship waiting tags".into(),
+            owner: Some("worker1".into()),
+            reviewers: vec!["rev1".into(), "rev2".into()],
+            tags: vec!["backend".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!created.node.has_tag("waiting:bogus"));
+    let created_res = set_waiting_on(
+        &st,
+        &agent("lead"),
+        SetWaitingOnReq {
+            node_id: created.task.id.clone(),
+            add: vec!["external:spec".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let created_node = st.node_get(&created_res.node_id).unwrap().unwrap();
+    assert!(created_node.has_tag("waiting:external:spec"));
+
+    // Updating topic tags preserves existing `waiting:*`; moving to `in_review` + opening reviewer waits.
+    let in_rev = update_task_in_store(&st, &agent("worker1"), &tcfg, TaskUpdateReq { task_id: created.task.id.clone(),
+            add_tags: vec!["v2".into()],
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(in_rev.node.has_tag("waiting:external:spec"));
+    let in_rev_res = set_waiting_on(
+        &st,
+        &agent("worker1"),
+        SetWaitingOnReq {
+            node_id: created.task.id.clone(),
+            add: vec!["agent:rev1".into(), "agent:rev2".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let in_rev_node = st.node_get(&in_rev_res.node_id).unwrap().unwrap();
+    assert!(in_rev_node.has_tag("waiting:external:spec"));
+    assert!(in_rev_node.has_tag("waiting:agent:rev1"));
+    assert!(in_rev_node.has_tag("waiting:agent:rev2"));
+
+    // `rev1` requests changes -> clears `rev1`, keeps `rev2`, sets `waiting:agent:worker1`.
+    let before = st.head_seq().unwrap();
+    let ch = task_review(
+        &st,
+        &agent("rev1"),
+        TaskReviewReq {
+            task_id: created.task.id.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("Handle empty input".into()),
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    assert!(!ch.node.has_tag("waiting:agent:rev1"));
+    assert!(ch.node.has_tag("waiting:agent:rev2"));
+    assert!(ch.node.has_tag("waiting:agent:worker1"));
+    let evs = st.events_since(before, None).unwrap();
+    assert!(events_of(&evs, EVENT_WAIT_RESOLVED).iter().any(|e| {
+        e.payload["wait_target"] == json!("agent:rev1")
+            && e.payload["reason"] == json!(WAIT_REASON_REVIEWED)
+    }));
+
+    // Re-entering `in_review` + resetting reviewer waits clears `waiting:agent:worker1` and restores `rev1`.
+    update_task_in_store(
+        &st,
+        &agent("worker1"),
+        &tcfg,
+        TaskUpdateReq {
+            task_id: created.task.id.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let re_rev = set_waiting_on(
+        &st,
+        &agent("worker1"),
+        SetWaitingOnReq {
+            node_id: created.task.id.clone(),
+            add: vec!["agent:rev1".into(), "agent:rev2".into()],
+            remove: vec!["agent:worker1".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!st.node_get(&re_rev.node_id).unwrap().unwrap().has_tag("waiting:agent:worker1"));
+    assert!(st.node_get(&re_rev.node_id).unwrap().unwrap().has_tag("waiting:agent:rev1"));
+    assert!(st.node_get(&re_rev.node_id).unwrap().unwrap().has_tag("waiting:agent:rev2"));
+    assert!(st.node_get(&re_rev.node_id).unwrap().unwrap().has_tag("waiting:external:spec"));
+
+    // Both reviewers approve -> clears reviewer waits.
+    for r in ["rev1", "rev2"] {
+        task_review(
+            &st,
+            &agent(r),
+            TaskReviewReq {
+                task_id: created.task.id.clone(),
+                verdict: ReviewVerdict::Approve,
+                comment: Some("LGTM".into()),
+                defect_class: None,
+                store: None,
+            },
+        )
+        .unwrap();
+    }
+    let approved = st.node_get(&created.task.id).unwrap().unwrap();
+    assert!(!approved.has_tag("waiting:agent:rev1"));
+    assert!(!approved.has_tag("waiting:agent:rev2"));
+    assert!(approved.has_tag("waiting:external:spec"));
+
+    // Closing `done` strips only the still-open `waiting:external:spec` with `reason = "closed"`.
+    let before = st.head_seq().unwrap();
+    let _done = update_task_in_store(&st, &agent("lead"), &tcfg, TaskUpdateReq { task_id: created.task.id.clone(),
+            status: Some(TaskStatus::Done),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let done_node = st.node_get(&created.task.id).unwrap().unwrap();
+    assert!(!done_node.tags.iter().any(|t| t.starts_with(WAITING_TAG_PREFIX)));
+    let resolved = events_of(&st.events_since(before, None).unwrap(), EVENT_WAIT_RESOLVED)
+        .into_iter()
+        .map(|e| (e.payload["wait_target"].clone(), e.payload["reason"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(resolved, vec![(json!("external:spec"), json!(WAIT_REASON_CLOSED))]);
+
+    // Task with no explicit reviewers holding `waiting:role:reviewer` clears it on review.
+    let unassigned_rev = create_task_in_store(
+        &st,
+        &agent("worker1"),
+        TaskCreateReq {
+            title: "Needs any reviewer".into(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let unassigned_node = set_waiting_on(
+        &st,
+        &agent("worker1"),
+        SetWaitingOnReq {
+            node_id: unassigned_rev.task.id.clone(),
+            add: vec!["role:reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _ = &st;
+    assert!(st.node_get(&unassigned_node.node_id).unwrap().unwrap().has_tag("waiting:role:reviewer"));
+    let rev_out = task_review(
+        &st,
+        &agent("rev1"),
+        TaskReviewReq {
+            task_id: unassigned_rev.task.id,
+            verdict: ReviewVerdict::Approve,
+            comment: None,
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    assert!(!rev_out.node.has_tag("waiting:role:reviewer"));
+
+    // `changes` with `defect_class` also applies review wait transitions and paired events.
+    let defect_task = create_task_in_store(
+        &st,
+        &agent("worker1"),
+        TaskCreateReq {
+            title: "Defect-tagged review".into(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let defect_node = set_waiting_on(
+        &st,
+        &agent("worker1"),
+        SetWaitingOnReq {
+            node_id: defect_task.task.id.clone(),
+            add: vec!["role:reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _ = &st;
+    assert!(st.node_get(&defect_node.node_id).unwrap().unwrap().has_tag("waiting:role:reviewer"));
+    let before = st.head_seq().unwrap();
+    let defect_ch = task_review(
+        &st,
+        &agent("rev1"),
+        TaskReviewReq {
+            task_id: defect_task.task.id,
+            verdict: ReviewVerdict::Changes,
+            comment: Some("Check boundary".into()),
+            defect_class: Some(DefectClass::Boundary),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert!(!defect_ch.node.has_tag("waiting:role:reviewer"));
+    assert!(defect_ch.node.has_tag("waiting:agent:worker1"));
+    let defect_evs = st.events_since(before, None).unwrap();
+    assert!(events_of(&defect_evs, EVENT_WAIT_RESOLVED).iter().any(|e| {
+        e.payload["wait_target"] == json!("role:reviewer")
+            && e.payload["reason"] == json!(WAIT_REASON_REVIEWED)
+    }));
+    assert!(events_of(&defect_evs, EVENT_WAIT_OPENED)
+        .iter()
+        .any(|e| e.payload["wait_target"] == json!("agent:worker1")));
+
+    // Goal `waiting_on` preserved across topic-tag edits and stripped on `archived`.
+    let g = goal_upsert(
+        &st,
+        &agent("lead"),
+        GoalUpsertReq {
+            title: Some("Unified waits".into()),
+            waiting_on: Some(vec!["human:owner".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(g.goal.has_tag("waiting:human:owner"));
+    let g2 = goal_upsert(
+        &st,
+        &agent("lead"),
+        GoalUpsertReq {
+            id: Some(g.goal.id.clone()),
+            tags: Some(vec!["q4".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(g2.goal.has_tag("waiting:human:owner"));
+    let before = st.head_seq().unwrap();
+    let g3 = goal_upsert(
+        &st,
+        &agent("lead"),
+        GoalUpsertReq {
+            id: Some(g.goal.id.clone()),
+            status: Some(GoalStatus::Archived),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!g3.goal.has_tag("waiting:human:owner"));
+    let evs = st.events_since(before, None).unwrap();
+    assert_eq!(events_of(&evs, EVENT_WAIT_RESOLVED).len(), 1);
+    assert_eq!(
+        events_of(&evs, EVENT_WAIT_RESOLVED)[0].payload["reason"],
+        json!(WAIT_REASON_CLOSED)
+    );
+
+    // Direct `node_put` moving feedback (`closed`), request (`cancelled`), and inbox (`responded`)
+    // to terminal status auto-clears leftover `waiting:*` tags via `WakeRouter` and wakes requester.
+    let imm = setup_store(in_memory_store());
+    register_human(&imm, "owner");
+    register_agent(&imm, "worker1", &["worker"]);
+    for (id, kind, status, want_reason) in [
+        ("fb-1", "feedback", "closed", WAIT_REASON_CLOSED),
+        ("req-1", "request", "cancelled", WAIT_REASON_CLOSED),
+        ("inb-1", "inbox", "responded", "responded"),
+        ("inb-cancel", "inbox", "cancelled", WAIT_REASON_CLOSED),
+    ] {
+        imm.node_put(
+            &agent("worker1"),
+            NodePutReq {
+                id: Some(id.into()),
+                tags: vec![kind.into(), "waiting:human:owner".into()],
+                body: json!({ "status": "pending", "principal": "agent:worker1" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+        let before = imm.head_seq().unwrap();
+        imm.node_put(
+            &human("owner"),
+            NodePutReq {
+                id: Some(id.into()),
+                tags: vec![kind.into(), format!("status:{status}"), "waiting:human:owner".into()],
+                body: json!({
+                    "status": status,
+                    "principal": "agent:worker1",
+                    "responded_by": "human:owner",
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+        let after = imm.node_get(id).unwrap().unwrap();
+        assert!(!after.has_tag("waiting:human:owner"), "{id} still had wait tag");
+        let evs = imm.events_since(before, None).unwrap();
+        assert!(
+            events_of(&evs, EVENT_WAIT_RESOLVED)
+                .iter()
+                .any(|e| e.target == id && e.payload["reason"] == json!(want_reason)),
+            "{id} missing wait.resolved({want_reason}): {evs:?}"
+        );
+        assert!(
+            wakes(&evs).contains(&("agent:worker1".into(), "wait_resolved".into())),
+            "{id} missing wait_resolved wake for requester: {evs:?}"
+        );
+    }
+}
+
+#[test]
+fn waiting_tags_and_requester_survive_sqlite_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.db");
+    {
+        let st = open_store_path(&db).unwrap();
+        configure_swarm_store(&st);
+        register_human(&st, "owner");
+        register_agent(&st, "worker1", &["worker"]);
+        st.node_put(
+            &human("owner"),
+            NodePutReq {
+                id: Some("msg-persist".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({ "body": "Ship?" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+        set_waiting_on(
+            &st,
+            &agent("worker1"),
+            SetWaitingOnReq {
+                node_id: "msg-persist".into(),
+                add: vec!["human:owner".into(), "external:ci".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    // Reopen fresh SQLite-backed Store; tags and `node_tag_index` requester survive restart.
+    let st = open_store_path(&db).unwrap();
+    configure_swarm_store(&st);
+    let matches = st
+        .node_query(NodeQuery { tags: vec!["waiting:human:owner".into()], ..Default::default() })
+        .unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].id, "msg-persist");
+    assert!(matches[0].has_tag("waiting:external:ci"));
+    let sources = impromptu_swarm::load_waiting_tag_sources(&st, "msg-persist");
+    assert_eq!(sources.get("waiting:human:owner").map(String::as_str), Some("agent:worker1"));
+
+    let before = st.head_seq().unwrap();
+    let res = set_waiting_on(
+        &st,
+        &human("owner"),
+        SetWaitingOnReq {
+            node_id: "msg-persist".into(),
+            remove: vec!["human:owner".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.waiting_on, vec!["external:ci"]);
+    let evs = st.events_since(before, None).unwrap();
+    let resolved = events_of(&evs, EVENT_WAIT_RESOLVED);
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].payload["wait_target"], json!("human:owner"));
+    assert_eq!(resolved[0].payload["requester"], json!("agent:worker1"));
+    assert_eq!(resolved[0].payload["resolved_by"], json!("human:owner"));
+}
+fn setup_full_swarm_store(disabled: Vec<String>) -> Store {
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    let swarm = Swarm {
+        disabled,
+        attention_cap: AttentionCap {
+            enabled: true,
+            window_ms: 0,
+            max_open_ideas_per_scope: 20,
+            deliver_leading_edge: true,
+        },
+        ..Swarm::default()
+    };
+    st.install_hook_plugin(&swarm).unwrap();
+    st
+}
+
+fn locate_swarm_bin() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    for p in [option_env!("CARGO_BIN_EXE_impromptu-swarm"), option_env!("IMP_SWARM_BIN_REL")]
+        .into_iter()
+        .flatten()
+    {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return std::fs::canonicalize(&pb).unwrap_or(pb);
+        }
+    }
+    let self_exe = std::env::current_exe().unwrap();
+    let dir = self_exe.parent().unwrap();
+    for base in [Some(dir), dir.parent()].into_iter().flatten() {
+        for name in ["impromptu-swarm", "impromptu_swarm_bin", "impromptu_swarm"] {
+            let candidate = base.join(name);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    panic!("could not locate impromptu-swarm binary next to {}", self_exe.display());
+}
+
+fn read_swarm_plugin_toml() -> String {
+    use std::path::PathBuf;
+    if let Some(rel) = option_env!("IMP_SWARM_MANIFEST_REL") {
+        let p = PathBuf::from(rel);
+        if p.exists() {
+            return std::fs::read_to_string(&p)
+                .unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+        }
+    }
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugin.toml");
+    std::fs::read_to_string(&p).expect("read plugins/swarm/plugin.toml")
+}
+
+#[test]
+fn commit_time_validator_rejects_malformed_waiting_tags_across_callers_and_ops() {
+    use impromptu_store::{CommitOp, Precondition};
+    use impromptu_swarm::{
+        merge_tags, node_merge, validate_waiting_before_commit, MergeTagsReq, NodeMergeReq,
+        EVENT_TAGS_MERGED, MAX_WAIT_TARGETS_PER_NODE,
+    };
+
+    let st = setup_full_swarm_store(Vec::new());
+    st.node_put(
+        &agent("worker1"),
+        NodePutReq {
+            id: Some("base-1".into()),
+            tags: vec![
+                "task".into(),
+                "waiting-room".into(),
+                "not-waiting:foo".into(),
+                "waiting:human:owner".into(),
+                "waiting:agent:worker1".into(),
+                "waiting:role:eng/reviewer".into(),
+                "waiting:external:ci".into(),
+            ],
+            body: json!({ "title": "Valid multi-target", "status": "todo" }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let base = st.node_get("base-1").unwrap().unwrap();
+    assert!(base.has_tag("waiting-room"));
+    assert!(base.has_tag("not-waiting:foo"));
+    assert_eq!(impromptu_swarm::collect_wait_targets(&base.tags).len(), 4);
+
+    let bad_tags = [
+        "waiting:",
+        "waiting:foo:bar",
+        "waiting:human:",
+        "waiting:human:Alice",
+        "waiting:human:a/b",
+        "waiting:human:a..b",
+        "waiting:human:store",
+        "waiting:agent:owner",
+        "waiting:role:a//b",
+        "waiting:external:ci:1",
+        "waiting: human:owner",
+        "waiting:human:alice bob",
+        "waiting:human:alice-",
+        "WAITING:human:owner",
+        "-waiting:foo:bar",
+        "-waiting:human:owner",
+        " -waiting:human:alice",
+    ];
+    let callers = [agent("worker1"), human("owner"), Caller::store()];
+    for caller in &callers {
+        for bad in bad_tags {
+            let put_op = CommitOp::PutNode {
+                id: Some("bad-node".into()),
+                tags: vec!["note".into(), bad.into()],
+                owner: caller.principal.clone(),
+                body: json!({}),
+            };
+            let add_op = CommitOp::AddTags {
+                id: "base-1".into(),
+                tags: vec![bad.into()],
+                actor: caller.principal.clone(),
+            };
+            let rem_op = CommitOp::RemoveTags {
+                id: "base-1".into(),
+                tags: vec![bad.into()],
+                actor: caller.principal.clone(),
+            };
+            let merge_ev = CommitOp::EmitEvent {
+                kind: EVENT_TAGS_MERGED.into(),
+                actor: caller.principal.clone(),
+                target: "topic".into(),
+                payload: json!({ "source_tag": "topic", "target_tag": bad, "moved_tags": 0 }),
+            };
+            for (label, op) in [
+                ("PutNode", put_op),
+                ("AddTags", add_op),
+                ("RemoveTags", rem_op),
+                ("tags.merged", merge_ev),
+            ] {
+                assert!(
+                    validate_waiting_before_commit(std::slice::from_ref(&op)).is_err(),
+                    "sync validator allowed {label} '{bad}'"
+                );
+                assert!(
+                    st.commit_as(caller, &[], &[op]).is_err(),
+                    "hook allowed caller={} {label} '{bad}'",
+                    caller.principal
+                );
+            }
+        }
+    }
+
+    // `merge_tags` rejects malformed source/target even when zero carrier nodes match.
+    for (src, dst) in [
+        ("topic", "waiting:foo:bar"),
+        ("waiting:foo:bar", "topic"),
+        ("topic", "-waiting:human:owner"),
+        ("topic", "waiting:human:Alice"),
+    ] {
+        assert!(
+            merge_tags(
+                &st,
+                &human("owner"),
+                MergeTagsReq {
+                    source_tag: Some(src.into()),
+                    target_tag: Some(dst.into()),
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+            "merge_tags allowed '{src}' -> '{dst}'"
+        );
+    }
+
+    // `MAX_WAIT_TARGETS_PER_NODE` enforced across existing state + `AddTags`;
+    // atomic `AddTags` + `RemoveTags` swap at the cap succeeds.
+    let mut cap_tags = vec!["note".to_string()];
+    for i in 0..MAX_WAIT_TARGETS_PER_NODE {
+        cap_tags.push(format!("waiting:external:job-{i}"));
+    }
+    st.node_put(
+        &agent("worker1"),
+        NodePutReq {
+            id: Some("cap-1".into()),
+            tags: cap_tags,
+            body: json!({}),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    assert!(st
+        .commit_as(
+            &agent("worker1"),
+            &[],
+            &[CommitOp::AddTags {
+                id: "cap-1".into(),
+                tags: vec!["waiting:external:overflow".into()],
+                actor: "agent:worker1".into(),
+            }],
+        )
+        .is_err());
+    st.commit_as(
+        &agent("worker1"),
+        &[],
+        &[
+            CommitOp::AddTags {
+                id: "cap-1".into(),
+                tags: vec!["waiting:external:swap".into()],
+                actor: "agent:worker1".into(),
+            },
+            CommitOp::RemoveTags {
+                id: "cap-1".into(),
+                tags: vec!["waiting:external:job-0".into()],
+                actor: "agent:worker1".into(),
+            },
+        ],
+    )
+    .unwrap();
+
+    // Seed a legacy malformed tag directly on the backend: `node_merge` rejects it,
+    // non-`store` callers cannot `RemoveTags` it, and `PatchNode` terminal close lets
+    // `store` auto-clear it cleanly without wedging.
+    st.backend()
+        .commit(
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("legacy-src".into()),
+                    tags: vec!["task".into(), "waiting:foo:bar".into()],
+                    owner: "agent:worker1".into(),
+                    body: json!({ "status": "todo" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("legacy-dst".into()),
+                    tags: vec!["task".into()],
+                    owner: "agent:worker1".into(),
+                    body: json!({ "status": "todo" }),
+                },
+            ],
+        )
+        .unwrap();
+    assert!(node_merge(
+        &st,
+        &human("owner"),
+        NodeMergeReq {
+            source_node_id: "legacy-src".into(),
+            target_node_id: "legacy-dst".into(),
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(st
+        .commit_as(
+            &human("owner"),
+            &[],
+            &[CommitOp::RemoveTags {
+                id: "legacy-src".into(),
+                tags: vec!["waiting:foo:bar".into()],
+                actor: "human:owner".into(),
+            }],
+        )
+        .is_err());
+    st.commit_as(
+        &human("owner"),
+        &[Precondition::NodeVersion { id: "legacy-src".into(), expected: 1 }],
+        &[CommitOp::PatchNode {
+            id: "legacy-src".into(),
+            patch: json!({ "status": "done", "required_approvals": 0 }),
+            actor: "human:owner".into(),
+        }],
+    )
+    .unwrap();
+    assert!(!st.node_get("legacy-src").unwrap().unwrap().has_tag("waiting:foo:bar"));
+
+    // `PatchNode` terminal close also clears valid multi-target waits on `base-1`.
+    let before = st.head_seq().unwrap();
+    st.commit_as(
+        &human("owner"),
+        &[],
+        &[CommitOp::PatchNode {
+            id: "base-1".into(),
+            patch: json!({ "status": "done", "required_approvals": 0 }),
+            actor: "human:owner".into(),
+        }],
+    )
+    .unwrap();
+    let after = st.node_get("base-1").unwrap().unwrap();
+    assert!(impromptu_swarm::collect_wait_targets(&after.tags).is_empty());
+    assert!(after.has_tag("waiting-room"));
+    assert_eq!(events_of(&st.events_since(before, None).unwrap(), EVENT_WAIT_RESOLVED).len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn services_events_drive_waiting_tags_solely_through_swarm() {
+    use impromptu_services::inbox::{
+        acknowledge_digest_inbox_node, create_inbox_node_and_emit, resolve_review_inbox_node,
+        InboxCreateSpec, INBOX_KIND_DIGEST, INBOX_KIND_REVIEW_REQUEST,
+        INBOX_KIND_TOOL_ACCESS_REQUEST,
+    };
+    use impromptu_services::tool_access::{resolve_tool_access_inbox_node, AoDDecision};
+    use impromptu_services::{
+        approve_elevation, drop_elevation, elevation_inbox_node_id, request_elevation,
+        store_get_input_handler, sweep_expired_elevations, ElevationRequest, PowerGroup,
+        PrincipalRole, TenancyMode, TrustedContext, ELEVATION_CONSUMED_EVENT,
+        INPUT_REQUESTED_EVENT, INPUT_REQUEST_KIND, INPUT_RESPONDED_EVENT,
+    };
+    use impromptu_store::{human_caller, CommitOp, Precondition};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    async fn wait_for_tagged_input(store: &Store, prompt: &str) -> impromptu_store::Node {
+        for _ in 0..200 {
+            if let Some(n) = store
+                .node_query(NodeQuery { tags: vec!["inbox".into()], ..Default::default() })
+                .unwrap()
+                .into_iter()
+                .find(|n| {
+                    n.body["kind"] == INPUT_REQUEST_KIND
+                        && n.body["status"] == "pending"
+                        && n.body["prompt"] == prompt
+                        && n.has_tag("waiting:human:owner")
+                })
+            {
+                return n;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for swarm-tagged input_request '{prompt}'");
+    }
+
+    let st = setup_full_swarm_store(Vec::new());
+    register_human(&st, "owner");
+    register_human(&st, "alice");
+    register_agent(&st, "worker1", &["worker"]);
+    register_agent(&st, "worker2", &["worker"]);
+
+    // 1. `get_input` respond (preserving `node.tags.clone()`), spoof guard, event-only respond,
+    //    expire, and cancel.
+    let mut ctx = Context::default();
+    store_get_input_handler(st.clone(), "worker1", Some(ctx.cancel.clone())).register(&mut ctx);
+    let tool = ctx.funcs.iter().find(|f| f.name == "get_input").unwrap().clone();
+
+    let before_in = st.head_seq().unwrap();
+    let st_bg = st.clone();
+    let responder = tokio::spawn(async move {
+        let node = wait_for_tagged_input(&st_bg, "Confirm deploy?").await;
+        // Idempotent duplicate `input.requested` emits no second `wait.opened`.
+        let dup_before = st_bg.head_seq().unwrap();
+        st_bg
+            .commit_as(
+                &agent("worker1"),
+                &[],
+                &[CommitOp::EmitEvent {
+                    kind: INPUT_REQUESTED_EVENT.into(),
+                    actor: "agent:worker1".into(),
+                    target: node.id.clone(),
+                    payload: json!({ "node_id": node.id, "status": "pending", "handles": ["role:human"] }),
+                }],
+            )
+            .unwrap();
+        assert!(
+            events_of(&st_bg.events_since(dup_before, None).unwrap(), EVENT_WAIT_OPENED).is_empty()
+        );
+
+        let fresh = st_bg.node_get(&node.id).unwrap().unwrap();
+        let mut next_body = fresh.body.clone();
+        next_body["status"] = json!("responded");
+        next_body["responded_by"] = json!("human:owner");
+        next_body["response"] = json!({ "data": "yes" });
+        st_bg
+            .commit_as(
+                &human_caller(),
+                &[Precondition::NodeVersion { id: fresh.id.clone(), expected: fresh.version }],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(fresh.id.clone()),
+                        tags: fresh.tags.clone(),
+                        owner: fresh.owner.clone(),
+                        body: next_body.clone(),
+                    },
+                    CommitOp::EmitEvent {
+                        kind: INPUT_RESPONDED_EVENT.into(),
+                        actor: human_caller().principal,
+                        target: fresh.id.clone(),
+                        payload: next_body,
+                    },
+                ],
+            )
+            .unwrap();
+        fresh.id
+    });
+    tool.invoke(
+        Input::new(
+            "get_input",
+            Event::new("tool", json!({ "prompt": "Confirm deploy?", "timeout_ms": 5000 })),
+            1,
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    let resp_id = responder.await.unwrap();
+    assert!(!st.node_get(&resp_id).unwrap().unwrap().has_tag("waiting:human:owner"));
+    let in_evs = st.events_since(before_in, None).unwrap();
+    assert_eq!(
+        events_of(&in_evs, EVENT_WAIT_OPENED).into_iter().filter(|e| e.target == resp_id).count(),
+        1
+    );
+    let in_res: Vec<_> = events_of(&in_evs, EVENT_WAIT_RESOLVED)
+        .into_iter()
+        .filter(|e| e.target == resp_id)
+        .collect();
+    assert_eq!(in_res.len(), 1);
+    assert_eq!(in_res[0].payload["reason"], json!("responded"));
+    let in_wakes = wakes(&in_evs);
+    assert!(in_wakes.contains(&("human:owner".into(), "wait_opened".into())), "{in_wakes:?}");
+    assert!(in_wakes.contains(&("agent:worker1".into(), "wait_resolved".into())), "{in_wakes:?}");
+
+    // Event-only `input.responded` from a human clears `waiting:human:owner`.
+    let (ev_only_id, _) = create_inbox_node_and_emit(
+        &st,
+        InboxCreateSpec {
+            id_prefix: "inbox_ev",
+            node_owner: "worker1".into(),
+            event_kind: INPUT_REQUESTED_EVENT.into(),
+            event_actor: "worker1".into(),
+            handles: vec!["role:human".into()],
+        },
+        |id| json!({ "kind": INPUT_REQUEST_KIND, "request_id": id, "principal": "worker1", "status": "pending" }),
+    )
+    .unwrap();
+    assert!(st.node_get(&ev_only_id).unwrap().unwrap().has_tag("waiting:human:owner"));
+    // Spoofed event-only `input.responded` from an unprivileged agent must not clear the wait.
+    st.commit_as(
+        &agent("worker2"),
+        &[],
+        &[CommitOp::EmitEvent {
+            kind: INPUT_RESPONDED_EVENT.into(),
+            actor: "agent:worker2".into(),
+            target: ev_only_id.clone(),
+            payload: json!({ "request_id": ev_only_id, "data": "spoof" }),
+        }],
+    )
+    .unwrap();
+    assert!(st.node_get(&ev_only_id).unwrap().unwrap().has_tag("waiting:human:owner"));
+    st.commit_as(
+        &human_caller(),
+        &[],
+        &[CommitOp::EmitEvent {
+            kind: INPUT_RESPONDED_EVENT.into(),
+            actor: human_caller().principal,
+            target: ev_only_id.clone(),
+            payload: json!({ "request_id": ev_only_id, "cancelled": true }),
+        }],
+    )
+    .unwrap();
+    assert!(!st.node_get(&ev_only_id).unwrap().unwrap().has_tag("waiting:human:owner"));
+
+    // Expire and cancel clear `waiting:human:owner`.
+    assert!(tool
+        .invoke(
+            Input::new(
+                "get_input",
+                Event::new("tool", json!({ "prompt": "Will expire?", "timeout_ms": 60 })),
+                1
+            ),
+            None,
+        )
+        .await
+        .is_err());
+    let mut exp_node = None;
+    for _ in 0..100 {
+        if let Some(n) = st
+            .node_query(NodeQuery { tags: vec!["inbox".into()], ..Default::default() })
+            .unwrap()
+            .into_iter()
+            .find(|n| {
+                n.body["prompt"] == "Will expire?"
+                    && n.body["status"] == "expired"
+                    && !n.has_tag("waiting:human:owner")
+            })
+        {
+            exp_node = Some(n);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let exp_node = exp_node.expect("expired inbox node cleared");
+
+    let cancel = CancellationToken::new();
+    let mut cctx = Context::default();
+    store_get_input_handler(st.clone(), "worker1", Some(cancel.clone())).register(&mut cctx);
+    let ctool = cctx.funcs.iter().find(|f| f.name == "get_input").unwrap().clone();
+    let st_c = st.clone();
+    let canceller = tokio::spawn(async move {
+        let node = wait_for_tagged_input(&st_c, "Will cancel?").await;
+        cancel.cancel();
+        node.id
+    });
+    assert!(ctool
+        .invoke(
+            Input::new(
+                "get_input",
+                Event::new("tool", json!({ "prompt": "Will cancel?", "timeout_ms": 5000 })),
+                1
+            ),
+            None,
+        )
+        .await
+        .is_err());
+    let cancel_id = canceller.await.unwrap();
+    assert!(!st.node_get(&cancel_id).unwrap().unwrap().has_tag("waiting:human:owner"));
+
+    // 2. Tool-access approve & deny.
+    let mk_aod = |store: &Store, reason: &str| {
+        create_inbox_node_and_emit(
+            store,
+            InboxCreateSpec {
+                id_prefix: "inbox_aod",
+                node_owner: "worker1".into(),
+                event_kind: "tool_access.requested".into(),
+                event_actor: "worker1".into(),
+                handles: vec!["role:human".into(), "agent:worker1".into()],
+            },
+            |_| {
+                json!({
+                    "kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                    "inbox_kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                    "status": "pending",
+                    "principal": "worker1",
+                    "tool": "run_shell_command",
+                    "scope": "tool:run_shell_command",
+                    "reason": reason,
+                })
+            },
+        )
+        .unwrap()
+        .0
+    };
+    let aod_ok = mk_aod(&st, "approve me");
+    let aod_no = mk_aod(&st, "deny me");
+    assert!(st.node_get(&aod_ok).unwrap().unwrap().has_tag("waiting:human:owner"));
+    assert!(st.node_get(&aod_no).unwrap().unwrap().has_tag("waiting:human:owner"));
+    resolve_tool_access_inbox_node(
+        &st,
+        &human_caller(),
+        &aod_ok,
+        AoDDecision::AllowOnce,
+        None,
+        None,
+    )
+    .unwrap();
+    resolve_tool_access_inbox_node(&st, &human_caller(), &aod_no, AoDDecision::Deny, None, None)
+        .unwrap();
+    assert!(!st.node_get(&aod_ok).unwrap().unwrap().has_tag("waiting:human:owner"));
+    assert!(!st.node_get(&aod_no).unwrap().unwrap().has_tag("waiting:human:owner"));
+
+    // 3. Elevation open (including non-default `human:alice` tenancy), approve, drop, expire, consume.
+    let now_ms = st.now_ms();
+    let mut members = BTreeMap::new();
+    members.insert("human:bob".into(), PrincipalRole::Member);
+    let alice_tenancy = TenancyMode::multi_user(["human:alice"], members);
+    let alice_ctx =
+        TrustedContext::for_turn("human:alice", "human:alice", None, false, alice_tenancy.clone());
+    let worker_ctx =
+        TrustedContext::for_turn("agent:worker1", "human:alice", None, false, alice_tenancy);
+    let el_req = |reason: &str| ElevationRequest {
+        power_group: PowerGroup::ShellAndFiles,
+        scopes: vec![],
+        reason: reason.into(),
+        ttl_ms: 60_000,
+    };
+    let el_app = request_elevation(&st, &worker_ctx, el_req("build"), now_ms).unwrap();
+    let el_drop = request_elevation(&st, &worker_ctx, el_req("scratch"), now_ms).unwrap();
+    let el_app_inbox = elevation_inbox_node_id(&el_app.id);
+    let el_drop_inbox = elevation_inbox_node_id(&el_drop.id);
+    assert!(st.node_get(&el_app_inbox).unwrap().unwrap().has_tag("waiting:human:alice"));
+    assert!(!st.node_get(&el_app_inbox).unwrap().unwrap().has_tag("waiting:human:owner"));
+    assert!(st.node_get(&el_drop_inbox).unwrap().unwrap().has_tag("waiting:human:alice"));
+
+    approve_elevation(&st, &alice_ctx, &el_app.id, now_ms).unwrap();
+    drop_elevation(&st, &worker_ctx, &el_drop.id, "done", now_ms).unwrap();
+    assert!(!st.node_get(&el_app_inbox).unwrap().unwrap().has_tag("waiting:human:alice"));
+    assert!(!st.node_get(&el_drop_inbox).unwrap().unwrap().has_tag("waiting:human:alice"));
+
+    // Seed stale wait directly on backend and confirm `sweep_expired_elevations` clears it via
+    // `elevation.expired`, and `elevation.consumed` clears a stale wait as well.
+    st.backend()
+        .commit(
+            &[],
+            &[CommitOp::AddTags {
+                id: el_app_inbox.clone(),
+                tags: vec!["waiting:human:alice".into()],
+                actor: "store".into(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(sweep_expired_elevations(&st, now_ms + 60_000).unwrap(), vec![el_app.id.clone()]);
+    assert!(!st.node_get(&el_app_inbox).unwrap().unwrap().has_tag("waiting:human:alice"));
+
+    st.backend()
+        .commit(
+            &[],
+            &[CommitOp::AddTags {
+                id: el_drop_inbox.clone(),
+                tags: vec!["waiting:human:alice".into()],
+                actor: "store".into(),
+            }],
+        )
+        .unwrap();
+    st.commit_as(
+        &agent("worker1"),
+        &[],
+        &[CommitOp::EmitEvent {
+            kind: ELEVATION_CONSUMED_EVENT.into(),
+            actor: "agent:worker1".into(),
+            target: el_drop.id.clone(),
+            payload: json!({ "id": el_drop.id, "inbox_node_id": el_drop_inbox }),
+        }],
+    )
+    .unwrap();
+    assert!(!st.node_get(&el_drop_inbox).unwrap().unwrap().has_tag("waiting:human:alice"));
+
+    // 4. Review request (inbox + task preserving non-human waits) and digest with explicit handle.
+    let (rev_id, _) = create_inbox_node_and_emit(
+        &st,
+        InboxCreateSpec {
+            id_prefix: "inbox_rev",
+            node_owner: "worker1".into(),
+            event_kind: "review.requested".into(),
+            event_actor: "worker1".into(),
+            handles: vec!["role:human".into()],
+        },
+        |id| json!({ "kind": INBOX_KIND_REVIEW_REQUEST, "inbox_kind": INBOX_KIND_REVIEW_REQUEST, "request_id": id, "status": "pending" }),
+    )
+    .unwrap();
+    assert!(st.node_get(&rev_id).unwrap().unwrap().has_tag("waiting:human:owner"));
+    resolve_review_inbox_node(&st, &human_caller(), &rev_id, "approve", Some("lgtm")).unwrap();
+    assert!(!st.node_get(&rev_id).unwrap().unwrap().has_tag("waiting:human:owner"));
+
+    st.node_put(
+        &agent("worker1"),
+        NodePutReq {
+            id: Some("task-rev-1".into()),
+            tags: vec![
+                "task".into(),
+                "waiting:human:owner".into(),
+                "waiting:agent:worker2".into(),
+                "waiting:external:ci".into(),
+            ],
+            body: json!({ "title": "Review me", "status": "in_review", "required_approvals": 2 }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let task_rev_err =
+        resolve_review_inbox_node(&st, &human_caller(), "task-rev-1", "approve", None).unwrap_err();
+    assert!(task_rev_err.contains("canonical task_review"), "{task_rev_err}");
+    task_review(
+        &st,
+        &human_caller(),
+        TaskReviewReq {
+            task_id: "task-rev-1".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: None,
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    let task_after = st.node_get("task-rev-1").unwrap().unwrap();
+    assert_eq!(task_after.owner, "agent:worker1");
+    assert!(!task_after.has_tag("waiting:human:owner"));
+    assert!(task_after.has_tag("waiting:agent:worker2"));
+    assert!(task_after.has_tag("waiting:external:ci"));
+
+    let (dig_id, _) = create_inbox_node_and_emit(
+        &st,
+        InboxCreateSpec {
+            id_prefix: "inbox_dig",
+            node_owner: "worker1".into(),
+            event_kind: "digest.created".into(),
+            event_actor: "worker1".into(),
+            handles: vec!["human:alice".into(), "agent:worker1".into()],
+        },
+        |id| json!({ "kind": INBOX_KIND_DIGEST, "inbox_kind": INBOX_KIND_DIGEST, "request_id": id, "status": "pending" }),
+    )
+    .unwrap();
+    assert!(st.node_get(&dig_id).unwrap().unwrap().has_tag("waiting:human:alice"));
+    assert!(!st.node_get(&dig_id).unwrap().unwrap().has_tag("waiting:human:owner"));
+    acknowledge_digest_inbox_node(&st, &human("alice"), &dig_id, "acknowledge").unwrap();
+    assert!(!st.node_get(&dig_id).unwrap().unwrap().has_tag("waiting:human:alice"));
+
+    // Verify paired reasons recorded across the lifecycle.
+    let all_evs = st.events_since(0, None).unwrap();
+    for (id, reason) in [
+        (ev_only_id.as_str(), "cancelled"),
+        (exp_node.id.as_str(), "expired"),
+        (cancel_id.as_str(), WAIT_REASON_CLOSED),
+        (aod_ok.as_str(), "approved"),
+        (aod_no.as_str(), "denied"),
+        (el_app_inbox.as_str(), "approved"),
+        (el_app_inbox.as_str(), "expired"),
+        (el_drop_inbox.as_str(), "dropped"),
+        (el_drop_inbox.as_str(), "consumed"),
+        (dig_id.as_str(), "resolved"),
+        ("task-rev-1", "reviewed"),
+    ] {
+        assert!(
+            events_of(&all_evs, EVENT_WAIT_RESOLVED)
+                .iter()
+                .any(|e| e.target == id && e.payload["reason"] == json!(reason)),
+            "missing wait.resolved({reason}) for {id}"
+        );
+    }
+
+    // 5. Fast approve/respond & terminal replay: already-terminal node never opens a wait and
+    //    emits `wait.resolved` only when a wait tag was actually open.
+    let before_fast = st.head_seq().unwrap();
+    st.commit_as(
+        &human_caller(),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("inbox-fast".into()),
+                tags: vec!["inbox".into()],
+                owner: "human:owner".into(),
+                body: json!({ "kind": INPUT_REQUEST_KIND, "status": "pending" }),
+            },
+            CommitOp::EmitEvent {
+                kind: INPUT_REQUESTED_EVENT.into(),
+                actor: "human:owner".into(),
+                target: "inbox-fast".into(),
+                payload: json!({ "node_id": "inbox-fast", "status": "pending" }),
+            },
+            CommitOp::PutNode {
+                id: Some("inbox-fast".into()),
+                tags: Vec::new(),
+                owner: "human:owner".into(),
+                body: json!({ "kind": INPUT_REQUEST_KIND, "status": "responded" }),
+            },
+            CommitOp::EmitEvent {
+                kind: INPUT_RESPONDED_EVENT.into(),
+                actor: "human:owner".into(),
+                target: "inbox-fast".into(),
+                payload: json!({ "node_id": "inbox-fast", "status": "responded" }),
+            },
+        ],
+    )
+    .unwrap();
+    assert!(impromptu_swarm::collect_wait_targets(
+        &st.node_get("inbox-fast").unwrap().unwrap().tags
+    )
+    .is_empty());
+    let fast_evs = st.events_since(before_fast, None).unwrap();
+    assert!(events_of(&fast_evs, EVENT_WAIT_OPENED).is_empty());
+    assert!(events_of(&fast_evs, EVENT_WAIT_RESOLVED).is_empty());
+
+    // Replaying `input.requested` against a terminal node with a stale wait clears it once.
+    st.backend()
+        .commit(
+            &[],
+            &[CommitOp::AddTags {
+                id: "inbox-fast".into(),
+                tags: vec!["waiting:human:owner".into()],
+                actor: "store".into(),
+            }],
+        )
+        .unwrap();
+    let before_replay = st.head_seq().unwrap();
+    st.commit_as(
+        &agent("worker1"),
+        &[],
+        &[CommitOp::EmitEvent {
+            kind: INPUT_REQUESTED_EVENT.into(),
+            actor: "agent:worker1".into(),
+            target: "inbox-fast".into(),
+            payload: json!({ "node_id": "inbox-fast", "status": "pending" }),
+        }],
+    )
+    .unwrap();
+    assert!(!st.node_get("inbox-fast").unwrap().unwrap().has_tag("waiting:human:owner"));
+    let replay_evs = st.events_since(before_replay, None).unwrap();
+    assert!(events_of(&replay_evs, EVENT_WAIT_OPENED).is_empty());
+    assert_eq!(events_of(&replay_evs, EVENT_WAIT_RESOLVED).len(), 1);
+
+    // 6. Disabling `wake_router` still keeps `Swarm`'s `waiting:*` reconciliation active.
+    let no_wr = setup_full_swarm_store(vec!["wake_router".into()]);
+    let aod_nw = mk_aod(&no_wr, "without wake_router");
+    assert!(no_wr.node_get(&aod_nw).unwrap().unwrap().has_tag("waiting:human:owner"));
+    resolve_tool_access_inbox_node(&no_wr, &human_caller(), &aod_nw, AoDDecision::Deny, None, None)
+        .unwrap();
+    assert!(!no_wr.node_get(&aod_nw).unwrap().unwrap().has_tag("waiting:human:owner"));
+}
+
+#[test]
+fn oop_rpc_swarm_validates_and_persists_services_waits_across_sqlite_restart() {
+    use impromptu_services::inbox::{
+        create_inbox_node_and_emit, InboxCreateSpec, INBOX_KIND_TOOL_ACCESS_REQUEST,
+    };
+    use impromptu_services::tool_access::{resolve_tool_access_inbox_node, AoDDecision};
+    use impromptu_services::{
+        approve_elevation, elevation_inbox_node_id, request_elevation, ElevationRequest,
+        PowerGroup, TenancyMode, TrustedContext,
+    };
+    use impromptu_store::{human_caller, CommitOp, RpcStoreOpener, StoreOpener, StoreTarget};
+
+    let bin = locate_swarm_bin();
+    let dir = tempfile::tempdir().unwrap();
+    let plug_dir = dir.path().join("swarm");
+    std::fs::create_dir_all(&plug_dir).unwrap();
+    let rewritten = read_swarm_plugin_toml()
+        .replace("cmd = [\"impromptu-swarm\"]", &format!("cmd = [\"{}\"]", bin.display()));
+    std::fs::write(plug_dir.join("plugin.toml"), rewritten).unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[plugins]\npaths = [\"{}\"]\n\n[plugins.swarm]\nenabled = true\ngrant_manifest = true\n",
+            plug_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let db = dir.path().join("oop_waiting.db");
+    let open = || {
+        RpcStoreOpener::default()
+            .with_config_path(Some(cfg_path.as_path()))
+            .open(&StoreTarget::Sqlite(db.clone()))
+            .unwrap()
+    };
+
+    let tenancy = TenancyMode::single_user("human:owner");
+    let owner_ctx =
+        TrustedContext::for_turn("human:owner", "human:owner", None, false, tenancy.clone());
+    let worker_ctx = TrustedContext::for_turn("agent:worker1", "human:owner", None, false, tenancy);
+
+    let (aod_id, el_id, el_inbox, now_ms) = {
+        let st = open();
+        // Malformed `waiting:*` rejected over RPC by OOP `impromptu-swarm` on raw `CommitOp::PutNode`
+        // (including leading-dash / mixed-case spellings before backend normalization).
+        for bad in [
+            "waiting:",
+            "waiting:foo:bar",
+            "waiting:human:",
+            "-waiting:foo:bar",
+            "-waiting:human:owner",
+            "waiting:human:Alice",
+            "WAITING:human:owner",
+        ] {
+            assert!(
+                st.commit_as(
+                    &agent("worker1"),
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some("rpc-bad".into()),
+                        tags: vec!["note".into(), bad.into()],
+                        owner: "agent:worker1".into(),
+                        body: json!({}),
+                    }],
+                )
+                .is_err(),
+                "OOP RPC allowed PutNode '{bad}'"
+            );
+        }
+        // `Store::node_put` normalizes tags client-side before sending `CommitOp::PutNode`;
+        // tags that remain malformed after normalization are still rejected over RPC.
+        for bad in [
+            "waiting:",
+            "waiting:foo:bar",
+            "waiting:human:",
+            "-waiting:foo:bar",
+            "waiting:human:store",
+            "waiting:agent:owner",
+        ] {
+            assert!(
+                st.node_put(
+                    &agent("worker1"),
+                    NodePutReq {
+                        id: Some("rpc-bad".into()),
+                        tags: vec!["note".into(), bad.into()],
+                        body: json!({}),
+                        expected_version: None,
+                    },
+                )
+                .is_err(),
+                "OOP RPC allowed node_put '{bad}'"
+            );
+        }
+        let (aod_id, _) = create_inbox_node_and_emit(
+            &st,
+            InboxCreateSpec {
+                id_prefix: "inbox_aod",
+                node_owner: "worker1".into(),
+                event_kind: "tool_access.requested".into(),
+                event_actor: "worker1".into(),
+                handles: vec!["role:human".into(), "agent:worker1".into()],
+            },
+            |_| {
+                json!({
+                    "kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                    "inbox_kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                    "status": "pending",
+                    "principal": "worker1",
+                    "tool": "run_shell_command",
+                    "scope": "tool:run_shell_command",
+                    "reason": "rpc check",
+                })
+            },
+        )
+        .unwrap();
+        assert!(st
+            .commit_as(
+                &human_caller(),
+                &[],
+                &[CommitOp::AddTags {
+                    id: aod_id.clone(),
+                    tags: vec!["waiting:foo:bar".into()],
+                    actor: "human:owner".into(),
+                }],
+            )
+            .is_err());
+        assert!(st
+            .commit_as(
+                &human_caller(),
+                &[],
+                &[CommitOp::RemoveTags {
+                    id: aod_id.clone(),
+                    tags: vec!["waiting:foo:bar".into()],
+                    actor: "human:owner".into(),
+                }],
+            )
+            .is_err());
+        let now_ms = st.now_ms();
+        let el = request_elevation(
+            &st,
+            &worker_ctx,
+            ElevationRequest {
+                power_group: PowerGroup::ShellAndFiles,
+                scopes: vec![],
+                reason: "rpc build".into(),
+                ttl_ms: 60_000,
+            },
+            now_ms,
+        )
+        .unwrap();
+        let el_inbox = elevation_inbox_node_id(&el.id);
+        (aod_id, el.id, el_inbox, now_ms)
+    };
+
+    let reopened = open();
+    let mut waiting_ids: Vec<String> = reopened
+        .node_query(NodeQuery { tags: vec!["waiting:human:owner".into()], ..Default::default() })
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    waiting_ids.sort();
+    let mut expected = vec![aod_id.clone(), el_inbox.clone()];
+    expected.sort();
+    assert_eq!(waiting_ids, expected);
+
+    resolve_tool_access_inbox_node(
+        &reopened,
+        &human_caller(),
+        &aod_id,
+        AoDDecision::Deny,
+        None,
+        None,
+    )
+    .unwrap();
+    approve_elevation(&reopened, &owner_ctx, &el_id, now_ms).unwrap();
+    assert!(reopened
+        .node_query(NodeQuery { tags: vec!["waiting:human:owner".into()], ..Default::default() })
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pulse_collect_waiting_hook_and_manifest_contract_cleanliness() {
+    use impromptu_core::plugin::parse_plugin_manifest_str;
+    use impromptu_services::contracts::{ContractGraph, EntityScope};
+    use impromptu_swarm::{PULSE_COLLECT_WAITING, PULSE_SOURCE_WAITING, SWARM_DOMAIN_TOOL_NAMES};
+    use impromptu_turn::{DoorClass, FuncToolExt};
+    use std::path::Path;
+
+    let st = setup_full_swarm_store(Vec::new());
+    st.node_put(
+        &agent("worker1"),
+        NodePutReq {
+            id: Some("t-p0".into()),
+            tags: vec!["task".into(), "waiting:human:owner".into(), "waiting:external:ci".into()],
+            body: json!({ "title": "Approve rollback", "summary": "Urgent", "priority": 0 }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    st.node_put(
+        &agent("worker1"),
+        NodePutReq {
+            id: Some("t-p2".into()),
+            tags: vec!["task".into(), "waiting:human:alice".into(), "waiting:agent:rev1".into()],
+            body: json!({ "title": "Pick copy", "priority": 2 }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    // Terminal node with stale wait seeded directly on backend must be skipped.
+    st.backend()
+        .commit(
+            &[],
+            &[impromptu_store::CommitOp::PutNode {
+                id: Some("t-done".into()),
+                tags: vec!["task".into(), "status:done".into(), "waiting:human:owner".into()],
+                owner: "agent:worker1".into(),
+                body: json!({ "title": "Already done", "status": "done", "priority": 0 }),
+            }],
+        )
+        .unwrap();
+
+    let mut ctx = Context::new();
+    let router = StoreRouter::new(st.clone(), agent("cos"));
+    register_swarm_domain_tools(&mut ctx, &router);
+    assert_eq!(ctx.funcs.iter().filter(|f| f.is_tool()).count(), SWARM_DOMAIN_TOOL_NAMES.len());
+    let cg = ContractGraph::from_context(&ctx, EntityScope::Agent).check();
+    assert!(cg.is_clean(), "ContractGraph must stay clean: {:#?}", cg.findings);
+
+    let collector = ctx
+        .funcs
+        .iter()
+        .find(|f| f.name == PULSE_COLLECT_WAITING)
+        .expect("pulse.collect.waiting registered")
+        .clone();
+    assert!(!collector.is_tool());
+    assert!(collector.on.is_empty());
+    assert_eq!(collector.door(), DoorClass::Read);
+
+    let out = collector
+        .invoke(
+            Input::new(
+                PULSE_COLLECT_WAITING,
+                Event::new(PULSE_COLLECT_WAITING, json!({ "since_ms": 0 })),
+                1,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    let items = out.value["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 2, "expected only open non-terminal human waits: {items:?}");
+    let p0 = items.iter().find(|i| i["dedup_key"] == "wait:t-p0:human:owner").unwrap();
+    assert_eq!(p0["source"], PULSE_SOURCE_WAITING);
+    assert_eq!(p0["tier"], "urgent");
+    assert_eq!(p0["meta"]["requester"], "agent:worker1");
+    let p2 = items.iter().find(|i| i["dedup_key"] == "wait:t-p2:human:alice").unwrap();
+    assert_eq!(p2["tier"], "digest");
+    let max_ts = p0["timestamp_ms"].as_u64().unwrap().max(p2["timestamp_ms"].as_u64().unwrap());
+    assert_eq!(out.value["cursor"], json!(max_ts.to_string()));
+
+    // `since_ms` filter, explicit non-external target, external target skip, and strict config.
+    let future = collector
+        .invoke(
+            Input::new(
+                PULSE_COLLECT_WAITING,
+                Event::new(PULSE_COLLECT_WAITING, json!({ "since_ms": max_ts + 1 })),
+                2,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(future.value["items"].as_array().unwrap().is_empty());
+    let agent_only = collector
+        .invoke(
+            Input::new(
+                PULSE_COLLECT_WAITING,
+                Event::new(PULSE_COLLECT_WAITING, json!({ "config": { "target": "agent:rev1" } })),
+                3,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent_only.value["items"].as_array().unwrap().len(), 1);
+    let ext_only = collector
+        .invoke(
+            Input::new(
+                PULSE_COLLECT_WAITING,
+                Event::new(PULSE_COLLECT_WAITING, json!({ "config": { "target": "external:ci" } })),
+                4,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ext_only.value["items"].as_array().unwrap().is_empty());
+    assert!(collector
+        .invoke(
+            Input::new(
+                PULSE_COLLECT_WAITING,
+                Event::new(PULSE_COLLECT_WAITING, json!({ "config": { "bogus": true } })),
+                5
+            ),
+            None
+        )
+        .await
+        .is_err());
+
+    // `plugins/swarm/plugin.toml` declares sole `waiting:` ownership and `wait.*` lifecycle emits.
+    let raw = read_swarm_plugin_toml();
+    let doc: toml::Value = toml::from_str(&raw).expect("parse plugin.toml");
+    assert_eq!(
+        doc.get("owns_tags")
+            .and_then(toml::Value::as_array)
+            .map(|a| { a.iter().filter_map(toml::Value::as_str).collect::<Vec<_>>() }),
+        Some(vec![WAITING_TAG_PREFIX, impromptu_swarm::ATTENTION_TAG_PREFIX])
+    );
+    let (spec, _) = parse_plugin_manifest_str("swarm", Path::new("."), &raw, None).unwrap();
+    assert!(spec.lifecycle_emits.contains(&EVENT_WAIT_OPENED.to_string()));
+    assert!(spec.lifecycle_emits.contains(&EVENT_WAIT_RESOLVED.to_string()));
+    let wr = spec.groups.iter().find(|g| g.name == "wake_router").unwrap();
+    assert!(wr.state_reads.contains(&"tag_entries:*".to_string()));
+
+    // When running in a full workspace checkout, verify zero raw `waiting:` literals in Rust
+    // sources outside `plugins/swarm` (and none in `plugins/services/tests`).
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if repo_root.join("plugins/services/src/inbox.rs").is_file() {
+        let mut dirs = vec![
+            repo_root.join("core/src"),
+            repo_root.join("imp/src"),
+            repo_root.join("ui/src"),
+            repo_root.join("plugins/services/tests"),
+        ];
+        if let Ok(entries) = std::fs::read_dir(repo_root.join("plugins")) {
+            for ent in entries.flatten() {
+                if ent.file_name() != "swarm" && ent.path().join("src").is_dir() {
+                    dirs.push(ent.path().join("src"));
+                }
+            }
+        }
+        let mut leaks = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let body = std::fs::read_to_string(&p).unwrap();
+                    if body.contains(WAITING_TAG_PREFIX) {
+                        leaks.push(p.display().to_string());
+                    }
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "raw waiting: literal found outside plugins/swarm: {leaks:?}");
+    }
+}
+
+#[tokio::test]
+async fn store_reply_tool_enforces_trusted_allowed_peers_fail_closed() {
+    use impromptu_core::{Context, EventQueue};
+    use impromptu_store::StoreRouter;
+    use impromptu_swarm::register_swarm_domain_tools;
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, ToolCall};
+    use tokio_util::sync::CancellationToken;
+
+    let st = setup_store(in_memory_store());
+    register_agent(&st, "lead", &["lead"]);
+    register_agent(&st, "worker1", &["worker"]);
+    register_agent(&st, "worker2", &["worker"]);
+
+    let mut ctx = Context::default();
+    ctx.set_trusted("principal", json!("agent:worker1"));
+    ctx.set_trusted("agent_id", json!("worker1"));
+    ctx.set_trusted("allowed_peers", json!(["lead"]));
+    register_swarm_domain_tools(&mut ctx, &StoreRouter::new(st.clone(), agent("worker1")));
+
+    async fn call_reply(ctx: &mut Context, body: &str, to: Vec<&str>) -> Result<String, String> {
+        let q = EventQueue::default();
+        let stop = CancellationToken::new();
+        ctx.invoke_tools_checked(
+            vec![ToolCall {
+                id: "r1".into(),
+                name: "store_reply".into(),
+                args: json!({ "body": body, "to": to }),
+                signature: None,
+            }],
+            0,
+            0,
+            &q,
+            &stop,
+        )
+        .await
+        .expect("not preempted")
+        .remove(0)
+        .output
+    }
+
+    // Broadcast (empty `to`) and allowed peer (`lead`) succeed.
+    call_reply(&mut ctx, "broadcast ok", vec![]).await.expect("empty to allowed");
+    call_reply(&mut ctx, "ping lead", vec!["lead"]).await.expect("lead in allowed_peers");
+
+    // Unlisted direct peer (`worker2`) and broad role target (`role:worker`) fail closed.
+    let err_peer = call_reply(&mut ctx, "hi peer", vec!["worker2"]).await.unwrap_err();
+    assert!(
+        err_peer.contains("allowed_peers")
+            || err_peer.contains("denied")
+            || err_peer.contains("not allowed"),
+        "expected allowed_peers error for worker2, got: {err_peer}"
+    );
+    let err_role = call_reply(&mut ctx, "hi role", vec!["role:worker"]).await.unwrap_err();
+    assert!(
+        err_role.contains("allowed_peers")
+            || err_role.contains("denied")
+            || err_role.contains("not allowed"),
+        "expected allowed_peers error for role:worker, got: {err_role}"
+    );
+
+    // P1-2: prose `@worker2`, `@role:worker`, and `waiting_on` peer targets are also blocked.
+    async fn call_reply_full(ctx: &mut Context, args: serde_json::Value) -> Result<String, String> {
+        let q = EventQueue::default();
+        let stop = CancellationToken::new();
+        ctx.invoke_tools_checked(
+            vec![ToolCall { id: "r2".into(), name: "store_reply".into(), args, signature: None }],
+            0,
+            0,
+            &q,
+            &stop,
+        )
+        .await
+        .expect("not preempted")
+        .remove(0)
+        .output
+    }
+    let err_prose_actor =
+        call_reply_full(&mut ctx, json!({ "body": "@worker2 hi", "to": [] })).await.unwrap_err();
+    assert!(err_prose_actor.contains("peer ACL denied"), "{err_prose_actor}");
+    let err_prose_role =
+        call_reply_full(&mut ctx, json!({ "body": "@role:worker hi", "to": ["lead"] }))
+            .await
+            .unwrap_err();
+    assert!(err_prose_role.contains("peer ACL denied"), "{err_prose_role}");
+    let err_wait_actor = call_reply_full(
+        &mut ctx,
+        json!({ "body": "ping", "to": [], "waiting_on": ["agent:worker2"] }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err_wait_actor.contains("peer ACL denied"), "{err_wait_actor}");
+    let err_wait_role = call_reply_full(
+        &mut ctx,
+        json!({ "body": "ping", "to": [], "waiting_on": ["role:worker"] }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err_wait_role.contains("peer ACL denied"), "{err_wait_role}");
+
+    // Human mentions and waiting_on human remain allowed even with restricted peer ACL.
+    call_reply_full(
+        &mut ctx,
+        json!({ "body": "needs @owner input", "to": ["lead"], "waiting_on": ["human:owner"] }),
+    )
+    .await
+    .expect("human mention/wait should pass");
+
+    // P1-4(2): multi-role target carrying ["worker", "reviewer"] passes when allowed_peers = ["role:reviewer"].
+    register_agent(&st, "dual_peer", &["worker", "reviewer"]);
+    let mut dual_ctx = Context::default();
+    dual_ctx.set_trusted("principal", json!("agent:worker1"));
+    dual_ctx.set_trusted("agent_id", json!("worker1"));
+    dual_ctx.set_trusted("allowed_peers", json!(["role:reviewer"]));
+    register_swarm_domain_tools(&mut dual_ctx, &StoreRouter::new(st.clone(), agent("worker1")));
+    call_reply(&mut dual_ctx, "review request", vec!["dual_peer"])
+        .await
+        .expect("multi-role peer matching role:reviewer must succeed");
+
+    // P1-2 (WakeRouter): raw `node_put` message authored by restricted actor suppresses disallowed
+    // peer wakes while preserving allowed wakes.
+    register_agent(&st, "restricted_raw", &["worker"]);
+    st.node_put(
+        &agent("restricted_raw"),
+        NodePutReq {
+            id: Some("agent:restricted_raw".into()),
+            tags: vec!["actor".into(), "agent".into(), "role:worker".into()],
+            body: json!({
+                "id": "restricted_raw",
+                "spec": { "role": "worker", "allowed_peers": ["lead"] }
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before_wr = st.head_seq().unwrap();
+    st.node_put(
+        &agent("restricted_raw"),
+        NodePutReq {
+            id: Some("msg-raw-acl".into()),
+            tags: vec!["message".into(), "channel:general".into()],
+            body: json!({ "body": "@worker2 @lead bypass test", "channel": "general" }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wr_evs = st.events_since(before_wr, None).unwrap();
+    let woken_targets: Vec<&str> =
+        events_of(&wr_evs, EVENT_WAKE_DELIVER).iter().map(|e| e.target.as_str()).collect();
+    assert!(
+        woken_targets.contains(&"agent:lead"),
+        "expected allowed target agent:lead in wakes: {woken_targets:?}"
+    );
+    assert!(
+        !woken_targets.contains(&"agent:worker2"),
+        "disallowed peer agent:worker2 must be suppressed by WakeRouter: {woken_targets:?}"
+    );
+}
+
+#[tokio::test]
+async fn typed_awaits_edge_and_attention_reason_lifecycle_under_strict_schema() {
+    use impromptu_store::{Handle, NodeKind, NodeSchema};
+    use impromptu_swarm::{
+        classify_human_attention, list_active_waits, set_waiting_on_typed, AttentionReason,
+        AwaitsEdge, SetWaitingOnReq, WaitingGraphSchemas, EDGE_KIND_AWAITS,
+    };
+
+    let st = setup_store(in_memory_store());
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    register_agent(&st, "worker1", &["worker"]);
+    register_agent(&st, "lead", &["lead"]);
+    register_human(&st, "alice");
+    st.register_schema_provider(&WaitingGraphSchemas).unwrap();
+    impromptu_tasks::register_tasks_schemas_on_store(&st).unwrap();
+    for kind in ["inbox", "actor", "agent", "human"] {
+        let _ = st.register_node_schema(NodeSchema::new(NodeKind::new(kind).unwrap()));
+    }
+    st.set_enforce_registered_schemas(true).unwrap();
+
+    let awaits_dsts = |store: &Store, nid: &str| -> Vec<Handle> {
+        let mut out: Vec<Handle> = store
+            .edges_typed::<AwaitsEdge>(Some(nid), None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.dst)
+            .collect();
+        out.sort_by_key(|a| a.as_str());
+        out
+    };
+
+    st.node_put(
+        &agent("worker1"),
+        NodePutReq {
+            id: Some("task-aw-1".into()),
+            tags: vec!["task".into(), "status:in_progress".into()],
+            body: json!({ "title": "Typed awaits lifecycle", "owner": "agent:worker1" }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Strict schema rejects node->node and external-target `awaits` edges, as well as actor->actor.
+    assert!(st
+        .edge_put_kind(
+            &agent("worker1"),
+            "task-aw-1",
+            &Handle::Node("task-aw-1".into()),
+            EDGE_KIND_AWAITS,
+        )
+        .is_err());
+    assert!(st
+        .edge_put_kind(
+            &agent("worker1"),
+            "agent:worker1",
+            &Handle::Human("alice".into()),
+            EDGE_KIND_AWAITS,
+        )
+        .is_err());
+
+    // Raw invalid `attention:*` tags and orphan `attention:review` without a human wait are rejected.
+    assert!(st
+        .node_put(
+            &agent("worker1"),
+            NodePutReq {
+                id: Some("task-aw-1".into()),
+                tags: vec![
+                    "task".into(),
+                    "status:in_progress".into(),
+                    "waiting:human:alice".into(),
+                    "attention:urgent".into(),
+                ],
+                body: json!({ "title": "Typed awaits lifecycle" }),
+                ..Default::default()
+            },
+        )
+        .is_err());
+    assert!(st
+        .node_put(
+            &agent("worker1"),
+            NodePutReq {
+                id: Some("task-aw-1".into()),
+                tags: vec![
+                    "task".into(),
+                    "status:in_progress".into(),
+                    "waiting:agent:lead".into(),
+                    "attention:review".into(),
+                ],
+                body: json!({ "title": "Typed awaits lifecycle" }),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+    // `set_waiting_on_typed` sets waiting + attention tags AND syncs canonical `AwaitsEdge`s.
+    let res = set_waiting_on_typed(
+        &st,
+        &agent("worker1"),
+        SetWaitingOnReq {
+            node_id: "task-aw-1".into(),
+            set: Some(vec!["human:alice".into(), "agent:lead".into()]),
+            reason: Some("need human review + lead ack".into()),
+            attention_reason: Some(AttentionReason::Review),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.attention_reason, Some(AttentionReason::Review));
+    let n = st.node_get("task-aw-1").unwrap().unwrap();
+    assert_eq!(classify_human_attention(&n), Some(AttentionReason::Review));
+    assert_eq!(
+        awaits_dsts(&st, "task-aw-1"),
+        vec![Handle::Agent("lead".into()), Handle::Human("alice".into())]
+    );
+
+    let snap = list_active_waits(&st).unwrap();
+    let row = snap.items.iter().find(|w| w.node_id == "task-aw-1").unwrap();
+    assert_eq!(row.attention_reason, Some(AttentionReason::Review));
+
+    // Re-targeting from human+agent to agent-only drops the human `awaits` edge AND clears `attention:review`.
+    let res2 = set_waiting_on_typed(
+        &st,
+        &agent("worker1"),
+        SetWaitingOnReq {
+            node_id: "task-aw-1".into(),
+            set: Some(vec!["agent:lead".into()]),
+            reason: Some("human done".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res2.attention_reason, None);
+    let n2 = st.node_get("task-aw-1").unwrap().unwrap();
+    assert!(!n2.tags.iter().any(|t| t.starts_with("attention:")));
+    assert_eq!(awaits_dsts(&st, "task-aw-1"), vec![Handle::Agent("lead".into())]);
+
+    // Edge case 3: setting stalled human wait and transitioning task to terminal `status:done`
+    // atomically removes every `waiting:*` tag, `attention:*` tag, and `AwaitsEdge` (zero orphans).
+    set_waiting_on_typed(
+        &st,
+        &agent("worker1"),
+        SetWaitingOnReq {
+            node_id: "task-aw-1".into(),
+            set: Some(vec!["role:human".into(), "agent:lead".into()]),
+            reason: Some("worker lease expired".into()),
+            attention_reason: Some(AttentionReason::Stalled),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let n_stalled = st.node_get("task-aw-1").unwrap().unwrap();
+    assert_eq!(classify_human_attention(&n_stalled), Some(AttentionReason::Stalled));
+    assert_eq!(
+        awaits_dsts(&st, "task-aw-1"),
+        vec![Handle::Agent("lead".into()), Handle::Role("human".into())]
+    );
+
+    st.node_put(
+        &human("alice"),
+        NodePutReq {
+            id: Some("task-aw-1".into()),
+            tags: vec![
+                "task".into(),
+                "status:done".into(),
+                "waiting:role:human".into(),
+                "waiting:agent:lead".into(),
+                "attention:stalled".into(),
+            ],
+            body: json!({
+                "title": "Typed awaits lifecycle",
+                "status": "done",
+                "required_approvals": 0,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let n_done = st.node_get("task-aw-1").unwrap().unwrap();
+    assert!(!n_done.tags.iter().any(|t| t.starts_with("waiting:") || t.starts_with("attention:")));
+    assert!(
+        awaits_dsts(&st, "task-aw-1").is_empty(),
+        "terminal task must leave zero orphaned awaits edges"
+    );
+
+    // Message thread reply by awaited human clears `waiting:human:alice`, `attention:decision`,
+    // and its `AwaitsEdge` atomically.
+    st.node_put(
+        &agent("worker1"),
+        NodePutReq {
+            id: Some("msg-aw-root".into()),
+            tags: vec!["message".into(), "channel:general".into()],
+            body: json!({ "body": "Need sign-off?", "channel": "general" }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    set_waiting_on_typed(
+        &st,
+        &agent("worker1"),
+        SetWaitingOnReq {
+            node_id: "msg-aw-root".into(),
+            set: Some(vec!["human:alice".into()]),
+            reason: Some("awaiting alice reply".into()),
+            attention_reason: Some(AttentionReason::Decision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(awaits_dsts(&st, "msg-aw-root"), vec![Handle::Human("alice".into())]);
+    reply_in_store(
+        &st,
+        &human("alice"),
+        ReplyReq {
+            thread_id: Some("msg-aw-root".into()),
+            body: "Approved!".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let msg_after = st.node_get("msg-aw-root").unwrap().unwrap();
+    assert!(
+        !msg_after.tags.iter().any(|t| t.starts_with("waiting:") || t.starts_with("attention:"))
+    );
+    assert!(awaits_dsts(&st, "msg-aw-root").is_empty());
+}
+
+#[test]
+fn r2_waiting_task_needs_decision_target_hygiene_and_staged_tag_guards() {
+    use impromptu_services::inbox::InboxCreateSpec;
+    use impromptu_services::{
+        create_typed_inbox_node_and_emit, InboxGraphSchemas, InboxItemKind, InboxNode,
+        DECISION_REQUESTED_EVENT,
+    };
+    use impromptu_store::{CommitOp, Handle, Store};
+    use impromptu_swarm::{
+        set_waiting_on_typed, AttentionReason, AwaitsEdge, WaitingGraphSchemas,
+    };
+
+    let awaits_dsts = |st: &Store, node_id: &str| -> Vec<Handle> {
+        st.edges_typed::<AwaitsEdge>(Some(node_id), None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.dst)
+            .collect()
+    };
+
+    let st = setup_store(in_memory_store());
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    register_agent(&st, "worker1", &["worker"]);
+    register_human(&st, "alice");
+    register_human(&st, "owner");
+    st.register_schema_provider(&WaitingGraphSchemas).unwrap();
+    st.register_schema_provider(&InboxGraphSchemas).unwrap();
+
+    // 1. Canonical `plugins/tasks` `task.needs_decision` omits `payload.status` (putting
+    //    `status:needs_decision` on `node.tags` + `node.body.decision`) and may carry a
+    //    resource/node `payload.target`: it must open `waiting:role:human` + `attention:decision`
+    //    + `AwaitsEdge -> role:human` (never `waiting:human:task-nd-1` or `waiting:human:prod`).
+    st.commit_as(
+        &agent("worker1"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("task-nd-1".into()),
+                tags: vec!["task".into(), "status:needs_decision".into()],
+                owner: "agent:worker1".into(),
+                body: json!({
+                    "title": "Pick IPC transport",
+                    "status": "needs_decision",
+                    "decision": {
+                        "id": "dec-1",
+                        "question": "stdio or unix_socket?",
+                    }
+                }),
+            },
+            CommitOp::EmitEvent {
+                kind: "task.needs_decision".into(),
+                actor: "agent:worker1".into(),
+                target: "task-nd-1".into(),
+                payload: json!({
+                    "task_id": "task-nd-1",
+                    "decision_id": "dec-1",
+                    "question": "stdio or unix_socket?",
+                    "target": "prod",
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    let nd = st.node_get("task-nd-1").unwrap().unwrap();
+    assert!(nd.has_tag("waiting:human:owner"), "tags={:?}", nd.tags);
+    assert!(nd.has_tag("attention:decision"), "tags={:?}", nd.tags);
+    assert!(!nd.has_tag("waiting:human:prod"), "tags={:?}", nd.tags);
+    assert_eq!(awaits_dsts(&st, "task-nd-1"), vec![Handle::Human("owner".into())]);
+
+    // Explicitly qualified `target: "human:alice"` on `decision.requested` still routes to Alice,
+    // while bare resource `target: "task-42"` falls back to `waiting:human:owner` (never
+    // `waiting:human:task-42`).
+    let (dec_bare_id, _) = create_typed_inbox_node_and_emit(
+        &st,
+        InboxCreateSpec {
+            id_prefix: "inbox_dec_bare",
+            node_owner: "agent:worker1".into(),
+            event_kind: DECISION_REQUESTED_EVENT.into(),
+            event_actor: "agent:worker1".into(),
+            handles: vec!["role:human".into()],
+        },
+        None,
+        |_| {
+            InboxNode::pending(InboxItemKind::DecisionRequest)
+                .with_field("question", json!("Deploy target?"))
+                .with_field("target", json!("task-42"))
+        },
+    )
+    .unwrap();
+    let dec_bare_n = st.node_get(&dec_bare_id).unwrap().unwrap();
+    assert!(dec_bare_n.has_tag("waiting:human:owner"), "tags={:?}", dec_bare_n.tags);
+    assert!(!dec_bare_n.has_tag("waiting:human:task-42"), "tags={:?}", dec_bare_n.tags);
+
+    let (dec_alice_id, _) = create_typed_inbox_node_and_emit(
+        &st,
+        InboxCreateSpec {
+            id_prefix: "inbox_dec_alice",
+            node_owner: "agent:worker1".into(),
+            event_kind: DECISION_REQUESTED_EVENT.into(),
+            event_actor: "agent:worker1".into(),
+            handles: vec!["role:human".into()],
+        },
+        None,
+        |_| {
+            InboxNode::pending(InboxItemKind::DecisionRequest)
+                .with_field("question", json!("Approve cutover?"))
+                .with_field("target", json!("human:alice"))
+        },
+    )
+    .unwrap();
+    let dec_alice_n = st.node_get(&dec_alice_id).unwrap().unwrap();
+    assert!(dec_alice_n.has_tag("waiting:human:alice"), "tags={:?}", dec_alice_n.tags);
+
+    // 2. Direct `AddTags` / `RemoveTags` cannot bypass fail-closed `attention:*` invariants.
+    st.commit_as(
+        &agent("worker1"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("task-auto-rev".into()),
+            tags: vec![
+                "task".into(),
+                "status:in_review".into(),
+                "waiting:role:reviewer".into(),
+            ],
+            owner: "agent:worker1".into(),
+            body: json!({ "title": "Autonomous review" }),
+        }],
+    )
+    .unwrap();
+    let add_on_auto = st
+        .commit_as(
+            &human("owner"),
+            &[],
+            &[CommitOp::AddTags {
+                id: "task-auto-rev".into(),
+                tags: vec!["attention:decision".into()],
+                actor: "human:owner".into(),
+            }],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        add_on_auto.contains("waiting:role:human or waiting:human:<id>"),
+        "unexpected err: {add_on_auto}"
+    );
+    // `attention:stalled` IS allowed on an autonomous agent/role wait via `AddTags`.
+    st.commit_as(
+        &human("owner"),
+        &[],
+        &[CommitOp::AddTags {
+            id: "task-auto-rev".into(),
+            tags: vec!["attention:stalled".into()],
+            actor: "human:owner".into(),
+        }],
+    )
+    .unwrap();
+
+    // Adding a second conflicting `attention:*` tag onto a human-waiting node fails closed.
+    let dup_attn = st
+        .commit_as(
+            &human("owner"),
+            &[],
+            &[CommitOp::AddTags {
+                id: "task-nd-1".into(),
+                tags: vec!["attention:review".into()],
+                actor: "human:owner".into(),
+            }],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(dup_attn.contains("at most one 'attention:*' tag"), "err={dup_attn}");
+
+    // Removing the only human wait tag while leaving `attention:decision` behind fails closed.
+    st.commit_as(
+        &human("alice"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("task-mixed-wait".into()),
+            tags: vec![
+                "task".into(),
+                "status:in_review".into(),
+                "waiting:human:alice".into(),
+                "waiting:role:reviewer".into(),
+                "attention:decision".into(),
+            ],
+            owner: "human:alice".into(),
+            body: json!({ "title": "Mixed wait" }),
+        }],
+    )
+    .unwrap();
+    let orphan_rm = st
+        .commit_as(
+            &human("alice"),
+            &[],
+            &[CommitOp::RemoveTags {
+                id: "task-mixed-wait".into(),
+                tags: vec!["waiting:human:alice".into()],
+                actor: "human:alice".into(),
+            }],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        orphan_rm.contains("waiting:role:human or waiting:human:<id>"),
+        "err={orphan_rm}"
+    );
+
+    // 3. Clearing a human wait while explicitly requesting `AttentionReason::Stalled` preserves
+    //    `attention:stalled` even when it was already set on the node.
+    st.commit_as(
+        &human("alice"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("task-keep-stalled".into()),
+            tags: vec![
+                "task".into(),
+                "status:in_progress".into(),
+                "waiting:human:alice".into(),
+                "attention:stalled".into(),
+            ],
+            owner: "human:alice".into(),
+            body: json!({ "title": "Keep stalled on clear" }),
+        }],
+    )
+    .unwrap();
+    let res_keep = set_waiting_on_typed(
+        &st,
+        &human("alice"),
+        SetWaitingOnReq {
+            node_id: "task-keep-stalled".into(),
+            clear: true,
+            attention_reason: Some(AttentionReason::Stalled),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res_keep.attention_reason, Some(AttentionReason::Stalled));
+    let kept = st.node_get("task-keep-stalled").unwrap().unwrap();
+    assert!(!kept.has_tag("waiting:human:alice"), "tags={:?}", kept.tags);
+    assert!(kept.has_tag("attention:stalled"), "tags={:?}", kept.tags);
+
+    // 4. Expanded `AWAITS_SOURCE_NODE_KINDS` (`post`, `proposal`, `page`, `spec`, `cl_watch`,
+    //    `gdoc`, `artifact_version`) emit typed `AwaitsEdge`s, while custom-tagged Store nodes
+    //    still succeed cleanly in `set_waiting_on_typed` without regressing on schema checks.
+    for kind in ["post", "proposal", "page", "spec", "cl_watch", "gdoc", "artifact_version"] {
+        let nid = format!("src-{kind}");
+        st.commit_as(
+            &human("alice"),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(nid.clone()),
+                tags: vec![kind.into()],
+                owner: "human:alice".into(),
+                body: json!({ "title": nid }),
+            }],
+        )
+        .unwrap();
+        set_waiting_on_typed(
+            &st,
+            &human("alice"),
+            SetWaitingOnReq {
+                node_id: nid.clone(),
+                add: vec!["human:alice".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(awaits_dsts(&st, &nid), vec![Handle::Human("alice".into())], "kind={kind}");
+    }
+    st.commit_as(
+        &human("alice"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("custom-widget-1".into()),
+            tags: vec!["custom_widget".into()],
+            owner: "human:alice".into(),
+            body: json!({ "title": "Custom tagged node" }),
+        }],
+    )
+    .unwrap();
+    let custom_res = set_waiting_on_typed(
+        &st,
+        &human("alice"),
+        SetWaitingOnReq {
+            node_id: "custom-widget-1".into(),
+            add: vec!["human:alice".into()],
+            attention_reason: Some(AttentionReason::Triage),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(custom_res.changed);
+    assert_eq!(custom_res.waiting_on, vec!["human:alice".to_string()]);
+    assert_eq!(custom_res.attention_reason, Some(AttentionReason::Triage));
+    assert!(awaits_dsts(&st, "custom-widget-1").is_empty());
+}

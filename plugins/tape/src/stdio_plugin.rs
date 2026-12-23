@@ -1,11 +1,18 @@
 //! Standalone non-native `impromptu-tape` plugin runtime over `core::plugin` NDJSON.
 
 use crate::friction::{
-    FrictionDiagnosisInput, FrictionDiagnosisReport, METHOD_TAPE_DIAGNOSE_FRICTION,
+    DreamDistillInput, DreamDistillReport, FrictionDiagnosisInput,
+    FrictionDiagnosisReport, METHOD_TAPE_DIAGNOSE_FRICTION, METHOD_TAPE_DISTILL_DREAM,
 };
 use crate::lightbulb::{
     Lightbulb, LightbulbSignals, EVENT_TURN_ERROR, LIGHTBULB_EVENTS, LIGHTBULB_NAME,
     STATE_LIGHTBULB_SIGNALS,
+};
+use crate::skill_telemetry::{
+    SkillPruneAudit, SkillPruneAuditInput, SkillPruneAuditReport, SkillPruneAuditState,
+    SkillTelemetryInput, SkillTelemetryReport, METHOD_TAPE_SKILL_PRUNE_AUDIT,
+    METHOD_TAPE_SKILL_TELEMETRY, SKILL_PRUNE_AUDIT_EVENTS, SKILL_PRUNE_AUDIT_NAME,
+    STATE_SKILL_PRUNE_AUDIT,
 };
 pub use crate::plugin_rpc::{
     build_tape_plugin, run_plugin_io, run_stdio_plugin, TapeBranchSummaryParams,
@@ -71,6 +78,7 @@ pub const EVENT_STEP_DONE: &str = "step.done";
 pub const EVENT_TOOL_CALL: &str = "tool.call";
 pub const EVENT_TOOL_DONE: &str = "tool.done";
 pub const EVENT_TURN_DONE: &str = "turn.done";
+pub const EVENT_COMPACTION_DONE: &str = "compaction.done";
 pub const EVENT_APP_SHUTDOWN: &str = "app.shutdown";
 pub const EVENT_TRACE_GLOB: &str = "trace.*";
 pub const EVENT_TRACE_PREFIX: &str = "trace.";
@@ -86,6 +94,7 @@ pub const TAPE_CONSUMED_EVENTS: &[&str] = &[
     EVENT_TOOL_DONE,
     EVENT_TURN_DONE,
     EVENT_TURN_ERROR,
+    EVENT_COMPACTION_DONE,
     EVENT_APP_SHUTDOWN,
     EVENT_TRACE_GLOB,
 ];
@@ -100,6 +109,7 @@ const TAPE_TRAJECTORY_EVENTS: &[&str] = &[
     EVENT_TOOL_CALL,
     EVENT_TOOL_DONE,
     EVENT_TURN_DONE,
+    EVENT_COMPACTION_DONE,
     EVENT_APP_SHUTDOWN,
 ];
 
@@ -172,9 +182,14 @@ pub fn tape_plugin_methods() -> Vec<MethodSpec> {
         MethodSpec::rpc::<TapeLatestSeqParams, TapeLatestSeqResult>(METHOD_TAPE_LATEST_SEQ),
         MethodSpec::rpc::<TapeSinceSeqParams, TapeSinceSeqResult>(METHOD_TAPE_SINCE_SEQ),
         MethodSpec::rpc::<TapeSkillUsageParams, TapeSkillUsageResult>(METHOD_TAPE_SKILL_USAGE),
+        MethodSpec::rpc::<SkillTelemetryInput, SkillTelemetryReport>(METHOD_TAPE_SKILL_TELEMETRY),
+        MethodSpec::rpc::<SkillPruneAuditInput, SkillPruneAuditReport>(
+            METHOD_TAPE_SKILL_PRUNE_AUDIT,
+        ),
         MethodSpec::rpc::<FrictionDiagnosisInput, FrictionDiagnosisReport>(
             METHOD_TAPE_DIAGNOSE_FRICTION,
         ),
+        MethodSpec::rpc::<DreamDistillInput, DreamDistillReport>(METHOD_TAPE_DISTILL_DREAM),
         MethodSpec::rpc::<TapeRewindParams, TapeRewindResult>(METHOD_TAPE_REWIND),
         MethodSpec::rpc::<TapeBranchSummaryParams, TapeBranchSummaryResult>(
             METHOD_TAPE_BRANCH_SUMMARY,
@@ -227,6 +242,7 @@ pub(crate) fn tape_callback_decls() -> Vec<CallbackDecl> {
         tape_callback_decl(EVENT_TRACE_GLOB, CallbackMode::Async, StateView::Delta),
         tape_callback_decl(EVENT_TURN_DONE, CallbackMode::Blocking, StateView::Delta),
         tape_callback_decl(EVENT_TURN_ERROR, CallbackMode::Blocking, StateView::None),
+        tape_callback_decl(EVENT_COMPACTION_DONE, CallbackMode::Async, StateView::None),
         tape_callback_decl(EVENT_APP_SHUTDOWN, CallbackMode::Blocking, StateView::None),
     ]
 }
@@ -243,6 +259,21 @@ pub(crate) fn parse_lightbulb_group(
             Ok(lb)
         }
         None => Ok(Lightbulb::default()),
+    }
+}
+
+pub(crate) fn parse_skill_prune_audit_group(
+    groups: &std::collections::BTreeMap<String, GroupConfigEntry>,
+) -> Result<SkillPruneAudit, String> {
+    match groups.get(SKILL_PRUNE_AUDIT_NAME) {
+        Some(g) => {
+            let mut spa = SkillPruneAudit::from_config_value(&g.config)?;
+            if !g.enabled {
+                spa.enabled = false;
+            }
+            Ok(spa)
+        }
+        None => Ok(SkillPruneAudit::default()),
     }
 }
 
@@ -525,13 +556,17 @@ pub struct TapePluginRuntime {
     pub(crate) branch_summary: Option<TapeBranchSummary>,
     pub(crate) init_error: Option<String>,
     pub(crate) stop: CancellationToken,
-    pub(crate) state_cache: State,
+    pub(crate) state_cache: Arc<State>,
     pub(crate) tape_enabled: bool,
     pub(crate) lightbulb: Lightbulb,
     pub(crate) lightbulb_signals: LightbulbSignals,
+    pub(crate) skill_prune_audit: SkillPruneAudit,
+    pub(crate) skill_prune_audit_state: SkillPruneAuditState,
+    pub(crate) pending_audit_emits: Vec<EmitMsg>,
     pub(crate) store_path: Option<PathBuf>,
     pub(crate) attached_store: Option<Store>,
     pub(crate) agent_id: String,
+    pub(crate) trace_id: Option<String>,
     pending_startup_prune: Option<(PathBuf, Option<PathBuf>)>,
     startup_prune_handle: Option<ThreadJoinHandle<()>>,
 }
@@ -629,7 +664,15 @@ impl TapePluginRuntime {
             Some(p) => lightbulb.with_principal(p),
             None => lightbulb,
         };
+        let skill_prune_audit = {
+            let base = SkillPruneAudit::default().with_store_path(store_path.clone());
+            match explicit_principal.as_deref() {
+                Some(p) => base.with_principal(p),
+                None => base,
+            }
+        };
         let agent_id = explicit_principal.unwrap_or_else(|| "agent".to_string());
+        let trace_id = cfg.trace_id.clone();
         Self {
             recorder,
             tape_path,
@@ -641,16 +684,31 @@ impl TapePluginRuntime {
             branch_summary,
             init_error,
             stop,
-            state_cache: State::default(),
+            state_cache: Arc::new(State::default()),
             tape_enabled,
             lightbulb,
             lightbulb_signals: LightbulbSignals::default(),
+            skill_prune_audit,
+            skill_prune_audit_state: SkillPruneAuditState::default(),
+            pending_audit_emits: Vec::new(),
             store_path,
             attached_store: None,
             agent_id,
+            trace_id,
             pending_startup_prune,
             startup_prune_handle: None,
         }
+    }
+
+    pub fn with_skill_prune_audit(mut self, audit: SkillPruneAudit) -> Self {
+        let mut next = audit
+            .with_store_path(self.store_path.clone())
+            .with_optional_store(self.attached_store.clone());
+        if let Some(ref p) = self.skill_prune_audit.principal {
+            next = next.with_principal(p.clone());
+        }
+        self.skill_prune_audit = next;
+        self
     }
 
     pub(crate) fn apply_group_reload(
@@ -669,6 +727,16 @@ impl TapePluginRuntime {
             }
             self.lightbulb = next;
         }
+        if groups.contains_key(SKILL_PRUNE_AUDIT_NAME) {
+            let prev_principal = self.skill_prune_audit.principal.clone();
+            let mut next = parse_skill_prune_audit_group(groups)?
+                .with_store_path(self.store_path.clone())
+                .with_optional_store(self.attached_store.clone());
+            if let Some(p) = prev_principal {
+                next = next.with_principal(p);
+            }
+            self.skill_prune_audit = next;
+        }
         Ok(())
     }
 
@@ -685,12 +753,13 @@ impl TapePluginRuntime {
                 rec.set_branch_meta(rewound.clone());
             }
         }
-        self.state_cache = res.state.clone();
+        let mut next_state = res.state.clone();
         if let Some(ref bm) = rewound {
             if let Ok(mv) = serde_json::to_value(bm) {
-                self.state_cache.plugin_state.insert(crate::TAPE_STATE_KEY.into(), mv);
+                next_state.plugin_state.insert(crate::TAPE_STATE_KEY.into(), mv);
             }
         }
+        self.state_cache = Arc::new(next_state);
         self.pending_restore_messages = None;
         self.pending_branch_meta = rewound;
         Ok(())
@@ -801,34 +870,42 @@ impl TapePluginRuntime {
         .and_then(Result::ok);
         if let Some(store) = opened {
             self.attached_store = Some(store.clone());
-            self.lightbulb = self.lightbulb.clone().with_store(store);
+            self.lightbulb = self.lightbulb.clone().with_store(store.clone());
+            self.skill_prune_audit = self.skill_prune_audit.clone().with_store(store);
         }
     }
 
-    fn parse_event_state(&mut self, kind: &str, raw_state: Option<Value>) -> Result<State, RpcError> {
+    fn parse_event_state(&mut self, kind: &str, raw_state: Option<Value>) -> Result<Arc<State>, RpcError> {
         let Some(v) = raw_state.filter(|v| !v.is_null()) else {
-            return Ok(State::default());
+            return Ok(Arc::new(State::default()));
         };
-        let parsed = serde_json::from_value::<State>(v.clone()).map_err(|e| {
+        let delta_reset = v
+            .get("__delta")
+            .map(|d| d.get("reset").and_then(Value::as_bool) == Some(true));
+        let has_sys = v.get("system_prompt").is_some();
+        let parsed = serde_json::from_value::<State>(v).map_err(|e| {
             RpcError::new(RpcErrorCode::InvalidParams, format!("invalid state payload on '{kind}': {e}"))
         })?;
-        let Some(delta) = v.get("__delta") else {
-            return Ok(parsed);
+        let Some(reset) = delta_reset else {
+            return Ok(Arc::new(parsed));
         };
-        if delta.get("reset").and_then(|x| x.as_bool()) == Some(true) {
-            self.state_cache.messages = parsed.messages.clone();
+        let cache = Arc::make_mut(&mut self.state_cache);
+        if reset {
+            cache.messages = parsed.messages;
         } else if !parsed.messages.is_empty() {
-            Arc::make_mut(&mut self.state_cache.messages).extend(parsed.messages.iter().cloned());
+            let dst = Arc::make_mut(&mut cache.messages);
+            match Arc::try_unwrap(parsed.messages) {
+                Ok(mut msgs) => dst.append(&mut msgs),
+                Err(shared) => dst.extend(shared.iter().cloned()),
+            }
         }
-        if v.get("system_prompt").is_some() {
-            self.state_cache.system_prompt = parsed.system_prompt.clone();
+        if has_sys {
+            cache.system_prompt = parsed.system_prompt;
         }
-        self.state_cache.turns = parsed.turns;
-        self.state_cache.shutting_down = parsed.shutting_down;
-        for (k, val) in parsed.plugin_state {
-            self.state_cache.plugin_state.insert(k, val);
-        }
-        Ok(self.state_cache.clone())
+        cache.turns = parsed.turns;
+        cache.shutting_down = parsed.shutting_down;
+        cache.plugin_state.extend(parsed.plugin_state);
+        Ok(Arc::clone(&self.state_cache))
     }
 
     async fn eval_lightbulb_event(
@@ -845,7 +922,7 @@ impl TapePluginRuntime {
             return (lb_state_patch, lb_emit);
         }
         if let Some(sv) = state.plugin_state.get(STATE_LIGHTBULB_SIGNALS) {
-            if let Ok(parsed_sig) = serde_json::from_value::<LightbulbSignals>(sv.clone()) {
+            if let Ok(parsed_sig) = LightbulbSignals::deserialize(sv) {
                 if parsed_sig.turns_observed > self.lightbulb_signals.turns_observed
                     || (self.lightbulb_signals.buckets.is_empty() && !parsed_sig.buckets.is_empty())
                 {
@@ -874,9 +951,10 @@ impl TapePluginRuntime {
         }
         let agent_id =
             (!self.agent_id.is_empty() && self.agent_id != "agent").then_some(self.agent_id.as_str());
+        let signals = std::mem::take(&mut self.lightbulb_signals);
         let eval = self
             .lightbulb
-            .evaluate_event(kind, turn, payload, self.lightbulb_signals.clone(), dry_run, agent_id)
+            .evaluate_event(kind, turn, payload, signals, dry_run, agent_id)
             .await;
         self.lightbulb_signals = eval.signals;
         if eval.signals_changed && is_rpc && matches!(kind, EVENT_TURN_DONE | EVENT_TURN_ERROR) {
@@ -900,26 +978,44 @@ impl TapePluginRuntime {
         if !self.tape_enabled {
             return;
         }
+        if kind.starts_with(EVENT_TRACE_PREFIX) {
+            if let Some(rec) = &mut self.recorder {
+                rec.on_event(kind, payload, state);
+            }
+            return;
+        }
+        let force_stop_preempted = kind == EVENT_TURN_DONE
+            && payload["status"] == "preempted"
+            && payload["force_stop"].as_bool() == Some(true);
+        let traj_active = self.trajectory.is_some()
+            || self.trajectory_init.is_some()
+            || self.pending_trajectory.is_some();
+        let mut payload_opt = Some(payload);
         if let Some(rec) = &mut self.recorder {
             match kind {
                 EVENT_APP_START => {
-                    let rid = payload["runtime_id"].as_u64().unwrap_or(0);
-                    let bt =
-                        serde_json::from_value(payload["base_tools"].clone()).unwrap_or_default();
-                    rec.on_app_start(rid, state, bt, Vec::new(), None, None);
+                    if let Some(pl) = payload_opt.as_ref() {
+                        let rid = pl["runtime_id"].as_u64().unwrap_or(0);
+                        let bt = Vec::<Value>::deserialize(&pl["base_tools"]).unwrap_or_default();
+                        rec.on_app_start(rid, state, bt, Vec::new(), None, None);
+                    }
                 }
-                EVENT_APP_SHUTDOWN => rec.on_app_shutdown(payload["runtime_id"].as_u64().unwrap_or(0)),
-                k if k == EVENT_TURN_DONE || k.starts_with(EVENT_TRACE_PREFIX) => {
-                    rec.on_event(k, payload.clone(), state);
+                EVENT_APP_SHUTDOWN => {
+                    let rid = payload_opt.as_ref().and_then(|p| p["runtime_id"].as_u64()).unwrap_or(0);
+                    rec.on_app_shutdown(rid);
+                }
+                EVENT_TURN_DONE => {
+                    let rec_pl = if traj_active {
+                        payload_opt.clone().unwrap_or(Value::Null)
+                    } else {
+                        payload_opt.take().unwrap_or(Value::Null)
+                    };
+                    rec.on_event(kind, rec_pl, state);
                 }
                 _ => {}
             }
         }
-        if kind == EVENT_APP_SHUTDOWN
-            || (kind == EVENT_TURN_DONE
-                && payload["status"] == "preempted"
-                && payload["force_stop"].as_bool() == Some(true))
-        {
+        if kind == EVENT_APP_SHUTDOWN || force_stop_preempted {
             if let Some(ref st) = self.attached_store {
                 st.cancel_reconnect();
             }
@@ -935,7 +1031,9 @@ impl TapePluginRuntime {
             // Keep `TraceDb::open` + `app.start` insert (and any WAL autocheckpoint or SQLite
             // `busy_timeout` wait) off the fatal blocking `app.start` RPC; subsequent trajectory
             // events and `tape/*` queries await `trajectory_init` to preserve ordering.
-            self.schedule_app_start_trajectory(turn, payload, state);
+            if let Some(pl) = payload_opt {
+                self.schedule_app_start_trajectory(turn, pl, state);
+            }
             return;
         }
         if TAPE_TRAJECTORY_EVENTS.contains(&kind) {
@@ -943,7 +1041,25 @@ impl TapePluginRuntime {
         }
         if let Some(traj) = &self.trajectory {
             if TAPE_TRAJECTORY_EVENTS.contains(&kind) {
-                traj.handle(kind, turn, payload, state).await;
+                if let Some(mut traj_payload) = payload_opt {
+                    if let Some(obj) = traj_payload.as_object_mut() {
+                        if !obj.contains_key("trace_id") {
+                            if let Some(ref tid) = self.trace_id {
+                                obj.insert("trace_id".into(), Value::String(tid.clone()));
+                            }
+                        }
+                        if !obj.contains_key("session_id") {
+                            if let Some(sid) = self
+                                .recorder
+                                .as_ref()
+                                .and_then(|r| r.branch_meta().map(|bm| bm.session_id.clone()))
+                            {
+                                obj.insert("session_id".into(), Value::String(sid));
+                            }
+                        }
+                    }
+                    traj.handle(kind, turn, traj_payload, state).await;
+                }
             }
             if kind == EVENT_APP_SHUTDOWN {
                 traj.flush_all().await;
@@ -1013,6 +1129,67 @@ impl TapePluginRuntime {
         None
     }
 
+    async fn eval_skill_prune_audit_event(
+        &mut self,
+        kind: &str,
+        payload: &Value,
+        state: &State,
+        is_rpc: bool,
+        state_patch: &mut std::collections::BTreeMap<String, Option<Value>>,
+        emit: &mut Vec<EmitMsg>,
+    ) {
+        if is_rpc && !self.pending_audit_emits.is_empty() {
+            emit.append(&mut self.pending_audit_emits);
+        }
+        if !(self.skill_prune_audit.enabled && SKILL_PRUNE_AUDIT_EVENTS.contains(&kind)) {
+            return;
+        }
+        if let Some(sv) = state.plugin_state.get(STATE_SKILL_PRUNE_AUDIT) {
+            if let Ok(parsed) = serde_json::from_value::<SkillPruneAuditState>(sv.clone()) {
+                if parsed.audits_run > self.skill_prune_audit_state.audits_run
+                    || parsed.last_audit_ms > self.skill_prune_audit_state.last_audit_ms
+                {
+                    self.skill_prune_audit_state = parsed;
+                }
+            }
+        }
+        let dry_run = payload.get("dry_run").and_then(Value::as_bool) == Some(true);
+        if self.skill_prune_audit.enqueue_backlog_task
+            && !dry_run
+            && (self.skill_prune_audit.has_configured_roots() || kind != EVENT_TURN_DONE)
+        {
+            self.ensure_lightbulb_store().await;
+        }
+        let now_ms = payload
+            .get("now_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(impromptu_store::epoch_now_ms);
+        let eval = self
+            .skill_prune_audit
+            .evaluate_event(kind, payload, self.skill_prune_audit_state.clone(), dry_run, now_ms)
+            .await;
+        self.skill_prune_audit_state = eval.state;
+        if eval.state_changed && is_rpc {
+            if let Ok(encoded) = serde_json::to_value(&self.skill_prune_audit_state) {
+                state_patch.insert(STATE_SKILL_PRUNE_AUDIT.to_string(), Some(encoded));
+            }
+        }
+        for ev in eval.emit {
+            let msg = EmitMsg {
+                kind: ev.kind,
+                payload: ev.payload,
+                parts: Vec::new(),
+                priority: 0,
+                targets: Vec::new(),
+            };
+            if is_rpc {
+                emit.push(msg);
+            } else if self.pending_audit_emits.len() < 8 {
+                self.pending_audit_emits.push(msg);
+            }
+        }
+    }
+
     pub(crate) async fn handle_event(
         &mut self,
         kind: &str,
@@ -1023,8 +1200,17 @@ impl TapePluginRuntime {
         is_rpc: bool,
     ) -> Result<EventHandleResult, RpcError> {
         let state = self.parse_event_state(kind, raw_state)?;
-        let (lb_state_patch, lb_emit) =
+        let (mut lb_state_patch, mut lb_emit) =
             self.eval_lightbulb_event(kind, turn, &payload, &state, is_rpc).await;
+        self.eval_skill_prune_audit_event(
+            kind,
+            &payload,
+            &state,
+            is_rpc,
+            &mut lb_state_patch,
+            &mut lb_emit,
+        )
+        .await;
         self.record_tape_event(kind, turn, payload, &state).await;
         if !is_rpc {
             if kind == EVENT_APP_START {

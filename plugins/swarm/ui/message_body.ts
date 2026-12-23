@@ -1,7 +1,8 @@
 // Editorial message renderer, nonced <imp-frame> sandbox host & aux:// reader dialog (WORKBENCH.md §§5.1-5.4).
 
-import { formatDate, formatRelativeTime } from '@imp/core/format.js';
-import { type ReadonlySignal, effect } from '@imp/core/reactive.js';
+import type { ImpClient } from '@imp/core/client.js';
+import { formatDate } from '@imp/core/format.js';
+import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive.js';
 import type { JsonValue } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
 import { defineAvatar } from '@imp/components/avatar.js';
@@ -12,32 +13,53 @@ import { DEFAULT_FRAME_CAPABILITIES, type FrameHostBridge, type ImpFrame } from 
 import { type IconName, type ImpIcon, defineIcon } from '@imp/components/icon.js';
 import { type ImpMarkdown, defineMarkdown } from '@imp/components/markdown.js';
 import { type ImpMessage, defineMessage } from '@imp/components/message.js';
+import { attachMessageSelectScope } from '@imp/components/message_helpers.js';
 import { type ImpPopover } from '@imp/components/popover.js';
+import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers.js';
 import { type ImpTooltip } from '@imp/components/tooltip.js';
+import { computeFeedThreadUnread } from './feed_read.js';
+import { acquireChannelReadStore, bindClientImage, markAttachmentOffline, markSummariesRead } from './history.js';
 import {
   type GraphMessage,
   type KnowledgeDoc,
   type KnowledgeKind,
   MAX_INLINE_FRAME_PX,
   type MessageAttachment,
+  type ProfileResolveContext,
   type ResolvedAuxRef,
   type StoreGraphProjection,
   type StreamRow,
+  bindButtonRole,
   buildSandboxFramePayload,
+  createMentionChip,
   extractAuxRefs,
-  maskCodeSpans,
+  isSyntheticPrincipal,
+  linkifyMarkdownMentions,
+  normalizeMarkdownAuxLinks,
   parseRichMessageBody,
   resolveAuxRef,
+  setMentionText,
   tokenizeSwarmInline,
   visibleAboutRefs,
 } from './graph.js';
-import { CHAT_MARK_READ_EVENT, type PluginChannelDescriptor, filterRepliesForRoot, formatUnreadCount } from './channels.js';
+import { CHAT_MARK_READ_EVENT, type PluginChannelDescriptor, filterRepliesForRoot } from './channels.js';
+import {
+  type FormattedReplyBar,
+  clampUnreadCount,
+  escapeMessageAttr,
+  formatReplyBarMeta,
+  getUnreadMentions,
+  isDirectSelfMention,
+  sameCountMap,
+  syncEntryMentionState,
+  updateReplyBarEl,
+} from './mentions.js';
 import {
   type PersistedThreadReadState,
   THREAD_READ_STORAGE_KEY,
   acquireThreadReadStore,
-  countUnreadThreadReplies,
 } from './message_status.js';
+export { type FormattedReplyBar, formatReplyBarMeta };
 export * from './bus.js';
 
 const KIND_ICON: Readonly<Record<KnowledgeKind, IconName>> = {
@@ -72,7 +94,13 @@ export interface FrameChordDetail {
 export interface MessageRenderHooks {
   readonly getKnowledge: () => ReadonlyMap<string, KnowledgeDoc>;
   readonly getUnreadReplies?: (messageId: string) => number;
+  readonly getUnreadMentions?: (messageId: string) => number;
+  readonly isUnreadMention?: (messageId: string) => boolean;
   readonly onOpenThread?: (messageId: string, intent: 'reply' | 'inspect', triggerEl: HTMLElement) => void;
+  readonly onOpenProfile?: (raw: string, kind?: 'human' | 'agent' | 'system') => void;
+  readonly onOpenAgent?: (handle: string) => void;
+  readonly onOpenHuman?: (handle: string) => void;
+  readonly getProfileContext?: () => ProfileResolveContext | undefined;
   readonly onFilter?: (query: string) => void;
   readonly onToggleAudit?: (clusterKey: string) => void;
   readonly onRetry?: (message: GraphMessage) => void;
@@ -82,6 +110,7 @@ export interface MessageRenderHooks {
   readonly onZoomImage: (att: MessageAttachment, triggerEl: HTMLElement) => void;
   readonly onFrameChord: (detail: FrameChordDetail) => void;
   readonly frameBridge?: FrameHostBridge;
+  readonly client?: ImpClient;
   readonly signal: AbortSignal;
 }
 
@@ -261,18 +290,7 @@ function enhanceMarkdownTokens(md: ImpMarkdown, hooks: MessageRenderHooks): void
       if (tok.kind === 'text') {
         frag.appendChild(doc.createTextNode(tok.text));
       } else if (tok.kind === 'mention') {
-        const pill = doc.createElement('button');
-        pill.type = 'button';
-        pill.className = 'swarm-mention-chip';
-        pill.dataset['mention'] = tok.target;
-        if (tok.isRole) pill.dataset['role'] = 'true';
-        pill.textContent = tok.handle;
-        pill.setAttribute('aria-label', `Filter messages mentioning ${tok.handle}`);
-        if (hooks.onFilter) {
-          const onFilter = hooks.onFilter;
-          pill.addEventListener('click', (ev) => { ev.stopPropagation(); onFilter(tok.handle); }, { signal: hooks.signal });
-        }
-        frag.appendChild(pill);
+        frag.appendChild(createMentionChip(doc, tok.handle, tok.target, tok.isRole, hooks));
       } else if (tok.kind === 'about') {
         const pill = doc.createElement('button');
         pill.type = 'button';
@@ -294,21 +312,7 @@ function enhanceMarkdownTokens(md: ImpMarkdown, hooks: MessageRenderHooks): void
   }
 }
 
-/** Pre-rewrites `[label](aux://id)` links into bare `aux://id` outside fenced/inline code so `<imp-markdown>` passes them cleanly to chip hydration. */
-export function normalizeMarkdownAuxLinks(mdText: string): string {
-  const low = mdText.toLowerCase();
-  if (!low.includes('](aux://') && !low.includes('](artifact://')) return mdText;
-  const masked = maskCodeSpans(mdText);
-  const re = /\[([^\]\n]{1,160})\]\((aux|artifact):\/\/([a-z0-9][a-z0-9._-]{0,63})\)/gi;
-  let out = '';
-  let cursor = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(masked)) !== null) {
-    out += `${mdText.slice(cursor, m.index)}${m[2]!.toLowerCase()}://${m[3]!}`;
-    cursor = m.index + m[0].length;
-  }
-  return cursor === 0 ? mdText : `${out}${mdText.slice(cursor)}`;
-}
+export { normalizeMarkdownAuxLinks };
 
 export function renderRichBody(doc: Document, msg: GraphMessage, hooks: MessageRenderHooks): HTMLDivElement {
   const wrap = doc.createElement('div');
@@ -371,11 +375,19 @@ export function renderRichBody(doc: Document, msg: GraphMessage, hooks: MessageR
         const w = att.width ?? 320;
         const h = att.height ?? 200;
         btn.style.aspectRatio = `${w} / ${h}`;
+        if (att.width && att.width > 0) btn.style.maxInlineSize = `${att.width}px`;
         const img = Object.assign(doc.createElement('img'), {
-          src: att.url, alt: att.name, width: w, height: h, loading: 'lazy' as const, decoding: 'async' as const,
+          alt: att.name, width: w, height: h, loading: 'lazy' as const, decoding: 'async' as const,
         });
+        bindClientImage(
+          img, att.url, hooks.client, hooks.signal, att.blobId,
+          () => markAttachmentOffline(doc, btn, img, att.name),
+        );
         btn.appendChild(img);
-        btn.addEventListener('click', (ev) => { ev.stopPropagation(); hooks.onZoomImage(att, btn); }, { signal: hooks.signal });
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          if (btn.dataset['offline'] !== '1') hooks.onZoomImage(att, btn);
+        }, { signal: hooks.signal });
         grid.appendChild(btn);
       } else {
         const tag = doc.createElement('imp-badge') as ImpBadge;
@@ -419,50 +431,13 @@ interface MountedMessageMeta {
   readonly auxSig: string;
   readonly visibleAbout: readonly string[];
   unreadCount: number;
+  mentionCount: number;
+  readonly mentionsSelf: boolean;
+  readonly unreadMention: boolean;
 }
 
 const EMPTY_ABOUT: readonly string[] = Object.freeze([]);
 const mountedMessageMeta = new WeakMap<HTMLElement, MountedMessageMeta>();
-
-/** Formatted display & accessibility copy for a feed message's inline thread reply pill. */
-export interface FormattedReplyBar {
-  readonly count: number;
-  readonly unread: number;
-  readonly countLabel: string;
-  readonly badgeText: string;
-  readonly ariaLabel: string;
-  readonly title: string;
-}
-
-/** Formats total vs. unread reply counts for `.swarm-reply-bar` (clamping `unread` to `[0, replyCount]`). */
-export function formatReplyBarMeta(
-  msg: Pick<GraphMessage, 'replyCount' | 'replyAuthors' | 'lastReplyAt'>,
-  unreadCount: number,
-  nowMs: number,
-): FormattedReplyBar {
-  const count = Number.isFinite(msg.replyCount) && msg.replyCount > 0 ? Math.floor(msg.replyCount) : 0;
-  const unread = count > 0 && Number.isFinite(unreadCount) && unreadCount > 0
-    ? Math.min(count, Math.floor(unreadCount))
-    : 0;
-  const countLabel = count === 1 ? '1 reply' : `${count} replies`;
-  const badgeText = unread > 0 ? `${formatUnreadCount(unread)} new` : '';
-  const lastRel = msg.lastReplyAt !== null
-    ? formatRelativeTime(msg.lastReplyAt, { now: nowMs, style: 'short' })
-    : '';
-  const metaParts = [
-    ...(unread > 0 ? [`${unread} unread`] : []),
-    ...(msg.replyAuthors.length > 0 ? [`from ${msg.replyAuthors.slice(0, 3).join(', ')}`] : []),
-    ...(lastRel ? [`last reply ${lastRel}`] : []),
-  ];
-  return {
-    count,
-    unread,
-    countLabel,
-    badgeText,
-    ariaLabel: metaParts.length > 0 ? `Open thread, ${countLabel}, ${metaParts.join(', ')}` : `Open thread, ${countLabel}`,
-    title: metaParts.length > 0 ? `${countLabel} · ${metaParts.join(' · ')}` : '',
-  };
-}
 
 function bindReplyTrigger(
   btn: ImpButton,
@@ -515,69 +490,11 @@ function createReplyActionEl(
   return replyIcon;
 }
 
-function updateReplyBarEl(
-  article: HTMLElement,
-  bar: HTMLElement,
-  msg: Pick<GraphMessage, 'replyCount' | 'replyAuthors' | 'lastReplyAt'>,
-  unreadCount: number,
-  nowMs: number,
-): boolean {
-  const fmt = formatReplyBarMeta(msg, unreadCount, nowMs);
-  let changed = false;
-  const countStr = String(fmt.count);
-  const unreadStr = String(fmt.unread);
-  if (bar.dataset['replyCount'] !== countStr) { bar.dataset['replyCount'] = countStr; changed = true; }
-  if (bar.dataset['unreadCount'] !== unreadStr) { bar.dataset['unreadCount'] = unreadStr; changed = true; }
-  if (fmt.unread > 0) {
-    if (article.dataset['hasUnread'] !== 'true') { article.dataset['hasUnread'] = 'true'; changed = true; }
-    if (bar.dataset['hasUnread'] !== 'true') { bar.dataset['hasUnread'] = 'true'; changed = true; }
-  } else {
-    if ('hasUnread' in article.dataset) { delete article.dataset['hasUnread']; changed = true; }
-    if ('hasUnread' in bar.dataset) { delete bar.dataset['hasUnread']; changed = true; }
-  }
-  const countSpan = bar.querySelector<HTMLElement>(':scope > .swarm-reply-count');
-  if (countSpan && countSpan.textContent !== fmt.countLabel) {
-    countSpan.textContent = fmt.countLabel;
-    changed = true;
-  }
-  let badge = bar.querySelector<ImpBadge>(':scope > .swarm-reply-unread');
-  if (fmt.unread > 0) {
-    if (!badge) {
-      defineBadge();
-      badge = bar.ownerDocument.createElement('imp-badge') as ImpBadge;
-      badge.className = 'swarm-reply-unread';
-      badge.tone = 'accent';
-      badge.variant = 'solid';
-      badge.size = 'sm';
-      badge.dataset['part'] = 'reply-unread';
-      badge.setAttribute('aria-hidden', 'true');
-      bar.append(bar.ownerDocument.createTextNode(' '), badge);
-      changed = true;
-    }
-    if (badge.textContent !== fmt.badgeText) { badge.textContent = fmt.badgeText; changed = true; }
-    if (badge.hidden) { badge.hidden = false; changed = true; }
-  } else if (badge) {
-    if (!badge.hidden) { badge.hidden = true; changed = true; }
-    if (badge.textContent !== '') { badge.textContent = ''; changed = true; }
-  }
-  if (bar.getAttribute('aria-label') !== fmt.ariaLabel) {
-    bar.setAttribute('aria-label', fmt.ariaLabel);
-    changed = true;
-  }
-  if (fmt.title) {
-    if (bar.title !== fmt.title) { bar.title = fmt.title; changed = true; }
-  } else if (bar.title || bar.hasAttribute('title')) {
-    bar.title = '';
-    bar.removeAttribute('title');
-    changed = true;
-  }
-  return changed;
-}
-
 function syncEntryReplyControl(
   article: HTMLElement,
   msg: GraphMessage,
   unreadCount: number,
+  mentionCount: number,
   nowMs: number,
   hooks: Pick<MessageRenderHooks, 'onOpenThread' | 'signal'>,
 ): boolean {
@@ -593,11 +510,13 @@ function syncEntryReplyControl(
       bar = createReplyBarEl(doc, article, msg.id, hooks);
       actions.appendChild(bar);
     }
-    updateReplyBarEl(article, bar, msg, unreadCount, nowMs);
+    defineBadge();
+    updateReplyBarEl(article, bar, msg, unreadCount, nowMs, mentionCount);
     return true;
   }
   delete article.dataset['hasReplies'];
   delete article.dataset['hasUnread'];
+  delete article.dataset['hasMention'];
   actions.querySelector<HTMLElement>(':scope > .swarm-reply-bar')?.remove();
   if (!actions.querySelector(':scope > .swarm-reply-action')) {
     actions.appendChild(createReplyActionEl(doc, article, msg.id, hooks));
@@ -605,28 +524,31 @@ function syncEntryReplyControl(
   return true;
 }
 
-/** Patches a mounted feed `.swarm-entry` row's unread reply badge/labels in place (zero row remount). */
-export function applyEntryReplyUnread(article: HTMLElement, unreadCount: number, nowMs = Date.now()): boolean {
+/** Patches a mounted feed `.swarm-entry` row's unread/mention reply badges in place (zero row remount). */
+export function applyEntryReplyUnread(
+  article: HTMLElement,
+  unreadCount: number,
+  nowMs = Date.now(),
+  mentionCount = 0,
+): boolean {
   const meta = mountedMessageMeta.get(article);
   if (!meta || meta.inThread) return false;
-  const clamped = meta.msg.replyCount > 0 && Number.isFinite(unreadCount) && unreadCount > 0
-    ? Math.min(meta.msg.replyCount, Math.floor(unreadCount))
-    : 0;
-  if (meta.unreadCount === clamped) return false;
+  const clamped = clampUnreadCount(unreadCount, meta.msg.replyCount);
+  const clampedM = clampUnreadCount(mentionCount, clamped);
+  if (meta.unreadCount === clamped && meta.mentionCount === clampedM) return false;
   const bar = article.querySelector<HTMLElement>('.swarm-reply-bar');
   if (!bar) {
     meta.unreadCount = 0;
-    if ('hasUnread' in article.dataset) { delete article.dataset['hasUnread']; return true; }
-    return false;
+    meta.mentionCount = 0;
+    const had = 'hasUnread' in article.dataset || 'hasMention' in article.dataset;
+    delete article.dataset['hasUnread'];
+    delete article.dataset['hasMention'];
+    return had;
   }
   meta.unreadCount = clamped;
-  return updateReplyBarEl(article, bar, meta.msg, clamped, nowMs);
-}
-
-function escapeMsgAttr(raw: string): string {
-  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-    ? CSS.escape(raw)
-    : raw.replace(/["\\]/g, '\\$&');
+  meta.mentionCount = clampedM;
+  defineBadge();
+  return updateReplyBarEl(article, bar, meta.msg, clamped, nowMs, clampedM);
 }
 
 /** Updates only mounted `.swarm-entry` rows referenced by `prev` or `next` unread reply maps. */
@@ -637,19 +559,23 @@ export function syncMountedFeedUnread(
   nowMs = Date.now(),
 ): boolean {
   if (prev.size === 0 && next.size === 0) return false;
+  const nextMentions = getUnreadMentions(next);
   let changed = false;
-  const syncId = (id: string, count: number): void => {
-    const article = container.querySelector<HTMLElement>(`article.swarm-entry[data-message-id="${escapeMsgAttr(id)}"]`);
-    if (article && applyEntryReplyUnread(article, count, nowMs)) changed = true;
+  const syncId = (id: string, count: number, mentions: number): void => {
+    const article = container.querySelector<HTMLElement>(`article.swarm-entry[data-message-id="${escapeMessageAttr(id)}"]`);
+    if (article && applyEntryReplyUnread(article, count, nowMs, mentions)) changed = true;
   };
-  for (const [id, count] of next) syncId(id, count);
-  for (const id of prev.keys()) if (!next.has(id)) syncId(id, 0);
+  for (const [id, count] of next) syncId(id, count, nextMentions.get(id) ?? 0);
+  for (const id of prev.keys()) if (!next.has(id)) syncId(id, 0, 0);
   return changed;
 }
 
 /** Handle returned by `attachFeedThreadUnread` for `swarm.feed`. */
 export interface FeedThreadUnreadHandle {
+  readonly counts: ReadonlySignal<ReadonlyMap<string, number>>;
+  readonly channelFloor: ReadonlySignal<number | null>;
   get(rootId: string): number;
+  getMentions(rootId: string): number;
   markAll(): { readonly undo: () => void; readonly redo: () => void };
 }
 
@@ -676,6 +602,11 @@ export function attachFeedThreadUnread(opts: {
   const persisted = ctx.state.local<JsonValue>('persisted', THREAD_READ_STORAGE_KEY, null);
   store.bind(persisted, ctx.signal);
   let latest: ReadonlyMap<string, number> = EMPTY_THREAD_UNREAD;
+  const counts = signal<ReadonlyMap<string, number>>(EMPTY_THREAD_UNREAD);
+  const channelFloor = computed<number | null>(() => {
+    void store.state.value;
+    return store.channelFloor(activeChannel.value)?.s ?? null;
+  });
 
   effect(() => {
     const { graph, completeness, selfId } = projection.value;
@@ -692,31 +623,28 @@ export function attachFeedThreadUnread(opts: {
     });
     const st = store.state.value;
     const pinned = store.pinnedThread.value;
-    let next: Map<string, number> | null = null;
-    if ((st !== null || seedWm !== null) && graph.repliesByRoot.size > 0) {
-      for (const [rootId, rawReplies] of graph.repliesByRoot) {
-        if (rootId === pinned || rawReplies.length === 0) continue;
-        const replies = filterRepliesForRoot(ch, rawReplies, reg);
-        const n = countUnreadThreadReplies(replies, store.cursorFor(rootId, seedWm), selfId);
-        if (n > 0) {
-          if (!next) next = new Map<string, number>();
-          next.set(rootId, n);
-        }
-      }
-    }
     const prev = latest;
-    latest = next ?? EMPTY_THREAD_UNREAD;
+    latest = (st !== null || seedWm !== null)
+      ? computeFeedThreadUnread(graph, store, seedWm, pinned, selfId, (r) => filterRepliesForRoot(ch, r, reg), ch)
+      : EMPTY_THREAD_UNREAD;
+    if (!sameCountMap(prev, latest) || !sameCountMap(getUnreadMentions(prev), getUnreadMentions(latest))) {
+      counts.value = latest;
+    }
     if (syncMountedFeedUnread(feed, prev, latest, now())) onChange();
   }, { signal: ctx.signal, owner: ctx.owner });
 
+  const chStore = acquireChannelReadStore(opts.bus);
   const markAll = (): { readonly undo: () => void; readonly redo: () => void } => {
     const { graph } = projection.peek();
     const storeId = ctx.state.sync?.peek().storeId ?? 'default';
     const prev: PersistedThreadReadState | null = store.markAllRead(graph.messagesById, graph.headSeq, storeId);
+    markSummariesRead(opts.bus, store, graph.headSeq, graph.replySummaries, graph.messagesById);
     const after: PersistedThreadReadState | null = store.state.peek();
+    const prevCh: PersistedThreadReadState | null = chStore.markAllRead(graph.messagesById, graph.headSeq, storeId);
+    const afterCh: PersistedThreadReadState | null = chStore.state.peek();
     return {
-      undo: () => store.restore(prev),
-      redo: () => store.restore(after),
+      undo: () => { store.restore(prev); chStore.restore(prevCh); },
+      redo: () => { store.restore(after); chStore.restore(afterCh); },
     };
   };
 
@@ -728,7 +656,10 @@ export function attachFeedThreadUnread(opts: {
   }, { signal: ctx.signal });
 
   return {
+    counts,
+    channelFloor,
     get: (rootId) => latest.get(rootId) ?? 0,
+    getMentions: (rootId) => getUnreadMentions(latest).get(rootId) ?? 0,
     markAll,
   };
 }
@@ -796,9 +727,11 @@ function tryPatchMessageRow(
     a.replyCount !== b.replyCount
     || a.lastReplyAt !== b.lastReplyAt
     || pm.unreadCount !== nextMeta.unreadCount
+    || pm.mentionCount !== nextMeta.mentionCount
     || !sameList(a.replyAuthors, b.replyAuthors)
   );
-  if (replyChanged && !syncEntryReplyControl(prev, b, nextMeta.unreadCount, nowMs, hooks)) return false;
+  if (replyChanged && !syncEntryReplyControl(prev, b, nextMeta.unreadCount, nextMeta.mentionCount, nowMs, hooks)) return false;
+  syncEntryMentionState(prev, nextMeta.mentionsSelf, nextMeta.unreadMention, b.author);
   if (bodySame) {
     mountedMessageMeta.set(prev, nextMeta);
     return true;
@@ -860,44 +793,26 @@ export function renderStreamRow(
     return div;
   }
 
-  if (row.kind === 'audit-cluster') {
-    const btn = doc.createElement('button');
-    btn.type = 'button';
-    btn.className = 'swarm-audit-row swarm-audit-cluster';
-    btn.dataset['auditCluster'] = row.key;
-    btn.setAttribute('aria-expanded', row.expanded ? 'true' : 'false');
-    const latest = row.messages[row.messages.length - 1]!;
-    btn.append(
-      makeIconEl(doc, 'more-horizontal', 'swarm-audit-icon'),
-      Object.assign(doc.createElement('span'), {
-        className: 'swarm-audit-text',
-        textContent: `${row.messages.length} system updates — ${latest.body}`,
-      }),
-      Object.assign(doc.createElement('time'), {
-        className: 'swarm-audit-time',
-        dateTime: new Date(latest.createdAt).toISOString(),
-        textContent: formatDate(latest.createdAt, { style: 'time' }),
-      }),
-    );
-    if (hooks.onToggleAudit) {
-      const toggle = hooks.onToggleAudit;
-      btn.addEventListener('click', () => toggle(row.key), { signal: hooks.signal });
-    }
-    return btn;
-  }
-
-  if (row.kind === 'audit') {
+  if (row.kind === 'audit-cluster' || row.kind === 'audit') {
+    const isCluster = row.kind === 'audit-cluster';
+    const msg = isCluster ? row.messages[row.messages.length - 1]! : row.message;
     const el = doc.createElement('div');
-    el.className = 'swarm-audit-row';
-    el.dataset['messageId'] = row.message.id;
-    el.append(
-      Object.assign(doc.createElement('span'), { className: 'swarm-audit-text', textContent: row.message.body }),
-      Object.assign(doc.createElement('time'), {
-        className: 'swarm-audit-time',
-        dateTime: new Date(row.message.createdAt).toISOString(),
-        textContent: formatDate(row.message.createdAt, { style: 'time' }),
-      }),
-    );
+    el.className = isCluster ? 'swarm-audit-row swarm-audit-cluster' : 'swarm-audit-row';
+    const txt = Object.assign(doc.createElement('span'), { className: 'swarm-audit-text' });
+    setMentionText(txt, isCluster ? `${row.messages.length} system updates — ${msg.body}` : msg.body, hooks);
+    if (isCluster) {
+      el.dataset['auditCluster'] = row.key;
+      el.setAttribute('aria-expanded', row.expanded ? 'true' : 'false');
+      el.appendChild(makeIconEl(doc, 'more-horizontal', 'swarm-audit-icon'));
+      bindButtonRole(el, () => hooks.onToggleAudit?.(row.key), false, hooks.signal);
+    } else {
+      el.dataset['messageId'] = msg.id;
+    }
+    el.append(txt, Object.assign(doc.createElement('time'), {
+      className: 'swarm-audit-time',
+      dateTime: new Date(msg.createdAt).toISOString(),
+      textContent: formatDate(msg.createdAt, { style: 'time' }),
+    }));
     return el;
   }
 
@@ -914,8 +829,11 @@ export function renderStreamRow(
     || msg.cites.length > 0
     || visibleAbout.length > 0
     || msg.attachments.length > 0;
-  const rawUnread = !opts.inThread && msg.replyCount > 0 ? (hooks.getUnreadReplies?.(msg.id) ?? 0) : 0;
-  const unreadCount = Number.isFinite(rawUnread) && rawUnread > 0 ? Math.min(msg.replyCount, Math.floor(rawUnread)) : 0;
+  const unreadCount = !opts.inThread ? clampUnreadCount(hooks.getUnreadReplies?.(msg.id), msg.replyCount) : 0;
+  const mentionCount = unreadCount > 0 ? clampUnreadCount(hooks.getUnreadMentions?.(msg.id), unreadCount) : 0;
+  const selfId = msg.mentions.length > 0 ? hooks.getProfileContext?.()?.selfId : undefined;
+  const mentionsSelf = Boolean(selfId) && isDirectSelfMention(msg, selfId!);
+  const unreadMention = mentionsSelf && Boolean(hooks.isUnreadMention?.(msg.id));
   const meta: MountedMessageMeta = {
     msg,
     compact: Boolean(row.compact),
@@ -926,6 +844,9 @@ export function renderStreamRow(
     auxSig: hasSpecialBody && kn ? computeAuxSig(msg, kn) : '',
     visibleAbout,
     unreadCount,
+    mentionCount,
+    mentionsSelf,
+    unreadMention,
   };
   if (opts.prev && tryPatchMessageRow(opts.prev, meta, hooks, nowMs)) {
     return opts.prev;
@@ -941,6 +862,7 @@ export function renderStreamRow(
   if (row.isRoot) article.dataset['threadRoot'] = 'true';
   if (msg.pending) article.dataset['pending'] = 'true';
   if (msg.tainted) article.dataset['tainted'] = 'true';
+  if (mentionsSelf) syncEntryMentionState(article, true, unreadMention, msg.author);
   mountedMessageMeta.set(article, meta);
 
   let impMsg: ImpMessage | null = null;
@@ -949,7 +871,9 @@ export function renderStreamRow(
     const im = doc.createElement('imp-message') as ImpMessage;
     impMsg = im;
     im.className = 'swarm-imp-message';
+    const realAuthor = msg.authorKind !== 'system' && !isSyntheticPrincipal(msg.author);
     im.author = msg.author;
+    if (realAuthor && msg.authorKind === 'agent') im.authorBadge = 'Agent';
     if (msg.avatar) im.avatar = msg.avatar;
     im.timestamp = msg.createdAt;
     if (msg.status !== 'sent') im.status = msg.status;
@@ -962,6 +886,14 @@ export function renderStreamRow(
     }
     im.addEventListener('imp-retry', () => { if (!hooks.signal.aborted) hooks.onRetry?.(msg); });
     im.addEventListener('imp-reply', () => { if (!hooks.signal.aborted) hooks.onOpenThread?.(msg.id, 'reply', article); });
+    if (hooks.onOpenProfile && realAuthor) {
+      im.authorInteractive = true;
+      im.addEventListener('imp-action', (ev) => {
+        if ((ev as CustomEvent<{ id?: string }>).detail?.id !== 'author') return;
+        ev.stopPropagation();
+        if (!hooks.signal.aborted) hooks.onOpenProfile?.(msg.author, msg.authorKind);
+      });
+    }
     // Stamp full local timestamp lazily on hover/focus so 50k virtual scroll avoids eager Intl formatting per row.
     const stampFullTs = (): void => {
       if (!im.hasAttribute('data-full-time')) im.setAttribute('data-full-time', formatDate(msg.createdAt, { style: 'long' }));
@@ -979,6 +911,8 @@ export function renderStreamRow(
       if (!gutter.title) gutter.title = formatDate(msg.createdAt, { style: 'long' });
     }, { once: true });
     const body = renderRichBody(doc, msg, hooks);
+    body.dataset['impSelectScope'] = '';
+    attachMessageSelectScope(doc, hooks.signal);
     if (msg.pending) {
       const pb = doc.createElement('imp-badge') as ImpBadge;
       pb.variant = 'soft'; pb.size = 'sm'; pb.tone = 'neutral'; pb.dataset['part'] = 'pending-badge';
@@ -1020,7 +954,7 @@ export function renderStreamRow(
     if (msg.replyCount > 0) {
       article.dataset['hasReplies'] = 'true';
       const bar = createReplyBarEl(doc, article, msg.id, hooks);
-      updateReplyBarEl(article, bar, msg, unreadCount, nowMs);
+      updateReplyBarEl(article, bar, msg, unreadCount, nowMs, mentionCount);
       actions.appendChild(bar);
     } else {
       actions.appendChild(createReplyActionEl(doc, article, msg.id, hooks));
@@ -1050,14 +984,29 @@ export function createAuxOverlayController(
   signal: AbortSignal,
   opts: {
     readonly onFrameChord: (detail: FrameChordDetail) => void;
+    readonly onOpenProfile?: (raw: string, kind?: 'human' | 'agent' | 'system') => void;
+    readonly onOpenAgent?: (handle: string) => void;
+    readonly onOpenHuman?: (handle: string) => void;
+    readonly getProfileContext?: () => ProfileResolveContext | undefined;
     readonly frameBridge?: FrameHostBridge;
+    readonly client?: ImpClient;
   },
 ): AuxOverlayController {
   const doc = host.ownerDocument;
   let dialog: ImpDialog | null = null;
   let dialogBody: HTMLDivElement | null = null;
+  let imgAc: AbortController | null = null;
+  const stopImg = (): void => { imgAc?.abort(); imgAc = null; };
+  const nextImgSig = (): AbortSignal => { stopImg(); imgAc = new AbortController(); if (signal.aborted) imgAc.abort(); return imgAc.signal; };
   let popover: ImpPopover | null = null;
   let popBody: HTMLDivElement | null = null;
+  const close = (): void => {
+    clearTimers();
+    if (popover) popover.open = false;
+    if (dialog?.open) dialog.close('programmatic');
+  };
+  const auxLinkOpts = { ...opts, onBeforeNavigate: close, signal };
+  const docMeta = (k: KnowledgeDoc): string => [k.kind, k.author ? `@${k.author}` : '', `v${k.version}`].filter(Boolean).join(' · ');
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
   let lastTrigger: HTMLElement | null = null;
@@ -1076,8 +1025,10 @@ export function createAuxOverlayController(
     const body = doc.createElement('div');
     body.className = 'swarm-aux-dialog-body';
     body.dataset['part'] = 'aux-body';
+    attachKeyboardScrollAnchor(body, { signal });
     d.appendChild(body);
     d.addEventListener('imp-close', () => {
+      stopImg();
       body.replaceChildren();
       const back = lastTrigger;
       lastTrigger = null;
@@ -1107,6 +1058,7 @@ export function createAuxOverlayController(
   signal.addEventListener('abort', () => {
     clearTimers();
     if (popover) { popover.open = false; popover.remove(); popover = null; popBody = null; }
+    stopImg();
     if (dialog) { dialog.open = false; dialog.remove(); dialog = null; dialogBody = null; }
   }, { once: true });
 
@@ -1117,6 +1069,7 @@ export function createAuxOverlayController(
       lastTrigger = trigger ?? null;
       const d = ensureDialog();
       const body = dialogBody!;
+      const imgSig = nextImgSig();
       body.replaceChildren();
       d.setAttribute('title', ref.title);
       if (!ref.resolved || !ref.doc) {
@@ -1130,8 +1083,9 @@ export function createAuxOverlayController(
         return;
       }
       const kdoc = ref.doc;
-      const meta = [kdoc.kind, kdoc.author ? `@${kdoc.author}` : '', `v${kdoc.version}`].filter(Boolean).join(' · ');
-      d.description = kdoc.summary ? `${meta} — ${kdoc.summary}` : meta;
+      const meta = docMeta(kdoc);
+      const descText = kdoc.summary ? `${meta} — ${kdoc.summary}` : meta;
+      d.description = descText;
 
       if (kdoc.format === 'html') {
         body.appendChild(createSandboxedEmbedFrame(doc, 'html-inline', kdoc.body, kdoc.title, {
@@ -1142,9 +1096,9 @@ export function createAuxOverlayController(
       } else if (kdoc.format === 'image' && kdoc.blobId) {
         const img = Object.assign(doc.createElement('img'), {
           className: 'swarm-aux-image',
-          src: `/api/blobs/${encodeURIComponent(kdoc.blobId)}`,
           alt: kdoc.title,
         });
+        bindClientImage(img, '', opts.client, imgSig, kdoc.blobId);
         body.appendChild(img);
       } else if (kdoc.format === 'plot-json') {
         const pre = Object.assign(doc.createElement('pre'), { className: 'swarm-aux-pre', textContent: kdoc.body });
@@ -1157,8 +1111,11 @@ export function createAuxOverlayController(
         md.className = 'swarm-aux-md';
         md.src = kdoc.body || kdoc.summary;
         body.appendChild(md);
+        queueMicrotask(() => { if (!signal.aborted) linkifyMarkdownMentions(md, auxLinkOpts); });
       }
       d.show();
+      const descEl = d.querySelector<HTMLElement>('.imp-dialog-desc');
+      if (descEl) setMentionText(descEl, descText, auxLinkOpts);
     },
     hoverAux(ref, anchor, entering) {
       clearTimers();
@@ -1172,16 +1129,12 @@ export function createAuxOverlayController(
         const body = popBody!;
         body.replaceChildren();
         const title = Object.assign(doc.createElement('div'), { className: 'swarm-aux-pop-title', textContent: ref.title });
-        const sub = Object.assign(doc.createElement('div'), {
-          className: 'swarm-aux-pop-summary',
-          textContent: ref.doc?.summary || (ref.resolved ? ref.doc?.kind ?? 'Document' : 'Not indexed in Store'),
-        });
+        const sub = Object.assign(doc.createElement('div'), { className: 'swarm-aux-pop-summary' });
+        setMentionText(sub, ref.doc?.summary || (ref.resolved ? ref.doc?.kind ?? 'Document' : 'Not indexed in Store'), auxLinkOpts);
         body.append(title, sub);
         if (ref.doc) {
-          const meta = Object.assign(doc.createElement('div'), {
-            className: 'swarm-aux-pop-meta',
-            textContent: [ref.doc.kind, `@${ref.doc.author}`, `v${ref.doc.version}`].join(' · '),
-          });
+          const meta = Object.assign(doc.createElement('div'), { className: 'swarm-aux-pop-meta' });
+          setMentionText(meta, docMeta(ref.doc), auxLinkOpts);
           body.appendChild(meta);
         }
         p.anchor = anchor;
@@ -1193,17 +1146,16 @@ export function createAuxOverlayController(
       lastTrigger = trigger ?? null;
       const d = ensureDialog();
       const body = dialogBody!;
+      const imgSig = nextImgSig();
       body.replaceChildren();
       d.setAttribute('title', att.name);
       d.description = att.mime;
-      body.appendChild(Object.assign(doc.createElement('img'), { className: 'swarm-aux-image', src: att.url, alt: att.name }));
+      const img = Object.assign(doc.createElement('img'), { className: 'swarm-aux-image', alt: att.name });
+      bindClientImage(img, att.url, opts.client, imgSig, att.blobId);
+      body.appendChild(img);
       d.show();
     },
-    close() {
-      clearTimers();
-      if (popover) popover.open = false;
-      if (dialog?.open) dialog.close('programmatic');
-    },
+    close,
   };
 }
 

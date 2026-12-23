@@ -4,19 +4,21 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 `plugins/<name>/` crates (`register(&mut Context)`), and out-of-process
 `plugin.toml` directories (`core::plugin`).
 
-> **Sync Rule (Enforced by `doctor.sh`)**: Whenever a workspace/CL diff
-> modifies any file under `plugins/`, `plugins/README.md` must also be updated.
-> Keep this file `<= 80` columns and strictly open-source pure.
+> **Sync Rule (Enforced by `doctor.sh`)**: Keep Section 4 in 1:1 parity with
+> `plugins/*` workspace crates, keep all cited paths/primitives accurate, and
+> keep this file `<= 80` columns and strictly open-source pure.
 
 ## 1. How to Extend Impromptu
 
--   **Core harness (`core/src/`)**: Owns the 4 primitives (`Model`, `Func`,
-    `Source`, `EventQueue`), `Event`, `State`, `Context::run`, `core::config`
-    (TOML/JSON5/JSONC section & asset helpers, secret redaction),
-    `core::process` (PGID tracking, `PR_SET_PDEATHSIG` + signal shutdown),
-    `core::emit` (`EmitRouter`, `SchemeRouter`), and `core::plugin`
-    (`ExecPlugins`, `PluginHost`, `core::rpc`). Zero domain plugins or UI live
-    in `core/`.
+-   **Core kernel (`core/src/`)**: LLM-free substrate owning the 6 event
+    primitives (`Context`, `Event`, `Func`, `Source`, `emit`, `Plugin`),
+    `EventQueue`, `core::config` (TOML/JSON5/JSONC section & asset helpers),
+    `core::redact` (secret redaction), `core::watch` (`ConfigWatch`),
+    `core::child` (`core/src/child.rs`: PGID tracking, `PR_SET_PDEATHSIG` +
+    signal shutdown), `core::emit` (`EmitRouter`, `SchemeRouter`), `core::rpc`,
+    and `core::plugin` (manifest, discovery, supervision, `RuntimeBridge`).
+    `Model` and turn-typed `ExecPlugins` live in `plugins/turn/`; zero LLM,
+    tool-policy, domain-plugin, or UI types live in `core/`.
 -   **In-process engine seams (`plugins/<name>/`)**: One offering = one
     `register(self, ctx: &mut Context)`. Each crate lives in its own
     `{src/, tests/, README.md}` directory with zero cross-plugin imports and
@@ -27,10 +29,11 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `[plugins].paths`, and declare static assets (`skills`, `widgets`,
     `commands`, `objects`, `layouts`, `tables`) plus an optional `cmd` process
     (`tools`, `events` / `callbacks`, `emit`) in `plugin.toml`. `core::plugin`
-    owns manifest/wire (`imp plugin schema`), discovery + supervision
-    (`ExecPlugins`, `PluginHost`), `plugins/services/` owns
-    `StorePluginBridge` & `AgentServices`, `plugins/models/` owns `models` &
-    `quota` tables, `plugins/swarm/` owns `Spawn` + Store-scoped coordination
+    owns manifest/wire (`imp plugin schema`), discovery, and supervision,
+    `plugins/turn/` owns turn-typed `ExecPlugins`, `plugins/services/` owns
+    `PluginHost`, `StorePluginBridge`, & `AgentServices`, `plugins/models/` owns
+    `models` & `quota` tables, `plugins/swarm/` owns `Spawn` + Store-scoped
+    coordination
     plugins, `imp/` owns `imp/recipes/store_swarm.toml`, and `ui/` wires
     `PluginHost` to `Settings -> Plugins` + `/api/plugins*` +
     `/widgets/plugins/*`.
@@ -61,10 +64,8 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 
 -   **Discovery**: `[plugins].paths` / `[plugins].roots` and `[plugins.*]`
     `allow` / `tables_allow` ACLs (`core/src/plugin/`).
--   **External Registry & CI Compat**: `plugins/registry.toml` registers
-    external `plugin.toml` sources (`imp plugin registry {add,remove,list,
-    validate}`); `imp plugin compat` checks manifests and `MethodSpec`s against
-    `core::rpc` v1 and emits dry-run patches / issue payloads.
+-   **CI Compat**: `imp plugin compat` checks manifests and `MethodSpec`s
+    against `core::rpc` v1 and emits dry-run patches / issue payloads.
 -   **Modalities**: `blocking` (awaited `Result`), `async` (background +
     `emit`), and `observe` (fire-and-forget bounded `try_send`).
 -   **Invocation**: Persistent NDJSON child (default) or one-shot `cmd`.
@@ -82,22 +83,41 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 -   **`cron`** (`plugins/cron/`): Non-native `plugin.toml` `Cron` scheduler
     (`impromptu-cron` NDJSON binary) loading `[[cron]]` via `IMP_CONFIG_PATH`.
 -   **`feedback`** (`plugins/feedback/`): Non-native `plugin.toml` + `Feedback`
-    / `FeedbackFlywheel` (`impromptu-feedback`, `inproc` + `oop`) owning UI
-    feedback persistence (`feedback` nodes, `UiBlob` validation,
-    `FeedbackStatus`), idempotent `P0` flywheel task promotion (`promotes` /
-    `addresses`), `done -> resolved` back-sync, and `feedback_{submit,list,
-    promote,resolve}` tools.
+    (`impromptu-feedback`, `inproc` + `oop`) owning UI feedback persistence
+    (`feedback` nodes, `UiBlob` validation, `FeedbackStatus`), `turn.start`
+    summary injection, and `feedback_{submit,list}` tools (task promotion is
+    owned exclusively by `plugins/flywheel`).
 -   **`flywheel`** (`plugins/flywheel/`): Store-scoped `plugin.toml` +
     `Flywheel` / `LandingGate` / `WorkspaceCleaner` (`impromptu-flywheel`,
     `inproc` + `oop`) owning Impromptu's self-hosting flywheel: the fail-closed
     landing gate, automatic & on-demand ephemeral worker / agent-state-dir /
     clean-workspace / scratch self-cleanup (`flywheel_cleanup`), and the unified
-    `flywheel` development & UI skill (`skills/flywheel/`).
+    `flywheel` development & UI skill (`plugins/flywheel/skills/flywheel/`).
 -   **`fs`** (`plugins/fs/`): Non-native `plugin.toml` (`impromptu-fs`)
     providing `Fs` (`read_file`, `edit_file`, `glob`, `grep`), pluggable
     `ReadOperations`, `would_refuse`, head+tail spillover, `notify` file watcher
     (`fs_watch`, `fs_unwatch`, `fs_list_watches`), `fs.changed` hot-reload
     events, and `watched_paths` `Store` table sync.
+-   **`git`** (`plugins/git/`): Store-free `plugin.toml`
+    (`distribution = "external-only"`, `[contracts] diff_provider = 1`) + `Git`
+    (`impromptu-git`, `inproc` + `oop`) serving `diff_provider/*` and
+    `git/format_patch_{export,parse}` RPCs over PGID-isolated `git` (live
+    scopes, commits, ranges, stacks, worktrees, patch bundles, context, blame,
+    blobs, isolated snapshots with read-only sidecar fallback, and interdiffs).
+-   **`github`** (`plugins/github/`): Opt-in (`default_enabled = false`)
+    `plugin.toml` + `Github` (`impromptu-github`, `inproc` + `oop`) providing
+    incremental Store-backed GitHub Issues/comment sync (`ETag`/`since` +
+    `Retry-After` backoff), idempotent commenting, label/state updates, commit
+    landing checks, author trust provenance, and fail-closed `public_safe` leak
+    guards (`github_{issue_list,issue_get,issue_comment,issue_update,
+    commit_lookup}`).
+-   **`tasks`** (`plugins/tasks/`): Standalone Store-backed Task hierarchy &
+    DAG plugin (`impromptu-tasks`, `inproc` + `oop`) owning `TaskStatus`,
+    `tasks:seq` / `tasks:dag_epoch` CAS counters, fail-closed `task_dag`
+    (`subtask_of`, `depends_on`, `derived_from`, `MAX_TASK_DEPTH = 8`, single-
+    commit batched ancestor rollup), `task_*` tools, `[plugins.tasks]` badge
+    evaluator, hybrid grouping (`task_organize`), and bounded `task_freshness`
+    sweeps.
 -   **`knowledge`** (`plugins/knowledge/`): Non-native `plugin.toml` +
     `Knowledge` (`impromptu-knowledge`, `inproc` + `oop`) providing
     Store-backed versioned artifacts (`artifact` + `artifact_version` nodes,
@@ -117,12 +137,12 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 -   **`net`** (`plugins/net/`): Non-native `impromptu-net` (`plugin.toml`,
     `src/bin/net.rs`) inbound `/events` source + `NetEvents` (`wire_client`,
     `EventRouter`).
--   **`pulse`** (`plugins/pulse/`): Standalone, opt-in in-process `Pulse`
-    plugin (`impromptu_pulse`, `enabled = false` cadence by default) providing
-    zero-coupling optional inter-plugin pull (`pulse.collect.<source>`) and push
-    (`pulse.signal`) signal aggregation, `(source, dedup_key)` deduplication,
-    `urgent`/`digest`/`silent` filtering, `pulse_{sources,check,run,dismiss}`
-    tools, and optional `Store`-backed cursor and dismissal persistence.
+-   **`services`** (`plugins/services/`): Shared headless runtime bootstrap
+    (`AgentServices`, `StartupDiagnostic`), `PluginHost`, `plugin_config`,
+    `ToolPolicy` (`plugins/services/src/policy/mod.rs`), `get_input`
+    (`plugins/services/src/input.rs`), `Rbac`, `settings_patch`, `auto_update`,
+    and the Store-backed OOP plugin bridge (`StorePluginBridge`,
+    `PluginRecord`) shared by `imp/` and `ui/`.
 -   **`skills`** (`plugins/skills/`): Non-native `impromptu-skills`
     (`plugin.toml`) + `Skills` discovery (`SKILL.md` / `[skills].paths`),
     `BundledSkills`, `SkillsSyncState`, `allowed_tools`, and `Store` sync
@@ -163,11 +183,13 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     providing `Shell` (`run_shell_command`), `BashOperations`,
     `would_refuse`, `LoopBreaker`, declarative `[[tools]]` / `[[sources]]`,
     `shell_guard`, and `HeadTail` `shell_output` (`ToolPolicy` and `get_input`
-    live in `core/`).
+    live in `plugins/services/src/policy/mod.rs` and
+    `plugins/services/src/input.rs`).
 -   **`workbench`** (`plugins/workbench/`): Built-in `plugin.toml`
-    (`impromptu-workbench`) and `Workbench` plugin owning the canonical Workbench
-    shell (`/`, `ui/layouts/default.layout.json`), icon-only
-    eyes-top/hands-bottom chrome, context-targeted Omnibox with per-target
+    (`impromptu-workbench`) and `Workbench` plugin owning the canonical
+    Workbench shell (`/`, `plugins/workbench/ui/layouts/default.layout.json`),
+    icon-only eyes-top/hands-bottom chrome, context-targeted Omnibox with
+    per-target
     drafts and FIFO outbox, secret-masked Feedback with lazy canvas annotator,
     unified sparse Settings, strict 2-shortcut default keymap, and domain-free
     peer-plugin view/slot contributions (zero sibling plugin dependencies).

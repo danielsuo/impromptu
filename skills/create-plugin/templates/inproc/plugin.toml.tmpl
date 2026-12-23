@@ -1,0 +1,41 @@
+name = "{{NAME}}"
+version = "0.1.0"
+rpc_version = 1
+description = "{{DESCRIPTION_TOML}}"
+{{SKILLS_LINE}}
+[capabilities]
+allow = {{CAPABILITIES_TOML}}
+allow_in_subagent = false
+
+[[groups]]
+name = "{{NAME}}"
+scope = "agent"
+# One of: "capability", "policy", "adapter", "observer".
+kind = "capability"
+default_enabled = true
+on = ["app.start"]
+description = "{{DESCRIPTION_TOML}}"
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.{{NAME}}"
+"x-category" = "plugins"
+"x-title" = "{{TITLE}}"
+"x-description" = "{{DESCRIPTION_TOML}}"
+
+[groups.config_schema.properties.enabled]
+type = "boolean"
+default = true
+title = "Enable {{TITLE}}"
+description = "Register the {{NAME}} startup hook when installed."
+"x-reload" = "hot"
+
+[groups.config_schema.properties.label]
+type = "string"
+minLength = 1
+default = "{{NAME}}"
+title = "Label"
+description = "Non-empty display label stored in {{PASCAL}}Config."
+"x-reload" = "hot"
+{{WIDGET_BLOCK}}

@@ -12,6 +12,24 @@ pub const ENV_PARENT_AGENT_ID: &str = "IMP_PARENT_AGENT_ID";
 pub const ENV_SPAWN_DEPTH: &str = "IMP_SPAWN_DEPTH";
 pub const ENV_STORE_AUTH_TOKEN: &str = "IMP_STORE_AUTH_TOKEN";
 pub const ENV_STORE_ADMIN_TOKEN: &str = "IMP_STORE_ADMIN_TOKEN";
+/// Environment marker injected into spawned prefix-fork subprocesses (`<trunk_short_id>`).
+pub const ENV_FORK_OF: &str = "IMP_FORK_OF";
+/// Environment variable carrying the forked-from turn ID for opt-in custom fork commands.
+pub const ENV_FORK_TURN_ID: &str = "IMP_FORK_TURN_ID";
+/// Environment variable carrying the routed origin root thread ID for opt-in custom fork commands.
+pub const ENV_FORK_ORIGIN_THREAD: &str = "IMP_FORK_ORIGIN_THREAD";
+/// Environment variable carrying the routed origin node ID for opt-in custom fork commands.
+pub const ENV_FORK_ORIGIN_NODE: &str = "IMP_FORK_ORIGIN_NODE";
+/// Environment variable carrying the spawned fork's own bare principal for PID-reuse-safe
+/// re-adoption and targeted termination across supervisor restarts.
+pub const ENV_FORK_PRINCIPAL: &str = "IMP_FORK_PRINCIPAL";
+/// Environment variable pointing a spawned prefix fork at the trunk's committed
+/// `ForkPrefixSnapshot` file (injected strictly via host-only launch overrides).
+pub const ENV_FORK_PREFIX_PATH: &str = "IMP_FORK_PREFIX_PATH";
+/// Environment variable carrying the per-agent/per-tape sticky prefix-cache routing affinity key.
+/// Standing trunks, prefix forks (`lead-f-*`), and scoped workers each receive their own isolated
+/// key so concurrent branches never collide on the same upstream session affinity bucket.
+pub const ENV_SWARM_AGENT: &str = "SWARM_AGENT";
 
 pub const MAX_SPAWN_DEPTH: u32 = 4;
 pub const MAX_CHILDREN_PER_PARENT: usize = 8;
@@ -27,6 +45,64 @@ pub const DEFAULT_LOG_TAIL_LINES: usize = 10;
 /// Environment variables always scrubbed before launching any child process so privileged
 /// host tokens never leak unless explicitly minted per child in [`ProcessSpec::env`].
 pub const SCRUBBED_PARENT_ENV: &[&str] = &[ENV_STORE_ADMIN_TOKEN, ENV_STORE_AUTH_TOKEN];
+
+/// Ephemeral prefix-fork identity/snapshot markers scrubbed from the parent environment before
+/// applying [`ProcessSpec::env`] so children spawned by a fork never inherit the fork's markers.
+const SCRUBBED_FORK_ENV: &[&str] = &[
+    ENV_FORK_OF,
+    ENV_FORK_PRINCIPAL,
+    ENV_FORK_TURN_ID,
+    ENV_FORK_ORIGIN_THREAD,
+    ENV_FORK_ORIGIN_NODE,
+    ENV_FORK_PREFIX_PATH,
+];
+
+/// Strict ambient environment allowlist inherited by `proc://` / `stdio://` children when present
+/// in the parent process environment. Everything else (including API keys, cloud credentials,
+/// `DBUS_SESSION_BUS_ADDRESS`, and arbitrary secrets) is dropped unless explicitly declared in
+/// [`ProcessSpec::env`].
+const ALLOWED_AMBIENT_ENV_EXACT: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "COLORTERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TZ",
+    "LANG",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "TEST_TMPDIR",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "CARGO_TARGET_DIR",
+];
+
+/// Returns `true` when an ambient parent environment variable is permitted to pass through into a
+/// spawned `proc://` / `stdio://` child process.
+pub fn is_allowed_ambient_env_var(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || SCRUBBED_PARENT_ENV.contains(&trimmed)
+        || SCRUBBED_FORK_ENV.contains(&trimmed)
+        || impromptu_core::child::is_sensitive_env_var(trimmed)
+    {
+        return false;
+    }
+    ALLOWED_AMBIENT_ENV_EXACT.contains(&trimmed)
+        || trimmed.starts_with("LC_")
+        || trimmed.starts_with("IMP_")
+}
 
 /// Reads this process's parent agent identifier from [`ENV_PARENT_AGENT_ID`], if set.
 pub fn parent_from_env() -> Option<String> {
@@ -144,7 +220,8 @@ pub struct TerminateOutcome {
     pub escalated_sigkill: bool,
 }
 
-/// Spawns `spec` in a new process group with scrubbed parent tokens and optional log capture.
+/// Spawns `spec` in a new process group with strict allowlist parent-env scrubbing and optional
+/// log capture.
 pub fn spawn_process_group(spec: &ProcessSpec) -> Result<ProcessChild, String> {
     if spec.program.as_os_str().is_empty() {
         return Err("child program path must not be empty".into());
@@ -153,9 +230,14 @@ pub fn spawn_process_group(spec: &ProcessSpec) -> Result<ProcessChild, String> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
-        .stdin(if spec.pipe_stdin { Stdio::piped() } else { Stdio::null() });
-    for key in SCRUBBED_PARENT_ENV {
-        cmd.env_remove(key);
+        .stdin(if spec.pipe_stdin { Stdio::piped() } else { Stdio::null() })
+        .env_clear();
+    for (k, v) in std::env::vars_os() {
+        if let Some(name) = k.to_str() {
+            if is_allowed_ambient_env_var(name) {
+                cmd.env(&k, &v);
+            }
+        }
     }
     for (k, v) in &spec.env {
         if k == ENV_STORE_ADMIN_TOKEN {
@@ -295,4 +377,222 @@ pub fn environ_is_detached_pool_child(raw: &[u8]) -> bool {
     environ_value(raw, "IMP_DIE_WITH_PARENT") == Some("0")
         && non_empty("IMP_POOL_ROLE")
         && non_empty("IMP_SCOPE_ID")
+}
+
+/// Returns `true` when a NUL-delimited `/proc/<pid>/environ` identifies a detached prefix-fork
+/// child spawned with `survive_parent_shutdown` (`IMP_DIE_WITH_PARENT=0` plus non-empty
+/// `IMP_FORK_OF` and `IMP_FORK_ORIGIN_THREAD`).
+pub fn environ_is_detached_fork_child(raw: &[u8]) -> bool {
+    let non_empty = |k: &str| environ_value(raw, k).is_some_and(|v| !v.trim().is_empty());
+    environ_value(raw, "IMP_DIE_WITH_PARENT") == Some("0")
+        && non_empty("IMP_FORK_OF")
+        && non_empty("IMP_FORK_ORIGIN_THREAD")
+}
+
+#[cfg(target_os = "linux")]
+struct ProcStat {
+    state: char,
+    ppid: u32,
+    pgrp: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_stat(pid: u32) -> Option<ProcStat> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = raw.rfind(')')?;
+    let mut fields = raw.get(rparen + 1..)?.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let pgrp = fields.next()?.parse::<u32>().ok()?;
+    Some(ProcStat { state, ppid, pgrp })
+}
+
+#[cfg(target_os = "linux")]
+fn is_alive_state(state: char) -> bool {
+    !matches!(state, 'Z' | 'X' | 'x')
+}
+
+/// Returns `true` if `pid` currently has any live (non-zombie) OS child process or, when `pid` is
+/// its own process-group leader, any other live member in process group `pid`.
+pub fn has_live_child_processes(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if pid == 0 {
+            return false;
+        }
+        let self_pid = std::process::id();
+        let self_pgrp = read_proc_stat(self_pid).map(|s| s.pgrp);
+        if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+            for task in tasks.flatten() {
+                let children_path = task.path().join("children");
+                if let Ok(raw) = std::fs::read_to_string(children_path) {
+                    for tok in raw.split_whitespace() {
+                        if let Ok(cpid) = tok.parse::<u32>() {
+                            if cpid != pid
+                                && read_proc_stat(cpid).is_some_and(|s| is_alive_state(s.state))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Ok(ep) = name.parse::<u32>() else {
+                    continue;
+                };
+                if ep == pid || ep == self_pid {
+                    continue;
+                }
+                if let Some(st) = read_proc_stat(ep) {
+                    if !is_alive_state(st.state) {
+                        continue;
+                    }
+                    if st.ppid == pid || (st.pgrp == pid && self_pgrp != Some(pid)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_MUTEX: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn allowlist_permits_runtime_essentials_and_blocks_ambient_secrets() {
+        for allowed in [
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "XDG_RUNTIME_DIR",
+            "LANG",
+            "LC_ALL",
+            "IMP_STORE_PATH",
+            "IMP_REPO_ROOT",
+        ] {
+            assert!(is_allowed_ambient_env_var(allowed), "expected allowlist to keep {allowed}");
+        }
+        for blocked in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "IMP_STORE_ADMIN_TOKEN",
+            "IMP_STORE_AUTH_TOKEN",
+            "IMP_UI_AUTH_TOKEN",
+            "IMP_FORK_OF",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "RANDOM_UNDECLARED_VAR",
+        ] {
+            assert!(!is_allowed_ambient_env_var(blocked), "expected allowlist to drop {blocked}");
+        }
+    }
+
+    #[test]
+    fn spawn_process_group_scrubs_ambient_secrets_and_keeps_allowlist_and_explicit_role_env() {
+        let _g = ENV_MUTEX.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let out_file = tmp.path().join("child.env");
+        let vars = [
+            ("OPENAI_API_KEY", "sk-ambient-leak"),
+            ("ANTHROPIC_API_KEY", "anth-ambient-leak"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-ambient-leak"),
+            ("RANDOM_HOST_SECRET", "secret-ambient-leak"),
+            ("IMP_UI_AUTH_TOKEN", "ui-tok-ambient-leak"),
+            ("IMP_STORE_ADMIN_TOKEN", "admin-tok-ambient-leak"),
+            ("IMP_STORE_AUTH_TOKEN", "auth-tok-ambient-leak"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/ambient-dbus"),
+            ("IMP_NON_SECRET_HINT", "imp-ok"),
+            ("XDG_RUNTIME_DIR", "/tmp/xdg-runtime-test"),
+        ];
+        let prev: Vec<(&str, Option<std::ffi::OsString>)> =
+            vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
+        for (k, v) in vars {
+            std::env::set_var(k, v);
+        }
+
+        // 1. Default spawn without explicit DBUS/role secrets drops all ambient secrets + DBUS.
+        let script = format!("env > '{}'", out_file.display());
+        let mut child_env = BTreeMap::new();
+        child_env.insert("ROLE_EXPLICIT_VAR".into(), "role-ok".into());
+        child_env.insert(ENV_STORE_ADMIN_TOKEN.into(), "admin-spec-must-drop".into());
+        let spec = ProcessSpec {
+            program: PathBuf::from("sh"),
+            args: vec!["-c".into(), script.clone()],
+            cwd: tmp.path().to_path_buf(),
+            env: child_env,
+            parent_id: "lead".into(),
+            child_depth: 1,
+            log_path: None,
+            pipe_stdin: false,
+            survive_parent_shutdown: false,
+        };
+        let mut child = spawn_process_group(&spec).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let dumped = fs::read_to_string(&out_file).unwrap();
+        assert!(dumped.contains("PATH="), "PATH missing: {dumped}");
+        assert!(dumped.contains("IMP_NON_SECRET_HINT=imp-ok"), "{dumped}");
+        assert!(dumped.contains("XDG_RUNTIME_DIR=/tmp/xdg-runtime-test"), "{dumped}");
+        assert!(dumped.contains("ROLE_EXPLICIT_VAR=role-ok"), "{dumped}");
+        assert!(dumped.contains("IMP_PARENT_AGENT_ID=lead"), "{dumped}");
+        for forbidden in [
+            "OPENAI_API_KEY=",
+            "ANTHROPIC_API_KEY=",
+            "AWS_SECRET_ACCESS_KEY=",
+            "RANDOM_HOST_SECRET=",
+            "IMP_UI_AUTH_TOKEN=",
+            "IMP_STORE_ADMIN_TOKEN=",
+            "IMP_STORE_AUTH_TOKEN=",
+            "DBUS_SESSION_BUS_ADDRESS=",
+        ] {
+            assert!(!dumped.contains(forbidden), "leaked {forbidden} in:\n{dumped}");
+        }
+
+        // 2. Explicitly forwarded `DBUS_SESSION_BUS_ADDRESS` in `spec.env` IS preserved.
+        let out_file2 = tmp.path().join("child2.env");
+        let mut spec2 = spec;
+        spec2.args = vec!["-c".into(), format!("env > '{}'", out_file2.display())];
+        spec2.env.insert("DBUS_SESSION_BUS_ADDRESS".into(), "unix:path=/tmp/explicit-dbus".into());
+        let mut child2 = spawn_process_group(&spec2).unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2 {
+            if child2.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let dumped2 = fs::read_to_string(&out_file2).unwrap();
+        assert!(dumped2.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/explicit-dbus"), "{dumped2}");
+
+        for (k, old) in prev {
+            match old {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
 }

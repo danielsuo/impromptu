@@ -1,0 +1,16 @@
+[package]
+name = "{{CRATE_NAME}}"
+version.workspace = true
+edition.workspace = true
+description = "{{DESCRIPTION_TOML}}"
+
+[features]
+default = []
+
+[dependencies]
+impromptu_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

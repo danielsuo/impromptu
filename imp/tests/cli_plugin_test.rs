@@ -1531,10 +1531,10 @@ state_reads = ["custom.unwritten_key"]
     }
 
     // 4. `imp plugin disable wake_router`:
-    //    - `--dry-run --json` returns exact 4-group closure without touching disk;
+    //    - `--dry-run --json` returns exact 3-group closure without touching disk;
     //    - unforced disable exits non-zero without mutating config;
-    //    - `--cascade` atomically disables all 4 Store groups and stays `--strict` clean;
-    //    - `imp plugin enable wake_router --cascade` restores all 4 and stays `--strict` clean.
+    //    - `--cascade` atomically disables all 3 Store groups and stays `--strict` clean;
+    //    - `imp plugin enable wake_router --cascade` restores all 3 and stays `--strict` clean.
     let initial_cfg = std::fs::read_to_string(&cfg).unwrap();
     let dry = run_in_ws(&["--config", cfg_s, "plugin", "disable", "wake_router", "--dry-run", "--json"]);
     assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
@@ -1543,7 +1543,7 @@ state_reads = ["custom.unwritten_key"]
     assert_eq!(dry_v["impact"]["scope"], "store");
     assert_eq!(
         dry_v["impact"]["connected_group"],
-        json!(["wake_router", "attention_cap", "review_gate", "task_dag"])
+        json!(["wake_router", "attention_cap", "review_gate"])
     );
     assert_eq!(std::fs::read_to_string(&cfg).unwrap(), initial_cfg);
 
@@ -1554,7 +1554,7 @@ state_reads = ["custom.unwritten_key"]
     let casc_off = run_in_ws(&["--config", cfg_s, "plugin", "disable", "wake_router", "--cascade", "--json"]);
     assert!(casc_off.status.success(), "{}", String::from_utf8_lossy(&casc_off.stderr));
     let raw_after_off = std::fs::read_to_string(&cfg).unwrap();
-    for g in ["wake_router", "attention_cap", "review_gate", "task_dag"] {
+    for g in ["wake_router", "attention_cap", "review_gate"] {
         assert!(raw_after_off.contains(&format!("[plugins.{g}]")), "{raw_after_off}");
     }
     let chk_after_off = run_in_ws(&["--config", cfg_s, "plugin", "check", "--strict"]);

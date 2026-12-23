@@ -1,5 +1,4 @@
-//! Standalone out-of-process JSON-RPC stdio server for the `feedback` and
-//! `feedback_flywheel` plugins (`impromptu-feedback`).
+//! Standalone out-of-process JSON-RPC stdio server for the `feedback` plugin (`impromptu-feedback`).
 
 #[tokio::main]
 async fn main() {

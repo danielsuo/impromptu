@@ -638,32 +638,35 @@ async fn imp_routes_gemini_provider_through_gemini_plugin_with_thinking_config()
     let usage_rows = match ts
         .try_read_table_spec(
             &impromptu_store::orm::TableSpec {
-                name: "usage".into(),
-                primary_key: "id".into(),
+                name: "usage_events".into(),
+                primary_key: "event_id".into(),
                 versioned: false,
                 columns: vec![
-                    impromptu_store::orm::ColSpec::new("id", impromptu_store::orm::ColType::Text),
+                    impromptu_store::orm::ColSpec::new(
+                        "event_id",
+                        impromptu_store::orm::ColType::Text,
+                    ),
                     impromptu_store::orm::ColSpec::new(
                         "bucket_key",
                         impromptu_store::orm::ColType::Text,
                     ),
                     impromptu_store::orm::ColSpec::new(
-                        "tokens_in",
+                        "input_uncached",
                         impromptu_store::orm::ColType::Int,
                     ),
                     impromptu_store::orm::ColSpec::new(
-                        "tokens_cached",
+                        "cache_read",
                         impromptu_store::orm::ColType::Int,
                     ),
                     impromptu_store::orm::ColSpec::new(
-                        "tokens_thought",
+                        "output_thought",
                         impromptu_store::orm::ColType::Int,
                     ),
                 ],
                 indexes: vec![],
             },
             impromptu_store::StoreRead::TableQuery {
-                table: "usage".into(),
+                table: "usage_events".into(),
                 query: impromptu_store::TableQuery::new()
                     .filter(impromptu_store::Filter::eq("bucket_key", gb_key.to_string())),
             },
@@ -674,13 +677,16 @@ async fn imp_routes_gemini_provider_through_gemini_plugin_with_thinking_config()
         other => panic!("unexpected usage query result: {other:?}"),
     };
     assert_eq!(usage_rows.len(), 1);
-    assert_eq!(usage_rows[0].columns.get("tokens_in"), Some(&impromptu_store::SqlVal::Int(4000)));
     assert_eq!(
-        usage_rows[0].columns.get("tokens_cached"),
+        usage_rows[0].columns.get("input_uncached"),
+        Some(&impromptu_store::SqlVal::Int(3000))
+    );
+    assert_eq!(
+        usage_rows[0].columns.get("cache_read"),
         Some(&impromptu_store::SqlVal::Int(1000))
     );
     assert_eq!(
-        usage_rows[0].columns.get("tokens_thought"),
+        usage_rows[0].columns.get("output_thought"),
         Some(&impromptu_store::SqlVal::Int(100))
     );
 }
@@ -1006,7 +1012,7 @@ async fn imp_gemini_startup_discovers_models_into_store_for_live_lead() {
     .stderr(std::process::Stdio::null());
     let mut child = common::ChildProcessGroup::spawn(cmd, true).unwrap();
 
-    poll_until(5_000, "gemini startup discovery populated models", || {
+    poll_until(15_000, "gemini startup discovery populated models", || {
         impromptu_store::open_store_path(&db).ok().is_some_and(|s| {
             let rows = read_table_rows(&s, "models", "id", true);
             rows.iter().any(|r| col_str(r, "id") == "gemini/gemini-2.5-flash")

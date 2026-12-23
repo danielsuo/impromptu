@@ -1,11 +1,14 @@
 //! Unified static + live contract graph, check, toggle impact, and reporting across Agent & Store plugins.
 
+mod arch;
 mod check;
 mod ingest;
 mod ingest_spec;
 mod report;
 mod report_ops;
 mod toggle;
+
+pub use arch::*;
 
 pub use impromptu_core::contracts::{
     default_true,
@@ -165,7 +168,7 @@ pub fn state_key_patterns_overlap(a: &str, b: &str) -> bool {
 /// Returns true for Store graph and table query paths.
 pub fn is_graph_state_key(key: &str) -> bool {
     let k = key.trim();
-    matches!(k, "nodes" | "edges" | "events")
+    matches!(k, "nodes" | "edges" | "events" | "head_seq")
         || [
             "node:", "node?", "nodes?", "edge:", "edge?", "edges?", "event:", "event?", "events?",
             "tag_entries:", "table:",

@@ -77,7 +77,7 @@ export function isSafeMarkdownUrl(raw: string): boolean {
 
 export function matchInlineMarkdownTrigger(beforeCaret: string): InlineTriggerMatch | null {
   if (!beforeCaret) return null;
-  // 1. Markdown link: [label](url) — strictly validated URL scheme.
+  // 1. Markdown link [label](url).
   const link = beforeCaret.match(/(^|[\s([{"'])\[([^\[\]\n]+)\]\(([^\s)\n]+)\)$/);
   if (link) {
     const label = link[2] ?? '';
@@ -115,14 +115,14 @@ export function matchInlineMarkdownTrigger(beforeCaret: string): InlineTriggerMa
     const raw = `\`${text}\``;
     return { tag: 'code', start: beforeCaret.length - raw.length, text, raw };
   }
-  // 6. Italic *text* (char before opening * cannot be *, so typing **bold** won't prematurely trigger).
+  // 6. Italic *text* (skip ** so **bold** won't trigger early).
   const emStar = beforeCaret.match(/(^|[^*])\*([^*\s](?:[^*\n]*?[^*\s])?)\*$/);
   if (emStar) {
     const text = emStar[2]!;
     const raw = `*${text}*`;
     return { tag: 'em', start: beforeCaret.length - raw.length, text, raw };
   }
-  // 7. Italic _text_ (word-boundary ONLY — never mangles snake_case_names or URLs).
+  // 7. Italic _text_ (word-boundary only).
   const emUnder = beforeCaret.match(/(^|[\s([{"'])_([^_\s](?:[^_\n]*?[^_\s])?)_$/);
   if (emUnder) {
     const text = emUnder[2]!;
@@ -878,6 +878,7 @@ export function attachOmniboxMarkdownEditor(
     readonly isMac: () => boolean;
     readonly onChange: (md: string) => void;
     readonly onUserEdit: () => void;
+    readonly matchTokenDelete?: (r: Range, md: string, caret: number) => { readonly start: number; readonly end: number } | null;
   },
 ): OmniboxMarkdownController {
   const doc = el.ownerDocument;
@@ -954,10 +955,12 @@ export function attachOmniboxMarkdownEditor(
     try { inp.dispatchEvent(new Event('input', { bubbles: true })); } finally { internalDispatch = false; }
   };
 
+  const isPlain = (): boolean => inp.getAttribute('aria-multiline') === 'false';
   const setValue = (next: string, preserveSelection = false): void => {
     lastAuto = null;
     const prevSel = preserveSelection ? readSel() : null;
-    renderMarkdownToOmniboxDom(doc, inp, next, { allowQuote: opts.allowQuote() });
+    if (next && isPlain()) { const p = doc.createElement('p'); p.textContent = next; inp.replaceChildren(p); }
+    else renderMarkdownToOmniboxDom(doc, inp, next, { allowQuote: opts.allowQuote() });
     syncEmptyAttr();
     const pos = prevSel ? Math.min(prevSel.start, next.length) : next.length;
     lastSel = { start: pos, end: prevSel ? Math.min(prevSel.end, next.length) : pos };
@@ -1108,9 +1111,22 @@ export function attachOmniboxMarkdownEditor(
     e.preventDefault();
     insertPlainText(e.dataTransfer?.getData('text/plain') ?? '');
   });
+  const stepHistory = (e: Event, redo: boolean): void => {
+    const snap = (redo ? redoStack : undoStack).pop();
+    if (!snap) return;
+    e.preventDefault();
+    const curSel = readSel();
+    (redo ? undoStack : redoStack).push({ md: currentMd(), start: curSel.start, end: curSel.end });
+    setValue(snap.md);
+    applySel(snap.start, snap.end);
+    notifyMutation();
+  };
   inp.addEventListener('beforeinput', (e) => {
-    if (e.inputType === 'insertFromDrop') e.preventDefault();
-    else if (e.inputType === 'deleteContentBackward' && e.cancelable && !disabled && !composing && !e.isComposing) handleBackspace(e);
+    const t = e.inputType;
+    if (t === 'insertFromDrop') e.preventDefault();
+    else if (!e.cancelable || e.defaultPrevented || disabled || composing) return;
+    else if (t === 'deleteContentBackward' && !e.isComposing) handleBackspace(e);
+    else if (t === 'historyUndo' || t === 'historyRedo') stepHistory(e, t === 'historyRedo');
   });
 
   // Live auto-formatting on user input (skipped during IME composition).
@@ -1130,7 +1146,7 @@ export function attachOmniboxMarkdownEditor(
     syncEmptyAttr();
 
     const sel = doc.defaultView?.getSelection();
-    if (isIns && sel && sel.rangeCount > 0 && sel.isCollapsed && inp.contains(sel.anchorNode)) {
+    if (isIns && !isPlain() && sel && sel.rangeCount > 0 && sel.isCollapsed && inp.contains(sel.anchorNode)) {
       const r = sel.getRangeAt(0);
       if (r.startContainer.nodeType === 3) {
         const tn = r.startContainer as Text;
@@ -1185,12 +1201,8 @@ export function attachOmniboxMarkdownEditor(
           }
         }
         // 2. Inline auto-trigger (suppressed inside <code>/<pre> and on leading /commands).
-        const isLeadingCommand =
-          block === inp.firstElementChild &&
-          block?.tagName === 'P' &&
-          (cleanText(block.textContent ?? '').startsWith('/') ||
-            (cleanText(block.textContent ?? '').startsWith('>') &&
-              !cleanText(block.textContent ?? '').startsWith('> ')));
+        const bt = block === inp.firstElementChild && block?.tagName === 'P' ? cleanText(block.textContent ?? '') : '';
+        const isLeadingCommand = bt.startsWith('/') || (bt.startsWith('>') && !bt.startsWith('> '));
         if (block && block.tagName !== 'PRE' && !inInline && !isLeadingCommand) {
           const before = tn.data.slice(0, off);
           const im = matchInlineMarkdownTrigger(before);
@@ -1367,6 +1379,17 @@ export function attachOmniboxMarkdownEditor(
       notifyMutation();
       return true;
     }
+    const del = block?.tagName !== 'PRE' ? opts.matchTokenDelete?.(r, currentMd(), readSel().start) : null;
+    if (del) {
+      e.preventDefault();
+      pushUndo();
+      const p = mdOffsetToDomPoint(inp, del.start);
+      r.setStart(p.node, p.offset);
+      r.deleteContents();
+      setDomCaret(doc, p.node, p.offset);
+      notifyMutation();
+      return true;
+    }
     return false;
   };
 
@@ -1375,18 +1398,10 @@ export function attachOmniboxMarkdownEditor(
     lastAuto = null;
     pushUndo();
     const sel = doc.defaultView?.getSelection();
-    if (!sel || sel.rangeCount === 0 || !inp.contains(sel.anchorNode)) {
-      const p = doc.createElement('p');
-      p.appendChild(makeSentinelBr(doc));
-      inp.appendChild(p);
-      setDomCaret(doc, p, 0);
-      notifyMutation();
-      return;
-    }
-    const r = sel.getRangeAt(0);
-    r.deleteContents();
-    const block = closestEditableBlock(inp, r.startContainer);
-    if (!block) {
+    const r = sel && sel.rangeCount > 0 && inp.contains(sel.anchorNode) ? sel.getRangeAt(0) : null;
+    r?.deleteContents();
+    const block = r ? closestEditableBlock(inp, r.startContainer) : null;
+    if (!r || !block) {
       const p = doc.createElement('p');
       p.appendChild(makeSentinelBr(doc));
       inp.appendChild(p);
@@ -1512,36 +1527,16 @@ export function attachOmniboxMarkdownEditor(
     const mod = opts.isMac() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
     if (mod && !e.altKey) {
       const k = e.key.toLowerCase();
-      if (k === 'z') {
-        const stack = e.shiftKey ? redoStack : undoStack;
-        const other = e.shiftKey ? undoStack : redoStack;
-        const snap = stack.pop();
-        if (snap) {
-          e.preventDefault();
-          const curSel = readSel();
-          other.push({ md: currentMd(), start: curSel.start, end: curSel.end });
-          setValue(snap.md);
-          applySel(snap.start, snap.end);
-          notifyMutation();
-        }
-        return;
-      }
+      if (k === 'z') { stepHistory(e, e.shiftKey); return; }
       if (!e.shiftKey && k === 'b') { e.preventDefault(); handleInlineShortcut('strong'); return; }
       if (!e.shiftKey && k === 'i') { e.preventDefault(); handleInlineShortcut('em'); return; }
       if (!e.shiftKey && k === 'e') { e.preventDefault(); handleInlineShortcut('code'); return; }
       if (e.shiftKey && k === 'x') { e.preventDefault(); handleInlineShortcut('s'); return; }
     }
-    if (e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
-      handleBackspace(e);
-      return;
-    }
-    if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      handleShiftEnter(e);
-      return;
-    }
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      lastAuto = null;
-    }
+    const plain = !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (plain && e.key === 'Backspace' && !e.defaultPrevented && !e.shiftKey) handleBackspace(e);
+    else if (plain && e.key === 'Enter' && e.shiftKey) handleShiftEnter(e);
+    else if (plain && e.key.length === 1) lastAuto = null;
   });
 
   return {

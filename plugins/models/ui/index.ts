@@ -1,6 +1,8 @@
 // Models & Quota UI entrypoint: registers `models.quota_pill`, `models.quota`, and `models.omnibox.models`
-// over `ui/core/widgets` + `ui/core/mount` with zero direct fetch/storage/globals (todo/WORKBENCH.md §§1.2, 2.2, 4).
+// over `ui/core/widgets` + `ui/core/mount` (HTTP mode uses `/api/quota/summary`, `/api/models/catalog`,
+// and on-demand `/api/usage/series`; test/offline mode supports injected `QuotaTransport` or `UiState`).
 
+import { type ImpClient, getDefaultImpClient } from '@imp/core/client';
 import type { JsonSchema } from '@imp/core/dispatch';
 import type { Capability, CapabilityManifest } from '@imp/core/doors';
 import type {
@@ -30,6 +32,7 @@ import {
   type QuotaSnapshot,
   type QuotaWindowId,
   type RoutingContext,
+  DEFAULT_QUOTA_WINDOW,
   evaluateQuotaRisk,
   hasSharedSlotDefault,
   isLegacyQuotaTab,
@@ -132,7 +135,8 @@ export const MODELS_QUOTA_PARAMS_SCHEMA: JsonSchema = Object.freeze({
     view: Object.freeze({ type: 'string' }),
     tab: Object.freeze({ type: 'string' }),
     scope: Object.freeze({ type: 'string' }),
-    window: Object.freeze({ type: 'string', enum: ['5m', '1h', '6h', '24h', '7d'] }),
+    // Accept arbitrary strings like tab/scope so unrecognized ?window= values normalize to 5m instead of failing mount.
+    window: Object.freeze({ type: 'string' }),
     status: Object.freeze({ type: 'string' }),
     focus: Object.freeze({ type: 'string' }),
     pool: Object.freeze({ type: 'string' }),
@@ -149,7 +153,7 @@ export const MODELS_QUOTA_PILL_MANIFEST: WidgetManifest = Object.freeze({
   icon: 'gauge',
   mode: 'module',
   slot: 'bottom-nav',
-  order: 10,
+  order: 50,
   capabilities: MODELS_QUOTA_PILL_CAPABILITIES,
 });
 
@@ -166,10 +170,116 @@ export const MODELS_QUOTA_VIEW_MANIFEST: WidgetManifest = Object.freeze({
   capabilities: MODELS_QUOTA_CAPABILITIES,
 });
 
+export interface QuotaBucketHistoryResult {
+  readonly samples: readonly Readonly<Record<string, unknown>>[];
+  readonly buckets: readonly Readonly<Record<string, unknown>>[];
+}
+
 export interface QuotaTransport {
   load(window: QuotaWindowId, signal: AbortSignal): Promise<QuotaDataInput>;
   refresh(signal: AbortSignal): Promise<void>;
   setDefaultModel?(modelId: string, signal: AbortSignal): Promise<void>;
+  loadBucketHistory?(
+    bucketKey: string,
+    window: QuotaWindowId,
+    signal: AbortSignal,
+  ): Promise<QuotaBucketHistoryResult>;
+}
+
+export interface HttpQuotaTransportOptions {
+  readonly client?: ImpClient;
+  readonly getStoreId?: () => string;
+  readonly getRouting?: () => JsonObject | undefined;
+}
+
+function withStoreQuery(path: string, extra: Readonly<Record<string, string>>, getStoreId?: () => string): string {
+  const sp = new URLSearchParams(extra);
+  const sid = getStoreId?.().trim() ?? '';
+  if (sid && sid !== 'default') sp.set('store_id', sid);
+  const qs = sp.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+async function fetchJsonChecked(
+  client: ImpClient,
+  url: string,
+  init: RequestInit,
+  label: string,
+): Promise<Record<string, unknown>> {
+  const data: unknown = await client.json<unknown>(url, init);
+  if (!isRecord(data)) throw new Error(`Invalid ${label} response payload`);
+  return data;
+}
+
+/** Creates an `ImpClient`-backed `QuotaTransport` over `/api/quota/summary`, `/api/models/catalog`, `/api/usage/series`, and `/api/models/refresh`. */
+export function createHttpQuotaTransport(opts: HttpQuotaTransportOptions = {}): QuotaTransport {
+  const fixedClient = opts.client ?? null;
+  const resolveClient = (): ImpClient => fixedClient ?? getDefaultImpClient();
+  return {
+    async load(window, signal) {
+      const cl = resolveClient();
+      const summaryUrl = withStoreQuery('/api/quota/summary', { window }, opts.getStoreId);
+      const catalogUrl = withStoreQuery(
+        '/api/models/catalog',
+        { include_unavailable: 'true' },
+        opts.getStoreId,
+      );
+      const [summary, catalog] = await Promise.all([
+        fetchJsonChecked(cl, summaryUrl, { cache: 'no-cache', signal }, 'GET /api/quota/summary'),
+        fetchJsonChecked(cl, catalogUrl, { cache: 'no-cache', signal }, 'GET /api/models/catalog'),
+      ]);
+      const buckets = Array.isArray(summary['quota_buckets'])
+        ? summary['quota_buckets'].filter((b): b is Record<string, unknown> => isRecord(b))
+        : [];
+      const models = Array.isArray(catalog['models'])
+        ? catalog['models'].filter((m): m is Record<string, unknown> => isRecord(m))
+        : [];
+      const baseRouting = extractRoutingFromRow(opts.getRouting?.());
+      const defaultModel =
+        (typeof summary['default_model'] === 'string' && summary['default_model'].trim()) ||
+        (typeof catalog['default_model'] === 'string' && catalog['default_model'].trim()) ||
+        baseRouting?.defaultModel ||
+        null;
+      return {
+        window,
+        buckets,
+        models,
+        samples: [],
+        usage: [],
+        routing: {
+          ...baseRouting,
+          defaultModel,
+        },
+      };
+    },
+    async loadBucketHistory(bucketKey, window, signal) {
+      const cl = resolveClient();
+      const url = withStoreQuery(
+        '/api/usage/series',
+        { window, bucket: bucketKey },
+        opts.getStoreId,
+      );
+      const data = await fetchJsonChecked(cl, url, { cache: 'no-cache', signal }, 'GET /api/usage/series');
+      return {
+        samples: Array.isArray(data['samples'])
+          ? data['samples'].filter((s): s is Record<string, unknown> => isRecord(s))
+          : [],
+        buckets: Array.isArray(data['quota_buckets'])
+          ? data['quota_buckets'].filter((b): b is Record<string, unknown> => isRecord(b))
+          : [],
+      };
+    },
+    async refresh(signal) {
+      const cl = resolveClient();
+      const url = withStoreQuery('/api/models/refresh', {}, opts.getStoreId);
+      await cl.json<unknown>(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+        signal,
+      });
+    },
+  };
 }
 
 export interface RegisterModelsWidgetsOptions {
@@ -177,6 +287,10 @@ export interface RegisterModelsWidgetsOptions {
   readonly tickMs?: number;
   readonly replace?: boolean;
   readonly signal?: AbortSignal;
+  readonly client?: ImpClient;
+  readonly quotaVersion?: ReadonlySignal<number>;
+  readonly catalogVersion?: ReadonlySignal<number>;
+  readonly getStoreId?: () => string;
   readonly omnibox?: ImpOmnibox | null;
   readonly registerOmniboxProvider?: (provider: OmniboxProvider, signal: AbortSignal) => void;
   readonly registerOmnibox?: boolean;
@@ -192,6 +306,10 @@ export interface RegisterModelsWidgetsOptions {
 /** Domain-free plugin widget host interface passed by any v2 shell (`ui/core/widgets.ts`). */
 export interface ModelsPluginWidgetHost {
   readonly signal: AbortSignal;
+  readonly client?: ImpClient;
+  readonly quotaVersion?: ReadonlySignal<number>;
+  readonly catalogVersion?: ReadonlySignal<number>;
+  readonly getStoreId?: () => string;
   readonly omnibox?: ImpOmnibox | null;
   readonly readOnly?: boolean;
   readonly routingVersion?: ReadonlySignal<number>;
@@ -250,7 +368,7 @@ export interface ModelsQuotaContributionOptions {
   readonly notify?: boolean;
 }
 
-/** Reactive chrome-slot indicator shape matching `todo/WORKBENCH.md` §2.2 for passive top-right `quota` slot. */
+/** Reactive chrome-slot indicator shape matching `specs/workbench.md` §2.2 for passive top-right `quota` slot. */
 export interface QuotaChromeIndicator {
   readonly severity: QuotaSeverity;
   readonly marker: QuotaSnapshot['pill']['marker'];
@@ -265,6 +383,8 @@ interface StateFeed {
   readonly window: Signal<QuotaWindowId>;
   setRefreshError(message: string): void;
   recompute(): QuotaSnapshot;
+  reloadNow?(): Promise<void>;
+  ensureBucketHistory?(bucketKey: string, window: QuotaWindowId): Promise<void>;
 }
 
 function safeQueryTable(
@@ -335,6 +455,311 @@ function extractRoutingFromRow(row: JsonObject | undefined): RoutingContext | un
   };
 }
 
+interface HttpQuotaFeedSource {
+  readonly window: Signal<QuotaWindowId>;
+  readonly buckets: Signal<readonly Record<string, unknown>[]>;
+  readonly models: Signal<readonly Record<string, unknown>[]>;
+  readonly historySamples: Signal<readonly Record<string, unknown>[]>;
+  readonly historyBuckets: Signal<readonly Record<string, unknown>[]>;
+  readonly defaultModel: Signal<string | null>;
+  readonly hasLoaded: Signal<boolean>;
+  readonly loading: Signal<boolean>;
+  readonly fetchError: Signal<string>;
+  reload(opts?: { readonly window?: QuotaWindowId; readonly includeCatalog?: boolean }): Promise<void>;
+  waitReady(signal?: AbortSignal): Promise<void>;
+  ensureBucketHistory(bucketKey: string, window: QuotaWindowId): Promise<void>;
+  retain(): () => void;
+}
+
+function createHttpQuotaFeedSource(opts: {
+  readonly client: ImpClient;
+  readonly getStoreId?: () => string;
+  readonly quotaVersion?: ReadonlySignal<number>;
+  readonly catalogVersion?: ReadonlySignal<number>;
+  readonly initialWindow?: QuotaWindowId;
+  readonly signal?: AbortSignal;
+}): HttpQuotaFeedSource {
+  const winSig = signal<QuotaWindowId>(opts.initialWindow ?? '24h');
+  const bucketsSig = signal<readonly Record<string, unknown>[]>([]);
+  const modelsSig = signal<readonly Record<string, unknown>[]>([]);
+  const historySamplesSig = signal<readonly Record<string, unknown>[]>([]);
+  const historyBucketsSig = signal<readonly Record<string, unknown>[]>([]);
+  const defaultModelSig = signal<string | null>(null);
+  const hasLoadedSig = signal<boolean>(false);
+  const loadingSig = signal<boolean>(true);
+  const fetchErrorSig = signal<string>('');
+
+  const historyByBucket = new Map<
+    string,
+    {
+      readonly key: string;
+      readonly samples: readonly Record<string, unknown>[];
+      readonly bucketRows: readonly Record<string, unknown>[];
+    }
+  >();
+  let refCount = 0;
+  let lifeAc: AbortController | null = null;
+  let stopWatch: (() => void) | null = null;
+  let loadSeq = 0;
+  let loadAc: AbortController | null = null;
+  let inFlightKey = '';
+  let inFlightPromise: Promise<void> | null = null;
+  let lastCatalogVersion = -1;
+  let lastQuotaVersion = -1;
+  let lastSummaryKey = '';
+
+  const rebuildHistorySignals = (): void => {
+    const samples: Record<string, unknown>[] = [];
+    const buckets: Record<string, unknown>[] = [];
+    for (const entry of historyByBucket.values()) {
+      for (const s of entry.samples) samples.push(s);
+      for (const b of entry.bucketRows) buckets.push(b);
+    }
+    batch(() => {
+      historySamplesSig.value = samples;
+      historyBucketsSig.value = buckets;
+    });
+  };
+
+  const runLoad = (req?: {
+    readonly window?: QuotaWindowId;
+    readonly includeCatalog?: boolean;
+    readonly force?: boolean;
+  }): Promise<void> => {
+    const win = req?.window ?? winSig.peek();
+    const qVer = opts.quotaVersion?.peek() ?? 0;
+    const cVer = opts.catalogVersion?.peek() ?? 0;
+    const wantCatalog =
+      req?.includeCatalog === true || !hasLoadedSig.peek() || cVer !== lastCatalogVersion;
+    const summaryKey = `${win}:${opts.getStoreId?.() ?? 'default'}`;
+    if (
+      !req?.force &&
+      hasLoadedSig.peek() &&
+      summaryKey === lastSummaryKey &&
+      qVer === lastQuotaVersion &&
+      !wantCatalog
+    ) {
+      return Promise.resolve();
+    }
+    const wantKey = `${summaryKey}:${qVer}:${cVer}:${wantCatalog ? 1 : 0}`;
+    if (!req?.force && inFlightPromise && inFlightKey === wantKey && loadAc && !loadAc.signal.aborted) {
+      return inFlightPromise;
+    }
+
+    const seq = ++loadSeq;
+    loadAc?.abort();
+    const ac = new AbortController();
+    loadAc = ac;
+    const parentSig = lifeAc?.signal ?? opts.signal;
+    const onParentAbort = (): void => ac.abort();
+    parentSig?.addEventListener('abort', onParentAbort, { once: true });
+
+    if (!hasLoadedSig.peek()) loadingSig.value = true;
+    const promise = (async () => {
+      try {
+        const summaryUrl = withStoreQuery('/api/quota/summary', { window: win }, opts.getStoreId);
+        const catalogUrl = withStoreQuery(
+          '/api/models/catalog',
+          { include_unavailable: 'true' },
+          opts.getStoreId,
+        );
+        const [summary, catalog] = await Promise.all([
+          fetchJsonChecked(
+            opts.client,
+            summaryUrl,
+            { cache: 'no-cache', signal: ac.signal },
+            'GET /api/quota/summary',
+          ),
+          wantCatalog
+            ? fetchJsonChecked(
+                opts.client,
+                catalogUrl,
+                { cache: 'no-cache', signal: ac.signal },
+                'GET /api/models/catalog',
+              )
+            : Promise.resolve(null),
+        ]);
+        if (seq !== loadSeq || ac.signal.aborted) return;
+        const nextBuckets = Array.isArray(summary['quota_buckets'])
+          ? summary['quota_buckets'].filter((b): b is Record<string, unknown> => isRecord(b))
+          : [];
+        const nextModels = catalog && Array.isArray(catalog['models'])
+          ? catalog['models'].filter((m): m is Record<string, unknown> => isRecord(m))
+          : modelsSig.peek();
+        const nextDefault =
+          (typeof summary['default_model'] === 'string' && summary['default_model'].trim()) ||
+          (catalog && typeof catalog['default_model'] === 'string' && catalog['default_model'].trim()) ||
+          null;
+        if (qVer !== lastQuotaVersion || req?.force) {
+          historyByBucket.clear();
+          rebuildHistorySignals();
+        }
+        lastSummaryKey = summaryKey;
+        lastQuotaVersion = qVer;
+        if (wantCatalog) lastCatalogVersion = cVer;
+        batch(() => {
+          bucketsSig.value = nextBuckets;
+          if (wantCatalog) modelsSig.value = nextModels;
+          defaultModelSig.value = nextDefault;
+          hasLoadedSig.value = true;
+          loadingSig.value = false;
+          fetchErrorSig.value = '';
+        });
+      } catch (err) {
+        if (!ac.signal.aborted && seq === loadSeq) {
+          batch(() => {
+            loadingSig.value = false;
+            fetchErrorSig.value = err instanceof Error ? err.message : String(err);
+          });
+        }
+      } finally {
+        parentSig?.removeEventListener('abort', onParentAbort);
+        if (seq === loadSeq) {
+          inFlightKey = '';
+          inFlightPromise = null;
+        }
+      }
+    })();
+    inFlightKey = wantKey;
+    inFlightPromise = promise;
+    return promise;
+  };
+
+  const ensureBucketHistory = async (bucketKey: string, win: QuotaWindowId): Promise<void> => {
+    const clean = bucketKey.trim();
+    if (!clean) return;
+    const qVer = opts.quotaVersion?.peek() ?? 0;
+    const cacheKey = `${clean}\0${win}\0${qVer}`;
+    if (historyByBucket.get(clean)?.key === cacheKey) return;
+    const sig = lifeAc?.signal;
+    try {
+      const url = withStoreQuery(
+        '/api/usage/series',
+        { window: win, bucket: clean },
+        opts.getStoreId,
+      );
+      const data = await fetchJsonChecked(
+        opts.client,
+        url,
+        { cache: 'no-cache', ...(sig ? { signal: sig } : {}) },
+        'GET /api/usage/series',
+      );
+      if (sig?.aborted) return;
+      const samples = Array.isArray(data['samples'])
+        ? data['samples'].filter((s): s is Record<string, unknown> => isRecord(s))
+        : [];
+      const bucketRows = Array.isArray(data['quota_buckets'])
+        ? data['quota_buckets'].filter((b): b is Record<string, unknown> => isRecord(b))
+        : [];
+      historyByBucket.set(clean, { key: cacheKey, samples, bucketRows });
+      rebuildHistorySignals();
+    } catch {
+      // Non-fatal: drawer still renders without trend chart if history endpoint fails.
+    }
+  };
+
+  const retain = (): (() => void) => {
+    refCount += 1;
+    if (refCount === 1) {
+      lifeAc = new AbortController();
+      stopWatch = effect(() => {
+        const win = winSig.value;
+        void opts.quotaVersion?.value;
+        void opts.catalogVersion?.value;
+        void runLoad({ window: win });
+      });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      refCount = Math.max(0, refCount - 1);
+      if (refCount === 0) {
+        stopWatch?.();
+        stopWatch = null;
+        loadAc?.abort();
+        loadAc = null;
+        lifeAc?.abort();
+        lifeAc = null;
+      }
+    };
+  };
+
+  const waitReady = (signal?: AbortSignal): Promise<void> => {
+    if (hasLoadedSig.peek() || signal?.aborted) return Promise.resolve();
+    const p = inFlightPromise ?? runLoad({ window: winSig.peek() });
+    if (!signal) return p;
+    return new Promise<void>((resolve) => {
+      const onAbort = (): void => resolve();
+      signal.addEventListener('abort', onAbort, { once: true });
+      void p.finally(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      });
+    });
+  };
+
+  return {
+    window: winSig,
+    buckets: bucketsSig,
+    models: modelsSig,
+    historySamples: historySamplesSig,
+    historyBuckets: historyBucketsSig,
+    defaultModel: defaultModelSig,
+    hasLoaded: hasLoadedSig,
+    loading: loadingSig,
+    fetchError: fetchErrorSig,
+    reload: (r) => runLoad({ ...r, force: true }),
+    waitReady,
+    ensureBucketHistory,
+    retain,
+  };
+}
+
+export function mergeBucketHistoryDetails(
+  summaryBucket: Readonly<Record<string, unknown>>,
+  historyBucket: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const sMeta = isRecord(summaryBucket['meta']) ? summaryBucket['meta'] : {};
+  const hMeta = isRecord(historyBucket['meta']) ? historyBucket['meta'] : {};
+  const nextMeta: Record<string, unknown> = { ...sMeta };
+  for (const key of [
+    'source_links',
+    'sourceLinks',
+    'surface_aggregate_totals',
+    'how_usage_affects_quota',
+    'mechanics',
+    'top_models',
+    'aggregate_samples',
+    'slot_telemetry',
+    'guardrail_bounds',
+  ] as const) {
+    if (key in hMeta && hMeta[key] !== undefined) nextMeta[key] = hMeta[key];
+  }
+  const sGuard = isRecord(sMeta['guardrail']) ? sMeta['guardrail'] : null;
+  const hGuard = isRecord(hMeta['guardrail']) ? hMeta['guardrail'] : null;
+  if (hGuard) {
+    const mergedGuard: Record<string, unknown> = { ...(sGuard ?? {}) };
+    if ('series24h' in hGuard && hGuard['series24h'] !== undefined) mergedGuard['series24h'] = hGuard['series24h'];
+    if ('sourceLinks' in hGuard && hGuard['sourceLinks'] !== undefined) mergedGuard['sourceLinks'] = hGuard['sourceLinks'];
+    if ('source_links' in hGuard && hGuard['source_links'] !== undefined) mergedGuard['source_links'] = hGuard['source_links'];
+    if (isRecord(hGuard['windows'])) {
+      mergedGuard['windows'] = {
+        ...(isRecord(sGuard?.['windows']) ? sGuard['windows'] : {}),
+        ...hGuard['windows'],
+      };
+    }
+    nextMeta['guardrail'] = mergedGuard;
+  }
+  return {
+    ...summaryBucket,
+    ...('source_links' in historyBucket && historyBucket['source_links'] !== undefined
+      ? { source_links: historyBucket['source_links'] }
+      : {}),
+    meta: nextMeta,
+  };
+}
+
 function createStateFeed(
   state: UiState,
   lifeSignal: AbortSignal,
@@ -344,11 +769,23 @@ function createStateFeed(
     readonly initialWindow?: QuotaWindowId;
     readonly getRouting?: () => JsonObject | undefined;
     readonly routingVersion?: ReadonlySignal<number>;
+    readonly httpSource?: HttpQuotaFeedSource | null;
+    readonly syncHttpWindow?: boolean;
   },
 ): StateFeed {
-  const winSig = signal<QuotaWindowId>(opts.initialWindow ?? '24h');
+  const normInitial = normalizeWindowId(opts.initialWindow);
+  const http = opts.httpSource ?? null;
+  const syncHttpWin = opts.syncHttpWindow !== false;
+  if (http && syncHttpWin && opts.initialWindow && http.window.peek() !== normInitial) {
+    http.window.value = normInitial;
+  }
+  const releaseHttp = http ? http.retain() : null;
+  if (releaseHttp) {
+    lifeSignal.addEventListener('abort', releaseHttp, { once: true });
+  }
+  const winSig = http && syncHttpWin ? http.window : signal<QuotaWindowId>(normInitial);
   const snapSig = signal<QuotaSnapshot>(evaluateQuotaRisk({}, { nowMs: opts.now(), window: winSig.value }));
-  const loadingSig = signal<boolean>(false);
+  const loadingSig = signal<boolean>(http ? http.loading.peek() : false);
   const errorSig = signal<string>('');
   let refreshErr = '';
   let refreshErrSampleMs: number | null = null;
@@ -359,9 +796,9 @@ function createStateFeed(
     orderBy: [{ col: 'ts_ms', dir: 'desc' }],
     limit: 2000,
   };
-  const qBuckets = safeQueryTable(state, 'quota_buckets', lifeSignal);
-  const qModels = safeQueryTable(state, 'models', lifeSignal);
-  const qSamples = safeQueryTable(state, 'quota_samples', lifeSignal, newestTs);
+  const qBuckets = http ? () => null : safeQueryTable(state, 'quota_buckets', lifeSignal);
+  const qModels = http ? () => null : safeQueryTable(state, 'models', lifeSignal);
+  const qSamples = http ? () => null : safeQueryTable(state, 'quota_samples', lifeSignal, newestTs);
   const qUsage = safeQueryTable(state, 'usage', lifeSignal, newestTs);
   const qAgents = safeQueryTable(state, 'agents', lifeSignal);
   let qAgentNodes: () => QueryResult | null = () => null;
@@ -419,30 +856,65 @@ function createStateFeed(
     const anRes = qAgentNodes();
     const cfg = readConfig() ?? opts.getRouting?.();
 
-    const buckets = bRes?.items ?? [];
-    const models = mRes?.items ?? [];
-    const hasRows = buckets.length > 0 || models.length > 0;
-    const syncPhase = hasRows ? undefined : syncPhaseSig.value;
-    const isLoading =
-      (!hasRows &&
-        (bRes?.completeness === 'loading' ||
-          mRes?.completeness === 'loading' ||
-          syncPhase === 'hydrating' ||
-          syncPhase === 'connecting')) ||
-      (buckets.length === 0 && bRes?.completeness === 'loading');
-
+    let buckets: readonly Readonly<Record<string, unknown>>[];
+    let models: readonly Readonly<Record<string, unknown>>[];
+    let samples: readonly Readonly<Record<string, unknown>>[];
+    let usage: readonly Readonly<Record<string, unknown>>[];
+    let isLoading: boolean;
     let syncErr = '';
-    if (
-      !hasRows &&
-      !isLoading &&
-      (syncPhase === 'offline' || syncPhase === 'error' || syncPhase === 'paused_auth')
-    ) {
-      syncErr =
-        syncPhase === 'offline'
-          ? 'Store connection is offline. Reconnect or retry to load quota telemetry.'
-          : syncPhase === 'paused_auth'
-            ? 'Authentication required to load quota telemetry.'
-            : 'Unable to sync quota telemetry from Store.';
+
+    if (http) {
+      const summaryBuckets = http.buckets.value;
+      const histBuckets = http.historyBuckets.value;
+      if (histBuckets.length > 0) {
+        const byKey = new Map<string, Readonly<Record<string, unknown>>>();
+        for (const hb of histBuckets) {
+          const k = typeof hb['bucket_key'] === 'string' ? hb['bucket_key'] : '';
+          if (k) byKey.set(k, hb);
+        }
+        buckets = summaryBuckets.map((sb) => {
+          const k = typeof sb['bucket_key'] === 'string' ? sb['bucket_key'] : '';
+          const hb = k ? byKey.get(k) : undefined;
+          return hb ? mergeBucketHistoryDetails(sb, hb) : sb;
+        });
+      } else {
+        buckets = summaryBuckets;
+      }
+      models = http.models.value;
+      samples = http.historySamples.value;
+      usage = uRes?.items ?? [];
+      isLoading = http.loading.value && !http.hasLoaded.value;
+      const httpErr = http.fetchError.value;
+      if (httpErr && !isLoading) {
+        syncErr = httpErr;
+      }
+    } else {
+      buckets = bRes?.items ?? [];
+      models = mRes?.items ?? [];
+      samples = sRes?.items ?? [];
+      usage = uRes?.items ?? [];
+      const hasRows = buckets.length > 0 || models.length > 0;
+      const syncPhase = buckets.length > 0 ? undefined : syncPhaseSig.value;
+      const syncFailed =
+        syncPhase === 'offline' || syncPhase === 'error' || syncPhase === 'paused_auth';
+      const isPending = (r: QueryResult | null): boolean =>
+        r?.completeness === 'loading' || (r?.completeness === 'partial-cache' && !syncFailed);
+      isLoading =
+        (!hasRows &&
+          (isPending(bRes) ||
+            isPending(mRes) ||
+            syncPhase === 'hydrating' ||
+            syncPhase === 'connecting')) ||
+        (buckets.length === 0 && isPending(bRes));
+
+      if (!hasRows && !isLoading && syncFailed) {
+        syncErr =
+          syncPhase === 'offline'
+            ? 'Store connection is offline. Reconnect or retry to load quota telemetry.'
+            : syncPhase === 'paused_auth'
+              ? 'Authentication required to load quota telemetry.'
+              : 'Unable to sync quota telemetry from Store.';
+      }
     }
 
     const mergedAgents: JsonObject[] = [...(aRes?.items ?? [])];
@@ -454,21 +926,35 @@ function createStateFeed(
       }
       for (const rawNode of anRes.items) {
         const rawId = typeof rawNode['id'] === 'string' ? rawNode['id'] : '';
+        if (rawId.startsWith('human:')) continue;
+        const tags = Array.isArray(rawNode['tags']) ? rawNode['tags'] : undefined;
+        if (tags?.includes('human')) continue;
         const cleanId = rawId.replace(/^agent:/, '');
         if (!cleanId || seenAgentIds.has(cleanId)) continue;
         const body = isRecord(rawNode['body']) ? (rawNode['body'] as JsonObject) : rawNode;
         seenAgentIds.add(cleanId);
-        mergedAgents.push({ ...body, id: cleanId });
+        mergedAgents.push(tags ? { ...body, id: cleanId, tags } : { ...body, id: cleanId });
       }
     }
 
-    const routing = extractRoutingFromRow(cfg);
+    const baseRouting = extractRoutingFromRow(cfg);
+    const httpDefault = http?.defaultModel.value ?? null;
+    const routing: RoutingContext | undefined =
+      baseRouting || httpDefault
+        ? {
+            fallbacks: baseRouting?.fallbacks ?? [],
+            disabledProviders: baseRouting?.disabledProviders ?? [],
+            ...baseRouting,
+            defaultModel: baseRouting?.defaultModel ?? httpDefault,
+          }
+        : undefined;
+
     const next = evaluateQuotaRisk(
       {
         buckets,
         models,
-        samples: sRes?.items ?? [],
-        usage: uRes?.items ?? [],
+        samples,
+        usage,
         agents: mergedAgents,
         ...(routing ? { routing } : {}),
       },
@@ -515,6 +1001,13 @@ function createStateFeed(
     window: winSig,
     setRefreshError,
     recompute: compute,
+    ...(http
+      ? {
+          reloadNow: () => http.reload({ window: winSig.peek(), includeCatalog: true }),
+          ensureBucketHistory: (bucketKey: string, window: QuotaWindowId) =>
+            http.ensureBucketHistory(bucketKey, window),
+        }
+      : {}),
   };
 }
 
@@ -541,7 +1034,7 @@ function buildQuotaNavDetail(opts: {
   const params: Record<string, string> = { view: 'quota' };
   if (opts.scope === 'models') params['tab'] = 'models';
   else if (opts.scope === 'shared-slot') params['tab'] = 'slots';
-  if (opts.window && opts.window !== '24h') params['window'] = opts.window;
+  if (opts.window && opts.window !== DEFAULT_QUOTA_WINDOW) params['window'] = opts.window;
   if (opts.q) params['q'] = opts.q;
   if (opts.focus) params['focus'] = opts.focus;
   if (opts.model) params['model'] = opts.model;
@@ -641,7 +1134,7 @@ function newestTelemetryStamp(snap: QuotaSnapshot): number {
 async function runDispatchRefresh(
   ctx: Pick<WidgetContext, 'dispatch' | 'signal'> & { readonly state?: UiState },
   refreshing: Signal<boolean>,
-  feed: Pick<StateFeed, 'snapshot' | 'setRefreshError' | 'recompute'>,
+  feed: Pick<StateFeed, 'snapshot' | 'setRefreshError' | 'recompute' | 'reloadNow'>,
   opts: RegisterModelsWidgetsOptions | undefined,
 ): Promise<void> {
   if (refreshing.value || ctx.signal.aborted) return;
@@ -666,6 +1159,9 @@ async function runDispatchRefresh(
           warnings = rawWarnings.filter((w): w is string => typeof w === 'string' && w.trim().length > 0);
         }
       }
+    }
+    if (!ctx.signal.aborted && feed.reloadNow) {
+      await feed.reloadNow();
     }
     if (!ctx.signal.aborted) {
       const next = feed.recompute();
@@ -791,7 +1287,7 @@ function registerOmniboxOnMount(
 
 /**
  * Standard domain-free v2 plugin UI entrypoint invoked by any `ui/core/widgets.ts` shell host
- * (zero cross-plugin imports; `todo/WORKBENCH.md` §§1.2, 2.2, 4).
+ * (zero cross-plugin imports; `specs/workbench.md` §§1.2, 2.2, 4).
  */
 export function registerWidgets(registry: WidgetRegistry, host?: ModelsPluginWidgetHost): void {
   const getRouting = host?.getSetting
@@ -803,6 +1299,10 @@ export function registerWidgets(registry: WidgetRegistry, host?: ModelsPluginWid
   registerModelsWidgets(registry, {
     replace: true,
     ...(host?.signal ? { signal: host.signal } : {}),
+    ...(host?.client ? { client: host.client } : {}),
+    ...(host?.quotaVersion ? { quotaVersion: host.quotaVersion } : {}),
+    ...(host?.catalogVersion ? { catalogVersion: host.catalogVersion } : {}),
+    ...(host?.getStoreId ? { getStoreId: host.getStoreId } : {}),
     ...(host?.omnibox !== undefined ? { omnibox: host.omnibox } : {}),
     ...(host?.readOnly !== undefined ? { readOnly: host.readOnly } : {}),
     ...(host?.registerOmniboxProvider ? { registerOmniboxProvider: host.registerOmniboxProvider } : {}),
@@ -831,7 +1331,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: ModelsPluginWid
     id: 'quota',
     widgetId: MODELS_QUOTA_PILL_ID,
     slot: 'bottom-nav',
-    order: 10,
+    order: 50,
     icon: 'gauge',
     ariaLabel: 'Quota',
     viewId: 'quota',
@@ -845,6 +1345,18 @@ export function registerWidgets(registry: WidgetRegistry, host?: ModelsPluginWid
 export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterModelsWidgetsOptions): void {
   const now = opts?.now ?? Date.now;
   const tickMs = opts?.tickMs ?? MODELS_QUOTA_TICK_MS;
+  const httpSource = opts?.client
+    ? createHttpQuotaFeedSource({
+        client: opts.client,
+        ...(opts.getStoreId ? { getStoreId: opts.getStoreId } : {}),
+        ...(opts.quotaVersion ? { quotaVersion: opts.quotaVersion } : {}),
+        ...(opts.catalogVersion ? { catalogVersion: opts.catalogVersion } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      })
+    : null;
+  if (httpSource && !opts?.signal?.aborted) {
+    void httpSource.reload();
+  }
   const regShared = {
     trust: 'first-party' as const,
     ...(opts?.replace !== undefined ? { replace: opts.replace } : {}),
@@ -854,21 +1366,28 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
   registry.register(MODELS_QUOTA_PILL_MANIFEST, {
     ...regShared,
     slot: 'bottom-nav',
-    order: 10,
+    order: 50,
     factory(root, ctx) {
       defineModelsQuotaPill();
-      const initWin = parseQuotaParams(ctx.params.value).window;
+      // Keep the quota dial feed pinned to trailing 5m regardless of the active route `window`.
       const feed = createStateFeed(ctx.state, ctx.signal, {
         now,
         tickMs,
-        ...(initWin ? { initialWindow: initWin } : {}),
+        initialWindow: '5m',
+        syncHttpWindow: false,
         ...(opts?.getRouting ? { getRouting: opts.getRouting } : {}),
         ...(opts?.routingVersion ? { routingVersion: opts.routingVersion } : {}),
+        httpSource,
       });
-      const unsubParams = ctx.params.subscribe((params) => {
-        const nextWin = parseQuotaParams(params).window ?? '24h';
-        if (nextWin !== feed.window.value) feed.window.value = nextWin;
-      });
+      const reloadAndRecompute = (): void => {
+        if (feed.reloadNow) {
+          void feed.reloadNow().then(() => {
+            if (!ctx.signal.aborted) feed.recompute();
+          });
+        } else {
+          feed.recompute();
+        }
+      };
       const refreshing = signal(false);
       const taint = watchRootTaint(root, Boolean(opts?.readOnly), ctx.signal);
 
@@ -882,7 +1401,6 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
       ctx.signal.addEventListener(
         'abort',
         () => {
-          unsubParams();
           stop();
           pill.closePopover();
           root.replaceChildren();
@@ -892,6 +1410,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
 
       const pillProvider = createModelsOmniboxProvider(() => feed.snapshot.value, {
         isReadOnly: taint.isReadOnly,
+        ...(httpSource ? { waitReady: (sig) => httpSource.waitReady(sig) } : {}),
         onSelectModel: (id) => {
           if (!taint.isReadOnly()) {
             runDefaultModelChangeSafely(
@@ -899,7 +1418,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
               feed.snapshot.value.defaultModel,
               ctx,
               opts,
-              feed.recompute,
+              reloadAndRecompute,
               false,
               taint.forceTaintClamp,
             );
@@ -955,7 +1474,17 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         ...(initRoute.window ? { initialWindow: initRoute.window } : {}),
         ...(opts?.getRouting ? { getRouting: opts.getRouting } : {}),
         ...(opts?.routingVersion ? { routingVersion: opts.routingVersion } : {}),
+        httpSource,
       });
+      const reloadAndRecompute = (): void => {
+        if (feed.reloadNow) {
+          void feed.reloadNow().then(() => {
+            if (!ctx.signal.aborted) feed.recompute();
+          });
+        } else {
+          feed.recompute();
+        }
+      };
       const refreshing = signal(false);
 
       const view = root.ownerDocument.createElement(IMP_MODELS_QUOTA_VIEW_TAG) as ImpModelsQuotaView;
@@ -1010,6 +1539,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         }
       });
 
+      let activeBucketKey: string | null = initRoute.pool ?? null;
       const applyParams = (params: JsonObject): void => {
         const route = parseQuotaParams(params);
         explicitRouteScope = route.scope;
@@ -1020,10 +1550,15 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         userSelectedScope = route.scope !== undefined;
         appliedSlotDefault = route.scope === undefined && !routeHasFilterOrFocus && hasSharedSlotDefault(snap);
         appliedModelsDefault = route.scope === undefined && !routeHasFilterOrFocus && nextScope === 'models';
-        if (route.window && route.window !== feed.window.value) feed.window.value = route.window;
+        const nextWindow = route.window ?? DEFAULT_QUOTA_WINDOW;
+        if (nextWindow !== feed.window.value) feed.window.value = nextWindow;
+        if (route.pool) {
+          activeBucketKey = route.pool;
+          void feed.ensureBucketHistory?.(route.pool, nextWindow);
+        }
         view.applyRoute({
           scope: nextScope,
-          window: route.window ?? feed.window.value,
+          window: nextWindow,
           query: route.query ?? '',
           ...(route.pool ? { pool: route.pool } : {}),
           ...(route.model ? { model: route.model } : {}),
@@ -1157,7 +1692,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
                 feed.snapshot.value.defaultModel,
                 ctx,
                 opts,
-                feed.recompute,
+                reloadAndRecompute,
                 false,
                 taint.forceTaintClamp,
               );
@@ -1171,6 +1706,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
 
       const provider = createModelsOmniboxProvider(() => feed.snapshot.value, {
         isReadOnly: taint.isReadOnly,
+        ...(httpSource ? { waitReady: (sig) => httpSource.waitReady(sig) } : {}),
         onSelectModel: (id) => {
           if (!taint.isReadOnly()) {
             runDefaultModelChangeSafely(
@@ -1178,7 +1714,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
               feed.snapshot.value.defaultModel,
               ctx,
               opts,
-              feed.recompute,
+              reloadAndRecompute,
               false,
               taint.forceTaintClamp,
             );
@@ -1214,9 +1750,24 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         { signal: ctx.signal },
       );
       view.addEventListener(
+        'imp-quota-inspect',
+        (ev) => {
+          const d = (ev as CustomEvent<{ readonly bucketKey: string; readonly window: QuotaWindowId }>).detail;
+          if (d?.bucketKey) {
+            activeBucketKey = d.bucketKey;
+            void feed.ensureBucketHistory?.(d.bucketKey, d.window ?? feed.window.value);
+          }
+        },
+        { signal: ctx.signal },
+      );
+      view.addEventListener(
         'imp-quota-window-change',
         (ev) => {
-          feed.window.value = normalizeWindowId((ev as CustomEvent<QuotaWindowChangeDetail>).detail.window);
+          const nextWin = normalizeWindowId((ev as CustomEvent<QuotaWindowChangeDetail>).detail.window);
+          feed.window.value = nextWin;
+          if (view.dataset['detailOpen'] === 'true' && activeBucketKey) {
+            void feed.ensureBucketHistory?.(activeBucketKey, nextWin);
+          }
         },
         { signal: ctx.signal },
       );
@@ -1235,7 +1786,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
             d.previousModelId,
             ctx,
             opts,
-            feed.recompute,
+            reloadAndRecompute,
             false,
             taint.forceTaintClamp,
           );
@@ -1260,7 +1811,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
 /** Standalone controller backed by an injected `QuotaTransport` (for isolated embedding and unit tests). */
 export function createModelsQuotaController(opts: ModelsQuotaControllerOptions): ModelsQuotaController {
   const now = opts.now ?? Date.now;
-  const winSig = signal<QuotaWindowId>(opts.initialWindow ?? '24h');
+  const winSig = signal<QuotaWindowId>(normalizeWindowId(opts.initialWindow));
   const snapSig = signal<QuotaSnapshot>(evaluateQuotaRisk({}, { nowMs: now(), window: winSig.value }));
   const loadingSig = signal<boolean>(true);
   const refreshingSig = signal<boolean>(false);
@@ -1276,7 +1827,7 @@ export function createModelsQuotaController(opts: ModelsQuotaControllerOptions):
 
   const reload = async (nextWin?: QuotaWindowId): Promise<QuotaSnapshot> => {
     if (lifeAc.signal.aborted) return snapSig.value;
-    const win = nextWin ?? winSig.value;
+    const win = nextWin !== undefined ? normalizeWindowId(nextWin) : winSig.value;
     winSig.value = win;
     const seq = ++loadSeq;
     loadAc?.abort();
@@ -1407,11 +1958,18 @@ export function createModelsQuotaController(opts: ModelsQuotaControllerOptions):
 
   const bindView = (view: ImpModelsQuotaView, signal: AbortSignal): void => {
     const stop = effect(() => {
-      view.loading = loadingSig.value;
+      const snap = snapSig.value;
+      const isLoading = loadingSig.value;
       view.refreshing = refreshingSig.value;
       view.error = errorSig.value;
       view.window = winSig.value;
-      view.snapshot = snapSig.value;
+      if (isLoading) {
+        view.loading = true;
+        view.snapshot = snap;
+      } else {
+        view.snapshot = snap;
+        view.loading = false;
+      }
     });
     signal.addEventListener('abort', stop, { once: true });
     view.addEventListener('imp-quota-refresh', () => void refresh(), { signal });
@@ -1549,11 +2107,18 @@ export function createModelsQuotaContribution(opts?: ModelsQuotaContributionOpti
           });
         }
         const stop = effect(() => {
-          view.loading = feed.loading.value;
+          const snap = feed.snapshot.value;
+          const isLoading = feed.loading.value;
           view.refreshing = refreshing.value;
           view.error = feed.error.value;
           view.window = feed.window.value;
-          view.snapshot = feed.snapshot.value;
+          if (isLoading) {
+            view.loading = true;
+            view.snapshot = snap;
+          } else {
+            view.snapshot = snap;
+            view.loading = false;
+          }
         });
         view.addEventListener(
           'imp-quota-refresh',

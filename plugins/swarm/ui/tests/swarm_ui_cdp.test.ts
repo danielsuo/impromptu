@@ -207,7 +207,7 @@ function buildHostHtml(origin: string): string {
     .sort()
     .map((k) => `  <link rel="stylesheet" href="${uiBase}/${k.slice(3)}">`)
     .join('\n');
-  const swCss = ['feed.css', 'thread.css', 'activity_preview.css', 'reactions.css', 'agents_pet.css', 'agents.css']
+  const swCss = ['feed.css', 'thread.css', 'activity_preview.css', 'provenance.css', 'reactions.css', 'agents_pet.css', 'agents.css']
     .map((c) => `  <link rel="stylesheet" href="${swBase}/${c}">`)
     .join('\n');
   return `<!doctype html>
@@ -219,6 +219,7 @@ function buildHostHtml(origin: string): string {
   <link rel="stylesheet" href="${uiBase}/theme.css">
   <link rel="stylesheet" href="/theme/themes/warm-paper.css">
   <link rel="stylesheet" href="/theme/themes/terminal.css">
+  <link rel="stylesheet" href="/theme/themes/terminal-one-dark.css">
   <link rel="stylesheet" href="${uiBase}/boot.css">
 ${compCss}
 ${swCss}
@@ -406,6 +407,8 @@ ${swCss}
           return failed;
         }
         if (offlineMode) {
+          const existing = outboxSig.peek().find((e) => e.clientOpId === clientOpId);
+          if (existing) return existing;
           outboxSig.value = [...outboxSig.peek(), entry];
           return entry;
         }
@@ -502,7 +505,7 @@ ${swCss}
           });
         },
         mutate: (tx) => enqueueImpl(tx.ops, tx.clientOpId, tx.door),
-        enqueue: (ops, clientOpId) => enqueueImpl(ops, clientOpId, 'two-way'),
+        enqueue: (tx) => enqueueImpl(tx.ops, tx.clientOpId, tx.door),
         retryOutbox: (id) => pendingObj.retry(id),
         discardOutbox: (id) => pendingObj.discard(id),
         async flushOfflineWithEcho({ reassignSecondId = false } = {}) {
@@ -728,7 +731,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         }
         if (path === '/favicon.ico') { res.writeHead(204); res.end(); return; }
         if (path === '/probe') { probeHits++; res.writeHead(200, { 'content-type': 'text/plain' }); res.end('probe'); return; }
-        if (path === '/theme/themes/warm-paper.css' || path === '/theme/themes/terminal.css') {
+        if (path === '/theme/themes/warm-paper.css' || path === '/theme/themes/terminal.css' || path === '/theme/themes/terminal-one-dark.css') {
           res.writeHead(200, { 'content-type': MIME['.css'], 'access-control-allow-origin': '*' });
           res.end(readFileSync(join(UI_DIR, path.slice(1))));
           return;
@@ -831,6 +834,11 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
             updated_role_model: true, updated_pool_model: true, updated_legacy_default: false,
             pool: updated, snapshot: { store_id: 'default', ...mockRolePools },
           }));
+          return;
+        }
+        if (path === '/api/agents' && req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ store_id: 'default', agents: [...mockAgents.values()], roles: [], agent_types: [] }));
           return;
         }
         if (path === '/api/agents' && req.method === 'POST') {
@@ -2442,13 +2450,16 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       const handledRestoreText = restoredDrafts[0] ?? '';
       const handledRestoreClearedFailed = !findActionBtn('restore-draft');
 
-      // 4. After self root sends with epoch-ms created_at, a new server message with monotonic seq=3 is STILL detected unread!
+      // 4. After self root sends with epoch-ms created_at, a new server message with monotonic seq=3 arriving while hidden is STILL detected unread!
+      feedHost.hidden = true;
       await base.commit({
         storeId: 'default',
         clientOpId: 'srv-seq-3',
         preconditions: [],
         ops: [{ PutNode: { id: 'msg-3', tags: ['message'], body: { seq: 3, author: 'agent:worker1', body: 'Fresh server msg seq 3', created_at: Date.now() } } }],
       }, ac.signal);
+      await wait(60);
+      feedHost.hidden = false;
       await wait(60);
       const unreadDivider = feedHost.querySelector('.imp-feed-unread, [data-unread-divider], [part="unread"]');
       const unreadAfterSelfSendAndSeq4 = unreadDivider ? 1 : 0;
@@ -4732,6 +4743,334 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
     assert.equal(await cdp!.eval<boolean>('Boolean(document.querySelector(".swarm-rx-picker"))'), false, 'unmount closes open picker');
   });
 
+  it('9b. task-79: separates row long-press from text/author/interactive targets (443x862) & reveals zero-reflow row action toolbar (1440x900)', async () => {
+    const shotDir = process.env['RX_SHOT_DIR']?.trim() || '';
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      const r = await cdp!.send('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(String(r['data'] ?? ''), 'base64'));
+    };
+    const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+    let pid = 900;
+    const emitPtr = async (type: string, x: number, y: number, id: number, primary = true): Promise<string> =>
+      cdp!.eval<string>(`(() => {
+        const el = document.elementFromPoint(${x}, ${y}) || document.body;
+        el.dispatchEvent(new PointerEvent(${JSON.stringify(type)}, {
+          bubbles: true, cancelable: true, isPrimary: ${primary},
+          button: 0, buttons: ${type === 'pointerup' || type === 'pointercancel' ? 0 : 1},
+          pointerId: ${id}, pointerType: 'touch', clientX: ${x}, clientY: ${y},
+        }));
+        return el.tagName + '.' + (el.className || '');
+      })()`);
+
+    await setViewport(cdp!, 443, 862, true);
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+
+    const pts = await cdp!.eval<{
+      rowActionsDisplay: string;
+      entrySelect: string;
+      mdSelect: string;
+      blocked: Record<string, { x: number; y: number }>;
+      open: Record<string, { x: number; y: number }>;
+      overflow: number;
+    }>(`(async () => {
+      const { createHarness } = window.__w4;
+      window.history.replaceState({}, '', '/');
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      stage.style.cssText = 'display:flex;block-size:calc(100dvh - 36px);inline-size:100%;overflow:hidden;background:var(--imp-surface-2);';
+      const now = Date.now();
+      const nodes = [
+        { id: 't79-1', version: 1, updated_at: now - 30_000, owner: 'agent:lead', deleted: false, tags: ['message'], body: {
+          seq: 1, author: 'agent:lead',
+          body: 'Hi\\n\\nPing @worker1 and [docs](https://example.com) with \`code\`\\n\\n- Item\\n\\n\`\`\`ts\\nconst x = 1;\\n\`\`\`',
+          attachments: [{ blobId: 'b1', name: 'note.txt', mime: 'text/plain', size: 12 }],
+          created_at: now - 30_000,
+        } },
+        { id: 't79-2', version: 1, updated_at: now - 20_000, owner: 'agent:lead', deleted: false, tags: ['message'], body: { seq: 2, author: 'agent:lead', body: 'Second note', created_at: now - 20_000 } },
+        { id: 't79-3', version: 1, updated_at: now - 15_000, owner: 'agent:lead', deleted: false, tags: ['message'], body: { seq: 3, author: 'agent:lead', body: 'Compact note', created_at: now - 15_000 } },
+        { id: 't79-r1', version: 1, updated_at: now - 10_000, owner: 'agent:worker1', deleted: false, tags: ['message'], body: { seq: 4, author: 'agent:worker1', body: 'Ok', created_at: now - 10_000 } },
+      ];
+      const edges = [{ src: 't79-r1', kind: 'reply_to', dst: 't79-1', created_at: now - 10_000, created_by: 'agent:worker1', meta: null }];
+      const tables = {
+        message_reactions: [{ table: 'message_reactions', pk: 'rx:5:t79-1:10:agent:lead:f09f918d', version: 1, updated_at: 10, fields: { message_id: 't79-1', actor: 'agent:lead', reaction_key: '👍', created_at: 10 } }],
+        reaction_catalog: [],
+      };
+      const h = createHarness({ nodes, edges, tables, selfId: 'jdoe' });
+      const fBox = Object.assign(document.createElement('div'), { id: 't79-feed' });
+      fBox.style.cssText = 'flex:1 1 auto;min-inline-size:0;display:flex;block-size:100%;';
+      const tBox = Object.assign(document.createElement('div'), { id: 't79-thread' });
+      tBox.style.cssText = 'flex:0 0 360px;min-inline-size:0;display:none;block-size:100%;';
+      stage.append(fBox, tBox);
+      const fm = await h.mountWidget('swarm.feed', fBox, { view: 'chat', selfId: 'jdoe' });
+      const tm = await h.mountWidget('swarm.thread', tBox, { view: 'chat', thread: 't79-1', selfId: 'jdoe' });
+      window.__t79 = { h, fm, tm, fBox, tBox, nodes };
+      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const art = fBox.querySelector('article[data-message-id="t79-1"]');
+      const mid = (el) => { const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
+      const textRect = (el) => {
+        const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        const tn = w.nextNode();
+        const rg = document.createRange();
+        rg.selectNodeContents(tn);
+        return rg.getClientRects()[0];
+      };
+      const p1 = art.querySelector('imp-markdown p');
+      const p1R = p1.getBoundingClientRect();
+      const p1T = textRect(p1);
+      const li = art.querySelector('imp-markdown li');
+      const liR = li.getBoundingClientRect();
+      const liT = textRect(li);
+      const head = art.querySelector('.imp-message-header');
+      const headR = head.getBoundingClientRect();
+      const ar = art.getBoundingClientRect();
+      const blocked = {
+        proseText: { x: p1T.left + p1T.width / 2, y: p1T.top + p1T.height / 2 },
+        listText: { x: liT.left + liT.width / 2, y: liT.top + liT.height / 2 },
+        author: mid(art.querySelector('.imp-message-author')),
+        avatar: mid(art.querySelector('.imp-message-avatar')),
+        mention: mid(art.querySelector('.swarm-mention-chip')),
+        link: mid(art.querySelector('a[href]')),
+        inlineCode: mid(art.querySelector('imp-markdown code')),
+        codeBlock: mid(art.querySelector('imp-code-block, pre')),
+        rxChip: mid(art.querySelector('.swarm-rx-chip')),
+        replyBar: mid(art.querySelector('.swarm-reply-bar')),
+        attachment: mid(art.querySelector('.swarm-msg-attachments > *')),
+      };
+      const open = {
+        rowPad: { x: ar.left + 6, y: ar.top + 20 },
+        headerGap: { x: headR.right - 6, y: headR.top + headR.height / 2 },
+        pTrailing: { x: Math.min(p1R.right - 12, p1T.right + 80), y: p1T.top + p1T.height / 2 },
+        liTrailing: { x: Math.min(liR.right - 12, liT.right + 80), y: liT.top + liT.height / 2 },
+      };
+      return {
+        rowActionsDisplay: getComputedStyle(art.querySelector('.swarm-row-actions')).display,
+        entrySelect: getComputedStyle(art).userSelect,
+        mdSelect: getComputedStyle(art.querySelector('imp-markdown')).userSelect,
+        blocked,
+        open,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    })()`);
+
+    assert.equal(pts.rowActionsDisplay, 'none', 'touch 443x862 hides desktop hover action bar');
+    assert.equal(pts.entrySelect, 'none', 'row chrome is user-select: none');
+    assert.equal(pts.mdSelect, 'text', 'message prose stays user-select: text');
+    assert.ok(pts.overflow <= 0, `443x862 overflow ${pts.overflow}px`);
+
+    // Every blocked content/interactive target never arms data-rx-pressing, never blocks selectstart, and never opens quick bar.
+    for (const [label, pt] of Object.entries(pts.blocked)) {
+      const id = ++pid;
+      const hitTag = await emitPtr('pointerdown', pt.x, pt.y, id);
+      const armed = await cdp!.eval<{ pressing: boolean; selPrevented: boolean }>(`(() => {
+        const art = document.querySelector('#t79-feed article[data-message-id="t79-1"]');
+        const ev = new Event('selectstart', { bubbles: true, cancelable: true });
+        art.dispatchEvent(ev);
+        return { pressing: art.hasAttribute('data-rx-pressing'), selPrevented: ev.defaultPrevented };
+      })()`);
+      await emitPtr('pointerup', pt.x, pt.y, id);
+      assert.equal(armed.pressing, false, `${label} (${hitTag}) must not arm row long-press`);
+      assert.equal(armed.selPrevented, false, `${label} (${hitTag}) must allow native selectstart`);
+    }
+    // Hold directly on prose text past 450ms to confirm quick bar stays closed.
+    const txtId = ++pid;
+    await emitPtr('pointerdown', pts.blocked['proseText']!.x, pts.blocked['proseText']!.y, txtId);
+    await wait(500);
+    await emitPtr('pointerup', pts.blocked['proseText']!.x, pts.blocked['proseText']!.y, txtId);
+    assert.equal(await cdp!.eval<boolean>('Boolean(document.querySelector(".swarm-rx-bar"))'), false, 'text hold must not open quick bar');
+
+    // Multi-touch & pointercancel & selectionchange cancel pending long-press.
+    const mtId = ++pid;
+    await emitPtr('pointerdown', pts.open['rowPad']!.x, pts.open['rowPad']!.y, mtId);
+    await emitPtr('pointerdown', pts.open['pTrailing']!.x, pts.open['pTrailing']!.y, ++pid, false);
+    assert.equal(await cdp!.eval<boolean>('document.querySelector("#t79-feed article[data-message-id=\\"t79-1\\"]").hasAttribute("data-rx-pressing")'), false, '2nd finger cancels');
+    const pcId = ++pid;
+    await emitPtr('pointerdown', pts.open['rowPad']!.x, pts.open['rowPad']!.y, pcId);
+    await emitPtr('pointercancel', pts.open['rowPad']!.x, pts.open['rowPad']!.y, pcId);
+    assert.equal(await cdp!.eval<boolean>('document.querySelector("#t79-feed article[data-message-id=\\"t79-1\\"]").hasAttribute("data-rx-pressing")'), false, 'pointercancel cancels');
+
+    // Every unoccupied target arms selection suppression; trailing <p> space opens quick bar with 0 selection.
+    for (const [label, pt] of Object.entries(pts.open)) {
+      const id = ++pid;
+      const hitTag = await emitPtr('pointerdown', pt.x, pt.y, id);
+      const st = await cdp!.eval<{ pressing: boolean; mdSelect: string; selPrevented: boolean }>(`(() => {
+        const art = document.querySelector('#t79-feed article[data-message-id="t79-1"]');
+        const ev = new Event('selectstart', { bubbles: true, cancelable: true });
+        art.dispatchEvent(ev);
+        return {
+          pressing: art.getAttribute('data-rx-pressing') === 'true',
+          mdSelect: getComputedStyle(art.querySelector('imp-markdown')).userSelect,
+          selPrevented: ev.defaultPrevented,
+        };
+      })()`);
+      assert.equal(st.pressing, true, `${label} (${hitTag}) must arm row long-press`);
+      assert.equal(st.mdSelect, 'none', `${label} suppresses prose selection while owned`);
+      assert.equal(st.selPrevented, true, `${label} prevents selectstart while owned`);
+      if (label === 'pTrailing') {
+        await wait(520);
+        const res = await cdp!.eval<{ open: boolean; sel: string; ctxPrevented: boolean }>(`(() => {
+          const art = document.querySelector('#t79-feed article[data-message-id="t79-1"]');
+          const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+          art.dispatchEvent(ev);
+          return { open: Boolean(document.querySelector('.swarm-rx-bar')), sel: String(window.getSelection?.() ?? ''), ctxPrevented: ev.defaultPrevented };
+        })()`);
+        assert.equal(res.open, true, 'trailing <p> whitespace hold opens quick bar');
+        assert.equal(res.sel, '', 'zero stray selection on row long-press');
+        assert.equal(res.ctxPrevented, true, 'contextmenu suppressed');
+        await emitPtr('pointerup', pt.x, pt.y, id);
+        await saveShot('t79_mobile_443_quickbar');
+        await cdp!.eval('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+      } else {
+        await emitPtr('pointerup', pt.x, pt.y, id);
+      }
+    }
+
+    // Thread view shares the exact same hit-target separation at 443x862.
+    const thPts = await cdp!.eval<{ text: { x: number; y: number }; trail: { x: number; y: number } }>(`(async () => {
+      const { fBox, tBox } = window.__t79;
+      fBox.style.display = 'none';
+      tBox.style.cssText = 'flex:1 1 auto;min-inline-size:0;display:flex;block-size:100%;';
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const art = tBox.querySelector('article[data-message-id="t79-r1"]');
+      const p = art.querySelector('imp-markdown p');
+      const rg = document.createRange();
+      rg.selectNodeContents(p.firstChild);
+      const tr = rg.getClientRects()[0];
+      const pr = p.getBoundingClientRect();
+      return { text: { x: tr.left + tr.width / 2, y: tr.top + tr.height / 2 }, trail: { x: Math.min(pr.right - 12, tr.right + 80), y: tr.top + tr.height / 2 } };
+    })()`);
+    const thTxt = ++pid;
+    await emitPtr('pointerdown', thPts.text.x, thPts.text.y, thTxt);
+    assert.equal(await cdp!.eval<boolean>('document.querySelector("#t79-thread article[data-message-id=\\"t79-r1\\"]").hasAttribute("data-rx-pressing")'), false, 'thread text ignored');
+    await emitPtr('pointerup', thPts.text.x, thPts.text.y, thTxt);
+    const thTrail = ++pid;
+    await emitPtr('pointerdown', thPts.trail.x, thPts.trail.y, thTrail);
+    await wait(520);
+    await emitPtr('pointerup', thPts.trail.x, thPts.trail.y, thTrail);
+    assert.equal(await cdp!.eval<boolean>('document.querySelector(".swarm-rx-bar")?.dataset.messageId === "t79-r1"'), true, 'thread trailing space opens quick bar');
+    await cdp!.eval('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+
+    // Desktop 1440x900: zero-reflow row action toolbar reveal, pinned while open, preserveDom, Escape/outside dismiss.
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await setViewport(cdp!, 1440, 900, false);
+    const desk = await cdp!.eval<{
+      hasHoverRule: boolean;
+      restOpacity: string;
+      restPe: string;
+      focusOpacity: string;
+      focusPe: string;
+      heightDelta: number;
+      overlapsReply: boolean;
+      clippedFirst: boolean;
+      clippedCompact: boolean;
+      clippedThread: boolean;
+      openOpacityAfterBlur: string;
+      expandedOpen: string | null;
+      pickerPinnedOpacity: string;
+      sameBarAfterSse: boolean;
+      sameTrigAfterSse: boolean;
+      stillOpenAfterSse: boolean;
+      closedAfterEsc: boolean;
+      expandedClosed: string | null;
+      closedAfterOutside: boolean;
+      overflow: number;
+    }>(`(async () => {
+      const { h, fBox, tBox, nodes } = window.__t79;
+      fBox.style.display = 'flex';
+      tBox.style.cssText = 'flex:0 0 360px;min-inline-size:0;display:flex;block-size:100%;';
+      const tick = async () => { await new Promise((r) => setTimeout(r, 150)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); };
+      await tick();
+      const hasHoverRule = Array.from(document.styleSheets).some((s) => {
+        try { return Array.from(s.cssRules).some((r) => r.cssText.includes('(hover: hover) and (pointer: fine)') && r.cssText.includes('.swarm-row-actions')); }
+        catch { return false; }
+      });
+      const art1 = fBox.querySelector('article[data-message-id="t79-1"]');
+      const art2 = fBox.querySelector('article[data-message-id="t79-3"][data-compact="true"]');
+      const tArt = tBox.querySelector('article[data-message-id="t79-r1"]');
+      const bar1 = art1.querySelector('.swarm-row-actions[role="toolbar"]');
+      const trig1 = bar1.querySelector('.swarm-rx-trigger');
+      const restCs = getComputedStyle(bar1);
+      const restOpacity = restCs.opacity;
+      const restPe = restCs.pointerEvents;
+      const hBefore = art1.getBoundingClientRect().height;
+      trig1.focus();
+      await tick();
+      const focusCs = getComputedStyle(bar1);
+      const focusOpacity = focusCs.opacity;
+      const focusPe = focusCs.pointerEvents;
+      const heightDelta = art1.getBoundingClientRect().height - hBefore;
+      const ov = (a, b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+      const inside = (child, box) => child.top >= box.top - 1 && child.bottom <= box.bottom + 1 && child.left >= box.left - 1 && child.right <= box.right + 1;
+      const overlapsReply = ov(bar1.getBoundingClientRect(), art1.querySelector('.swarm-entry-actions').getBoundingClientRect());
+      const clippedFirst = !inside(bar1.getBoundingClientRect(), fBox.getBoundingClientRect());
+      const clippedCompact = !inside(art2.querySelector('.swarm-row-actions').getBoundingClientRect(), fBox.getBoundingClientRect());
+      const clippedThread = !inside(tArt.querySelector('.swarm-row-actions').getBoundingClientRect(), tBox.getBoundingClientRect());
+
+      trig1.click();
+      trig1.blur();
+      await tick();
+      const openOpacityAfterBlur = getComputedStyle(bar1).opacity;
+      const expandedOpen = trig1.getAttribute('aria-expanded');
+      document.querySelector('.swarm-rx-bar [data-action="open-emoji-picker"]').click();
+      await tick();
+      const pickerPinnedOpacity = getComputedStyle(bar1).opacity;
+
+      // Live SSE update preserves DOM identity & open state.
+      const updated = { ...nodes[0], version: 2, updated_at: Date.now(), body: { ...nodes[0].body, body: nodes[0].body.body + '\\n\\nUpdated' } };
+      h.state.setNodes([updated, ...nodes.slice(1)]);
+      await tick();
+      const art1After = fBox.querySelector('article[data-message-id="t79-1"]');
+      const sameBarAfterSse = art1After.querySelector('.swarm-row-actions') === bar1;
+      const sameTrigAfterSse = art1After.querySelector('.swarm-rx-trigger') === trig1;
+      const stillOpenAfterSse = art1After.dataset.rxOpen === 'true';
+
+      document.querySelector('.swarm-rx-search').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await tick();
+      const closedAfterEsc = !document.querySelector('.swarm-rx-picker') && !art1After.dataset.rxOpen;
+      const expandedClosed = trig1.getAttribute('aria-expanded');
+
+      trig1.click();
+      await tick();
+      document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse' }));
+      await tick();
+      const closedAfterOutside = !document.querySelector('.swarm-rx-bar') && !art1After.dataset.rxOpen;
+      trig1.click();
+      await tick();
+      return {
+        hasHoverRule, restOpacity, restPe, focusOpacity, focusPe, heightDelta,
+        overlapsReply, clippedFirst, clippedCompact, clippedThread,
+        openOpacityAfterBlur, expandedOpen, pickerPinnedOpacity,
+        sameBarAfterSse, sameTrigAfterSse, stillOpenAfterSse,
+        closedAfterEsc, expandedClosed, closedAfterOutside,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    })()`);
+    await saveShot('t79_desktop_1440_toolbar');
+    await cdp!.eval(`(() => { const { fm, tm, h } = window.__t79; fm.unmount(); tm.unmount(); h.destroy(); document.getElementById('stage').replaceChildren(); delete window.__t79; })()`);
+
+    assert.equal(desk.hasHoverRule, true, 'stylesheet gates hover reveal on (hover: hover) and (pointer: fine)');
+    assert.equal(desk.restOpacity, '0', 'resting row hides action bar');
+    assert.equal(desk.restPe, 'none', 'resting row disables pointer events on action bar');
+    assert.equal(desk.focusOpacity, '1', ':focus-within reveals action bar');
+    assert.equal(desk.focusPe, 'auto', ':focus-within enables pointer events');
+    assert.equal(desk.heightDelta, 0, 'zero layout shift on reveal');
+    assert.equal(desk.overlapsReply, false, 'action bar does not overlap reply pill');
+    assert.equal(desk.clippedFirst, false, 'first row action bar unclipped');
+    assert.equal(desk.clippedCompact, false, 'compact last row action bar unclipped');
+    assert.equal(desk.clippedThread, false, 'thread row action bar unclipped');
+    assert.equal(desk.openOpacityAfterBlur, '1', 'action bar stays pinned while quick bar is open');
+    assert.equal(desk.expandedOpen, 'true', 'aria-expanded=true while open');
+    assert.equal(desk.pickerPinnedOpacity, '1', 'action bar stays pinned while picker popover is open');
+    assert.equal(desk.sameBarAfterSse && desk.sameTrigAfterSse && desk.stillOpenAfterSse, true, 'preserveDom keeps toolbar & open state across SSE');
+    assert.equal(desk.closedAfterEsc, true, 'Escape closes picker and clears data-rx-open');
+    assert.equal(desk.expandedClosed, 'false', 'aria-expanded=false after close');
+    assert.equal(desk.closedAfterOutside, true, 'outside pointerdown closes quick bar');
+    assert.ok(desk.overflow <= 0, `1440x900 overflow ${desk.overflow}px`);
+  });
+
   it('10. task-6338: zero horizontal scroll & unclipped right column at 851x785 (dpr=2.44, fine+coarse, w/ #pane-rail), 768/1280/1440, and 375x812 mobile >=44px targets', async () => {
     assert.ok(cdp && server);
     const shotDir = process.env['IMP_SHOT_DIR']?.trim() ?? '';
@@ -5590,11 +5929,11 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         const menu = host.querySelector('imp-menu[data-part="agent-row-menu"]');
         host.querySelector('[data-action="agent-menu"][data-pool-role="worker"]').click();
         await wait(50);
-        const workerMenuIds = (menu.items || []).map((i) => i.id);
+        const workerMenuIds = (menu.items || []).map((i) => i.id).filter(Boolean);
         menu.hide();
         host.querySelector('[data-action="agent-menu"][data-pool-role="prover"]').click();
         await wait(50);
-        const proverMenuIds = (menu.items || []).map((i) => i.id);
+        const proverMenuIds = (menu.items || []).map((i) => i.id).filter(Boolean);
         menu.hide();
         const pSel = host.querySelector('imp-select[data-pool-role="prover"]');
         const wSel = host.querySelector('imp-select[data-pool-role="worker"]');
@@ -5632,8 +5971,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       assert.equal(desktop.drvTotal, 1, 'total agent count must not count synthetic pool rows');
       assert.equal(desktop.drvAttention, 0, 'attention count must stay 0');
       assert.equal(desktop.hasMentionBtn, false);
-      assert.deepEqual(desktop.workerMenuIds, ['inspect', 'model', 'quota']);
-      assert.deepEqual(desktop.proverMenuIds, ['inspect']);
+      assert.deepEqual(desktop.workerMenuIds, ['inspect', 'stop', 'model', 'quota', 'delete']);
+      assert.deepEqual(desktop.proverMenuIds, ['inspect', 'stop', 'delete']);
       assert.equal(desktop.proverDisabled, true);
       assert.equal(desktop.proverPlaceholder, 'External command');
       assert.match(desktop.proverTitle, /external command/i);
@@ -5776,7 +6115,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       assert.equal(paused.changeBtnVisible, true);
       assert.equal(paused.proverChangeHidden, true);
       assert.match(paused.proverDetailText, /Oneshot command pool/);
-      assert.equal(paused.editHidden && paused.delHidden && paused.msgHidden, true);
+      assert.equal(paused.editHidden && !paused.delHidden && paused.msgHidden, true);
 
       // 5. Mobile 443x862 and 375x812 (light & dark): 0px overflow + Change model… dialog flow.
       for (const [w, ht] of [[443, 862], [375, 812]] as const) {
@@ -6459,15 +6798,15 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
           barOverflow: S.bar.scrollWidth - S.bar.clientWidth,
         };
       })()`);
-      assert.equal(step2.thinkFeed, '@lead thinking\u2026');
-      assert.equal(step2.thinkLabel, '@lead thinking\u2026');
+      assert.equal(step2.thinkFeed, '@lead-f-9a1b2c thinking\u2026');
+      assert.equal(step2.thinkLabel, '@lead-f-9a1b2c thinking\u2026');
       assert.equal(step2.thinkPreviewKind, 'Thought');
       assert.equal(step2.thinkPreviewText, 'Checking how child reply wakes resolve to the parent thread root.');
       assert.equal(step2.thinkSameBar, true);
       assert.equal(step2.srUnchangedOnThought, true);
-      assert.equal(step2.workFeed, '@lead working\u2026');
-      assert.equal(step2.workLabel, '@lead working\u2026');
-      assert.equal(step2.workMeta, '\u00b7 running read_file \u00b7 2 steps');
+      assert.equal(step2.workFeed, '@lead-f-9a1b2c working\u2026');
+      assert.equal(step2.workLabel, '@lead-f-9a1b2c working\u2026');
+      assert.equal(step2.workMeta, 'running read_file \u00b7 2 steps');
       assert.equal(step2.workElapsed, '2s');
       assert.equal(step2.focusKept, true);
       assert.equal(step2.draftKept, true);
@@ -6484,6 +6823,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         previewHidden: boolean;
         thoughtHasBoth: boolean;
         stepText: string;
+        stepState: string;
         sameStepLi: boolean;
         replyStatus: string;
       }>(`(async () => {
@@ -6505,7 +6845,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
           detailsHidden: S.bar.querySelector('[data-part="activity-details"]').hidden,
           previewHidden: S.bar.querySelector('[data-part="activity-preview"]').hidden,
           thoughtHasBoth: thought.includes('Checking how child reply') && thought.includes('Inspecting thread activity'),
-          stepText: li1?.textContent ?? '',
+          stepText: li1?.querySelector('.swarm-activity-step-name')?.textContent ?? '',
+          stepState: li1?.querySelector('.swarm-activity-step-state')?.textContent ?? '',
           sameStepLi: li0 === li1,
           replyStatus,
         };
@@ -6515,8 +6856,9 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       assert.equal(step3.previewHidden, true);
       assert.equal(step3.thoughtHasBoth, true);
       assert.equal(step3.stepText, 'read_file');
+      assert.equal(step3.stepState, 'Done');
       assert.equal(step3.sameStepLi, true);
-      assert.equal(step3.replyStatus, '@lead thinking\u2026');
+      assert.equal(step3.replyStatus, '@lead-f-9a1b2c thinking\u2026');
       await saveShot('t46_03_expanded_1440x900');
 
       await setViewport(session, 443, 862, true);
@@ -6572,6 +6914,664 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       await session.eval(`(() => { const S = window.__t46; if (!S) return; S.fm.unmount(); S.tm.unmount(); S.ac.abort(); S.h.destroy(); S.stage.replaceChildren(); delete window.__t46; })()`);
     } finally {
       await session.eval(`(() => { const S = window.__t46; if (!S) return; S.fm.unmount(); S.tm.unmount(); S.ac.abort(); S.h.destroy(); S.stage.replaceChildren(); delete window.__t46; })()`).catch(() => undefined);
+      await setViewport(session, 1280, 800, false);
+    }
+  });
+
+  it('task-53: formats expanded thread activity Details view with sanitized markdown, structured sections, scroll preservation & 0 overflow (443x862 & 1440x900)', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    const shotDir = process.env['IMP_SCREENSHOT_TASK53_DIR']?.trim() || '';
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      const png = await session.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(png.data, 'base64'));
+    };
+
+    try {
+      await setViewport(session, 443, 862, true);
+      const res = await session.eval<{
+        sparseTaskHidden: boolean;
+        sparseStepsHidden: boolean;
+        sparseNoteHidden: boolean;
+        hasHeading: boolean;
+        inlineCodeCount: number;
+        hasCodeBlock: boolean;
+        hasQuote: boolean;
+        taskStates: string[];
+        progressIndeterminate: boolean;
+        hasScript: boolean;
+        hasBadImg: boolean;
+        hasJsHref: boolean;
+        hasRawBacktick: boolean;
+        hasUndefNull: boolean;
+        taskSecVisible: boolean;
+        taskStepText: string;
+        noteVisible: boolean;
+        stepCount: string;
+        stepStates: string[];
+        stepIcons: string[];
+        metaText: string;
+        metaClipped: boolean;
+        elapsedText: string;
+        toggleW: number;
+        toggleH: number;
+        pillH: number;
+        regionRole: string | null;
+        scrollPreserved: boolean;
+        sameThoughtEl: boolean;
+        sameFirstStep: boolean;
+        stillExpanded: boolean;
+        docOverflow: number;
+        threadOverflow: number;
+        barOverflow: number;
+        detailsOverflow: number;
+        errors: string[];
+      }>(`(async () => {
+        window.__w4Errors.length = 0;
+        const html = document.documentElement;
+        const prevTheme = html.dataset.theme;
+        const prevScheme = html.dataset.scheme;
+        html.dataset.theme = 'terminal-one-dark';
+        html.dataset.scheme = 'dark';
+
+        const { createHarness, swarm } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/?view=chat&thread=t53-root');
+        const base = Date.now();
+        const started = base - (31 * 60 + 8) * 1000;
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const settle = async (ms = 80) => { await wait(ms); await frames(); };
+
+        const root = {
+          id: 't53-root', tags: ['message'], owner: 'agent:lead',
+          body: { body: "[task] task-50 created (todo, P1): Mobile: don't auto-focus composer/keyboard when entering thread or channel view by agent:lead", author: 'agent:lead', node_id: 'task-50', thread_id: 't53-root', created_at: started, seq: 1 },
+          version: 1, created_at: started, updated_at: started, deleted: false,
+        };
+        const reply = {
+          id: 't53-r1', tags: ['message'], owner: 'agent:worker-task-50',
+          body: { body: '[task] task-50 updated (pending_cl: 1050146093) by agent:worker-task-50', author: 'agent:worker-task-50', node_id: 'task-50', thread_id: 't53-root', reply_to: 't53-root', created_at: base - 900_000, seq: 2 },
+          version: 1, created_at: base - 900_000, updated_at: base - 900_000, deleted: false,
+        };
+        const mkWorker = (extraMeta = {}) => ({
+          id: 'agent:worker-task-50', tags: ['actor', 'agent', 'role:worker'], owner: 'agent:worker-task-50',
+          body: { id: 'worker-task-50', name: 'worker-task-50', role: 'worker', heartbeat_ms: base - 100, meta: { active_turn: true, active_phase: 'thinking', active_thread: 't53-root', active_node: 't53-root', active_turn_started_ms: started, active_since_ms: started, ...extraMeta } },
+          version: 1, created_at: started, updated_at: base - 100, deleted: false,
+        });
+        const taskNode = {
+          id: 'task-50', tags: ['task', 'status:in_progress', 'priority:1'], owner: 'agent:lead',
+          body: { title: 'Suppress mobile auto-focus', status: 'in_progress', thread_id: 't53-root', active_form: 'Verifying focus guards at 443x862 and 1440x900' },
+          version: 1, created_at: started, updated_at: base - 200, deleted: false,
+        };
+
+        const h = createHarness({ nodes: [root, reply, mkWorker()], edges: [], now: () => base, staleAfterMs: 120_000, pendingWakeTtlMs: 30_000, tickMs: 0 });
+        const chatBox = document.createElement('div');
+        chatBox.style.cssText = 'inline-size:100%;block-size:100%;min-block-size:0;';
+        const feedSlot = document.createElement('div');
+        const threadSlot = document.createElement('div');
+        stage.append(chatBox);
+        const ac = new AbortController();
+        const resp = swarm.attachResponsiveChatStage({ container: chatBox, feedSlot, threadSlot, signal: ac.signal, onRequestCloseThread: () => {} });
+        resp.sync('t53-root', 443);
+        const fm = await h.mountWidget('swarm.feed', feedSlot, { view: 'chat', thread: 't53-root', selfId: 'jdoe' });
+        const tm = await h.mountWidget('swarm.thread', threadSlot, { view: 'chat', thread: 't53-root', selfId: 'jdoe' });
+        await settle();
+
+        const bar = threadSlot.querySelector('.swarm-thread-activity');
+        const toggle = bar.querySelector('[data-part="activity-toggle"]');
+        const details = bar.querySelector('[data-part="activity-details"]');
+        const emit = (detail) => document.dispatchEvent(new CustomEvent('imp-trace-progress', { detail: { agentId: 'worker-task-50', turn: 1, createdAt: base - 50, ...detail } }));
+
+        // Sparse: thought only -> Current step, Tool calls, and Earlier trimmed stay hidden.
+        emit({ seq: 1, step: 1, kind: 'model.thought', text: 'Checking \`swarm.thread\` focus handling.' });
+        await settle(100);
+        toggle.click();
+        await settle(60);
+        const sparseTaskHidden = bar.querySelector('[data-part="activity-task-section"]').hidden;
+        const sparseStepsHidden = bar.querySelector('[data-part="activity-steps-section"]').hidden;
+        const sparseNoteHidden = bar.querySelector('[data-part="activity-thought-note"]').hidden;
+
+        // Rich markdown + XSS + long tokens + truncation + task active_form + 3 tool states.
+        h.state.setNodes([root, reply, taskNode, mkWorker({ active_phase: 'working', active_node: 'task-50', working_on: 'task-50' })]);
+        const pad = 'Earlier analysis line covering thread focus restoration and route transitions.\\n'.repeat(24);
+        const rich = [
+          '### Focus guard check',
+          'On initial load of \`/?thread=…\`, **mountWorkbench** never calls \`omnibox.focus()\`, and \`swarm.thread\` focuses \`wrap\` instead of opening the keyboard.',
+          '> Keep the full reading viewport open on mobile.',
+          [
+            '- [x] Audit \`focusOmniboxInput\` and \`nav_stack.ts\`',
+            '- [~] Verify \`/workspace/very/long/unbreakable/path/plugins/swarm/ui/tests/feed_reply_thread_cdp.test.ts\`',
+            '- [ ] Check https://example.com/changes/7699b5631bc20701330905137cee32dd96abb0b3865b6ae38be94cda711cab9f',
+          ].join('\\n'),
+          ['\`\`\`ts', 'if (shouldSuppressAutoFocus(win)) wrap.focus();', '\`\`\`'].join('\\n'),
+          '<script>window.__t53Xss=1</script><img src=x onerror="window.__t53Xss=2"> [bad](javascript:alert(1))',
+        ].join('\\n\\n');
+        emit({ seq: 2, step: 2, kind: 'model.thought', text: pad + '\\n' + rich });
+        emit({ seq: 3, step: 2, kind: 'tool.call', tool: 'read_file', callId: 'c1' });
+        emit({ seq: 4, step: 2, kind: 'tool.done', tool: 'read_file', callId: 'c1', ok: true });
+        emit({ seq: 5, step: 3, kind: 'tool.call', tool: 'grep', callId: 'c2' });
+        emit({ seq: 6, step: 3, kind: 'tool.done', tool: 'grep', callId: 'c2', ok: false });
+        emit({ seq: 7, step: 4, kind: 'tool.call', tool: 'run_shell_command', callId: 'c3' });
+        await settle(120);
+
+        const thought = bar.querySelector('[data-part="activity-thought"]');
+        const firstStep = bar.querySelector('.swarm-activity-step');
+        // Scroll up inside details and verify a subsequent SSE tick preserves scrollTop, open state, and DOM identity.
+        details.scrollTop = 24;
+        await settle(40);
+        const beforeTop = details.scrollTop;
+        emit({ seq: 8, step: 4, kind: 'tool.call', tool: 'workspace_diff', callId: 'c4' });
+        emit({ seq: 9, step: 4, kind: 'tool.done', tool: 'workspace_diff', callId: 'c4', ok: true });
+        await settle(100);
+        const scrollPreserved = details.scrollHeight > details.clientHeight + 40 && Math.abs(details.scrollTop - beforeTop) <= 1;
+
+        const meta = bar.querySelector('[data-part="activity-meta"]');
+        const tr = toggle.getBoundingClientRect();
+        const pr = toggle.querySelector('.swarm-activity-toggle-pill').getBoundingClientRect();
+        const threadEl = threadSlot.querySelector('.swarm-thread');
+        const taskLis = [...thought.querySelectorAll('li[data-task]')];
+        const progCb = thought.querySelector('li[data-task="progress"] input[type="checkbox"]');
+        const nonCodeText = [...thought.querySelectorAll('p, li')].map((n) => n.textContent ?? '').join(' ');
+
+        window.__t53 = { h, fm, tm, ac, resp, stage, bar, details, threadEl, settle, prevTheme, prevScheme };
+        return {
+          sparseTaskHidden, sparseStepsHidden, sparseNoteHidden,
+          hasHeading: Boolean(thought.querySelector('h3')),
+          inlineCodeCount: thought.querySelectorAll(':not(pre) > code').length,
+          hasCodeBlock: Boolean(thought.querySelector('imp-code-block')),
+          hasQuote: Boolean(thought.querySelector('blockquote')),
+          taskStates: taskLis.map((li) => li.getAttribute('data-task') ?? ''),
+          progressIndeterminate: Boolean(progCb && progCb.indeterminate),
+          hasScript: Boolean(thought.querySelector('script')) || Boolean(window.__t53Xss),
+          hasBadImg: Boolean(thought.querySelector('img[onerror]')),
+          hasJsHref: [...thought.querySelectorAll('a[href]')].some((a) => /^javascript:/i.test(a.getAttribute('href') ?? '')),
+          hasRawBacktick: nonCodeText.includes('\`'),
+          hasUndefNull: /\\b(?:undefined|null)\\b/.test(details.textContent ?? ''),
+          taskSecVisible: !bar.querySelector('[data-part="activity-task-section"]').hidden,
+          taskStepText: bar.querySelector('[data-part="activity-task-step"]').textContent ?? '',
+          noteVisible: !bar.querySelector('[data-part="activity-thought-note"]').hidden,
+          stepCount: bar.querySelector('[data-part="activity-steps-count"]').textContent ?? '',
+          stepStates: [...bar.querySelectorAll('.swarm-activity-step-state')].map((n) => n.textContent ?? ''),
+          stepIcons: [...bar.querySelectorAll('.swarm-activity-step-icon:not([hidden])')].map((n) => n.getAttribute('name') ?? ''),
+          metaText: meta.textContent ?? '',
+          metaClipped: meta.scrollWidth > meta.clientWidth + 1,
+          elapsedText: bar.querySelector('[data-part="activity-elapsed"]').textContent ?? '',
+          toggleW: tr.width, toggleH: tr.height, pillH: pr.height,
+          regionRole: details.getAttribute('role'),
+          scrollPreserved,
+          sameThoughtEl: bar.querySelector('[data-part="activity-thought"]') === thought,
+          sameFirstStep: bar.querySelector('.swarm-activity-step') === firstStep,
+          stillExpanded: toggle.getAttribute('aria-expanded') === 'true' && !details.hidden,
+          docOverflow: html.scrollWidth - html.clientWidth,
+          threadOverflow: threadEl.scrollWidth - threadEl.clientWidth,
+          barOverflow: bar.scrollWidth - bar.clientWidth,
+          detailsOverflow: details.scrollWidth - details.clientWidth,
+          errors: [...window.__w4Errors],
+        };
+      })()`);
+
+      assert.equal(res.sparseTaskHidden, true);
+      assert.equal(res.sparseStepsHidden, true);
+      assert.equal(res.sparseNoteHidden, true);
+      assert.equal(res.hasHeading, true);
+      assert.ok(res.inlineCodeCount >= 6, `expected >= 6 inline code spans, got ${res.inlineCodeCount}`);
+      assert.equal(res.hasCodeBlock, true);
+      assert.equal(res.hasQuote, true);
+      assert.deepEqual(res.taskStates, ['done', 'progress', 'todo']);
+      assert.equal(res.progressIndeterminate, true);
+      assert.equal(res.hasScript, false);
+      assert.equal(res.hasBadImg, false);
+      assert.equal(res.hasJsHref, false);
+      assert.equal(res.hasRawBacktick, false);
+      assert.equal(res.hasUndefNull, false);
+      assert.equal(res.taskSecVisible, true);
+      assert.equal(res.taskStepText, 'Verifying focus guards at 443x862 and 1440x900');
+      assert.equal(res.noteVisible, true);
+      assert.equal(res.stepCount, '4');
+      assert.deepEqual(res.stepStates, ['Done', 'Failed', 'Running', 'Done']);
+      assert.deepEqual(res.stepIcons, ['check', 'x-circle', 'check']);
+      assert.equal(res.metaText, 'running run_shell_command \u00b7 4 steps');
+      assert.equal(res.metaClipped, false, 'expected meta line unclipped on 443px mobile');
+      assert.equal(res.elapsedText, '31m 8s');
+      assert.ok(res.toggleW >= 44 && res.toggleH >= 44, `mobile touch target ${res.toggleW}x${res.toggleH} < 44x44`);
+      assert.ok(res.pillH <= 32, `expected compact toggle pill <= 32px, got ${res.pillH}`);
+      assert.equal(res.regionRole, 'region');
+      assert.equal(res.scrollPreserved, true);
+      assert.equal(res.sameThoughtEl, true);
+      assert.equal(res.sameFirstStep, true);
+      assert.equal(res.stillExpanded, true);
+      assert.ok(res.docOverflow <= 0, `mobile docOverflow=${res.docOverflow}`);
+      assert.ok(res.threadOverflow <= 0, `mobile threadOverflow=${res.threadOverflow}`);
+      assert.ok(res.barOverflow <= 0, `mobile barOverflow=${res.barOverflow}`);
+      assert.ok(res.detailsOverflow <= 0, `mobile detailsOverflow=${res.detailsOverflow}`);
+      assert.deepEqual(res.errors, []);
+
+      // Capture top (Current step + Earlier trimmed), rich markdown, bottom (Tool calls), and desktop dark/light.
+      await session.eval(`(async () => { const S = window.__t53; S.details.scrollTop = 0; await S.settle(40); })()`);
+      await saveShot('t53_mobile_top_443x862_dark');
+      await session.eval(`(async () => {
+        const S = window.__t53;
+        const h3 = S.details.querySelector('[data-part="activity-thought"] h3');
+        if (h3) S.details.scrollTop += h3.getBoundingClientRect().top - S.details.getBoundingClientRect().top - 12;
+        await S.settle(40);
+      })()`);
+      await saveShot('t53_mobile_md_443x862_dark');
+      await session.eval(`(async () => { const S = window.__t53; S.details.scrollTop = S.details.scrollHeight; await S.settle(40); })()`);
+      await saveShot('t53_mobile_bottom_443x862_dark');
+
+      await setViewport(session, 1440, 900, false);
+      const desk = await session.eval<{ docOverflow: number; threadOverflow: number; detailsOverflow: number }>(`(async () => {
+        const S = window.__t53;
+        S.resp.sync('t53-root', 1440);
+        await S.settle(60);
+        const h3 = S.details.querySelector('[data-part="activity-thought"] h3');
+        if (h3) S.details.scrollTop += h3.getBoundingClientRect().top - S.details.getBoundingClientRect().top - 12;
+        await S.settle(40);
+        return {
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          threadOverflow: S.threadEl.scrollWidth - S.threadEl.clientWidth,
+          detailsOverflow: S.details.scrollWidth - S.details.clientWidth,
+        };
+      })()`);
+      assert.ok(desk.docOverflow <= 0, `desktop docOverflow=${desk.docOverflow}`);
+      assert.ok(desk.threadOverflow <= 0, `desktop threadOverflow=${desk.threadOverflow}`);
+      assert.ok(desk.detailsOverflow <= 0, `desktop detailsOverflow=${desk.detailsOverflow}`);
+      await saveShot('t53_desktop_1440x900_dark');
+
+      await session.eval(`(async () => {
+        document.documentElement.dataset.theme = 'warm-paper';
+        document.documentElement.dataset.scheme = 'light';
+        window.__t53.details.scrollTop = window.__t53.details.scrollHeight;
+        await window.__t53.settle(60);
+      })()`);
+      await saveShot('t53_desktop_1440x900_light');
+    } finally {
+      await session.eval(`(() => {
+        const S = window.__t53;
+        if (!S) return;
+        document.documentElement.dataset.theme = S.prevTheme ?? 'default';
+        document.documentElement.dataset.scheme = S.prevScheme ?? 'light';
+        S.fm.unmount(); S.tm.unmount(); S.ac.abort(); S.h.destroy(); S.stage.replaceChildren();
+        delete window.__t53;
+      })()`).catch(() => undefined);
+      await setViewport(session, 1280, 800, false);
+    }
+  });
+
+  it('task-150: Linked Work popover scrolls smoothly without snap-back across touch, wheel, keyboard, SSE & outer scroll (443x862 & 1440x900)', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    const shotDir = process.env['IMP_SCREENSHOT_TASK150_DIR']?.trim() || '';
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      const png = await session.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(png.data, 'base64'));
+    };
+    const excBefore = pageExceptions.length;
+    const errBefore = unexpectedConsoleErrors.length;
+    const maxDrop = (xs: readonly number[]): number => {
+      let peak = -Infinity;
+      let drop = 0;
+      for (const x of xs) {
+        if (x > peak) peak = x;
+        else if (peak - x > drop) drop = peak - x;
+      }
+      return drop;
+    };
+
+    try {
+      await setViewport(session, 443, 862, true);
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+
+      const setup = await session.eval<{
+        open: boolean;
+        side: string;
+        clientH: number;
+        scrollH: number;
+        maxBlockSize: string;
+        overscrollY: string;
+        touchAction: string;
+        cx: number;
+        cy: number;
+        feedTop: number;
+        headTop: number;
+        docOverflow: number;
+        bodyOverflow: number;
+      }>(`(async () => {
+        window.__w4Errors.length = 0;
+        const html = document.documentElement;
+        const prevTheme = html.dataset.theme;
+        const prevScheme = html.dataset.scheme;
+        html.dataset.theme = 'terminal-one-dark';
+        html.dataset.scheme = 'dark';
+        html.style.setProperty('--imp-reserve-top', '52px');
+        html.style.setProperty('--imp-reserve-bottom', '112px');
+
+        const { createHarness } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/?focus=t150-focus');
+        const base = Date.now();
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const settle = async (ms = 80) => { await wait(ms); await frames(); };
+
+        const mkMsg = (id, seq, text) => ({
+          id, tags: ['message'], owner: 'human:jdoe',
+          body: { body: text, author: 'human:jdoe', created_at: base - (30 - seq) * 60_000, seq },
+          version: 1, created_at: base - (30 - seq) * 60_000, updated_at: base - (30 - seq) * 60_000, deleted: false,
+        });
+        const msgs = [];
+        for (let i = 1; i <= 14; i++) {
+          const id = i === 7 ? 't150-origin' : (i === 9 ? 't150-focus' : 't150-m-' + i);
+          const body = i === 7
+            ? 'Please unblock the release gate across the four failing checks listed below.'
+            : 'Follow-up note ' + i + ' covering queue health, review routing, and release readiness for the sprint.';
+          msgs.push(mkMsg(id, i, body));
+        }
+        const mkTask = (id, status, title, extra = {}, version = 1) => ({
+          id, tags: ['task', 'status:' + status, 'priority:1'], owner: 'agent:lead',
+          body: { title, status, thread_id: 't150-th-' + id, origin_message_id: 't150-origin', ...extra },
+          version, created_at: base - 500_000, updated_at: base - 10_000 + version, deleted: false,
+        });
+        const mkTasks = (extra = {}) => [
+          mkTask('task-132', 'in_progress', 'Fix \`clippy::type_complexity\` in \`plugins/turn\` blocking release sync', {
+            dispatched_worker: 'worker-task-132',
+            active_form: extra.activeForm ?? 'Re-running staged checks after transient timing flake in plot math',
+          }, extra.v ?? 1),
+          mkTask('task-133', 'approved', 'Pass \`--features bin-assets\` to \`health_probes_test\` in \`verifiers/test.sh\`'),
+          mkTask('task-136', extra.t136Status ?? 'in_review', 'Fix \`specs/offline.md:573\` false positive blocking release gate check', {}, extra.v ?? 1),
+          mkTask('task-137', 'in_review', 'Trim stale fixture output in \`verifiers/audit.sh\` and confirm clean exit'),
+          ...(extra.includeFifth ? [mkTask('task-138', 'todo', 'Document release gate retry policy in \`docs/release.md\`', {
+            summary: 'Adds concise troubleshooting checklist for operators.',
+          })] : []),
+        ];
+
+        const h = createHarness({ nodes: [...msgs, ...mkTasks()], edges: [], now: () => base, tickMs: 0 });
+        const feedSlot = document.createElement('div');
+        feedSlot.style.cssText = 'inline-size:100%;block-size:100%;min-block-size:0;';
+        stage.append(feedSlot);
+        const fm = await h.mountWidget('swarm.feed', feedSlot, { view: 'chat', focus: 't150-focus', selfId: 'jdoe' });
+        await settle(120);
+
+        const feedEl = feedSlot.querySelector('imp-feed');
+        const sc = feedEl.scrollerElement;
+        const positionPill = async (targetTop) => {
+          feedEl.scrollToItem('t150-origin', { align: 'center' });
+          await settle(60);
+          const pill = feedSlot.querySelector('article[data-message-id="t150-origin"] .swarm-prov-pill');
+          const delta = pill.getBoundingClientRect().top - targetTop;
+          sc.scrollTop += delta;
+          await settle(60);
+          return feedSlot.querySelector('article[data-message-id="t150-origin"] .swarm-prov-pill');
+        };
+
+        const pill = await positionPill(410);
+        pill.click();
+        await settle(120);
+
+        const pop = feedSlot.querySelector('.swarm-prov-popover');
+        const bar = pop.querySelector('.swarm-prov-pop-bar');
+        const body = pop.querySelector('.swarm-prov-pop-body');
+        const samples = [];
+        let styleMutations = 0;
+        const mo = new MutationObserver(() => { styleMutations++; });
+        mo.observe(pop, { attributes: true, attributeFilter: ['style'] });
+        body.addEventListener('scroll', () => { samples.push(body.scrollTop); }, { passive: true });
+        let sampling = false;
+        const tick = () => { if (!sampling) return; samples.push(body.scrollTop); requestAnimationFrame(tick); };
+        const startTrace = () => { samples.length = 0; styleMutations = 0; sampling = true; samples.push(body.scrollTop); requestAnimationFrame(tick); };
+        const stopTrace = () => { sampling = false; samples.push(body.scrollTop); return { samples: [...samples], styleMutations }; };
+
+        window.__t150 = { h, fm, stage, msgs, mkTasks, sc, positionPill, pop, bar, body, mo, settle, startTrace, stopTrace, prevTheme, prevScheme };
+        const r = body.getBoundingClientRect();
+        const cs = getComputedStyle(body);
+        return {
+          open: pop.open,
+          side: pop.dataset.side ?? '',
+          clientH: body.clientHeight,
+          scrollH: body.scrollHeight,
+          maxBlockSize: pop.style.maxBlockSize,
+          overscrollY: cs.overscrollBehaviorY,
+          touchAction: cs.touchAction,
+          cx: Math.round(r.left + r.width / 2),
+          cy: Math.round(r.top + r.height / 2),
+          feedTop: sc.scrollTop,
+          headTop: bar.getBoundingClientRect().top,
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          bodyOverflow: body.scrollWidth - body.clientWidth,
+        };
+      })()`);
+
+      assert.equal(setup.open, true);
+      assert.equal(setup.overscrollY, 'contain');
+      assert.equal(setup.touchAction, 'pan-y');
+      assert.ok(setup.scrollH - setup.clientH >= 80, `expected scrollable clamped popover, got ${setup.clientH}/${setup.scrollH} (max=${setup.maxBlockSize})`);
+      // Keep natural scrollHeight <= 28rem (448px) so clearing maxBlockSize eliminates overflow and drops scrollTop to 0 in Blink.
+      assert.ok(setup.scrollH <= 448, `expected natural body scrollHeight <= 448px, got ${setup.scrollH}`);
+      assert.ok(setup.clientH < 400, `expected viewport-clamped body < 400px, got ${setup.clientH}`);
+      assert.ok(setup.docOverflow <= 0, `mobile docOverflow=${setup.docOverflow}`);
+      assert.ok(setup.bodyOverflow <= 0, `mobile bodyOverflow=${setup.bodyOverflow}`);
+
+      // 1. Mobile touch drag + momentum fling past bottom: smooth, monotonic, contained, 0 style churn.
+      await session.eval('window.__t150.startTrace()');
+      const touchStartY = setup.cy + 80;
+      await session.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{ x: setup.cx, y: touchStartY, id: 1 }],
+      });
+      for (let i = 1; i <= 10; i++) {
+        await session.send('Input.dispatchTouchEvent', {
+          type: 'touchMove',
+          touchPoints: [{ x: setup.cx, y: Math.round(touchStartY - (180 * i) / 10), id: 1 }],
+        });
+        await new Promise((r) => setTimeout(r, 16));
+      }
+      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      const afterTouch = await session.eval<{
+        scrollTop: number; maxScroll: number; open: boolean; feedTop: number; headTop: number;
+        samples: number[]; styleMutations: number; hit: string;
+      }>(`(async () => {
+        const S = window.__t150;
+        await S.settle(200);
+        const tr = S.stopTrace();
+        const hitEl = document.elementFromPoint(${setup.cx}, ${touchStartY});
+        return {
+          scrollTop: S.body.scrollTop,
+          maxScroll: S.body.scrollHeight - S.body.clientHeight,
+          open: S.pop.open,
+          feedTop: S.sc.scrollTop,
+          headTop: S.bar.getBoundingClientRect().top,
+          hit: hitEl ? hitEl.tagName + '.' + hitEl.className + ' inBody=' + S.body.contains(hitEl) : 'null',
+          ...tr,
+        };
+      })()`);
+      assert.equal(afterTouch.open, true, 'popover must stay open during touch scroll');
+      assert.ok(
+        afterTouch.scrollTop >= 80,
+        `touch scroll snapped back or blocked: ${afterTouch.scrollTop}/${afterTouch.maxScroll} `
+          + `mut=${afterTouch.styleMutations} feed=${setup.feedTop}->${afterTouch.feedTop} hit=${afterTouch.hit} `
+          + `setup=${setup.clientH}/${setup.scrollH}@${setup.maxBlockSize}(${setup.side}) `
+          + `samples=${JSON.stringify(afterTouch.samples)}`,
+      );
+      assert.ok(maxDrop(afterTouch.samples) <= 1, `touch scroll stuttered/snapped back by ${maxDrop(afterTouch.samples)}px: ${JSON.stringify(afterTouch.samples)}`);
+      assert.equal(afterTouch.styleMutations, 0, 'inner touch scroll must not mutate popover inline style');
+      assert.ok(Math.abs(afterTouch.feedTop - setup.feedTop) <= 1, `feed leaked scroll: ${setup.feedTop} -> ${afterTouch.feedTop}`);
+      assert.ok(Math.abs(afterTouch.headTop - setup.headTop) <= 1, 'popover header must stay pinned');
+      await saveShot('t150_mobile_443x862_scrolled');
+
+      // 2. Live SSE update (changes active_form + pill width via status flip) & outer feed scroll preserve scrollTop.
+      const afterSseAndOuter = await session.eval<{
+        before: number; afterSse: number; sameFirstRow: boolean; open: boolean;
+        popMaxBefore: string; popMaxAfter: string; afterOuter: number;
+        popRectMoved: boolean;
+      }>(`(async () => {
+        const S = window.__t150;
+        const firstRow = S.body.querySelector('.swarm-prov-pop-item');
+        S.body.scrollTop = Math.min(90, S.body.scrollHeight - S.body.clientHeight);
+        await S.settle(60);
+        const before = S.body.scrollTop;
+        S.h.state.setNodes([...S.msgs, ...S.mkTasks({
+          v: 2,
+          activeForm: 'Uploading verified snapshot after green staged checks',
+          t136Status: 'done',
+        })]);
+        await S.settle(120);
+        const afterSse = S.body.scrollTop;
+        const sameFirstRow = S.body.querySelector('.swarm-prov-pop-item') === firstRow;
+        const popMaxBefore = S.pop.style.maxBlockSize;
+        const rBefore = S.pop.getBoundingClientRect();
+        // Scroll outer feed up by 30px so anchor moves down (expanding top-side clamp).
+        S.sc.scrollTop = Math.max(0, S.sc.scrollTop - 30);
+        await S.settle(120);
+        const rAfter = S.pop.getBoundingClientRect();
+        return {
+          before,
+          afterSse,
+          sameFirstRow,
+          open: S.pop.open,
+          popMaxBefore,
+          popMaxAfter: S.pop.style.maxBlockSize,
+          afterOuter: S.body.scrollTop,
+          popRectMoved: Math.abs(rAfter.bottom - rBefore.bottom) >= 10 || Math.abs(rAfter.top - rBefore.top) >= 10,
+        };
+      })()`);
+      assert.equal(afterSseAndOuter.open, true);
+      assert.equal(afterSseAndOuter.sameFirstRow, true, 'preserveDom keeps first popover card');
+      assert.ok(Math.abs(afterSseAndOuter.afterSse - afterSseAndOuter.before) <= 2, `SSE update shifted scrollTop: ${afterSseAndOuter.before} -> ${afterSseAndOuter.afterSse}`);
+      assert.equal(afterSseAndOuter.popRectMoved, true, 'outer feed scroll must still reposition popover');
+      assert.ok(Math.abs(afterSseAndOuter.afterOuter - afterSseAndOuter.afterSse) <= 2, `outer feed scroll reset inner scrollTop: ${afterSseAndOuter.afterSse} -> ${afterSseAndOuter.afterOuter}`);
+
+      // 3. Mobile keyboard scroll (focus inside body -> ArrowDown + PageDown) & dismiss paths (Escape, close, outside tap).
+      await session.eval(`(async () => {
+        const S = window.__t150;
+        S.body.scrollTop = 0;
+        S.body.querySelector('.swarm-prov-pop-item[role="button"]').focus({ preventScroll: true });
+        await S.settle(40);
+        S.startTrace();
+      })()`);
+      await sendKey(session, 'ArrowDown', 'ArrowDown', 40);
+      await sendKey(session, 'PageDown', 'PageDown', 34);
+      const afterMobKey = await session.eval<{ scrollTop: number; samples: number[]; styleMutations: number }>(`(async () => {
+        const S = window.__t150;
+        await S.settle(160);
+        return { scrollTop: S.body.scrollTop, ...S.stopTrace() };
+      })()`);
+      assert.ok(afterMobKey.scrollTop >= 60, `mobile keyboard scroll failed: ${afterMobKey.scrollTop}`);
+      assert.ok(maxDrop(afterMobKey.samples) <= 1, `mobile keyboard scroll snapped back: ${JSON.stringify(afterMobKey.samples)}`);
+      assert.equal(afterMobKey.styleMutations, 0);
+
+      await sendKey(session, 'Escape', 'Escape', 27);
+      const dismiss = await session.eval<{ afterEsc: boolean; afterCloseBtn: boolean; afterOutside: boolean }>(`(async () => {
+        const S = window.__t150;
+        await S.settle(60);
+        const afterEsc = S.pop.open;
+        const pill = document.querySelector('article[data-message-id="t150-origin"] .swarm-prov-pill');
+        pill.click();
+        await S.settle(60);
+        S.pop.querySelector('[data-action="close-popover"]').click();
+        await S.settle(60);
+        const afterCloseBtn = S.pop.open;
+        pill.click();
+        await S.settle(60);
+        document.getElementById('topbar').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch' }));
+        await S.settle(60);
+        return { afterEsc, afterCloseBtn, afterOutside: S.pop.open };
+      })()`);
+      assert.deepEqual(dismiss, { afterEsc: false, afterCloseBtn: false, afterOutside: false });
+
+      // 4. Desktop 1440x900: wheel/trackpad + keyboard scroll with 0 snap-back, 0 feed leak, 0 overflow.
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await setViewport(session, 1440, 900, false);
+      const desk = await session.eval<{
+        cx: number; cy: number; clientH: number; scrollH: number; feedTop: number; headTop: number;
+        docOverflow: number; bodyOverflow: number;
+      }>(`(async () => {
+        const S = window.__t150;
+        S.h.state.setNodes([...S.msgs, ...S.mkTasks({ includeFifth: true, v: 3 })]);
+        await S.settle(80);
+        const pill = await S.positionPill(410);
+        pill.click();
+        await S.settle(120);
+        const r = S.body.getBoundingClientRect();
+        S.startTrace();
+        return {
+          cx: Math.round(r.left + r.width / 2),
+          cy: Math.round(r.top + r.height / 2),
+          clientH: S.body.clientHeight,
+          scrollH: S.body.scrollHeight,
+          feedTop: S.sc.scrollTop,
+          headTop: S.bar.getBoundingClientRect().top,
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          bodyOverflow: S.body.scrollWidth - S.body.clientWidth,
+        };
+      })()`);
+      assert.ok(desk.scrollH - desk.clientH >= 80, `expected scrollable desktop popover, got ${desk.clientH}/${desk.scrollH}`);
+      assert.ok(desk.docOverflow <= 0, `desktop docOverflow=${desk.docOverflow}`);
+      assert.ok(desk.bodyOverflow <= 0, `desktop bodyOverflow=${desk.bodyOverflow}`);
+
+      for (let i = 0; i < 4; i++) {
+        await session.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: desk.cx, y: desk.cy, deltaX: 0, deltaY: 120 });
+        await session.eval('new Promise((r) => setTimeout(r, 40))');
+      }
+      const afterWheel = await session.eval<{
+        scrollTop: number; open: boolean; feedTop: number; headTop: number;
+        samples: number[]; styleMutations: number;
+      }>(`(async () => {
+        const S = window.__t150;
+        await S.settle(160);
+        return {
+          scrollTop: S.body.scrollTop,
+          open: S.pop.open,
+          feedTop: S.sc.scrollTop,
+          headTop: S.bar.getBoundingClientRect().top,
+          ...S.stopTrace(),
+        };
+      })()`);
+      assert.equal(afterWheel.open, true);
+      assert.ok(afterWheel.scrollTop >= 80, `desktop wheel scroll blocked/reset: ${afterWheel.scrollTop}`);
+      assert.ok(maxDrop(afterWheel.samples) <= 1, `desktop wheel scroll snapped back: ${JSON.stringify(afterWheel.samples)}`);
+      assert.equal(afterWheel.styleMutations, 0);
+      assert.ok(Math.abs(afterWheel.feedTop - desk.feedTop) <= 1, `desktop feed leaked scroll: ${desk.feedTop} -> ${afterWheel.feedTop}`);
+      assert.ok(Math.abs(afterWheel.headTop - desk.headTop) <= 1);
+      await saveShot('t150_desktop_1440x900_scrolled');
+
+      await session.eval(`(async () => {
+        const S = window.__t150;
+        S.body.scrollTop = 0;
+        S.body.querySelector('.swarm-prov-pop-item[role="button"]').focus({ preventScroll: true });
+        await S.settle(40);
+        S.startTrace();
+      })()`);
+      await sendKey(session, 'PageDown', 'PageDown', 34);
+      const afterDeskKey = await session.eval<{ scrollTop: number; samples: number[]; errors: string[] }>(`(async () => {
+        const S = window.__t150;
+        await S.settle(160);
+        return { scrollTop: S.body.scrollTop, samples: S.stopTrace().samples, errors: [...window.__w4Errors] };
+      })()`);
+      assert.ok(afterDeskKey.scrollTop >= 80, `desktop keyboard scroll failed: ${afterDeskKey.scrollTop}`);
+      assert.ok(maxDrop(afterDeskKey.samples) <= 1, `desktop keyboard scroll snapped back: ${JSON.stringify(afterDeskKey.samples)}`);
+      assert.deepEqual(afterDeskKey.errors, []);
+      assert.deepEqual(pageExceptions.slice(excBefore), []);
+      assert.deepEqual(unexpectedConsoleErrors.slice(errBefore), []);
+    } finally {
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => undefined);
+      await session.eval(`(() => {
+        const S = window.__t150;
+        const html = document.documentElement;
+        html.style.removeProperty('--imp-reserve-top');
+        html.style.removeProperty('--imp-reserve-bottom');
+        if (!S) return;
+        S.mo.disconnect();
+        html.dataset.theme = S.prevTheme ?? 'default';
+        html.dataset.scheme = S.prevScheme ?? 'light';
+        S.fm.unmount(); S.h.destroy(); S.stage.replaceChildren();
+        delete window.__t150;
+      })()`).catch(() => undefined);
       await setViewport(session, 1280, 800, false);
     }
   });

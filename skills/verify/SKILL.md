@@ -25,15 +25,15 @@ against `AGENTS.md` and engineering principles before review or mailing.
     `compile.sh`, `test.sh`, and `mutants.sh` into `./imp/`.
 -   **ELIF new issue or feature**: MANDATORY PRE-CODE UPKEEP before editing
     code:
-    *   Locate suite (`verify path`), apply `AGENTS.md §2` writer hygiene &
+    *   Locate suite (`verify path`), apply `AGENTS.md` writer hygiene &
         subtraction gates (reuse prior art, delete legacy/migrated copies in the
-        same change, keep boundary/type safety and modular sizes), and update
-        `compile.sh` / `test.sh` (adding regression tests for bugs).
-    *   **Feedback loop**: Whenever a bug, false green, or operational failure
-        mode is discovered and fixed, update the verifier suite (`doctor.sh`,
-        `compile.sh`, `test.sh`, `mutants.sh`, `live.sh`) with a
-        non-tautological regression check at the real boundary. Never relax an
-        existing verifier or replay assertion to silence a failure.
+        same change, keep boundary/type safety and modular sizes), and encode a
+        failing behavioral regression test before patching any bug.
+    *   **`2x` shift-left loop**: Whenever a bug, false green, or review
+        failure mode repeats twice, encode it as a fast (`< 1s`) deterministic
+        check in `doctor.sh`, `compile.sh`, `test.sh`, `mutants.sh`, or
+        `live.sh` at the real boundary. Never relax an existing verifier or
+        replay assertion to silence a failure.
 -   **FINALLY**: execute through the deterministic stages using `verify`. Run
     `verify stats` for execution metrics.
 
@@ -75,6 +75,12 @@ Execute verification across two loops with strict step-gating and scaling:
         + `./verifiers/test.sh --fast <target>` or the full affected
         package/crate test target) — do not run unrelated crates or
         multi-package workspace sweeps unless shared cross-crate code changed.
+    *   *Plugin creation or single-plugin changes (`plugins/<name>/`)*: Run the
+        plugin's standalone `./plugins/<name>/verifiers/verify.sh`—every plugin
+        must ship behavioral `tests/` and an executable `verifiers/` script
+        (`plugins/<name>/verifiers/verify.sh`) covering manifest/boundary
+        checks, compile, `clippy -D warnings`, and feature-aware tests with
+        non-zero exit on failure (templates: `../create-plugin/SKILL.md`).
     *   *Features, cross-crate refactors, shared UI/SDK changes, public APIs*:
         Full deterministic pipeline (`verify doctor`, `compile`, `test`,
         `mutants`).
@@ -109,16 +115,20 @@ Before claiming completion or handing off to `@reviewer`, execute both checks:
 ## 3. The deterministic verification stages
 
 All stages are pure, machine-executable contracts (exit 0 on success): 0.
-**Stage 0: Health check**: `verify doctor` (tooling, environment). **Mandatory
-pre-submit reviewer gate:** Reviewers must ruthlessly check for simplification,
-deduplication, and decoupling before every submit by running `doctor.sh` and
-`agentic_audit.sh` (`verify doctor --agentic` / `verify agentic`). 1. **Stage 1:
-Compile code (< 2s)**: `verify compile` (build and type check). 2. **Stage 2:
-Run automated tests (< 10s)**: `verify test` (and `verify test [target]`).
-Inspect paths with `verify <stage> --path`. 3. **Stage 3: Mutation tests**:
-`verify mutants` (diff-scoped mutation checks). 4. **Stage 4: Live E2E gate**:
-`verify live` (optional `live.sh` in `./imp/`, automatically included by
-`verify final`).
+**Stage 0: Health check**: `verify doctor` (tooling, structural hygiene, and
+boundary checks). Scale strictly to the §2 risk tier: isolated UI/doc/skill
+inner-loop turns run `./verifiers/pre_push_audit.sh --fast` plus diff-scoped
+checks, while Rust, build/config, cross-crate, and pre-push/merge-train landings
+run full `./verifiers/doctor.sh --strict` +
+`./verifiers/pre_push_audit.sh --skip-tests` (reviewers audit fresh passing
+receipts without duplicate re-runs). Run `agentic_audit.sh` (`verify agentic`)
+out-of-band on periodic health sweeps or explicit architectural audits—never as
+a mandatory blocker on every inner-loop turn. 1. **Stage 1: Compile code (<
+2s)**: `verify compile` (build and type check). 2. **Stage 2: Run automated
+tests (< 10s)**: `verify test` (and `verify test [target]`). Inspect paths with
+`verify <stage> --path`. 3. **Stage 3: Mutation tests**: `verify mutants`
+(diff-scoped mutation checks). 4. **Stage 4: Live E2E gate**: `verify live`
+(optional `live.sh` in `./imp/`, automatically included by `verify final`).
 
 --------------------------------------------------------------------------------
 

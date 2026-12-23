@@ -69,11 +69,7 @@ impl SpawnHandle {
             host_configured,
             trusted_plugins,
         } = ov;
-        let effective_cwd = spec
-            .cwd
-            .clone()
-            .or(hook_cwd)
-            .unwrap_or_else(|| cfg.cwd.clone());
+        let effective_cwd = spec.cwd.clone().or(hook_cwd).unwrap_or_else(|| cfg.cwd.clone());
         validate_non_flag_path("child cwd", &effective_cwd)?;
         if !effective_cwd.exists() {
             return Err(format!("child cwd '{}' does not exist", effective_cwd.display()));
@@ -265,8 +261,23 @@ fn build_child_process_env(
     for (k, v) in hook_env {
         env.insert(k, v);
     }
+    // `IMP_FORK_PREFIX_PATH` may only be injected by host-only `BeforeSpawnPatch` (`ext_env`).
+    env.remove(crate::process::ENV_FORK_PREFIX_PATH);
     for (k, v) in ext_env {
         env.insert(k, v);
+    }
+    // Keep non-fork subprocesses in their own per-tape `IMP_SESSION_ID` / `SWARM_AGENT` affinity
+    // bucket (sharing `IMP_SESSION_ID` across attempt retries when supplied by `role_pool`, or
+    // falling back to `spec.principal`); prefix forks set their own isolated `fork_principal`
+    // explicitly via `ext_env` (alongside `IMP_FORK_OF`).
+    if !env.contains_key(crate::process::ENV_FORK_OF) && !spec.principal.trim().is_empty() {
+        let session_affinity = env
+            .get("IMP_SESSION_ID")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| spec.principal.clone());
+        env.entry("IMP_SESSION_ID".into()).or_insert_with(|| session_affinity.clone());
+        env.entry(crate::process::ENV_SWARM_AGENT.into()).or_insert(session_affinity);
     }
     env.remove(ENV_STORE_ADMIN_TOKEN);
     env
@@ -288,11 +299,10 @@ fn strip_config_args(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--config" {
-            let val = iter
-                .next()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "missing path value after '--config' in child args".to_string())?;
+            let val =
+                iter.next().map(|s| s.trim()).filter(|s| !s.is_empty()).ok_or_else(|| {
+                    "missing path value after '--config' in child args".to_string()
+                })?;
             found = Some(PathBuf::from(val));
         } else if let Some(raw) = arg.strip_prefix("--config=") {
             let val = raw.trim();
@@ -356,6 +366,35 @@ fn anchor_base_config_paths(root: &mut Map<String, Value>, base_dir: &Path) {
     if let Some(paths) = root.get_mut("skills").and_then(|v| v.get_mut("paths")) {
         anchor_string_array(paths, base_dir);
     }
+    if let Some(agents) = root.get_mut("agents").and_then(Value::as_object_mut) {
+        for entry in agents.values_mut() {
+            let Some(at) = entry.as_object_mut() else {
+                continue;
+            };
+            if let Some(b) = at.get_mut("bundle") {
+                if let Some(s) = b.as_str() {
+                    *b = Value::String(anchor_relative_path(s, base_dir));
+                }
+            }
+            if let Some(layers) = at.get_mut("layers") {
+                anchor_string_array(layers, base_dir);
+            }
+            if let Some(cfg) = at.get_mut("config").and_then(Value::as_object_mut) {
+                if let Some(sp) = cfg.get_mut("system_prompt_path") {
+                    if let Some(s) = sp.as_str() {
+                        *sp = Value::String(anchor_relative_path(s, base_dir));
+                    }
+                }
+                if let Some(sk) = cfg.get_mut("skills") {
+                    if sk.is_array() {
+                        anchor_string_array(sk, base_dir);
+                    } else if let Some(paths) = sk.get_mut("paths") {
+                        anchor_string_array(paths, base_dir);
+                    }
+                }
+            }
+        }
+    }
     if let Some(roles) = root.get_mut("roles").and_then(Value::as_object_mut) {
         for entry in roles.values_mut() {
             let Some(rt) = entry.as_object_mut() else {
@@ -399,11 +438,8 @@ fn apply_tool_allow_override(
                 // Clamp monotonically so untrusted `agent_spawn` callers can only narrow an
                 // existing role allowlist, never widen it (and never emit empty `allow`, which
                 // means allow-all in `ToolPolicy`).
-                let narrowed: Vec<String> = tools
-                    .iter()
-                    .filter(|t| allows_tool_patterns(&existing, t))
-                    .cloned()
-                    .collect();
+                let narrowed: Vec<String> =
+                    tools.iter().filter(|t| allows_tool_patterns(&existing, t)).cloned().collect();
                 if narrowed.is_empty() {
                     let deny_slot =
                         tp.entry("deny".to_string()).or_insert_with(|| Value::Array(Vec::new()));
@@ -434,6 +470,9 @@ struct ChildOverlayInput<'a> {
     skills: &'a [String],
     tools: &'a [String],
     plugins: &'a [String],
+    effort: Option<impromptu_turn::ReasoningEffort>,
+    token_job: Option<impromptu_turn::TokenJob>,
+    allowed_peers: Option<&'a [String]>,
     host_configured: bool,
 }
 
@@ -462,33 +501,73 @@ fn write_child_overlay_config(inp: ChildOverlayInput<'_>) -> Result<PathBuf, Str
 
     if let Some(role) = inp.role {
         if inp.system_prompt.is_some() || !anchored_skills.is_empty() || !inp.tools.is_empty() {
-            let roles_tbl = ensure_object(root, "roles", "roles")?;
-            let role_key = if roles_tbl.contains_key(role) {
-                role.to_string()
-            } else {
-                roles_tbl
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(role))
-                    .cloned()
-                    .unwrap_or_else(|| role.to_string())
-            };
-            let role_label = format!("roles.{role_key}");
-            let role_tbl = ensure_object(roles_tbl, &role_key, &role_label)?;
-            if let Some(sys) = inp.system_prompt {
-                role_tbl.insert("system_prompt".into(), Value::String(sys.to_string()));
-                role_tbl.remove("system_prompt_path");
-            }
-            if !anchored_skills.is_empty() {
-                if let Some(sk_tbl) = role_tbl.get_mut("skills").and_then(Value::as_object_mut) {
-                    sk_tbl.insert("paths".into(), json!(anchored_skills));
-                } else {
-                    role_tbl.insert("skills".into(), json!(anchored_skills));
+            let has_agent_entry =
+                root.get("agents").and_then(Value::as_object).is_some_and(|m| m.contains_key(role));
+            let has_legacy_role = root
+                .get("roles")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.keys().any(|k| k.eq_ignore_ascii_case(role)));
+            let use_agents = has_agent_entry
+                || (!has_legacy_role && root.get("agents").is_some_and(Value::is_object));
+            if use_agents {
+                let agents_tbl = ensure_object(root, "agents", "agents")?;
+                let agent_label = format!("agents.{role}");
+                let agent_tbl = ensure_object(agents_tbl, role, &agent_label)?;
+                let has_shorthand_tp = agent_tbl.contains_key("tool_policy");
+                let cfg_label = format!("{agent_label}.config");
+                let cfg_tbl = ensure_object(agent_tbl, "config", &cfg_label)?;
+                if let Some(sys) = inp.system_prompt {
+                    cfg_tbl.insert("system_prompt".into(), Value::String(sys.to_string()));
+                    cfg_tbl.remove("system_prompt_path");
                 }
-            }
-            if !inp.tools.is_empty() {
-                let tp_label = format!("{role_label}.tool_policy");
-                let tp = ensure_object(role_tbl, "tool_policy", &tp_label)?;
-                apply_tool_allow_override(tp, inp.tools, inp.host_configured, &tp_label)?;
+                if !anchored_skills.is_empty() {
+                    if let Some(sk_tbl) = cfg_tbl.get_mut("skills").and_then(Value::as_object_mut) {
+                        sk_tbl.insert("paths".into(), json!(anchored_skills));
+                    } else {
+                        cfg_tbl.insert("skills".into(), json!({ "paths": anchored_skills }));
+                    }
+                }
+                if !inp.tools.is_empty() {
+                    if has_shorthand_tp {
+                        let tp_label = format!("{agent_label}.tool_policy");
+                        let tp = ensure_object(agent_tbl, "tool_policy", &tp_label)?;
+                        apply_tool_allow_override(tp, inp.tools, inp.host_configured, &tp_label)?;
+                    } else {
+                        let tp_label = format!("{cfg_label}.tool_policy");
+                        let tp = ensure_object(cfg_tbl, "tool_policy", &tp_label)?;
+                        apply_tool_allow_override(tp, inp.tools, inp.host_configured, &tp_label)?;
+                    }
+                }
+            } else {
+                let roles_tbl = ensure_object(root, "roles", "roles")?;
+                let role_key = if roles_tbl.contains_key(role) {
+                    role.to_string()
+                } else {
+                    roles_tbl
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(role))
+                        .cloned()
+                        .unwrap_or_else(|| role.to_string())
+                };
+                let role_label = format!("roles.{role_key}");
+                let role_tbl = ensure_object(roles_tbl, &role_key, &role_label)?;
+                if let Some(sys) = inp.system_prompt {
+                    role_tbl.insert("system_prompt".into(), Value::String(sys.to_string()));
+                    role_tbl.remove("system_prompt_path");
+                }
+                if !anchored_skills.is_empty() {
+                    if let Some(sk_tbl) = role_tbl.get_mut("skills").and_then(Value::as_object_mut)
+                    {
+                        sk_tbl.insert("paths".into(), json!(anchored_skills));
+                    } else {
+                        role_tbl.insert("skills".into(), json!(anchored_skills));
+                    }
+                }
+                if !inp.tools.is_empty() {
+                    let tp_label = format!("{role_label}.tool_policy");
+                    let tp = ensure_object(role_tbl, "tool_policy", &tp_label)?;
+                    apply_tool_allow_override(tp, inp.tools, inp.host_configured, &tp_label)?;
+                }
             }
         }
     } else {
@@ -514,9 +593,8 @@ fn write_child_overlay_config(inp: ChildOverlayInput<'_>) -> Result<PathBuf, Str
             disabled.retain(|v| !v.as_str().is_some_and(|s| inp.plugins.iter().any(|p| p == s)));
         }
         for plugin in inp.plugins {
-            let slot = plugins_tbl
-                .entry(plugin.clone())
-                .or_insert_with(|| Value::Object(Map::new()));
+            let slot =
+                plugins_tbl.entry(plugin.clone()).or_insert_with(|| Value::Object(Map::new()));
             if slot.is_null() || slot.is_boolean() {
                 *slot = json!({ "enabled": true });
             } else if let Some(obj) = slot.as_object_mut() {
@@ -527,6 +605,74 @@ fn write_child_overlay_config(inp: ChildOverlayInput<'_>) -> Result<PathBuf, Str
                 ));
             }
         }
+    }
+
+    if inp.effort.is_some() || inp.token_job.is_some() {
+        let plugins_turn_eff = root
+            .get("plugins")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("turn"))
+            .and_then(Value::as_object)
+            .and_then(|t| t.get("effort"))
+            .and_then(Value::as_str)
+            .map(impromptu_turn::ReasoningEffort::parse)
+            .transpose()?;
+        let turn_tbl = ensure_object(root, "turn", "turn")?;
+        let clamped_effort = if let Some(ef) = inp.effort {
+            let base_turn_ef = turn_tbl
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(impromptu_turn::ReasoningEffort::parse)
+                .transpose()?;
+            let base_ef = super::types::clamp_opt_effort(base_turn_ef, plugins_turn_eff);
+            let eff = super::types::clamp_opt_effort(Some(ef), base_ef).unwrap_or(ef);
+            turn_tbl.insert("effort".into(), Value::String(eff.as_str().to_string()));
+            Some(eff)
+        } else {
+            None
+        };
+        if let Some(tj) = inp.token_job {
+            turn_tbl.insert("token_job".into(), Value::String(tj.as_str().to_string()));
+        }
+        if let Some(plugins_turn_tbl) = root
+            .get_mut("plugins")
+            .and_then(Value::as_object_mut)
+            .and_then(|p| p.get_mut("turn"))
+            .and_then(Value::as_object_mut)
+        {
+            if let Some(eff) = clamped_effort {
+                plugins_turn_tbl.insert("effort".into(), Value::String(eff.as_str().to_string()));
+            }
+            if let Some(tj) = inp.token_job {
+                plugins_turn_tbl.insert("token_job".into(), Value::String(tj.as_str().to_string()));
+            }
+        }
+    }
+
+    if let Some(ap) = inp.allowed_peers {
+        let spawn_tbl = ensure_object(root, "spawn", "spawn")?;
+        let base_ap = spawn_tbl
+            .get("allowed_peers")
+            .filter(|v| !v.is_null())
+            .map(|v| -> Result<Vec<String>, String> {
+                let arr = v.as_array().ok_or_else(|| {
+                    "invalid [spawn].allowed_peers in base config: expected array".to_string()
+                })?;
+                let mut raw = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let s = item.as_str().ok_or_else(|| {
+                        format!(
+                            "invalid [spawn].allowed_peers[{i}] in base config: expected string"
+                        )
+                    })?;
+                    raw.push(s.to_string());
+                }
+                super::types::normalize_allowed_peers_list(&raw, "spawn.allowed_peers")
+            })
+            .transpose()?;
+        let eff_ap = super::types::intersect_opt_peers(base_ap.as_deref(), Some(ap))
+            .unwrap_or_else(|| ap.to_vec());
+        spawn_tbl.insert("allowed_peers".into(), json!(eff_ap));
     }
 
     let rendered = render_config_toml(&root_val)?;
@@ -570,10 +716,19 @@ fn build_process_command(
     let single_cli_skill = sys.is_none()
         && tools.is_empty()
         && plugins.is_empty()
+        && spec.effort.is_none()
+        && spec.token_job.is_none()
+        && spec.allowed_peers.is_none()
         && skills.len() == 1
         && child_state_dir.is_none();
     let needs_overlay = !single_cli_skill
-        && (sys.is_some() || !skills.is_empty() || !tools.is_empty() || !plugins.is_empty());
+        && (sys.is_some()
+            || !skills.is_empty()
+            || !tools.is_empty()
+            || !plugins.is_empty()
+            || spec.effort.is_some()
+            || spec.token_job.is_some()
+            || spec.allowed_peers.is_some());
 
     let mut args = vec!["--principal".into(), spec.principal.clone()];
     if let Some(ref role) = spec.role {
@@ -594,6 +749,9 @@ fn build_process_command(
             skills: &skills,
             tools: &tools,
             plugins: &plugins,
+            effort: spec.effort,
+            token_job: spec.token_job,
+            allowed_peers: spec.allowed_peers.as_deref(),
             host_configured,
         })?;
         args.extend(["--config".into(), overlay_path.to_string_lossy().into_owned()]);

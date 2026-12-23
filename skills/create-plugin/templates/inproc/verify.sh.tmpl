@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Self-contained verifier for `plugins/{{NAME}}` (`{{CRATE_NAME}}`).
+# Run from repo root (`./plugins/{{NAME}}/verifiers/verify.sh`) or any directory.
+# Exits 0 iff manifest/boundary, compile, clippy (-D warnings), and tests pass.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${PLUGIN_DIR}/../.." && pwd)"
+PLUGIN_NAME="{{NAME}}"
+CRATE="{{CRATE_NAME}}"
+
+# Honor caller CARGO_TARGET_DIR; otherwise isolate shared target dirs when available.
+if [[ -z "${CARGO_TARGET_DIR:-}" && -f "${REPO_ROOT}/verifiers/_cargo_env.sh" ]]; then
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/verifiers/_cargo_env.sh"
+  scope_cargo_target_dir "${REPO_ROOT}"
+fi
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  mkdir -p "${CARGO_TARGET_DIR}"
+  CARGO_TARGET_DIR="$(cd "${CARGO_TARGET_DIR}" && pwd)"
+  export CARGO_TARGET_DIR
+fi
+
+# 1. Manifest, test presence, and crate-DAG boundary checks.
+[[ -f "${PLUGIN_DIR}/plugin.toml" ]] || { echo "error: missing plugin.toml" >&2; exit 1; }
+[[ -f "${PLUGIN_DIR}/Cargo.toml" ]] || { echo "error: missing Cargo.toml" >&2; exit 1; }
+compgen -G "${PLUGIN_DIR}/tests/*.rs" >/dev/null || {
+  echo "error: ${PLUGIN_DIR}/tests/ must contain behavioral Rust tests" >&2
+  exit 1
+}
+
+HAS_EXTRA_FEATURES="$(python3 - "${PLUGIN_DIR}" "${PLUGIN_NAME}" "${CRATE}" <<'PY'
+import pathlib, re, sys, tomllib
+
+plugin_dir = pathlib.Path(sys.argv[1])
+expected_name, expected_crate = sys.argv[2], sys.argv[3]
+with (plugin_dir / "plugin.toml").open("rb") as fh:
+    manifest = tomllib.load(fh)
+with (plugin_dir / "Cargo.toml").open("rb") as fh:
+    cargo = tomllib.load(fh)
+
+errors: list[str] = []
+if manifest.get("name") != expected_name:
+    errors.append(f"plugin.toml name {manifest.get('name')!r} != {expected_name!r}")
+if manifest.get("rpc_version") != 1:
+    errors.append(f"plugin.toml rpc_version must be 1 (got {manifest.get('rpc_version')!r})")
+caps = manifest.get("capabilities")
+if not isinstance(caps, dict):
+    errors.append("plugin.toml must declare [capabilities]")
+elif "*" in [str(x).strip() for x in caps.get("emit_allow", [])]:
+    errors.append('plugin.toml wildcard emit_allow = ["*"] is forbidden')
+for tool in manifest.get("tools", []):
+    if tool.get("door") not in {"read", "two_way", "one_way"}:
+        errors.append(f"tool {tool.get('name')!r} missing explicit door")
+
+pkg_name = cargo.get("package", {}).get("name")
+if pkg_name != expected_crate:
+    errors.append(f"Cargo.toml package.name {pkg_name!r} != {expected_crate!r}")
+features = cargo.get("features", {})
+if not isinstance(features, dict) or features.get("default") != []:
+    errors.append("Cargo.toml must declare [features] default = []")
+
+forbidden = {"impromptu", "impromptu_ui", "impromptu_eval"}
+for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+    deps = cargo.get(section, {})
+    if isinstance(deps, dict):
+        bad = sorted(forbidden.intersection(deps))
+        if bad:
+            errors.append(f"Cargo.toml [{section}] imports higher layer(s): {bad}")
+
+test_files = sorted((plugin_dir / "tests").glob("*.rs"))
+if not any(
+    re.search(r"#\[(?:[\w:]+::)?test\b", path.read_text(encoding="utf-8"))
+    for path in test_files
+):
+    errors.append("tests/*.rs must define at least one #[test] function")
+
+if errors:
+    for err in errors:
+        print(f"error: {err}", file=sys.stderr)
+    sys.exit(1)
+
+print("1" if isinstance(features, dict) and (set(features) - {"default"}) else "0")
+PY
+)"
+
+if [[ -f "${PLUGIN_DIR}/ui/tsconfig.json" ]]; then
+  TSC_CMD="${TSC_BIN:-$(command -v tsc || true)}"
+  if [[ -n "${TSC_CMD}" ]]; then
+    "${TSC_CMD}" -p "${PLUGIN_DIR}/ui/tsconfig.json" --noEmit
+  elif [[ "${REQUIRE_TSC:-0}" == "1" ]]; then
+    echo "error: REQUIRE_TSC=1 but tsc not found (set TSC_BIN or PATH)" >&2
+    exit 1
+  fi
+fi
+
+IMP_CMD="${IMP_BIN:-$(command -v imp || true)}"
+if [[ -n "${IMP_CMD}" ]]; then
+  "${IMP_CMD}" plugin check "${PLUGIN_DIR}" --strict
+  "${IMP_CMD}" plugin compat "${PLUGIN_DIR}"
+  if [[ -d "${PLUGIN_DIR}/ui/dist" ]]; then
+    "${IMP_CMD}" ui check "${PLUGIN_DIR}" --strict
+  fi
+elif [[ "${REQUIRE_IMP:-0}" == "1" ]]; then
+  echo "error: REQUIRE_IMP=1 but imp not found (set IMP_BIN or PATH)" >&2
+  exit 1
+fi
+
+# 2. Compile, clippy (-D warnings), and behavioral tests (default-free + features).
+cd "${REPO_ROOT}"
+cargo clippy --no-deps -p "${CRATE}" --all-targets --no-default-features -- -D warnings
+cargo test -p "${CRATE}" --no-default-features
+if [[ "${HAS_EXTRA_FEATURES}" == "1" ]]; then
+  cargo clippy --no-deps -p "${CRATE}" --all-targets --all-features -- -D warnings
+  cargo test -p "${CRATE}" --all-features
+fi
+
+echo "ok: ${PLUGIN_NAME} (${CRATE}) verified"

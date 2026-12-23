@@ -617,13 +617,13 @@ fn parse_sse_since(qs: Option<&str>, hdrs: &HeaderMap) -> Result<Option<u64>, Ap
 
 async fn sse_send(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
-    id: Option<i64>,
+    id: Option<&str>,
     name: &str,
     data: &impl serde::Serialize,
 ) -> Result<(), ()> {
     let mut ev = Event::default().event(name);
     if let Some(s) = id {
-        ev = ev.id(s.to_string());
+        ev = ev.id(s);
     }
     match ev.json_data(data) {
         Ok(f) => tx.send(Ok(f)).await.map_err(|_| ()),
@@ -977,74 +977,139 @@ fn classify_resync_reason(
     }
 }
 
-async fn send_resync_frame(
-    cursor: &mut SseStoreCursor,
-    meta: &impromptu_store::StoreSyncMeta,
+fn is_valid_cursor_sid(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| matches!(c, ',' | '@') || c.is_whitespace())
+}
+
+fn is_valid_cursor_uid(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| matches!(c, '.' | ',' | '@') || c.is_whitespace())
+}
+
+/// Formats the SSE `id:` field for a frame emitted by `entries[active_idx]` at `active_seq`.
+///
+/// Single-store streams retain legacy scalar `<seq>` IDs; multi-store streams emit a sorted
+/// `<store_id>.<store_uid>.<seq>@<schema_version>,...` cursor vector matching
+/// [`parse_cursor_vector`]. Un-drained peer cursors preserve `pending_expected_{uid,schema}` so a
+/// disconnect mid-initial-drain cannot suppress a pending `store_changed`/`schema_changed` resync.
+fn format_sse_event_id(entries: &[SseStoreCursor], active_idx: usize, active_seq: u64) -> String {
+    if entries.len() <= 1 {
+        return active_seq.to_string();
+    }
+    let mut parts: Vec<(&str, String)> = Vec::with_capacity(entries.len());
+    for (i, cur) in entries.iter().enumerate() {
+        let (uid, seq, schema) = if i == active_idx {
+            (cur.store_uid.as_str(), active_seq, cur.schema_version)
+        } else {
+            (
+                cur.pending_expected_uid.as_deref().unwrap_or(&cur.store_uid),
+                cur.last_seq,
+                cur.pending_expected_schema.unwrap_or(cur.schema_version),
+            )
+        };
+        if is_valid_cursor_sid(&cur.store_id) && is_valid_cursor_uid(uid) {
+            parts.push((&cur.store_id, format!("{}.{uid}.{seq}@{schema}", cur.store_id)));
+        }
+    }
+    if parts.is_empty() {
+        return active_seq.to_string();
+    }
+    parts.sort_by(|a, b| a.0.cmp(b.0));
+    parts.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join(",")
+}
+
+struct ResyncFrame<'a> {
+    meta: &'a impromptu_store::StoreSyncMeta,
     requested_since: u64,
     max_gap: u64,
-    reason: &str,
+    reason: &'a str,
+}
+
+async fn send_resync_frame(
+    entries: &mut [SseStoreCursor],
+    idx: usize,
+    frame: ResyncFrame<'_>,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
 ) -> Result<(), ()> {
-    cursor.store_uid = meta.store_uid.clone();
-    cursor.schema_version = meta.schema_version;
-    cursor.last_seq = meta.head_seq;
-    let payload = json!({
-        "store_id": cursor.store_id,
-        "store_uid": meta.store_uid,
-        "schema_version": meta.schema_version,
-        "requested_since": requested_since,
-        "head_seq": meta.head_seq,
-        "events_floor_seq": meta.events_floor_seq,
-        "max_gap": max_gap,
-        "reason": reason,
-    });
-    sse_send(tx, Some(meta.head_seq as i64), "resync", &payload).await
+    let meta = frame.meta;
+    let payload = {
+        let cursor = &mut entries[idx];
+        cursor.store_uid = meta.store_uid.clone();
+        cursor.schema_version = meta.schema_version;
+        cursor.last_seq = meta.head_seq;
+        json!({
+            "store_id": cursor.store_id,
+            "store_uid": meta.store_uid,
+            "schema_version": meta.schema_version,
+            "requested_since": frame.requested_since,
+            "head_seq": meta.head_seq,
+            "events_floor_seq": meta.events_floor_seq,
+            "max_gap": frame.max_gap,
+            "reason": frame.reason,
+        })
+    };
+    let ev_id = format_sse_event_id(entries, idx, meta.head_seq);
+    sse_send(tx, Some(&ev_id), "resync", &payload).await
 }
 
 async fn emit_resync_if_needed(
-    cursor: &mut SseStoreCursor,
+    entries: &mut [SseStoreCursor],
+    idx: usize,
     requested_since: u64,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     forced_reason: Option<&str>,
 ) -> Result<(bool, impromptu_store::StoreSyncMeta, u64), ()> {
-    let s = cursor.store.clone();
+    let s = entries[idx].store.clone();
     let Ok(meta) = blocking(move || Ok(s.sync_meta()?)).await else {
         return Err(());
     };
     let max_gap = sse_resync_max_gap();
-    let init_uid = cursor.pending_expected_uid.take();
-    let init_schema = cursor.pending_expected_schema.take();
-    let exp_uid = init_uid
-        .as_deref()
-        .or_else(|| (!cursor.store_uid.is_empty()).then_some(cursor.store_uid.as_str()));
-    let exp_schema = init_schema
-        .or_else(|| (cursor.fence_schema && cursor.schema_version > 0).then_some(cursor.schema_version));
-    let reason = forced_reason
-        .or_else(|| classify_resync_reason(&meta, requested_since, exp_uid, exp_schema, max_gap));
+    let reason = {
+        let cursor = &mut entries[idx];
+        let init_uid = cursor.pending_expected_uid.take();
+        let init_schema = cursor.pending_expected_schema.take();
+        let exp_uid = init_uid
+            .as_deref()
+            .or_else(|| (!cursor.store_uid.is_empty()).then_some(cursor.store_uid.as_str()));
+        let exp_schema = init_schema.or_else(|| {
+            (cursor.fence_schema && cursor.schema_version > 0).then_some(cursor.schema_version)
+        });
+        forced_reason.or_else(|| {
+            classify_resync_reason(&meta, requested_since, exp_uid, exp_schema, max_gap)
+        })
+    };
     if let Some(reason) = reason {
-        send_resync_frame(cursor, &meta, requested_since, max_gap, reason, tx).await?;
+        send_resync_frame(
+            entries,
+            idx,
+            ResyncFrame { meta: &meta, requested_since, max_gap, reason },
+            tx,
+        )
+        .await?;
         return Ok((true, meta, max_gap));
     }
+    let cursor = &mut entries[idx];
     cursor.store_uid = meta.store_uid.clone();
     cursor.schema_version = meta.schema_version;
     Ok((false, meta, max_gap))
 }
 
 async fn drain_store_cursor(
-    cursor: &mut SseStoreCursor,
+    entries: &mut [SseStoreCursor],
+    idx: usize,
     hf: Option<&[Handle]>,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
 ) -> Result<(), ()> {
-    let initial_since = cursor.last_seq;
-    let (resynced, meta, max_gap) = emit_resync_if_needed(cursor, initial_since, tx, None).await?;
-    if resynced || cursor.last_seq >= meta.head_seq {
+    let initial_since = entries[idx].last_seq;
+    let (resynced, meta, max_gap) =
+        emit_resync_if_needed(entries, idx, initial_since, tx, None).await?;
+    if resynced || entries[idx].last_seq >= meta.head_seq {
         return Ok(());
     }
     let mut remaining = max_gap.min(usize::MAX as u64) as usize;
-    while remaining > 0 && cursor.last_seq < meta.head_seq {
+    while remaining > 0 && entries[idx].last_seq < meta.head_seq {
         let batch = remaining.clamp(1, SSE_REPLAY_BATCH_CAP);
-        let since = cursor.last_seq;
-        let s = cursor.store.clone();
+        let since = entries[idx].last_seq;
+        let s = entries[idx].store.clone();
         // Fetch the event batch and `(store_uid, schema_version, head_seq, events_floor_seq)`
         // inside a single repeatable-read snapshot transaction (fail-closed on backend error) so
         // concurrent compaction — including selective mid-range pruning that preserves `since + 1`
@@ -1075,39 +1140,49 @@ async fn drain_store_cursor(
         else {
             return Err(());
         };
-        if !cursor.store_uid.is_empty() && snap_meta.store_uid != cursor.store_uid {
-            send_resync_frame(cursor, &snap_meta, since, max_gap, "store_changed", tx).await?;
-            return Ok(());
-        }
-        if cursor.fence_schema
-            && cursor.schema_version > 0
-            && snap_meta.schema_version != cursor.schema_version
-        {
-            send_resync_frame(cursor, &snap_meta, since, max_gap, "schema_changed", tx).await?;
-            return Ok(());
-        }
-        if since < snap_meta.events_floor_seq {
-            send_resync_frame(cursor, &snap_meta, since, max_gap, "gap_exceeded", tx).await?;
-            return Ok(());
-        }
-        if since > snap_meta.head_seq {
-            send_resync_frame(cursor, &snap_meta, since, max_gap, "cursor_ahead", tx).await?;
+        let snap_reason = {
+            let cursor = &entries[idx];
+            if !cursor.store_uid.is_empty() && snap_meta.store_uid != cursor.store_uid {
+                Some("store_changed")
+            } else if cursor.fence_schema
+                && cursor.schema_version > 0
+                && snap_meta.schema_version != cursor.schema_version
+            {
+                Some("schema_changed")
+            } else if since < snap_meta.events_floor_seq {
+                Some("gap_exceeded")
+            } else if since > snap_meta.head_seq {
+                Some("cursor_ahead")
+            } else {
+                None
+            }
+        };
+        if let Some(reason) = snap_reason {
+            send_resync_frame(
+                entries,
+                idx,
+                ResyncFrame { meta: &snap_meta, requested_since: since, max_gap, reason },
+                tx,
+            )
+            .await?;
             return Ok(());
         }
         if events.is_empty() {
             break;
         }
         for ev in &events {
-            cursor.last_seq = cursor.last_seq.max(ev.seq);
+            entries[idx].last_seq = entries[idx].last_seq.max(ev.seq);
             if hf.as_ref().is_none_or(|f| event_matches_handles(ev, f)) {
                 if let Ok(val) = serde_json::to_value(ev) {
-                    let tagged = tag_value_store_id(val, &cursor.store_id);
-                    sse_send(tx, Some(ev.seq as i64), "store_event", &tagged).await?;
+                    let ev_id = format_sse_event_id(entries, idx, ev.seq);
+                    let tagged = tag_value_store_id(val, &entries[idx].store_id);
+                    sse_send(tx, Some(&ev_id), "store_event", &tagged).await?;
                     if ev.kind == crate::ui_construct::UI_CONSTRUCT_EVENT_KIND
                         && !ev.payload.is_null()
                     {
-                        let ctagged = tag_value_store_id(ev.payload.clone(), &cursor.store_id);
-                        sse_send(tx, Some(ev.seq as i64), "ui_construct", &ctagged).await?;
+                        let ctagged =
+                            tag_value_store_id(ev.payload.clone(), &entries[idx].store_id);
+                        sse_send(tx, Some(&ev_id), "ui_construct", &ctagged).await?;
                     }
                 }
             }
@@ -1118,15 +1193,26 @@ async fn drain_store_cursor(
         }
     }
     if remaining == 0 {
-        let s2 = cursor.store.clone();
+        let s2 = entries[idx].store.clone();
         if let Ok(fresh) = blocking(move || Ok(s2.sync_meta()?)).await {
-            if fresh.head_seq.saturating_sub(cursor.last_seq) > max_gap
-                || cursor.last_seq < fresh.events_floor_seq
+            let last_seq = entries[idx].last_seq;
+            if fresh.head_seq.saturating_sub(last_seq) > max_gap
+                || last_seq < fresh.events_floor_seq
             {
-                send_resync_frame(cursor, &fresh, initial_since, max_gap, "gap_exceeded", tx)
-                    .await?;
-            } else if fresh.head_seq > cursor.last_seq {
-                cursor.dirty.store(true, Ordering::Release);
+                send_resync_frame(
+                    entries,
+                    idx,
+                    ResyncFrame {
+                        meta: &fresh,
+                        requested_since: initial_since,
+                        max_gap,
+                        reason: "gap_exceeded",
+                    },
+                    tx,
+                )
+                .await?;
+            } else if fresh.head_seq > last_seq {
+                entries[idx].dirty.store(true, Ordering::Release);
             }
         }
     }
@@ -1177,10 +1263,10 @@ async fn run_sse_loop(
     cursors.sync(&c.init_mounted, &c, true);
     sse_send(&tx, None, "hello", &c.hello).await?;
     sse_send(&tx, None, "ready", &c.ready).await?;
-    for cur in &mut cursors.entries {
-        if cur.dirty.swap(false, Ordering::AcqRel) {
-            drain_store_cursor(cur, c.hf.as_deref(), &tx).await?;
-            if cur.dirty.load(Ordering::Acquire) {
+    for idx in 0..cursors.entries.len() {
+        if cursors.entries[idx].dirty.swap(false, Ordering::AcqRel) {
+            drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &tx).await?;
+            if cursors.entries[idx].dirty.load(Ordering::Acquire) {
                 wake.notify_one();
             }
         }
@@ -1288,20 +1374,20 @@ async fn run_sse_loop(
                 }
             }
             _ = wake.notified() => {
-                for cur in &mut cursors.entries {
-                    if cur.dirty.swap(false, Ordering::AcqRel) {
-                        drain_store_cursor(cur, c.hf.as_deref(), &tx).await?;
-                        if cur.dirty.load(Ordering::Acquire) {
+                for idx in 0..cursors.entries.len() {
+                    if cursors.entries[idx].dirty.swap(false, Ordering::AcqRel) {
+                        drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &tx).await?;
+                        if cursors.entries[idx].dirty.load(Ordering::Acquire) {
                             wake.notify_one();
                         }
                     }
                 }
             }
             _ = tokio::time::sleep(c.poll) => {
-                for cur in &mut cursors.entries {
-                    cur.dirty.store(false, Ordering::Release);
-                    drain_store_cursor(cur, c.hf.as_deref(), &tx).await?;
-                    if cur.dirty.load(Ordering::Acquire) {
+                for idx in 0..cursors.entries.len() {
+                    cursors.entries[idx].dirty.store(false, Ordering::Release);
+                    drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &tx).await?;
+                    if cursors.entries[idx].dirty.load(Ordering::Acquire) {
                         wake.notify_one();
                     }
                 }
@@ -1693,7 +1779,8 @@ pub(crate) async fn handle_get_agent_trajectory(
             .unwrap_or_default();
             for r in &rows {
                 last_seq = last_seq.max(r.seq);
-                sse_send(&tx, Some(r.seq), "trace", &sanitize_trace_entry(r)).await?;
+                let id = r.seq.to_string();
+                sse_send(&tx, Some(&id), "trace", &sanitize_trace_entry(r)).await?;
             }
             if init {
                 sse_send(
@@ -1748,7 +1835,7 @@ mod tests {
             .unwrap();
 
         let (tx, rx) = mpsc::channel(32);
-        let mut cursor = SseStoreCursor {
+        let cursor = SseStoreCursor {
             store_id: "default".into(),
             store: store.clone(),
             store_uid: String::new(),
@@ -1760,7 +1847,8 @@ mod tests {
             dirty: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
         };
-        drain_store_cursor(&mut cursor, None, &tx).await.unwrap();
+        let mut entries = vec![cursor];
+        drain_store_cursor(&mut entries, 0, None, &tx).await.unwrap();
         drop(tx);
 
         let resp = Sse::new(ReceiverStream::new(rx)).into_response();
@@ -1768,7 +1856,8 @@ mod tests {
         let wire = String::from_utf8(bytes.to_vec()).unwrap();
         assert_eq!(wire.matches("event: store_event").count(), 2, "wire={wire}");
         assert!(!wire.contains("event: refresh"), "unexpected duplicate refresh: {wire}");
-        assert!(cursor.last_seq >= 2);
+        assert!(wire.contains("id: 1\n") && wire.contains("id: 2\n"), "single-store keeps scalar id: {wire}");
+        assert!(entries[0].last_seq >= 2);
     }
 
     #[tokio::test]
@@ -1789,7 +1878,7 @@ mod tests {
             .unwrap();
 
         let (tx, rx) = mpsc::channel(16);
-        let mut cursor = SseStoreCursor {
+        let cursor = SseStoreCursor {
             store_id: "default".into(),
             store: store.clone(),
             store_uid: String::new(),
@@ -1801,14 +1890,192 @@ mod tests {
             dirty: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
         };
+        let mut entries = vec![cursor];
         let filter = vec![Handle::parse("agent:someone-else").unwrap()];
-        drain_store_cursor(&mut cursor, Some(&filter), &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 0, Some(&filter), &tx).await.unwrap();
         drop(tx);
 
         let resp = Sse::new(ReceiverStream::new(rx)).into_response();
         let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let wire = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(wire.is_empty(), "expected no SSE events for unmatched filter, got: {wire}");
-        assert!(cursor.last_seq >= 1);
+        assert!(entries[0].last_seq >= 1);
+    }
+
+    fn mk_test_cursor(store_id: &str, store: &Store, last_seq: u64) -> SseStoreCursor {
+        let meta = store.sync_meta().unwrap();
+        SseStoreCursor {
+            store_id: store_id.into(),
+            store: store.clone(),
+            store_uid: meta.store_uid,
+            schema_version: meta.schema_version,
+            last_seq,
+            pending_expected_uid: None,
+            pending_expected_schema: None,
+            fence_schema: false,
+            dirty: Arc::new(AtomicBool::new(false)),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    fn sse_ids(wire: &str) -> Vec<String> {
+        wire.lines()
+            .filter_map(|l| l.strip_prefix("id: ").or_else(|| l.strip_prefix("id:")))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn multi_store_drain_emits_sorted_cursor_vector_and_roundtrips_last_event_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_a = open_store_path(dir.path().join("a.db")).unwrap();
+        let store_b = open_store_path(dir.path().join("b.db")).unwrap();
+        for id in ["a1", "a2"] {
+            store_a
+                .commit(
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags: vec!["note".into()],
+                        owner: "tester".into(),
+                        body: json!({ "id": id }),
+                    }],
+                )
+                .unwrap();
+        }
+        store_b
+            .commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("b1".into()),
+                    tags: vec!["note".into()],
+                    owner: "tester".into(),
+                    body: json!({ "id": "b1" }),
+                }],
+            )
+            .unwrap();
+        let meta_a = store_a.sync_meta().unwrap();
+        let meta_b = store_b.sync_meta().unwrap();
+
+        // Intentionally insert `zeta` before `alpha` to verify canonical sorted vector output.
+        let mut entries = vec![
+            mk_test_cursor("zeta", &store_b, 0),
+            mk_test_cursor("alpha", &store_a, 0),
+        ];
+        let (tx, rx) = mpsc::channel(32);
+        drain_store_cursor(&mut entries, 0, None, &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 1, None, &tx).await.unwrap();
+        drop(tx);
+        let wire = String::from_utf8(
+            to_bytes(Sse::new(ReceiverStream::new(rx)).into_response().into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let ids = sse_ids(&wire);
+        assert_eq!(
+            ids,
+            vec![
+                format!("alpha.{}.0@{},zeta.{}.1@{}", meta_a.store_uid, meta_a.schema_version, meta_b.store_uid, meta_b.schema_version),
+                format!("alpha.{}.1@{},zeta.{}.1@{}", meta_a.store_uid, meta_a.schema_version, meta_b.store_uid, meta_b.schema_version),
+                format!("alpha.{}.2@{},zeta.{}.1@{}", meta_a.store_uid, meta_a.schema_version, meta_b.store_uid, meta_b.schema_version),
+            ],
+            "wire={wire}"
+        );
+
+        // Round-trip emitted vector through `Last-Event-ID` over a stale `cursors=` query.
+        let mut q = HashMap::new();
+        q.insert(
+            "cursors".into(),
+            format!(
+                "alpha.{}.0@{},zeta.{}.0@{}",
+                meta_a.store_uid, meta_a.schema_version, meta_b.store_uid, meta_b.schema_version
+            ),
+        );
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("last-event-id", ids.last().unwrap().parse().unwrap());
+        let (since, parsed) = parse_sse_cursors_and_since(&q, &hdrs, false)
+            .unwrap_or_else(|e| panic!("parse vector: {} {}", e.0, e.1));
+        assert_eq!(since, None);
+        assert_eq!(parsed["alpha"].since, Some(2));
+        assert_eq!(parsed["alpha"].store_uid.as_deref(), Some(meta_a.store_uid.as_str()));
+        assert_eq!(parsed["alpha"].schema_version, Some(meta_a.schema_version));
+        assert_eq!(parsed["zeta"].since, Some(1));
+        assert_eq!(parsed["zeta"].store_uid.as_deref(), Some(meta_b.store_uid.as_str()));
+
+        // Legacy scalar `Last-Event-ID` remains supported for single-store and ignored on multi-store `cursors=`.
+        let mut scalar_hdrs = HeaderMap::new();
+        scalar_hdrs.insert("last-event-id", "9".parse().unwrap());
+        let (s_single, c_single) = parse_sse_cursors_and_since(&HashMap::new(), &scalar_hdrs, true)
+            .unwrap_or_else(|e| panic!("parse scalar: {} {}", e.0, e.1));
+        assert_eq!(s_single, Some(9));
+        assert!(c_single.is_empty());
+        let (_, c_multi_scalar) = parse_sse_cursors_and_since(&q, &scalar_hdrs, false)
+            .unwrap_or_else(|e| panic!("parse multi scalar: {} {}", e.0, e.1));
+        assert_eq!(c_multi_scalar["alpha"].since, Some(0));
+        assert_eq!(c_multi_scalar["zeta"].since, Some(0));
+    }
+
+    #[tokio::test]
+    async fn multi_store_preserves_pending_peer_uid_and_emits_vector_on_resync() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_a = open_store_path(dir.path().join("a.db")).unwrap();
+        let store_b = open_store_path(dir.path().join("b.db")).unwrap();
+        store_a
+            .commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("a1".into()),
+                    tags: vec!["note".into()],
+                    owner: "tester".into(),
+                    body: json!({}),
+                }],
+            )
+            .unwrap();
+        let meta_a = store_a.sync_meta().unwrap();
+        let meta_b = store_b.sync_meta().unwrap();
+        let mut cur_b = mk_test_cursor("beta", &store_b, 4);
+        cur_b.pending_expected_uid = Some("stale-uid".into());
+        cur_b.pending_expected_schema = Some(99);
+        let mut entries = vec![mk_test_cursor("alpha", &store_a, 0), cur_b];
+
+        let (tx, rx) = mpsc::channel(16);
+        drain_store_cursor(&mut entries, 0, None, &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 1, None, &tx).await.unwrap();
+        drop(tx);
+        let wire = String::from_utf8(
+            to_bytes(Sse::new(ReceiverStream::new(rx)).into_response().into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let ids = sse_ids(&wire);
+        assert_eq!(
+            ids,
+            vec![
+                format!("alpha.{}.1@{},beta.stale-uid.4@99", meta_a.store_uid, meta_a.schema_version),
+                format!(
+                    "alpha.{}.1@{},beta.{}.{}@{}",
+                    meta_a.store_uid,
+                    meta_a.schema_version,
+                    meta_b.store_uid,
+                    meta_b.head_seq,
+                    meta_b.schema_version
+                ),
+            ],
+            "wire={wire}"
+        );
+        assert!(wire.contains("event: resync"), "expected resync for beta: {wire}");
+    }
+
+    #[test]
+    fn widget_frame_importmap_omits_imp_client() {
+        let manifest = crate::asset_pack::embedded_asset_manifest();
+        let imap = crate::frame::build_frame_importmap_json("http://127.0.0.1:7700", manifest);
+        assert!(!imap.contains("core/client"), "client.js leaked into frame importmap: {imap}");
+        assert!(!imap.contains("core/platform"), "platform.js leaked into frame importmap: {imap}");
+        assert!(imap.contains("core/transports/frame.js"));
     }
 }

@@ -125,8 +125,8 @@ export function sqlLike(t, p) {
     return j === p.length;
 }
 export function createStoreTransport(o = {}) {
-    let base = (o.baseUrl ?? '').replace(/\/+$/, ''), tabId = o.tabId ?? rid(), fx = o.fetch ?? G.fetch.bind(G), url = (p, sid) => !sid || sid === 'default' ? base + p : `${base}${p}?store_id=${encodeURIComponent(sid)}`, call = (p, sid, signal, body) => fx(url(p, sid), { credentials: 'same-origin', cache: 'no-store', signal, ...(body !== undefined && { method: 'POST', headers: { 'content-type': 'application/json' }, body }) }), wantSw = o.useSharedWorker !== false && o.workerUrl !== null && (!!o.createSharedWorker || (!o.createEventSource && typeof SharedWorker === 'function')), mode = wantSw ? 'shared-worker' : 'direct', swFail = false, uiVer = null, auth = false, closed = false, probing = false, hidAt = isVis() ? 0 : Date.now(), br = null, subs = new Set(), inflight = new Map(), rgen = new Map(), bumpGen = (sid) => { rgen.set(sid, (rgen.get(sid) ?? 0) + 1); }, bcast = (e) => { for (let s of [...subs])
-        s.emit(e); }, onAuth = () => { if (auth)
+    let cl = o.client, base = (cl?.baseUrl ?? o.baseUrl ?? '').trim().replace(/\/+$/, ''), iid = (cl?.instanceId ?? o.instanceId ?? '').trim(), isBearer = cl?.authKind === 'bearer', isCross = /^[a-z][a-z0-9+.-]*:\/\//i.test(base) && (!G.location?.origin || new URL(base).origin !== G.location.origin), tabId = o.tabId ?? rid(), fx = o.fetch ?? (typeof G.fetch === 'function' ? G.fetch.bind(G) : undefined), rel = (p, sid) => !sid || sid === 'default' ? p : `${p}?store_id=${encodeURIComponent(sid)}`, call = (p, sid, signal, body) => { let init = { cache: 'no-store', signal, ...(body !== undefined && { method: 'POST', headers: { 'content-type': 'application/json' }, body }) }; return cl ? cl.fetch(rel(p, sid), init) : fx(base + rel(p, sid), { credentials: 'same-origin', ...init }); }, wantSw = !isBearer && o.useSharedWorker !== false && o.workerUrl !== null && (!!o.createSharedWorker || (!o.createEventSource && !isCross && typeof SharedWorker === 'function')), mode = wantSw ? 'shared-worker' : 'direct', swFail = false, uiVer = null, auth = false, closed = false, sseLive = false, isOff = () => !sseLive && G.navigator?.onLine === false, probing = false, hidAt = isVis() ? 0 : Date.now(), br = null, subs = new Set(), inflight = new Map(), rgen = new Map(), bumpGen = (sid) => { rgen.set(sid, (rgen.get(sid) ?? 0) + 1); }, bcast = (e) => { for (let s of [...subs])
+        s.emit(e); }, onAuth = () => { sseLive = false; if (auth)
         return; auth = true; br?.send({ type: 'pause_auth' }); bcast({ kind: 'status', state: 'auth_required' }); try {
         o.onAuthRequired?.();
     }
@@ -158,6 +158,7 @@ export function createStoreTransport(o = {}) {
                 catch { }
         }
         else if (m.type === 'status') {
+            sseLive = !auth && m.state === 'live';
             if (m.state === 'auth_required')
                 onAuth();
             else if (!auth)
@@ -166,6 +167,7 @@ export function createStoreTransport(o = {}) {
         else if (m.type === 'hello') {
             if (auth)
                 return;
+            sseLive = true;
             if (m.hello.uiVersion)
                 onVer(m.hello.uiVersion);
             let byId = new Map((m.hello.stores ?? []).map((x) => [x.storeId, x]));
@@ -198,6 +200,8 @@ export function createStoreTransport(o = {}) {
                 drift();
         }
         else if (m.type === 'event') {
+            if (!auth)
+                sseLive = true;
             bumpGen(m.event.storeId);
             for (let s of [...subs])
                 if (s.stores.has(m.event.storeId))
@@ -210,12 +214,12 @@ export function createStoreTransport(o = {}) {
         let all = [...minC().values()];
         if (all.length)
             sendSub(all);
-    } }, hide = () => { let c = br; br = null; c?.close(); }, openBr = () => {
+    } }, hide = () => { sseLive = false; let c = br; br = null; c?.close(); }, openBr = () => {
         if (br)
             return br;
         if (wantSw && !swFail)
             try {
-                let u = o.workerUrl ?? `${base}/core/transports/sse_worker.js`, w = o.createSharedWorker ? o.createSharedWorker(u) : new SharedWorker(u, { type: 'module', name: 'imp-sse-v2' }), ac = new AbortController(), c = { send: (m) => w.port.postMessage(m), close: () => { ac.abort(); w.onerror = w.port.onmessage = null; try {
+                let u = o.workerUrl ?? `${base}/core/transports/sse_worker.js`, name = iid ? `imp-sse-v2:${iid}` : base ? `imp-sse-v2:${base}` : 'imp-sse-v2', w = o.createSharedWorker ? o.createSharedWorker(u, { name }) : new SharedWorker(u, { type: 'module', name }), ac = new AbortController(), c = { send: (m) => w.port.postMessage(m), close: () => { ac.abort(); w.onerror = w.port.onmessage = null; try {
                         w.port.postMessage({ type: 'close', tabId });
                         w.port.close?.();
                     }
@@ -231,6 +235,8 @@ export function createStoreTransport(o = {}) {
                         resub();
                     } }).catch(() => { }) : onMsg(d); };
                 w.port.start?.();
+                if (base || iid)
+                    w.port.postMessage({ type: 'init', ...(base && { baseUrl: base }), ...(iid && { instanceId: iid }) });
                 mode = 'shared-worker';
                 return br = c;
             }
@@ -238,7 +244,7 @@ export function createStoreTransport(o = {}) {
                 swFail = true;
             }
         mode = 'direct';
-        let hub = createSseMuxHub({ ...o, eventsUrl: base + '/api/events', authProbeUrl: base + '/api/auth/status', heartbeatMs: 0, probeAuth: o.probeAuth ?? ((u) => probeAuthStatus(u, fx)) }), port = { onmessage: null, postMessage: onMsg };
+        let useClEs = !!cl && !o.createEventSource, useClPr = !!cl && !o.probeAuth, hub = createSseMuxHub({ ...o, eventsUrl: (useClEs ? '' : base) + '/api/events', authProbeUrl: (useClPr ? '' : base) + '/api/auth/status', heartbeatMs: 0, ...(useClEs && { createEventSource: (u, eo) => cl.openSse(u, isBearer || isCross ? eo : undefined) }), probeAuth: o.probeAuth ?? ((u) => useClPr ? probeAuthStatus(u, (p, i) => cl.fetch(String(p), i), 2500, null) : probeAuthStatus(u, fx)) }), port = { onmessage: null, postMessage: onMsg };
         hub.attachPort(port);
         return br = { send: (m) => port.onmessage?.({ data: m }), close: () => hub.dispose() };
     }, reopen = () => { if (!ok())
@@ -247,7 +253,7 @@ export function createStoreTransport(o = {}) {
         hide();
         resub();
     } br?.send({ type: 'retry', force: true }); }, drift = () => {
-        if (!ok() || probing || G.navigator?.onLine === false)
+        if (!ok() || probing || isOff())
             return;
         probing = true;
         let sig = AbortSignal.timeout(4e3);
@@ -266,7 +272,7 @@ export function createStoreTransport(o = {}) {
             drift();
     }
     else if (p)
-        reopen(); }, evs = [['online', reopen], ['offline', () => { if (!auth)
+        reopen(); }, evs = [['online', reopen], ['offline', () => { sseLive = false; if (!auth)
                 bcast({ kind: 'status', state: 'offline' }); }], ['pagehide', hide], ['pageshow', show]], authErr = (m = 'Unauthorized') => mkErr(m, { name: 'AuthRequiredError' }), readOnce = async (storeId, body, signal) => {
         let r = await call('/api/read', storeId, signal, body);
         if (r.status === 401) {
@@ -420,7 +426,7 @@ export function createStoreTransport(o = {}) {
     o.signal?.aborted ? close() : o.signal?.addEventListener('abort', close, { once: true });
     return {
         tabId, get mode() { return mode; }, get uiVersion() { return uiVer; },
-        connect: (c, fn, s) => connectMany([c], fn, s), connectMany, read, close,
+        connect: (c, fn, s) => connectMany([c], fn, s), connectMany, read, pause: hide, reopen, close,
         resumeAuth() { auth = false; if (br)
             br.send({ type: 'resume_auth' });
         else if (subs.size) {
@@ -431,7 +437,7 @@ export function createStoreTransport(o = {}) {
             let fail = (kind, message, sent = true, x) => ({ ok: false, kind, message, sent, ...x });
             if (!isValidClientOpId(req.clientOpId))
                 return fail('validation', 'Invalid client_op_id', false);
-            if (closed || signal.aborted || G.navigator?.onLine === false)
+            if (closed || signal.aborted || isOff())
                 return fail('network', 'Unavailable', false);
             bumpGen(req.storeId);
             let r;
@@ -499,7 +505,7 @@ export function createStoreTransport(o = {}) {
                 setIf(out, 'serverVersion', d.server_version, isQ);
                 return fail('precondition', msg, true, out);
             }
-            let ra = r.headers.get('retry-after')?.trim(), rn = ra ? Math.max(0, Number.isFinite(+ra) ? Math.round(+ra * 1e3) : Date.parse(ra) - Date.now()) : NaN;
+            let ra = r.headers.get('retry-after')?.trim(), rn = ra ? Math.min(3e5, Math.max(250, Number.isFinite(+ra) ? Math.round(+ra * 1e3) : Date.parse(ra) - Date.now())) : NaN;
             return fail(s === 400 || s === 422 ? 'validation' : s === 508 ? 'depth' : 'backend', msg, true, { ...(code && { code }), ...(Number.isFinite(rn) && { retryAfterMs: rn }) });
         },
         async probeOp(storeId, clientOpId, signal) {
@@ -518,6 +524,7 @@ export function createStoreTransport(o = {}) {
             let status = ['pending', 'committed', 'rejected'].includes(d.status) ? d.status : 'unknown', out = { status, committed: status === 'committed' };
             setIf(out, 'headSeq', d.seq, isQ);
             setIf(out, 'bootId', d.boot_id, isS);
+            setIf(out, 'code', d.code, isS);
             setIf(out, 'error', d.error, isS);
             if ('outcome' in d)
                 out.outcome = d.outcome;

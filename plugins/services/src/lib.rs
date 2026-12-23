@@ -35,7 +35,7 @@ pub use policy::*;
 
 pub use elevations::{
     approve_elevation, consume_one_shot_elevation, drop_elevation, effective_self_serve_groups,
-    ensure_elevations_table, has_active_elevation, has_active_one_shot_elevation,
+    elevation_inbox_node_id, ensure_elevations_table, has_active_elevation, has_active_one_shot_elevation,
     is_human_owner_directive, list_elevations, rbac_runtime_allow, request_elevation,
     set_self_serve_groups, submit_elevation_request, sweep_expired_elevations, AodElevationRequest,
     Elevation, ElevationClock, ElevationRequest, ElevationStatus, Elevations, ElevationsConfig,
@@ -54,6 +54,18 @@ pub use rbac::{
     RBAC_STATE_HUMAN_GLOB,
 };
 
+pub use inbox::{
+    acknowledge_digest_inbox_node, canonical_inbox_tags, create_decision_inbox_node,
+    create_typed_inbox_node_and_emit, inbox_subject_handle, register_inbox_graph_schemas,
+    resolve_decision_inbox_node, resolve_review_inbox_node, validate_decision_answer,
+    AttentionReason, DecisionInboxReq,
+    DecisionPromptKind, InboxGraphSchemas, InboxItemKind, InboxItemStatus, InboxNode,
+    InboxSubjectEdge, ATTENTION_TAG_PREFIX, DECISION_REQUESTED_EVENT, DECISION_RESOLVED_EVENT,
+    DIGEST_ACKNOWLEDGED_EVENT, DIGEST_CREATED_EVENT, EDGE_KIND_INBOX_FOR,
+    INBOX_KIND_DECISION_REQUEST, INBOX_KIND_DIGEST, INBOX_KIND_ELEVATION_REQUEST,
+    INBOX_KIND_INPUT_REQUEST, INBOX_KIND_REVIEW_REQUEST, INBOX_KIND_TOOL_ACCESS_REQUEST,
+    INBOX_NODE_KIND, INBOX_SUBJECT_NODE_KINDS, REVIEW_REQUESTED_EVENT, REVIEW_RESPONDED_EVENT,
+};
 pub use input_bridge::{
     parse_inbox_input_response, store_get_input_handler, DEFAULT_INPUT_TIMEOUT_MS,
     INPUT_REQUESTED_EVENT, INPUT_REQUEST_KIND, INPUT_RESPONDED_EVENT,

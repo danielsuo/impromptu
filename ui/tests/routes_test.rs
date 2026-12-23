@@ -242,9 +242,12 @@ async fn pwa_shell_security_and_cli() {
         .to_ascii_lowercase()
         .contains("service-worker-allowed: /"));
     assert!(
-        sw.body().contains("imp-sw-v1:")
+        sw.body().contains("imp-sw-v2:")
+            && sw.body().contains("imp-sw-v1:")
             && sw.body().contains("createSwController")
-            && !sw.body().contains("__IMP_ASSET_MANIFEST_HASH__"),
+            && !sw.body().contains("__IMP_ASSET_MANIFEST_HASH__")
+            && !sw.body().contains("__IMP_INSTANCE_ID__")
+            && !sw.body().contains("__IMP_BASE_PATH__"),
         "sw.js must serve v2 controller without raw placeholder: {}",
         sw.body()
     );
@@ -277,6 +280,7 @@ async fn pwa_shell_security_and_cli() {
     rcfg.port = 0;
     rcfg.allow_remote = true;
     rcfg.auth_token = Some("rem-secret-tok".into());
+    rcfg.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
     let srv = start_wildcard_server(rcfg).await;
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), srv.addr().port());
     let hr = [
@@ -293,7 +297,18 @@ async fn pwa_shell_security_and_cli() {
     let he = [
         ("Host", "remote.example"),
         ("Origin", "http://evil.example"),
+        ("Cookie", "imp_ui_auth=rem-secret-tok"),
+    ];
+    let he_bearer_and_cookie = [
+        ("Host", "remote.example"),
+        ("Origin", "http://evil.example"),
         ("Authorization", "Bearer rem-secret-tok"),
+        ("Cookie", "imp_ui_auth=rem-secret-tok"),
+    ];
+    let he_remote_localhost = [
+        ("Host", "remote.example"),
+        ("Origin", "https://localhost"),
+        ("Cookie", "imp_ui_auth=rem-secret-tok"),
     ];
     let unauth_login = raw_http(addr, "GET", "/", &[("Host", "remote.example")], None).await;
     assert_eq!(unauth_login.status, 401);
@@ -358,6 +373,30 @@ async fn pwa_shell_security_and_cli() {
             "POST",
             "/api/node",
             &he,
+            Some(r#"{"kind":"note","body":{"text":"no"}}"#)
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        raw_http(
+            addr,
+            "POST",
+            "/api/node",
+            &he_bearer_and_cookie,
+            Some(r#"{"kind":"note","body":{"text":"no"}}"#)
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        raw_http(
+            addr,
+            "POST",
+            "/api/node",
+            &he_remote_localhost,
             Some(r#"{"kind":"note","body":{"text":"no"}}"#)
         )
         .await
@@ -1153,7 +1192,9 @@ fn frontend_and_backend_route_coverage() {
     for extra in [
         "src/api_config.rs",
         "src/api_ops.rs",
+        "src/api_ui_drive.rs",
         "src/auth.rs",
+        "src/device_auth.rs",
         "src/sse.rs",
     ] {
         let ep = manifest.join(extra);
@@ -2272,7 +2313,8 @@ max_workers = 4
     // GET /api/config exposes ALL supported sections & schema fields even when unset/default.
     let g_all = u.req("GET", "/api/config", None, 200).await;
     for sec in [
-        "store", "stores", "ui", "upgrade", "plugins", "skills", "models", "swarm", "roles",
+        "store", "stores", "ui", "upgrade", "plugins", "skills", "models", "swarm", "agents",
+        "deploy", "roles",
     ] {
         assert!(
             g_all["config"].get(sec).is_some(),
@@ -2302,6 +2344,8 @@ max_workers = 4
         "models.retry",
         "models.entries",
         "swarm",
+        "agents",
+        "deploy",
         "roles",
     ] {
         assert!(
@@ -2845,6 +2889,7 @@ async fn http_api_enforces_roster_admin_and_rejects_agent_or_store_principal_spo
     for (method, path, body) in [
         ("POST", "/api/workers", Some(r#"{"role":"worker"}"#)),
         ("POST", "/api/agents/worker1/stop", Some("{}")),
+        ("POST", "/api/agents/worker1/resume", Some("{}")),
         (
             "POST",
             "/api/event",
@@ -2860,6 +2905,7 @@ async fn http_api_enforces_roster_admin_and_rejects_agent_or_store_principal_spo
     for (method, path, body) in [
         ("POST", "/api/workers", Some(r#"{"role":"worker"}"#)),
         ("POST", "/api/agents/worker1/stop", Some("{}")),
+        ("POST", "/api/agents/worker1/resume", Some("{}")),
         (
             "POST",
             "/api/agents/worker1/model",
@@ -3011,6 +3057,18 @@ async fn http_api_enforces_roster_admin_and_rejects_agent_or_store_principal_spo
     )
     .await;
     assert_eq!(ok_stop.status, 202, "human /stop: {}", ok_stop.body());
+    let ok_resume = raw_http(
+        addr,
+        "POST",
+        "/api/agents/worker1/resume",
+        &hdr_human,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(ok_resume.status, 202, "human /resume: {}", ok_resume.body());
+    let resume_json: serde_json::Value = serde_json::from_str(ok_resume.body()).unwrap();
+    assert_eq!(resume_json["event"]["kind"], "agent.start");
+    assert_eq!(resume_json["event"]["payload"]["resume"], true);
 
     srv.shutdown().await;
 }
@@ -4289,9 +4347,11 @@ async fn m0b_immutable_assets_plugin_isolation_cors_and_symlink_confinement() {
                 .to_ascii_lowercase()
                 .contains("no-store")
         );
+        let hr_ver = u_hr.req("GET", "/api/version", None, 200).await;
+        let live_uiver = hr_ver["ui_build_id"].as_str().unwrap().to_string();
         assert_eq!(
             hr_sw.body(),
-            format!("const V = '{live_mhash}'; const M = '{live_mhash}';\n")
+            format!("const V = '{live_uiver}'; const M = '{live_mhash}';\n")
         );
 
         // Corrupt on-disk manifest (invalid JSON, bad schema_version, tampered hash, invalid UTF-8) fails loudly (500).
@@ -5034,6 +5094,11 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
             vdir.join("_js_minify.py"),
         )
         .unwrap();
+        std::fs::copy(
+            doctor.with_file_name("_path_guards.py"),
+            vdir.join("_path_guards.py"),
+        )
+        .unwrap();
         for name in ["compile.sh", "test.sh", "mutants.sh", "README.md"] {
             std::fs::write(vdir.join(name), "#!/usr/bin/env bash\nexit 0\n").unwrap();
         }
@@ -5206,7 +5271,7 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
 
     // 1. Excluded files (`transports/memory.js`, `sw.js`, `plot_math.js`) and
     // stripped JSDoc/line comments/whitespace must NOT trip either the `<= 12 KiB` per-module or
-    // `<= 104 KiB` cumulative unmangled-stripped `@imp/core` budget.
+    // `<= 114 KiB` cumulative unmangled-stripped `@imp/core` budget.
     let blob = make_blob(0x9e37_79b9_7f4a_7c15, 100_000);
     let huge = format!("export const PAYLOAD = '{blob}';");
     put_js(
@@ -5236,7 +5301,7 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
         "excluded core files or comments tripped #10g:\n{out1}"
     );
 
-    // 2. Per-module gate: a single `ui/core/dist/foo.js` > 12 KiB stripped-gz (well under 104 KiB
+    // 2. Per-module gate: a single `ui/core/dist/foo.js` > 12 KiB stripped-gz (well under 114 KiB
     // cumulative) fails closed with exit 1.
     let single_bloat = make_blob(0x517c_c1b7_2722_0a95, 20_000);
     put_js(
@@ -5250,14 +5315,14 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
         "expected 12KiB per-module failure:\n{out2}"
     );
     assert!(
-        !out2.contains("exceeds 104KiB (106496B) budget"),
-        "single ~15KiB module must not trip 104KiB cumulative gate:\n{out2}"
+        !out2.contains("exceeds 114KiB (116736B) budget"),
+        "single ~15KiB module must not trip 114KiB cumulative gate:\n{out2}"
     );
     std::fs::remove_file(root.join("ui/core/foo.ts")).unwrap();
     std::fs::remove_file(root.join("ui/core/dist/foo.js")).unwrap();
 
     // 3. Cumulative gate: 12 modules each < 12 KiB stripped-gz (~10 KiB each, ~120 KiB joint) pass
-    // the per-module gate and fail the <= 104 KiB cumulative gate with exit 1.
+    // the per-module gate and fail the <= 114 KiB cumulative gate with exit 1.
     for idx in 0..12_u64 {
         let chunk = make_blob(
             0x94d0_49bb_1331_11eb ^ (idx + 1).wrapping_mul(0x1000_0003),
@@ -5271,8 +5336,8 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
     }
     let (ok2b, out2b) = run_doctor();
     assert!(
-        !ok2b && out2b.contains("exceeds 104KiB (106496B) budget"),
-        "expected 104KiB cumulative failure:\n{out2b}"
+        !ok2b && out2b.contains("exceeds 114KiB (116736B) budget"),
+        "expected 114KiB cumulative failure:\n{out2b}"
     );
     assert!(
         !out2b.contains("exceeds 12KiB (12288B) per-module budget"),

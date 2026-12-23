@@ -1,14 +1,21 @@
 //! RPC server builder and query/rewind handlers for the `impromptu-tape` plugin.
 
 use crate::friction::{
-    diagnose_friction_with_db, FrictionDiagnosisInput, FrictionDiagnosisReport,
-    METHOD_TAPE_DIAGNOSE_FRICTION,
+    diagnose_friction_with_db, distill_dream_observations, FrictionDiagnosisInput,
+    FrictionDiagnosisReport, DreamDistillInput, DreamDistillReport, METHOD_TAPE_DIAGNOSE_FRICTION,
+    METHOD_TAPE_DISTILL_DREAM,
 };
 use crate::lightbulb::{EVENT_TURN_ERROR, LIGHTBULB_EVENTS, LIGHTBULB_NAME};
+use crate::skill_telemetry::{
+    build_skill_prune_audit, collect_skill_telemetry_with_db, load_input_tapes,
+    SkillPruneAuditInput, SkillPruneAuditReport, SkillTelemetryInput, SkillTelemetryReport,
+    METHOD_TAPE_SKILL_PRUNE_AUDIT, METHOD_TAPE_SKILL_TELEMETRY, SKILL_PRUNE_AUDIT_NAME,
+};
 use crate::stdio_plugin::{
-    is_tape_group_enabled, parse_lightbulb_group, tape_callback_decls, wait_trajectory_init,
-    TapeEnvConfig, TapeHelloConfig, TapePluginRuntime, METHOD_TAPE_BRANCH_SUMMARY,
-    METHOD_TAPE_REWIND, PLUGIN_NAME, PLUGIN_VERSION,
+    is_tape_group_enabled, parse_lightbulb_group, parse_skill_prune_audit_group,
+    tape_callback_decls, wait_trajectory_init, TapeEnvConfig, TapeHelloConfig, TapePluginRuntime,
+    EVENT_TRACE_GLOB, EVENT_TURN_DONE, METHOD_TAPE_BRANCH_SUMMARY, METHOD_TAPE_REWIND, PLUGIN_NAME,
+    PLUGIN_VERSION,
 };
 use crate::trace_db::{
     traces_db_path_for_store, SkillUsageRecord, SkillUsageSummary, TraceDb, TraceEntry,
@@ -200,6 +207,81 @@ async fn handle_skill_usage_rpc(
     Ok(TapeSkillUsageResult { usage, summary })
 }
 
+async fn handle_skill_telemetry_rpc(
+    rt: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: &TapeEnvConfig,
+    p: SkillTelemetryInput,
+) -> Result<SkillTelemetryReport, RpcError> {
+    let explicit_store = p.store_path.as_deref().and_then(non_empty);
+    let has_explicit_tapes = !p.tape_paths.is_empty()
+        || p.tape_dir.as_deref().and_then(non_empty).is_some();
+    let db = if explicit_store.is_none() && has_explicit_tapes {
+        None
+    } else {
+        resolve_readonly_db(rt, cfg, explicit_store).await?
+    };
+    let active_tape = {
+        let g = rt.lock().await;
+        g.as_ref().and_then(|r| r.tape_path.clone())
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut tapes = load_input_tapes(&p)?;
+        if tapes.is_empty() && !has_explicit_tapes && db.is_none() {
+            if let Some(tp) = active_tape.filter(|tp| tp.is_file()) {
+                let label = tp.to_string_lossy().into_owned();
+                tapes.push((label, read_tape_log(&tp)?));
+            }
+        }
+        collect_skill_telemetry_with_db(db.as_ref(), &tapes, &p)
+    })
+    .await
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+}
+
+async fn handle_skill_prune_audit_rpc(
+    rt: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: &TapeEnvConfig,
+    mut p: SkillPruneAuditInput,
+) -> Result<SkillPruneAuditReport, RpcError> {
+    if p.low_read_through_pct.is_some_and(|v| v > 100) {
+        return Err(RpcError::new(
+            RpcErrorCode::InvalidParams,
+            "low_read_through_pct must be <= 100",
+        ));
+    }
+    {
+        let g = rt.lock().await;
+        if let Some(r) = g.as_ref() {
+            let spa = &r.skill_prune_audit;
+            if p.telemetry.repo_root.is_none() {
+                p.telemetry.repo_root = spa.repo_root.clone();
+            }
+            if p.telemetry.skill_roots.is_empty() {
+                p.telemetry.skill_roots = spa.skill_roots.clone();
+            }
+            if p.telemetry.skills_manifests.is_empty() {
+                p.telemetry.skills_manifests = spa.skills_manifests.clone();
+            }
+            if p.telemetry.tape_dir.is_none() && p.telemetry.tape_paths.is_empty() {
+                p.telemetry.tape_dir = spa.tape_dir.clone();
+            }
+            p.min_sessions.get_or_insert(spa.min_sessions);
+            p.min_hints_for_low_read.get_or_insert(spa.min_hints_for_low_read);
+            p.low_read_through_pct.get_or_insert(spa.low_read_through_pct);
+            p.max_candidates.get_or_insert(spa.max_candidates);
+            if p.model_generation.is_none() {
+                p.model_generation = spa.model_generation.clone();
+            }
+            if p.previous_model_generation.is_none() {
+                p.previous_model_generation = r.skill_prune_audit_state.last_model_generation.clone();
+            }
+        }
+    }
+    let tel = handle_skill_telemetry_rpc(rt, cfg, p.telemetry.clone()).await?;
+    Ok(build_skill_prune_audit(tel, &p, impromptu_store::epoch_now_ms()))
+}
+
 async fn handle_diagnose_friction_rpc(
     rt: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
     cfg: &TapeEnvConfig,
@@ -225,6 +307,37 @@ async fn handle_diagnose_friction_rpc(
             None
         };
         diagnose_friction_with_db(db.as_ref(), tape_log.as_ref(), &p)
+    })
+    .await
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+}
+
+async fn handle_distill_dream_rpc(
+    rt: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: &TapeEnvConfig,
+    p: DreamDistillInput,
+) -> Result<DreamDistillReport, RpcError> {
+    let explicit_store = p.store_path.as_deref().and_then(non_empty);
+    let explicit_tape = p.tape_path.as_deref().and_then(non_empty).map(PathBuf::from);
+    let db = if explicit_store.is_none() && explicit_tape.is_some() {
+        None
+    } else {
+        resolve_readonly_db(rt, cfg, explicit_store).await?
+    };
+    let active_tape = {
+        let g = rt.lock().await;
+        g.as_ref().and_then(|r| r.tape_path.clone())
+    };
+    tokio::task::spawn_blocking(move || {
+        let tape_log = if let Some(tp) = explicit_tape {
+            Some(read_tape_log(&tp)?)
+        } else if db.is_none() {
+            active_tape.filter(|tp| tp.is_file()).map(|tp| read_tape_log(&tp)).transpose()?
+        } else {
+            None
+        };
+        distill_dream_observations(db.as_ref(), tape_log.as_ref(), &p)
     })
     .await
     .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
@@ -331,6 +444,9 @@ pub fn build_tape_plugin(
     let (rt3, cfg3) = (runtime.clone(), cfg.clone());
     let (rt4, cfg4) = (runtime.clone(), cfg.clone());
     let (rt5, rt6, cfg6) = (runtime.clone(), runtime.clone(), cfg.clone());
+    let (rt7, cfg7) = (runtime.clone(), cfg.clone());
+    let (rt8, cfg8) = (runtime.clone(), cfg.clone());
+    let (rt9, cfg9) = (runtime.clone(), cfg.clone());
     let (rt_reload, cfg_reload) = (runtime, cfg);
 
     let mut builder = PluginBuilder::new(PLUGIN_NAME)
@@ -356,12 +472,16 @@ pub fn build_tape_plugin(
             let tape_enabled = is_tape_group_enabled(&p.group_configs);
             let lightbulb = parse_lightbulb_group(&p.group_configs)
                 .map_err(|msg| RpcError::new(RpcErrorCode::InvalidParams, msg))?;
-            if !tape_enabled || !lightbulb.enabled {
+            let skill_prune_audit = parse_skill_prune_audit_group(&p.group_configs)
+                .map_err(|msg| RpcError::new(RpcErrorCode::InvalidParams, msg))?;
+            if !tape_enabled || !lightbulb.enabled || !skill_prune_audit.enabled {
                 reply.events.retain(|cb| {
                     let wanted_by_lb =
                         lightbulb.enabled && LIGHTBULB_EVENTS.contains(&cb.pattern.as_str());
+                    let wanted_by_spa = skill_prune_audit.enabled
+                        && matches!(cb.pattern.as_str(), EVENT_TURN_DONE | EVENT_TRACE_GLOB);
                     let wanted_by_tape = tape_enabled && cb.pattern != EVENT_TURN_ERROR;
-                    wanted_by_lb || wanted_by_tape
+                    wanted_by_lb || wanted_by_spa || wanted_by_tape
                 });
             }
             let initialized = TapePluginRuntime::from_config_with_groups(
@@ -369,7 +489,8 @@ pub fn build_tape_plugin(
                 &p.agent_id,
                 tape_enabled,
                 lightbulb,
-            );
+            )
+            .with_skill_prune_audit(skill_prune_audit);
             let mut g = rt_hello.try_lock().map_err(|_| {
                 RpcError::new(RpcErrorCode::InternalError, "tape runtime lock busy during hello")
             })?;
@@ -393,6 +514,9 @@ pub fn build_tape_plugin(
                 }
                 if r.lightbulb.enabled {
                     active_groups.push(LIGHTBULB_NAME.to_string());
+                }
+                if r.skill_prune_audit.enabled {
+                    active_groups.push(SKILL_PRUNE_AUDIT_NAME.to_string());
                 }
                 Ok(ConfigReloadResult { ok: true, active_groups, ..Default::default() })
             }
@@ -436,9 +560,21 @@ pub fn build_tape_plugin(
             let (rt, cfg) = (rt3.clone(), cfg3.clone());
             async move { handle_skill_usage_rpc(&rt, &cfg, p).await }
         })
+        .rpc_method(METHOD_TAPE_SKILL_TELEMETRY, move |p: SkillTelemetryInput| {
+            let (rt, cfg) = (rt7.clone(), cfg7.clone());
+            async move { handle_skill_telemetry_rpc(&rt, &cfg, p).await }
+        })
+        .rpc_method(METHOD_TAPE_SKILL_PRUNE_AUDIT, move |p: SkillPruneAuditInput| {
+            let (rt, cfg) = (rt8.clone(), cfg8.clone());
+            async move { handle_skill_prune_audit_rpc(&rt, &cfg, p).await }
+        })
         .rpc_method(METHOD_TAPE_DIAGNOSE_FRICTION, move |p: FrictionDiagnosisInput| {
             let (rt, cfg) = (rt4.clone(), cfg4.clone());
             async move { handle_diagnose_friction_rpc(&rt, &cfg, p).await }
+        })
+        .rpc_method(METHOD_TAPE_DISTILL_DREAM, move |p: DreamDistillInput| {
+            let (rt, cfg) = (rt9.clone(), cfg9.clone());
+            async move { handle_distill_dream_rpc(&rt, &cfg, p).await }
         })
         .rpc_method(METHOD_TAPE_REWIND, move |p: TapeRewindParams| {
             let rt = rt5.clone();

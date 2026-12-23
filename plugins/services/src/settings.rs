@@ -915,6 +915,7 @@ fn default_category_for_section(section_id: &str) -> SettingsCategory {
         || section_id == "skills"
         || section_id == "tools"
         || section_id == "plugins.tool_policy"
+        || section_id == "plugins.tool_policy.auto_mode"
     {
         SettingsCategory::General
     } else if section_id == "models"

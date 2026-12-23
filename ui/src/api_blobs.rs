@@ -25,12 +25,12 @@ pub(crate) fn validate_blob_id(raw: &str) -> Result<String, ApiErr> {
     validate_blob_id_str(raw).map_err(ApiErr::bad)
 }
 
-fn blob_meta_json(store_id: &str, blob: &StoredBlobMeta) -> Value {
+fn blob_meta_json(store_id: &str, blob: &StoredBlobMeta, base_path: &str) -> Value {
     json!({
         "ok": true,
         "store_id": store_id,
         "id": blob.id,
-        "url": format!("/api/blobs/{}", blob.id),
+        "url": format!("{base_path}/api/blobs/{}", blob.id),
         "filename": blob.filename,
         "mime_type": blob.mime_type,
         "size_bytes": blob.size_bytes,
@@ -83,12 +83,13 @@ pub(crate) async fn handle_post_blob(
     let mime_type = hdr(&hdrs, "content-type").map(str::to_string);
     let filename = q.get("filename").cloned();
     let data = bytes.to_vec();
+    let base_path = s.cfg.base_path.clone();
 
     run_json_for_store(&s, sid.as_deref(), move |_, target| {
         let (blob, created) =
             store_blob_bytes(&target.store, mime_type.as_deref(), filename.as_deref(), data)?;
         let status = if created { StatusCode::CREATED } else { StatusCode::OK };
-        Ok((status, blob_meta_json(&target.store_id, &blob)))
+        Ok((status, blob_meta_json(&target.store_id, &blob, &base_path)))
     })
     .await
 }
@@ -111,7 +112,7 @@ pub(crate) async fn handle_get_blob(
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
+        .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable");
     if is_safe_inline_image(&blob.meta.mime_type) {
         builder = builder.header(header::CONTENT_TYPE, blob.meta.mime_type.as_str());
     } else {

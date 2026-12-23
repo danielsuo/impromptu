@@ -5,6 +5,7 @@ import { attachDrivable } from '../core/drivable.js';
 import { getResponderChain, isElementInert, isElementVisible, pushFocusScope } from '../core/focus.js';
 import { presence } from '../core/motion.js';
 import { attachPress } from '../core/press.js';
+import { attachKeyboardScrollAnchor, readVisualViewportInsets } from './scroll_helpers.js';
 let seq = 0;
 const LOCK = Symbol.for('imp.overlay.scrollLock');
 const setLock = (d, on) => {
@@ -26,7 +27,7 @@ const setLock = (d, on) => {
 const isEsc = (e) => e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
 const hasSubPop = (r) => Array.from(r.ownerDocument.querySelectorAll(':popover-open')).some((p) => p !== r && !p.hasAttribute('data-imp-toast-region') && !p.hasAttribute('data-hud') && !isElementInert(p) && (r.contains(p) || getResponderChain(p).includes(r)));
 const TAB = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
-const [VV_KEYS, px] = [['--_dlg-vv-top', '--_dlg-vv-bottom', '--_dlg-vv-h'], (v) => { const n = Number.parseFloat(v); return Number.isFinite(n) && n > 0 ? n : 0; }];
+const VV_KEYS = ['--_dlg-vv-top', '--_dlg-vv-bottom', '--_dlg-vv-h'];
 const mkSig = () => { let v = false; const s = new Set(); return { get value() { return v; }, peek: () => v, set(n) { if (v !== n) {
         v = n;
         s.forEach((f) => f(v));
@@ -61,6 +62,8 @@ export class ImpDialog extends HTMLElement {
     _locked = false;
     _sync = false;
     _title = '';
+    _restoreFocus = true;
+    _afterExit = null;
     _sig = mkSig();
     get open() { return this.hasAttribute('open'); }
     set open(v) { this._setOpen(Boolean(v), 'programmatic', false); }
@@ -103,7 +106,7 @@ export class ImpDialog extends HTMLElement {
             this._activate();
     }
     connectedMoveCallback() { }
-    disconnectedCallback() { this._mo?.disconnect(); this._mo = null; this._finish(); this._ac?.abort(); this._ac = null; }
+    disconnectedCallback() { this._mo?.disconnect(); this._mo = null; this._afterExit = null; this._finish(); this._ac?.abort(); this._ac = null; }
     attributeChangedCallback(n, o, v) {
         if (o === v || !this._ac || this._sync)
             return;
@@ -123,7 +126,13 @@ export class ImpDialog extends HTMLElement {
         this._drv?.bumpEpoch();
     }
     show() { this._setOpen(true, 'programmatic', true); }
-    close(reason = 'programmatic') { this._setOpen(false, reason, true); }
+    close(reason = 'programmatic', opts) {
+        if (!this.open)
+            return;
+        this._restoreFocus = opts?.restoreFocus ?? true;
+        this._afterExit = this._ac ? (opts?.onExited ?? null) : null;
+        this._setOpen(false, reason, true);
+    }
     _buildDom(sig) {
         if (!this._dlg) {
             const [doc, kids] = [this.ownerDocument, Array.from(this.childNodes)];
@@ -194,7 +203,9 @@ export class ImpDialog extends HTMLElement {
             dlg.setAttribute('aria-describedby', p.id);
         else
             dlg.removeAttribute('aria-describedby');
-        x.hidden = !this.dismissible;
+        const lockClose = this.loading && !this.dismissible;
+        x.hidden = !this.dismissible && !lockClose;
+        x.disabled = lockClose;
         if (this.loading)
             dlg.setAttribute('aria-busy', 'true');
         else
@@ -224,14 +235,12 @@ export class ImpDialog extends HTMLElement {
         const win = dlg && this.isConnected ? doc.defaultView : null;
         if (!dlg || !win)
             return;
-        const [lh, kb, vv] = [Math.max(0, win.innerHeight || doc.documentElement.clientHeight || 0), px(win.getComputedStyle(doc.documentElement).getPropertyValue('--imp-inset-kb')), win.visualViewport];
-        const ok = Boolean(vv && lh > 0 && vv.height > 0 && Math.abs((vv.scale || 1) - 1) < 0.05);
-        const [top, bot, st] = [ok ? Math.max(0, Math.min(lh, Math.round(vv.offsetTop))) : 0, ok ? Math.max(kb, Math.max(0, Math.round(lh - (vv.offsetTop + vv.height)))) : kb, dlg.style];
-        const cb = Math.min(Math.max(0, lh - top), bot);
-        if (top > 0 || cb > 0) {
-            st.setProperty(VV_KEYS[0], `${top}px`);
-            st.setProperty(VV_KEYS[1], `${cb}px`);
-            st.setProperty(VV_KEYS[2], `${Math.max(0, lh - top - cb)}px`);
+        const st = dlg.style, ins = readVisualViewportInsets(doc, win, st.getPropertyValue(VV_KEYS[2]) !== '', this);
+        dlg.toggleAttribute('data-kb-open', ins.keyboardOpen);
+        if (ins.top > 0 || ins.bottom > 0) {
+            st.setProperty(VV_KEYS[0], `${ins.top}px`);
+            st.setProperty(VV_KEYS[1], `${ins.bottom}px`);
+            st.setProperty(VV_KEYS[2], `${ins.height}px`);
         }
         else
             for (const k of VV_KEYS)
@@ -241,19 +250,23 @@ export class ImpDialog extends HTMLElement {
         const dlg = this._dlg;
         if (!dlg)
             return;
+        this._restoreFocus = true;
+        this._afterExit = null;
         if (!this._locked) {
             setLock(this.ownerDocument, true);
             this._locked = true;
         }
         const fresh = !this._scopeAc;
         if (fresh) {
-            const [sc, win, upd] = [(this._scopeAc = new AbortController()), this.ownerDocument.defaultView, () => { if (this.open)
+            const [sc, win, host, upd] = [(this._scopeAc = new AbortController()), this.ownerDocument.defaultView, this, () => { if (this.open)
                     this._syncVv(); }];
-            pushFocusScope(dlg, { layer: 'modal', trap: true, modal: true, restoreFocus: true, ...(this.dismissible ? { onDismiss: () => { if (this.open && this.dismissible)
+            // `pushFocusScope` reads `restoreFocus` on scope abort; expose a getter so `close(..., { restoreFocus: false })` applies.
+            pushFocusScope(dlg, { layer: 'modal', trap: true, modal: true, get restoreFocus() { return host._restoreFocus; }, ...(this.dismissible ? { onDismiss: () => { if (this.open && this.dismissible)
                         this.close('escape'); } } : {}), signal: sc.signal });
             win?.addEventListener('resize', upd, { passive: true, signal: sc.signal });
             for (const ev of ['resize', 'scroll'])
                 win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: sc.signal });
+            attachKeyboardScrollAnchor(dlg, { signal: sc.signal });
         }
         this._syncVv();
         dlg.hidden = false;
@@ -275,9 +288,12 @@ export class ImpDialog extends HTMLElement {
     _finish() {
         const sc = this._scopeAc;
         this._scopeAc = null;
+        const after = this._afterExit;
+        this._afterExit = null;
         if (this._dlg) {
             for (const k of VV_KEYS)
                 this._dlg.style.removeProperty(k);
+            this._dlg.removeAttribute('data-kb-open');
             if (this._dlg.open) {
                 try {
                     this._dlg.close();
@@ -292,6 +308,8 @@ export class ImpDialog extends HTMLElement {
             this._locked = false;
             setLock(this.ownerDocument, false);
         }
+        this._restoreFocus = true;
+        after?.();
     }
 }
 if (typeof customElements !== 'undefined' && !customElements.get('imp-dialog'))

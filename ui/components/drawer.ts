@@ -4,11 +4,13 @@ import { isElementInert, pushFocusScope } from '../core/focus';
 import { attachDrag, projectSnap, rubberBand } from '../core/gesture';
 import { type SpringController, isReducedMotion, presence, spring } from '../core/motion';
 import { attachPress } from '../core/press';
+import { attachKeyboardScrollAnchor, readVisualViewportInsets } from './scroll_helpers';
 
 export type DrawerSide = 'start' | 'end';
 export type DrawerSize = 'sm' | 'md' | 'lg';
 export type DrawerPin = 'none' | 'docked';
 export type DrawerCloseReason = 'escape' | 'backdrop' | 'swipe' | 'close-button' | 'programmatic';
+export interface DrawerCloseOptions { readonly restoreFocus?: boolean; }
 
 type LockMap = WeakMap<Document, { n: number; ov: string }>;
 let seq = 0;
@@ -29,7 +31,7 @@ export class ImpDrawer extends HTMLElement {
   private _sp: SpringController | null = null; private _ac: AbortController | null = null;
   private _scopeAc: AbortController | null = null; private _drv: DrivableHandle | null = null;
   private _title = ''; private _w = 320; private _epoch = 0;
-  private _locked = false; private _settled = true; private _sync = false;
+  private _locked = false; private _settled = true; private _sync = false; private _restoreFocus = true;
   private readonly _sig = mkSig();
 
   get open(): boolean { return this.hasAttribute('open'); }
@@ -88,7 +90,11 @@ export class ImpDrawer extends HTMLElement {
   }
 
   show(): void { this._setOpen(true, 'programmatic', true); }
-  close(reason: DrawerCloseReason = 'programmatic', vel?: number): void { this._setOpen(false, reason, true, vel); }
+  close(reason: DrawerCloseReason = 'programmatic', vel?: number, opts?: DrawerCloseOptions): void {
+    if (!this.open) return;
+    this._restoreFocus = opts?.restoreFocus ?? true;
+    this._setOpen(false, reason, true, vel);
+  }
   toggle(): void { if (this.open) this.close(); else this.show(); }
   togglePin(): DrawerPin {
     const next: DrawerPin = this.pin === 'docked' ? 'none' : 'docked';
@@ -143,6 +149,14 @@ export class ImpDrawer extends HTMLElement {
     this._drv?.bumpEpoch();
     if (emit) { this.dispatchEvent(new CustomEvent('imp-open-change', { detail: { open: next }, bubbles: true, composed: true })); if (!next) this.dispatchEvent(new CustomEvent('imp-close', { detail: { reason }, bubbles: true, composed: true })); }
   }
+  private _syncVv(): void {
+    const doc = this.ownerDocument, win = this.isConnected ? doc.defaultView : null, st = this.style;
+    if (!win || this.pin === 'docked') { for (const k of ['--_drw-vv-top', '--_drw-vv-bottom', '--_drw-vv-h']) st.removeProperty(k); this.removeAttribute('data-kb-open'); return; }
+    const ins = readVisualViewportInsets(doc, win, st.getPropertyValue('--_drw-vv-h') !== '', this);
+    this.toggleAttribute('data-kb-open', ins.keyboardOpen);
+    if (ins.top > 0 || ins.bottom > 0) { st.setProperty('--_drw-vv-top', `${ins.top}px`); st.setProperty('--_drw-vv-bottom', `${ins.bottom}px`); st.setProperty('--_drw-vv-h', `${ins.height}px`); }
+    else for (const k of ['--_drw-vv-top', '--_drw-vv-bottom', '--_drw-vv-h']) st.removeProperty(k);
+  }
   private _activate(): void {
     const [tok, wasOpen, mod] = [++this._epoch, Boolean(this._scopeAc), this.modal];
     this._scopeAc?.abort(); const sc = (this._scopeAc = new AbortController());
@@ -154,25 +168,35 @@ export class ImpDrawer extends HTMLElement {
       this._scrim.addEventListener('click', () => { if (this.open && this.modal && this.dismissible && !isElementInert(this)) this.close('backdrop'); }, { signal: sc.signal });
     } else { this._scrim?.remove(); this._scrim = null; }
     const mid = !this._settled && this._sp !== null;
-    this._settled = false; this.hidden = false; this.inert = false; this.style.pointerEvents = '';
+    this._settled = false; this.hidden = false; this.inert = false; this.style.pointerEvents = ''; this._syncVv();
+    const [win, upd] = [this.ownerDocument.defaultView, (): void => { if (this.open) this._syncVv(); }];
+    win?.addEventListener('resize', upd, { passive: true, signal: sc.signal });
+    for (const ev of ['resize', 'scroll'] as const) win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: sc.signal });
+    attachKeyboardScrollAnchor(this, { signal: sc.signal });
     this._w = Math.max(180, this.offsetWidth || (this.size === 'sm' ? 256 : this.size === 'lg' ? 448 : 320));
     if (isReducedMotion(this) || this.pin === 'docked' || wasOpen) { this._sp?.set(0); this._sig.set(true); }
     else { if (mid) this.dataset['state'] = 'entering'; else this._sp?.set(this._w); this._sig.set(true); void this._sp?.retarget(0).then(() => { if (tok === this._epoch) this.dataset['state'] = 'open'; }); }
     // Ensure inline pointerEvents is always cleared after `presence()` transitions to open.
     this.style.pointerEvents = '';
     if (this.pin !== 'docked' && this.dismissible) { const g = globalThis as Record<symbol, number | undefined>; this.dataset['impEsc'] = String((g[ESEQ] = (g[ESEQ] ?? 0) + 1)); } else delete this.dataset['impEsc'];
-    if (this.pin !== 'docked') pushFocusScope(this, { layer: 'drawer', trap: mod, modal: mod, restoreFocus: true, ...(this.dismissible ? { onDismiss: () => this.close('escape') } : {}), signal: sc.signal });
+    this._restoreFocus = true;
+    const host = this;
+    if (this.pin !== 'docked') pushFocusScope(this, { layer: 'drawer', trap: mod, modal: mod, initialFocus: () => this.querySelector<HTMLElement>('[autofocus], [data-initial-focus]'), get restoreFocus() { return host._restoreFocus; }, ...(this.dismissible ? { onDismiss: () => this.close('escape') } : {}), signal: sc.signal });
   }
   private _deactivate(vel?: number): void {
     const tok = ++this._epoch; delete this.dataset['impEsc'];
-    this._scopeAc?.abort(); this._scopeAc = null;
-    if (this._scrim) this._scrim.style.pointerEvents = 'none';
+    // Mark exiting & inert before aborting the focus scope so syncInert keeps this drawer inert
+    // while an outer modal (e.g. a dialog opened from inside the drawer) finishes closing.
     // Rely on `:scope[data-state='exiting']` + `presence()` for exiting pointer-events so
     // `presence()` never snapshots inline `pointer-events: none` and re-applies it on reopen.
     this.inert = true; this.dataset['state'] = 'exiting';
+    this._scopeAc?.abort(); this._scopeAc = null;
+    this._restoreFocus = true;
+    if (this._scrim) this._scrim.style.pointerEvents = 'none';
     const done = (): void => {
       if (tok !== this._epoch || this.open) return;
       this._settled = true; this._sig.set(false); this.hidden = true; this.dataset['state'] = 'closed';
+      for (const k of ['--_drw-vv-top', '--_drw-vv-bottom', '--_drw-vv-h']) this.style.removeProperty(k); this.removeAttribute('data-kb-open');
       this._scrim?.remove(); if (this._locked) { this._locked = false; setLock(this.ownerDocument, false); }
     };
     if (isReducedMotion(this) || this.pin === 'docked' || !this._sp) { this._sp?.set(this._w); done(); }

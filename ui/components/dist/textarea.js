@@ -22,6 +22,7 @@ export class ImpTextarea extends ImpElement {
     #composing = false;
     #lastW = -1;
     #raf = 0;
+    #roRaf = 0;
     get autoResize() { return this.getAttribute('auto-resize') !== 'false'; }
     set autoResize(v) { if (v)
         this.removeAttribute('auto-resize');
@@ -167,10 +168,13 @@ export class ImpTextarea extends ImpElement {
         });
         if (typeof ResizeObserver !== 'undefined') {
             this.#lastW = Math.round(this.clientWidth);
-            (this.#ro = new ResizeObserver(() => { const w = Math.round(this.clientWidth); if (!signal.aborted && this.isConnected && w !== this.#lastW) {
-                this.#lastW = w;
+            (this.#ro = new ResizeObserver(() => { const w = Math.round(this.clientWidth); if (signal.aborted || !this.isConnected || w === this.#lastW)
+                return; this.#lastW = w; const v = this.ownerDocument.defaultView; if (!v?.requestAnimationFrame) {
                 this.resize();
-            } })).observe(this);
+                return;
+            } if (!this.#roRaf)
+                this.#roRaf = v.requestAnimationFrame(() => { this.#roRaf = 0; if (!signal.aborted && this.isConnected)
+                    this.resize(); }); })).observe(this);
         }
         const onIme = () => { this.#composing = true; };
         ta.addEventListener('compositionstart', onIme, { signal });
@@ -205,7 +209,8 @@ export class ImpTextarea extends ImpElement {
             } }), { signal });
     }
     teardown() { if (this.#raf)
-        cancelAnimationFrame(this.#raf); this.#raf = 0; this.#ro?.disconnect(); this.#ro = null; this.#composing = false; this.#lastW = -1; }
+        cancelAnimationFrame(this.#raf); if (this.#roRaf)
+        this.ownerDocument.defaultView?.cancelAnimationFrame?.(this.#roRaf); this.#raf = this.#roRaf = 0; this.#ro?.disconnect(); this.#ro = null; this.#composing = false; this.#lastW = -1; }
     #commit(raw) {
         const next = this.maxLength !== undefined ? raw.slice(0, this.maxLength) : raw;
         this.value = next;

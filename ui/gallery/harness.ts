@@ -40,7 +40,7 @@ export const GALLERY_CATEGORIES: readonly GalleryCategory[] = Object.freeze([
     summary: 'Actions, text entry, themed pickers, toggles, fields, and schema-driven forms.',
     tags: [
       'imp-button', 'imp-input', 'imp-textarea', 'imp-select', 'imp-checkbox',
-      'imp-switch', 'imp-chip', 'imp-field', 'imp-form',
+      'imp-switch', 'imp-chip', 'imp-field', 'imp-filter-box', 'imp-form',
     ],
   },
   {
@@ -82,7 +82,7 @@ export const GALLERY_CATEGORIES: readonly GalleryCategory[] = Object.freeze([
     summary: 'Message streams, rich thread composer, sanitized Markdown, code blocks, keycaps, and icons.',
     tags: [
       'imp-message', 'imp-composer', 'imp-feed', 'imp-markdown',
-      'imp-code-block', 'imp-kbd', 'imp-icon',
+      'imp-code-block', 'imp-diff-view', 'imp-kbd', 'imp-icon',
     ],
   },
   {
@@ -95,7 +95,7 @@ export const GALLERY_CATEGORIES: readonly GalleryCategory[] = Object.freeze([
 
 const WIDE_SPECIMEN_TAGS: ReadonlySet<string> = new Set<string>([
   'imp-form', 'imp-omnibox', 'imp-table', 'imp-plot', 'imp-toolbar', 'imp-statusbar',
-  'imp-split', 'imp-shell', 'imp-feed', 'imp-composer', 'imp-frame', 'imp-canvas-annotator',
+  'imp-split', 'imp-shell', 'imp-feed', 'imp-composer', 'imp-diff-view', 'imp-frame', 'imp-canvas-annotator',
 ]);
 
 const CATEGORY_INDEX = new Map<string, { readonly category: GalleryCategory; readonly rank: number }>();

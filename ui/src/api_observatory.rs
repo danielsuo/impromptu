@@ -7,22 +7,28 @@ use crate::multistore::MountedStore;
 use crate::services::ObservatoryCacheEntry;
 use crate::ServerConfig;
 use impromptu_models::{
-    compute_burn_pct_per_hr_1h, effective_model_health, list_quota_buckets, query_quota_history,
+    compute_burn_pct_per_hr_1h, effective_model_health, list_quota_buckets, telemetry_store,
     QuotaBucket, QuotaSample,
 };
-use impromptu_store::{Store, VersionedRow};
+use impromptu_store::{
+    Filter, NodeQuery, OrderBy, RowData, SqlVal, Store, StoreRead, StoreReadResult, StoreRecord,
+    TableQuery, VersionedRow,
+};
 use impromptu_swarm::{actor_to_ui_json, agent_list, is_roster_visible_actor};
 use impromptu_telemetry::query::model_bucket_key;
 pub(crate) use impromptu_telemetry::query::{ModelMetaLookup, UsageGroupBy};
 use impromptu_telemetry::rollups::build_slot_and_endpoint_rollups_with_buckets;
 use impromptu_telemetry::views::{
-    agent_effective_model, agent_model_map, round4, summarize_store_usage, StoreUsageQuery,
+    agent_effective_model, agent_model_map, query_usage_summary, round4, UsageQuery,
     DEFAULT_USAGE_WINDOW_MS,
+};
+pub(crate) use crate::api_observatory_usage::{
+    collect_usage_events_json, collect_usage_query_bytes_swr, OwnedUsageQueryParams,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -63,11 +69,11 @@ fn model_is_healthy(m: &Value, now_ms: i64) -> bool {
     effective_model_health(status, avail, cooldown, now_ms).is_healthy()
 }
 
-fn round_pct(fraction: Option<f64>) -> Option<f64> {
+pub(super) fn round_pct(fraction: Option<f64>) -> Option<f64> {
     fraction.map(|f| (f.clamp(0.0, 1.0) * 1000.0).round() / 10.0)
 }
 
-fn compute_burn_pct_per_hr(samples: &[QuotaSample], now_ms: i64) -> Option<f64> {
+pub(super) fn compute_burn_pct_per_hr(samples: &[QuotaSample], now_ms: i64) -> Option<f64> {
     compute_burn_pct_per_hr_1h(samples, now_ms)
 }
 
@@ -335,22 +341,631 @@ pub(crate) fn build_switch_plan(
     recs
 }
 
+const ACTIVE_AGENT_STATUSES: &[&str] =
+    &["working", "running", "busy", "streaming", "thinking", "active", "in_progress"];
+const EXITED_AGENT_STATUSES: &[&str] = &["retired", "exited", "dead", "reaped", "terminated"];
+const OFFLINE_AGENT_STATUSES: &[&str] = &["offline", "stopped"];
+const EFFORT_SUFFIXES: &[&str] = &["-xhigh", "-high", "-medium", "-low", "-minimal", "-none"];
+
+fn non_empty_str(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn agent_tags(agent: &Value) -> Vec<&str> {
+    agent
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::trim).collect())
+        .unwrap_or_default()
+}
+
+fn find_model_entry_for_provider<'a>(
+    models: &'a [Value],
+    provider: &str,
+    bare: &str,
+) -> Option<&'a Value> {
+    models.iter().find(|m| {
+        let same_prov = non_empty_str(m.get("provider"))
+            .is_some_and(|p| p.eq_ignore_ascii_case(provider));
+        if !same_prov {
+            return false;
+        }
+        let id = non_empty_str(m.get("id")).unwrap_or("");
+        let slug = non_empty_str(m.get("slug")).unwrap_or("");
+        let id_bare = id.split_once(':').map_or(id, |(_, rest)| rest);
+        id == bare || slug == bare || id_bare == bare
+    })
+}
+
+fn resolve_model_entry<'a>(models: &'a [Value], raw_needle: &str) -> Option<&'a Value> {
+    let trimmed = raw_needle.trim();
+    let needle = trimmed.strip_prefix("model:").unwrap_or(trimmed);
+    if needle.is_empty() {
+        return None;
+    }
+    if let Some(hit) = find_model_entry(models, needle) {
+        return Some(hit);
+    }
+    let (prov, after_colon) = match needle.split_once(':') {
+        Some((p, rest)) if !p.is_empty() && !rest.is_empty() => (Some(p), rest),
+        _ => (None, needle),
+    };
+    if let Some(p) = prov {
+        if let Some(hit) =
+            find_model_entry_for_provider(models, p, after_colon).or_else(|| find_model_entry(models, after_colon))
+        {
+            return Some(hit);
+        }
+    }
+    if let Some((_, bare)) = after_colon.rsplit_once('/') {
+        if !bare.is_empty() {
+            if let Some(p) = prov {
+                if let Some(hit) = find_model_entry_for_provider(models, p, bare) {
+                    return Some(hit);
+                }
+            }
+            if let Some(hit) = find_model_entry(models, bare) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn model_slot_id(m: &Value) -> Option<&str> {
+    let meta = m.get("meta");
+    non_empty_str(m.get("slot_id"))
+        .or_else(|| non_empty_str(meta.and_then(|x| x.get("slot_id"))))
+        .or_else(|| non_empty_str(m.get("slot_family")))
+        .or_else(|| non_empty_str(meta.and_then(|x| x.get("slot_family"))))
+        .or_else(|| non_empty_str(meta.and_then(|x| x.get("slotFamily"))))
+        .or_else(|| non_empty_str(m.get("guardrail_bounds").and_then(|g| g.get("slot_id"))))
+        .or_else(|| non_empty_str(m.get("slot_telemetry").and_then(|s| s.get("slot_id"))))
+        .or_else(|| {
+            non_empty_str(meta.and_then(|x| x.get("slot_telemetry")).and_then(|s| s.get("slot_id")))
+        })
+}
+
+fn bucket_slot_id(b: &QuotaBucket) -> Option<&str> {
+    b.bucket_key
+        .strip_prefix("slot:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            non_empty_str(
+                b.meta
+                    .get("guardrail")
+                    .and_then(|g| g.get("slotId").or_else(|| g.get("slot_id"))),
+            )
+        })
+        .or_else(|| non_empty_str(b.meta.get("slot_id").or_else(|| b.meta.get("slotId"))))
+}
+
+fn agent_model_candidates<'a>(
+    agent: &'a Value,
+    tags: &[&'a str],
+    default_model: Option<&'a str>,
+) -> Vec<Cow<'a, str>> {
+    let meta = agent.get("meta");
+    let spec = agent.get("spec");
+    let mut out: Vec<Cow<'a, str>> = Vec::new();
+    let mut push = |raw: Option<&'a str>| {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let val = if s.eq_ignore_ascii_case("default") {
+            match default_model {
+                Some(dm) if !dm.trim().is_empty() => dm.trim(),
+                _ => s,
+            }
+        } else {
+            s
+        };
+        if !out.iter().any(|existing| existing.as_ref() == val) {
+            out.push(Cow::Borrowed(val));
+        }
+    };
+    push(non_empty_str(meta.and_then(|m| m.get("resolved_model"))));
+    push(non_empty_str(agent.get("resolved_model")));
+    push(non_empty_str(meta.and_then(|m| m.get("runtime_model"))));
+    push(non_empty_str(agent.get("runtime_model")));
+    push(non_empty_str(meta.and_then(|m| m.get("active_model"))));
+    push(non_empty_str(agent.get("active_model")));
+    push(non_empty_str(agent.get("model")));
+    push(non_empty_str(meta.and_then(|m| m.get("model"))));
+    push(non_empty_str(spec.and_then(|s| s.get("model"))));
+    for t in tags {
+        if let Some(m) = t.strip_prefix("model:") {
+            push(Some(m));
+        }
+    }
+    push(non_empty_str(meta.and_then(|m| m.get("last_model"))));
+    if let Some(prov) = non_empty_str(agent.get("provider"))
+        .or_else(|| non_empty_str(meta.and_then(|m| m.get("provider"))))
+        .or_else(|| non_empty_str(spec.and_then(|s| s.get("provider"))))
+    {
+        let mut with_prov = Vec::with_capacity(out.len() * 2);
+        for c in out {
+            if !c.contains(':') {
+                let p = format!("{prov}:{c}");
+                if !with_prov.iter().any(|existing: &Cow<'a, str>| existing.as_ref() == p.as_str()) {
+                    with_prov.push(Cow::Owned(p));
+                }
+            }
+            if !with_prov.iter().any(|existing| existing.as_ref() == c.as_ref()) {
+                with_prov.push(c);
+            }
+        }
+        out = with_prov;
+    }
+    out
+}
+
+fn follow_virtual_model<'a>(models: &'a [Value], mut entry: &'a Value) -> &'a Value {
+    for _ in 0..3 {
+        if model_bucket_key(entry).is_some() || model_slot_id(entry).is_some() {
+            break;
+        }
+        let meta = entry.get("meta");
+        let target = non_empty_str(entry.get("resolved_model"))
+            .or_else(|| non_empty_str(meta.and_then(|m| m.get("resolved_model"))))
+            .or_else(|| non_empty_str(entry.get("target_model")))
+            .or_else(|| non_empty_str(meta.and_then(|m| m.get("target_model"))))
+            .or_else(|| {
+                entry
+                    .get("targets")
+                    .or_else(|| meta.and_then(|m| m.get("targets")))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.iter().find_map(|v| non_empty_str(Some(v))))
+            });
+        let Some(next) = target.and_then(|t| resolve_model_entry(models, t)) else {
+            break;
+        };
+        if std::ptr::eq(next, entry) {
+            break;
+        }
+        entry = next;
+    }
+    entry
+}
+
+/// Classifies an agent UI row into `(is_assigned, is_active, is_working)` for quota-bucket
+/// counters (`[P2-3]` equations: `working_agents <= active_agents <= assigned_agents`):
+/// - offline / stale standing agents count in `assigned_agents` only
+/// - idle online agents count in `assigned_agents` and `active_agents`
+/// - currently running turns count in all three (`assigned`, `active`, `working`)
+fn classify_agent_for_bucket_counts(agent: &Value, tags: &[&str]) -> (bool, bool, bool) {
+    let raw_id = non_empty_str(agent.get("id")).or_else(|| non_empty_str(agent.get("name")));
+    if raw_id.is_some_and(|id| id.starts_with("human:"))
+        || non_empty_str(agent.get("actor_kind")) == Some("human")
+        || tags.contains(&"human")
+    {
+        return (false, false, false);
+    }
+    let meta = agent.get("meta");
+    let live_status = non_empty_str(agent.get("live_status")).map(str::to_ascii_lowercase);
+    let raw_status = non_empty_str(agent.get("status"))
+        .or_else(|| non_empty_str(agent.get("state")))
+        .map(str::to_ascii_lowercase);
+    let meta_status =
+        non_empty_str(meta.and_then(|m| m.get("status"))).map(str::to_ascii_lowercase);
+    let lifecycle = non_empty_str(agent.get("lifecycle")).map(str::to_ascii_lowercase);
+    let in_set = |s: &Option<String>, set: &[&str]| s.as_deref().is_some_and(|v| set.contains(&v));
+
+    let retired = agent.get("retired").and_then(Value::as_bool) == Some(true)
+        || meta.and_then(|m| m.get("retired")).and_then(Value::as_bool) == Some(true)
+        || tags.contains(&"retired")
+        || lifecycle.as_deref() == Some("ephemeral_retired")
+        || in_set(&live_status, EXITED_AGENT_STATUSES)
+        || in_set(&raw_status, EXITED_AGENT_STATUSES)
+        || in_set(&meta_status, EXITED_AGENT_STATUSES);
+    if retired {
+        return (false, false, false);
+    }
+
+    let ephemeral = agent.get("ephemeral").and_then(Value::as_bool) == Some(true)
+        || meta.and_then(|m| m.get("ephemeral")).and_then(Value::as_bool) == Some(true)
+        || tags.contains(&"ephemeral")
+        || lifecycle.as_deref() == Some("ephemeral_active");
+    let online_flag = agent.get("online").and_then(Value::as_bool);
+    let offline = agent.get("offline").and_then(Value::as_bool) == Some(true)
+        || meta.and_then(|m| m.get("offline")).and_then(Value::as_bool) == Some(true)
+        || meta.and_then(|m| m.get("manually_stopped")).and_then(Value::as_bool) == Some(true)
+        || tags.contains(&"offline")
+        || in_set(&live_status, OFFLINE_AGENT_STATUSES)
+        || in_set(&raw_status, OFFLINE_AGENT_STATUSES)
+        || in_set(&meta_status, OFFLINE_AGENT_STATUSES);
+    let stale = agent.get("stale").and_then(Value::as_bool) == Some(true)
+        || live_status.as_deref() == Some("stale");
+    let paged_out = meta.and_then(|m| m.get("paged_out")).and_then(Value::as_bool) == Some(true)
+        || tags.contains(&"paged_out");
+    if ephemeral && !paged_out && (offline || stale || online_flag == Some(false)) {
+        return (false, false, false);
+    }
+
+    if offline || stale || online_flag == Some(false) {
+        return (true, false, false);
+    }
+    let status = live_status
+        .as_deref()
+        .or(raw_status.as_deref())
+        .or(meta_status.as_deref());
+    let active_turn = meta.and_then(|m| m.get("active_turn")).and_then(Value::as_bool);
+    let has_working_on = non_empty_str(agent.get("working_on")).is_some();
+    let is_working = match status {
+        Some(st) => ACTIVE_AGENT_STATUSES.contains(&st),
+        None => has_working_on || active_turn == Some(true),
+    };
+    (true, true, is_working)
+}
+
+struct BucketAgentCounts {
+    working: HashMap<String, usize>,
+    active: HashMap<String, usize>,
+    assigned: HashMap<String, usize>,
+}
+
+fn resolve_agent_bucket_keys(
+    entry: &Value,
+    known_keys: &HashSet<&str>,
+    by_provider_bucket_id: &HashMap<(String, &str), Vec<&str>>,
+    by_slot_id: &HashMap<&str, Vec<&str>>,
+) -> BTreeSet<String> {
+    let mut matched = BTreeSet::new();
+    let meta_obj = entry.get("meta").and_then(Value::as_object);
+    let prov = non_empty_str(entry.get("provider")).map(str::to_ascii_lowercase);
+    let mut resolve_key = |raw: &str| {
+        let k = raw.trim();
+        if k.is_empty() {
+            return;
+        }
+        if known_keys.contains(k) {
+            matched.insert(k.to_string());
+            return;
+        }
+        if let Some(sid) = k.strip_prefix("slot:").map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(keys) = by_slot_id.get(sid) {
+                for sk in keys {
+                    matched.insert((*sk).to_string());
+                }
+                return;
+            }
+        }
+        if let Some(ref p) = prov {
+            if let Some(keys) = by_provider_bucket_id.get(&(p.clone(), k)) {
+                for pk in keys {
+                    matched.insert((*pk).to_string());
+                }
+                return;
+            }
+        }
+        matched.insert(k.to_string());
+    };
+
+    let mut had_explicit_effective = false;
+    for src in [entry.get("effective_bucket_keys"), meta_obj.and_then(|m| m.get("effective_bucket_keys"))] {
+        if let Some(arr) = src.and_then(Value::as_array) {
+            for item in arr.iter().filter_map(Value::as_str) {
+                had_explicit_effective = true;
+                resolve_key(item);
+            }
+        }
+    }
+    if !had_explicit_effective {
+        let keys = impromptu_models::extract_effective_bucket_keys(
+            entry.as_object(),
+            meta_obj,
+            non_empty_str(entry.get("provider")),
+            non_empty_str(entry.get("surface")).or_else(|| meta_obj.and_then(|m| non_empty_str(m.get("surface")))),
+            non_empty_str(entry.get("bucket_id")),
+        );
+        for k in keys {
+            resolve_key(&k);
+        }
+    }
+    if let Some(bk) = model_bucket_key(entry) {
+        if known_keys.contains(bk.as_str()) {
+            matched.insert(bk);
+        } else if let Some(ref p) = prov {
+            if let Some(keys) = by_provider_bucket_id.get(&(p.clone(), bk.as_str())) {
+                for pk in keys {
+                    matched.insert((*pk).to_string());
+                }
+            } else {
+                matched.insert(bk);
+            }
+        } else {
+            matched.insert(bk);
+        }
+    }
+    if let Some(sid) = model_slot_id(entry) {
+        if let Some(keys) = by_slot_id.get(sid) {
+            for sk in keys {
+                matched.insert((*sk).to_string());
+            }
+        } else {
+            let slot_key = format!("slot:{sid}");
+            if known_keys.contains(slot_key.as_str()) {
+                matched.insert(slot_key);
+            }
+        }
+    }
+    if let Some(arr) = entry
+        .get("buckets")
+        .or_else(|| meta_obj.and_then(|m| m.get("buckets")))
+        .and_then(Value::as_array)
+    {
+        for b in arr.iter().filter_map(Value::as_str) {
+            if known_keys.contains(b) {
+                matched.insert(b.to_string());
+            }
+        }
+    }
+    matched
+}
+
 fn count_bucket_agents(
     agents: &[Value],
     models: &[Value],
-) -> (HashMap<String, usize>, HashMap<String, usize>) {
-    let (mut active_counts, mut assigned_counts) = (HashMap::new(), HashMap::new());
-    for agent in agents {
-        let Some(model_name) = agent_effective_model(agent) else { continue; };
-        let Some(bkey) = find_model_entry(models, &model_name).and_then(model_bucket_key) else {
-            continue;
-        };
-        *assigned_counts.entry(bkey.clone()).or_insert(0) += 1;
-        if agent.get("online").and_then(Value::as_bool).unwrap_or(false) {
-            *active_counts.entry(bkey).or_insert(0) += 1;
+    bucket_rows: &[VersionedRow<QuotaBucket>],
+    default_model: Option<&str>,
+) -> BucketAgentCounts {
+    let mut counts = BucketAgentCounts {
+        working: HashMap::new(),
+        active: HashMap::new(),
+        assigned: HashMap::new(),
+    };
+    if agents.is_empty() {
+        return counts;
+    }
+    let known_keys: HashSet<&str> =
+        bucket_rows.iter().map(|r| r.record.bucket_key.as_str()).collect();
+    let mut by_provider_bucket_id: HashMap<(String, &str), Vec<&str>> = HashMap::new();
+    let mut by_slot_id: HashMap<&str, Vec<&str>> = HashMap::new();
+    for row in bucket_rows {
+        let b = &row.record;
+        if !b.bucket_id.is_empty() {
+            by_provider_bucket_id
+                .entry((b.provider.to_ascii_lowercase(), b.bucket_id.as_str()))
+                .or_default()
+                .push(b.bucket_key.as_str());
+        }
+        if let Some(sid) = bucket_slot_id(b) {
+            by_slot_id.entry(sid).or_default().push(b.bucket_key.as_str());
         }
     }
-    (active_counts, assigned_counts)
+    let mut agents_by_id: HashMap<&str, &Value> = HashMap::with_capacity(agents.len());
+    for a in agents {
+        if let Some(raw_id) = non_empty_str(a.get("id")).or_else(|| non_empty_str(a.get("name"))) {
+            let clean = raw_id.strip_prefix("agent:").unwrap_or(raw_id);
+            agents_by_id.entry(clean).or_insert(a);
+        }
+    }
+    let mut seen_agents: HashSet<&str> = HashSet::with_capacity(agents.len());
+    for agent in agents {
+        let tags = agent_tags(agent);
+        let (is_assigned, is_active, is_working) = classify_agent_for_bucket_counts(agent, &tags);
+        if !is_assigned {
+            continue;
+        }
+        if let Some(raw_id) =
+            non_empty_str(agent.get("id")).or_else(|| non_empty_str(agent.get("name")))
+        {
+            let clean = raw_id.strip_prefix("agent:").unwrap_or(raw_id);
+            if !seen_agents.insert(clean) {
+                continue;
+            }
+        }
+        let mut candidates = agent_model_candidates(agent, &tags, default_model);
+        if candidates.is_empty() {
+            let meta = agent.get("meta");
+            let parent_id = non_empty_str(agent.get("parent_agent_id"))
+                .or_else(|| non_empty_str(meta.and_then(|m| m.get("parent_agent_id"))))
+                .or_else(|| non_empty_str(meta.and_then(|m| m.get("parent_actor_id"))))
+                .or_else(|| tags.iter().find_map(|t| t.strip_prefix("fork_of:")))
+                .map(|p| p.strip_prefix("agent:").unwrap_or(p));
+            if let Some(parent) = parent_id.and_then(|pid| agents_by_id.get(pid).copied()) {
+                let ptags = agent_tags(parent);
+                candidates = agent_model_candidates(parent, &ptags, default_model);
+            }
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let resolved_entry = candidates
+            .iter()
+            .find_map(|c| resolve_model_entry(models, c.as_ref()))
+            .map(|e| follow_virtual_model(models, e));
+        let mut matched_buckets = match resolved_entry {
+            Some(entry) => resolve_agent_bucket_keys(
+                entry,
+                &known_keys,
+                &by_provider_bucket_id,
+                &by_slot_id,
+            ),
+            None => BTreeSet::new(),
+        };
+        let has_known_slot = matched_buckets.iter().any(|k| k.starts_with("slot:"));
+        if !has_known_slot {
+            // Fallback when an agent references a direct bucket key or an uncatalogued effort suffix
+            // (e.g. `pool-b-xhigh` -> `slot:pool-b`).
+            let entry_id = resolved_entry.and_then(|e| non_empty_str(e.get("id")));
+            for raw_cand in entry_id.into_iter().chain(candidates.iter().map(Cow::as_ref)) {
+                let raw = raw_cand.strip_prefix("model:").unwrap_or(raw_cand);
+                if resolved_entry.is_none() && known_keys.contains(raw) {
+                    matched_buckets.insert(raw.to_string());
+                    break;
+                }
+                let after_colon = raw.split_once(':').map_or(raw, |(_, r)| r);
+                let bare = after_colon.rsplit_once('/').map_or(after_colon, |(_, r)| r);
+                let mut hit_keys = by_slot_id.get(bare);
+                if hit_keys.is_none() {
+                    for suffix in EFFORT_SUFFIXES {
+                        if let Some(stem) = bare.strip_suffix(suffix) {
+                            if let Some(ks) = by_slot_id.get(stem) {
+                                hit_keys = Some(ks);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(keys) = hit_keys {
+                    for k in keys {
+                        matched_buckets.insert((*k).to_string());
+                    }
+                    break;
+                }
+            }
+        }
+        for bkey in matched_buckets {
+            *counts.assigned.entry(bkey.clone()).or_insert(0) += 1;
+            if is_active {
+                *counts.active.entry(bkey.clone()).or_insert(0) += 1;
+            }
+            if is_working {
+                *counts.working.entry(bkey).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+}
+
+fn sort_quota_bucket_rows(rows: &mut [VersionedRow<QuotaBucket>]) {
+    rows.sort_by(|a, b| {
+        (
+            a.record.provider.to_ascii_lowercase(),
+            a.record.surface.to_ascii_lowercase(),
+            a.record.bucket_key.to_ascii_lowercase(),
+        )
+            .cmp(&(
+                b.record.provider.to_ascii_lowercase(),
+                b.record.surface.to_ascii_lowercase(),
+                b.record.bucket_key.to_ascii_lowercase(),
+            ))
+    });
+}
+
+fn list_quota_buckets_readonly(store: &Store) -> Result<Vec<VersionedRow<QuotaBucket>>, String> {
+    let target = telemetry_store(store)?;
+    let mut rows = target.try_table_query_versioned::<QuotaBucket>(TableQuery::new().limit(2000))?;
+    sort_quota_bucket_rows(&mut rows);
+    Ok(rows)
+}
+
+fn normalize_introspected_quota_bucket_row(mut r: RowData) -> RowData {
+    if let Some(v) = r.columns.get_mut("no_limit") {
+        if let SqlVal::Int(n) = *v {
+            *v = SqlVal::Bool(n != 0);
+        }
+    }
+    if let Some(v) = r.columns.get_mut("meta") {
+        if let SqlVal::Text(ref s) = *v {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                *v = SqlVal::Json(parsed);
+            }
+        }
+    }
+    r
+}
+
+type QuotaBucketsAndMarker = (Vec<VersionedRow<QuotaBucket>>, Option<(i64, String, u64)>);
+
+fn try_parse_buckets_and_samples_snapshot(
+    bucket_raw: &[RowData],
+    sample_raw: &[RowData],
+) -> Result<QuotaBucketsAndMarker, String> {
+    let mut rows = bucket_raw
+        .iter()
+        .map(|r| {
+            let norm = normalize_introspected_quota_bucket_row(r.clone());
+            Ok(VersionedRow {
+                record: QuotaBucket::from_row(&norm)?,
+                version: norm.version.unwrap_or(1),
+                updated_at: norm.updated_at.unwrap_or(0),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    sort_quota_bucket_rows(&mut rows);
+    let sample_marker = sample_raw
+        .first()
+        .map(QuotaSample::from_row)
+        .transpose()?
+        .as_ref()
+        .map(crate::services::quota_sample_marker_from_row);
+    Ok((rows, sample_marker))
+}
+
+fn read_quota_buckets_and_samples_marker(
+    store: &Store,
+) -> Result<QuotaBucketsAndMarker, String> {
+    let target = telemetry_store(store)?;
+    if let Ok(snap) = target.read_snapshot(vec![
+        StoreRead::TableQuery {
+            table: QuotaBucket::SCHEMA.name.to_string(),
+            query: TableQuery::new().limit(2000),
+        },
+        StoreRead::TableQuery {
+            table: QuotaSample::SCHEMA.name.to_string(),
+            query: TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1),
+        },
+    ]) {
+        if let [StoreReadResult::TableRows(bucket_raw), StoreReadResult::TableRows(sample_raw)] =
+            snap.results.as_slice()
+        {
+            if let Ok(parsed) = try_parse_buckets_and_samples_snapshot(bucket_raw, sample_raw) {
+                return Ok(parsed);
+            }
+        }
+    }
+    let rows = list_quota_buckets_readonly(store)?;
+    let sample_marker = crate::services::query_quota_samples_marker(store);
+    Ok((rows, sample_marker))
+}
+
+fn query_quota_samples_since_readonly(
+    store: &Store,
+    since_ms: i64,
+) -> Result<Vec<QuotaSample>, String> {
+    const PAGE: usize = 5000;
+    const CAP: usize = 100_000;
+    let target = telemetry_store(store)?;
+    let mut out = Vec::new();
+    let mut cursor_ts = since_ms;
+    let mut prev_key: Option<(i64, String)> = None;
+    while out.len() < CAP {
+        let q = TableQuery::new()
+            .filter(Filter::gte("ts_ms", cursor_ts))
+            .order_by(OrderBy::asc("ts_ms"))
+            .order_by(OrderBy::asc("id"))
+            .limit(PAGE);
+        let batch = target.try_table_query::<QuotaSample>(q)?;
+        let raw_len = batch.len();
+        if raw_len == 0 {
+            break;
+        }
+        let last_key = batch.last().map(|s| (s.ts_ms, s.id.clone()));
+        for s in batch {
+            if let Some(ref pk) = prev_key {
+                if (s.ts_ms, s.id.clone()) <= *pk {
+                    continue;
+                }
+            }
+            out.push(s);
+            if out.len() >= CAP {
+                break;
+            }
+        }
+        if raw_len < PAGE || out.len() >= CAP {
+            break;
+        }
+        if let Some((last_ts, _)) = &last_key {
+            cursor_ts = *last_ts;
+            prev_key = last_key;
+        } else {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn resolve_missing_bucket_burns(
@@ -358,6 +973,7 @@ fn resolve_missing_bucket_burns(
     store: &Store,
     store_path: &Path,
     bucket_rows: &[VersionedRow<QuotaBucket>],
+    samples_marker: Option<Option<(i64, String, u64)>>,
     now_ms: i64,
 ) -> Result<HashMap<String, Option<f64>>, String> {
     let missing: Vec<&str> = bucket_rows
@@ -375,24 +991,26 @@ fn resolve_missing_bucket_burns(
     }
     let mut burn_map =
         cfg.caches.as_ref().map(|c| c.0.snapshot_burn_map(store_path)).unwrap_or_default();
-    let floor = (now_ms - BOUNDED_BURN_LOOKBACK_MS).max(0);
-    let since_ms = if missing.iter().any(|k| !burn_map.contains_key(*k)) {
-        floor
-    } else {
-        missing
-            .iter()
-            .filter_map(|k| burn_map.get(*k))
-            .map(|b| b.last_sample_ts_ms.unwrap_or(b.checked_at_ms))
-            .min()
-            .unwrap_or(now_ms)
-            .saturating_sub(60_000)
-            .max(floor)
-    };
-    let mut new_samples = query_quota_history(store, None, since_ms, None)?;
-    new_samples.sort_by_key(|s| s.ts_ms);
-    for s in &new_samples {
-        if let Some(frac) = s.remaining_fraction {
-            burn_map.entry(s.bucket_key.clone()).or_default().push_sample(s.ts_ms, frac);
+    if samples_marker != Some(None) {
+        let floor = (now_ms - BOUNDED_BURN_LOOKBACK_MS).max(0);
+        let since_ms = if missing.iter().any(|k| !burn_map.contains_key(*k)) {
+            floor
+        } else {
+            missing
+                .iter()
+                .filter_map(|k| burn_map.get(*k))
+                .map(|b| b.last_sample_ts_ms.unwrap_or(b.checked_at_ms))
+                .min()
+                .unwrap_or(now_ms)
+                .saturating_sub(60_000)
+                .max(floor)
+        };
+        let mut new_samples = query_quota_samples_since_readonly(store, since_ms)?;
+        new_samples.sort_by_key(|s| s.ts_ms);
+        for s in &new_samples {
+            if let Some(frac) = s.remaining_fraction {
+                burn_map.entry(s.bucket_key.clone()).or_default().push_sample(s.ts_ms, frac);
+            }
         }
     }
     for k in &missing {
@@ -408,26 +1026,27 @@ fn resolve_missing_bucket_burns(
     Ok(out)
 }
 
-fn enrich_sorted_quota_buckets(
+pub(super) fn enrich_sorted_quota_buckets(
     bucket_rows: &[VersionedRow<QuotaBucket>],
     agents: &[Value],
     models: &[Value],
+    default_model: Option<&str>,
     derived_burns: &HashMap<String, Option<f64>>,
     prefer_derived: bool,
     now_ms: i64,
 ) -> Vec<Value> {
-    let (active_counts, assigned_counts) = count_bucket_agents(agents, models);
+    let counts = count_bucket_agents(agents, models, bucket_rows, default_model);
     let mut enriched: Vec<(usize, f64, String, Value)> = bucket_rows
         .iter()
         .map(|row| {
-            let active = active_counts.get(&row.record.bucket_key).copied().unwrap_or(0);
+            let active = counts.working.get(&row.record.bucket_key).copied().unwrap_or(0);
             let rem =
                 if row.record.no_limit { 1.0 } else { row.record.remaining_fraction.unwrap_or(0.0) };
             let burn = derived_burns.get(&row.record.bucket_key).copied().flatten();
             let val = enrich_quota_bucket(
                 row,
-                &active_counts,
-                &assigned_counts,
+                &counts.working,
+                &counts.assigned,
                 burn,
                 prefer_derived,
                 now_ms,
@@ -474,10 +1093,108 @@ pub(crate) fn get_or_refresh_observatory_snapshot(
     agents_opt: Option<&[Value]>,
     now_ms: i64,
 ) -> Result<std::sync::Arc<ObservatoryCacheEntry>, String> {
+    build_observatory_snapshot(cfg, store, store_path, agents_opt, now_ms, false)
+}
+
+/// Collects `(roster_agents, all_agents)` from `agent_list` plus any `agent`/`actor` graph nodes
+/// (excluding `human`), preserving top-level `body.{model,provider,status,role,...}` fields that
+/// `ActorBody` omits when nodes are written directly via `PutNode`.
+pub(super) fn collect_observatory_agents(
+    store: &Store,
+    stale_after_secs: u64,
+    now_ms: i64,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let all = agent_list(store, None, None)?;
+    let raw_nodes = store.node_query(NodeQuery {
+        any_tags: vec!["agent".into(), "actor".into()],
+        exclude_tags: vec!["human".into()],
+        ..Default::default()
+    })?;
+    let mut node_by_id: HashMap<&str, &impromptu_store::Node> =
+        HashMap::with_capacity(raw_nodes.len());
+    for n in &raw_nodes {
+        if !n.deleted {
+            node_by_id.insert(n.id.as_str(), n);
+        }
+    }
+    let merge_body_fields = |val: &mut Value, raw_id: &str| {
+        let Some(node) = node_by_id.get(raw_id) else { return };
+        let Some(body) = node.body.as_object() else { return };
+        let Some(obj) = val.as_object_mut() else { return };
+        for k in [
+            "model",
+            "provider",
+            "status",
+            "role",
+            "resolved_model",
+            "runtime_model",
+            "active_model",
+        ] {
+            if !obj.contains_key(k) {
+                if let Some(v) = body.get(k) {
+                    obj.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+    };
+
+    let mut roster = Vec::with_capacity(all.len());
+    let mut all_json = Vec::with_capacity(all.len());
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(all.len());
+    for row in &all {
+        let mut val = actor_to_ui_json(row, stale_after_secs, now_ms).3;
+        merge_body_fields(&mut val, &row.id);
+        let clean_id = row.short_id().to_string();
+        seen_ids.insert(clean_id);
+        if is_roster_visible_actor(row, stale_after_secs, now_ms) {
+            roster.push(val.clone());
+        }
+        all_json.push(val);
+    }
+    for n in &raw_nodes {
+        if n.deleted || n.id.starts_with("human:") || n.tags.iter().any(|t| t == "human") {
+            continue;
+        }
+        let clean_id = n.id.strip_prefix("agent:").unwrap_or(n.id.as_str()).trim();
+        if clean_id.is_empty() || !seen_ids.insert(clean_id.to_string()) {
+            continue;
+        }
+        let mut obj = n.body.as_object().cloned().unwrap_or_default();
+        obj.insert("id".into(), Value::String(clean_id.to_string()));
+        if !n.tags.is_empty() {
+            obj.insert("tags".into(), json!(n.tags));
+        }
+        let val = Value::Object(obj);
+        roster.push(val.clone());
+        all_json.push(val);
+    }
+    Ok((roster, all_json))
+}
+
+fn build_observatory_snapshot(
+    cfg: &ServerConfig,
+    store: &Store,
+    store_path: &Path,
+    agents_opt: Option<&[Value]>,
+    now_ms: i64,
+    allow_stale_usage: bool,
+) -> Result<std::sync::Arc<ObservatoryCacheEntry>, String> {
     if let Some(snap) = cfg.caches.as_ref().and_then(|c| c.0.try_get_observatory(store, store_path)) {
         return Ok(snap);
     }
-    let flight = cfg.caches.as_ref().map(|c| c.0.observatory_flight_lock(store_path));
+    // Only serialize behind `observatory_flight_lock` when no stale `usage_summary` can satisfy
+    // a fast foreground rebuild; otherwise a 24h background usage scan would stall foreground
+    // `models`/`quota_buckets` refreshes.
+    let can_fast_reuse_usage = allow_stale_usage
+        && cfg
+            .caches
+            .as_ref()
+            .is_some_and(|c| c.0.has_stale_usage_summary(store_path));
+    let flight = if can_fast_reuse_usage {
+        None
+    } else {
+        cfg.caches.as_ref().map(|c| c.0.observatory_flight_lock(store_path))
+    };
     let _flight_guard = flight.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some(snap) = cfg.caches.as_ref().and_then(|c| c.0.try_get_observatory(store, store_path)) {
         return Ok(snap);
@@ -490,31 +1207,23 @@ pub(crate) fn get_or_refresh_observatory_snapshot(
     let mut cat = crate::load_ui_models(cfg, store, store_path, now_ms)?;
     let (agents, usage_agents): (Cow<'_, [Value]>, Cow<'_, [Value]>) = match agents_opt {
         Some(a) => {
-            let all = agent_list(store, None, None)?;
-            let all_json: Vec<Value> =
-                all.iter().map(|row| actor_to_ui_json(row, cfg.stale_after_secs, now_ms).3).collect();
+            let (_, all_json) = collect_observatory_agents(store, cfg.stale_after_secs, now_ms)?;
             (Cow::Borrowed(a), Cow::Owned(all_json))
         }
         None => {
-            let all = agent_list(store, None, None)?;
-            let mut roster = Vec::with_capacity(all.len());
-            let mut all_json = Vec::with_capacity(all.len());
-            for row in &all {
-                let val = actor_to_ui_json(row, cfg.stale_after_secs, now_ms).3;
-                if is_roster_visible_actor(row, cfg.stale_after_secs, now_ms) {
-                    roster.push(val.clone());
-                }
-                all_json.push(val);
-            }
+            let (roster, all_json) =
+                collect_observatory_agents(store, cfg.stale_after_secs, now_ms)?;
             (Cow::Owned(roster), Cow::Owned(all_json))
         }
     };
     let bucket_rows = list_quota_buckets(store)?;
-    let derived_burns = resolve_missing_bucket_burns(cfg, store, store_path, &bucket_rows, now_ms)?;
+    let derived_burns =
+        resolve_missing_bucket_burns(cfg, store, store_path, &bucket_rows, None, now_ms)?;
     let quota_buckets = enrich_sorted_quota_buckets(
         &bucket_rows,
         &agents,
         &cat.models,
+        cat.default_model.as_deref(),
         &derived_burns,
         false,
         now_ms,
@@ -532,30 +1241,63 @@ pub(crate) fn get_or_refresh_observatory_snapshot(
     let cached_usage = meta_digest.and_then(|digest| {
         cfg.caches.as_ref()?.0.try_get_usage_summary(store_path, tel_stamp, digest, now_ms)
     });
-    let usage_summary = match cached_usage {
-        Some(summary) => summary,
+    let (usage_summary, usage_stale) = match cached_usage {
+        Some(summary) => (summary, false),
         None => {
-            let usage = summarize_store_usage(StoreUsageQuery {
-                store, since_ms, until_ms: None, now_ms, is_all: false, fixed_step_ms: None,
-                endpoint_filter: None, bucket_filter: None, agent_filter: None, model_filter: None,
-                slot_filter: None, query_filter: None, group_by: None, group_focus: None, rank_by: None,
-                fallback_earliest_ms: None, agent_models: &agent_models, model_lookup: &model_lookup,
-                include_series: false,
-            })?;
-            if let Some(ref cache) = cfg.caches {
-                #[cfg(test)]
-                cache.0.usage_scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let Some(digest) = meta_digest {
-                    cache.0.put_usage_summary(
-                        store_path,
-                        tel_stamp,
-                        digest,
+            if let Some(stale) = allow_stale_usage
+                .then(|| cfg.caches.as_ref()?.0.try_get_stale_usage_summary(store_path))
+                .flatten()
+            {
+                (stale, true)
+            } else {
+                let uflight = cfg.caches.as_ref().map(|c| c.0.usage_flight_lock(store_path));
+                let _uguard = uflight.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                let recheck = meta_digest.and_then(|digest| {
+                    cfg.caches
+                        .as_ref()?
+                        .0
+                        .try_get_usage_summary(store_path, tel_stamp, digest, now_ms)
+                });
+                if let Some(summary) = recheck {
+                    (summary, false)
+                } else {
+                    let usage = query_usage_summary(UsageQuery {
+                        store,
+                        since_ms,
+                        until_ms: None,
                         now_ms,
-                        usage.summary.clone(),
-                    );
+                        is_all: false,
+                        is_peak_hour: false,
+                        fixed_step_ms: None,
+                        endpoint_filter: None,
+                        bucket_filter: None,
+                        agent_filter: None,
+                        model_filter: None,
+                        slot_filter: None,
+                        query_filter: None,
+                        group_by: None,
+                        group_focus: None,
+                        rank_by: None,
+                        fallback_earliest_ms: None,
+                        agent_models: &agent_models,
+                        model_lookup: &model_lookup,
+                    })?;
+                    if let Some(ref cache) = cfg.caches {
+                        #[cfg(test)]
+                        cache.0.usage_scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(digest) = meta_digest {
+                            cache.0.put_usage_summary(
+                                store_path,
+                                tel_stamp,
+                                digest,
+                                now_ms,
+                                usage.summary.clone(),
+                            );
+                        }
+                    }
+                    (usage.summary, false)
                 }
             }
-            usage.summary
         }
     };
     let rollups = build_slot_and_endpoint_rollups_with_buckets(
@@ -564,26 +1306,22 @@ pub(crate) fn get_or_refresh_observatory_snapshot(
         &quota_buckets,
         None,
     );
-    let slim_slot_rollups = rollups
+    let slim_slot_rollups: Vec<Value> = rollups
         .slot_rollups
         .iter()
-        .map(|item| {
-            let mut cloned = item.clone();
-            if let Some(gb) = cloned.get_mut("guardrail_bounds").and_then(Value::as_object_mut) {
-                inject_guardrail_totals_24h(gb);
-                gb.remove("series_24h");
-            }
-            if let Some(st) = cloned.get_mut("slot_telemetry").and_then(Value::as_object_mut) {
-                st.remove("series_7d");
-            }
-            cloned
-        })
+        .map(slim_slot_rollup)
         .collect();
+    let rollup_slot_ids: HashSet<String> = rollups
+        .slot_rollups
+        .iter()
+        .filter(|sr| sr.get("guardrail_bounds").is_some_and(Value::is_object))
+        .filter_map(|sr| non_empty_str(sr.get("slot_id")).map(str::to_string))
+        .collect();
+    let slim_quota_buckets: Vec<Value> = quota_buckets.iter().map(slim_quota_bucket).collect();
     // Strip heavy time-series arrays (`guardrail_bounds.series_24h` and
     // `slot_telemetry.series_7d`) from cached `models` after precomputing `totals_24h` so
-    // `/api/models` keeps model detail fields (`source_links`, `slot_telemetry`, `aggregate_samples`)
-    // without duplicating 24h/7d arrays across every variant, while `/api/state` receives
-    // `slim_models` (stripping those per-model detail sub-objects already absent from first render).
+    // `/api/state` serves `slim_models`, `slim_quota_buckets`, and `slim_slot_rollups`
+    // (full series remain on `/api/usage/series`).
     for m in &mut cat.models {
         if let Some(gb) = m.get_mut("guardrail_bounds").and_then(Value::as_object_mut) {
             inject_guardrail_totals_24h(gb);
@@ -593,23 +1331,32 @@ pub(crate) fn get_or_refresh_observatory_snapshot(
             st.remove("series_7d");
         }
     }
-    let slim_models = cat.models.iter().map(slim_model_for_state).collect();
+    let slim_models =
+        cat.models.iter().map(|m| slim_model_for_summary(m, &rollup_slot_ids)).collect();
     let entry = std::sync::Arc::new(ObservatoryCacheEntry {
         cached_at: Instant::now(),
         models: cat.models,
         slim_models,
         default_model: cat.default_model,
         quota_buckets,
+        slim_quota_buckets,
         bucket_rows,
         switch_plan,
         usage_summary,
+        usage_stale,
         slot_rollups: rollups.slot_rollups,
         slim_slot_rollups,
         endpoint_rollups: rollups.endpoint_rollups,
         mine_usage_summary: rollups.mine_usage_summary,
-        models_json_bytes: std::sync::OnceLock::new(),
     });
     if let Some(ref cache) = cfg.caches {
+        cache.0.put_models_summary_projection(
+            store,
+            store_path,
+            cfg.config_path.as_deref(),
+            entry.slim_models.clone(),
+            entry.default_model.clone(),
+        );
         cache.0.put_observatory_with_stamps(
             store_path,
             head_seq,
@@ -621,20 +1368,34 @@ pub(crate) fn get_or_refresh_observatory_snapshot(
     Ok(entry)
 }
 
-/// Stale-while-revalidate Observatory lookup for `/api/state`: returns the cached snapshot
-/// immediately whenever `models`/`quota_buckets` haven't changed, triggering at most one
-/// background refresh when TTL elapses or usage/quota/agent activity ticked.
-pub(crate) fn get_or_refresh_observatory_snapshot_swr(
-    cfg: &ServerConfig,
-    store: &Store,
-    store_path: &Path,
-    agents_opt: Option<&[Value]>,
-    now_ms: i64,
-) -> Result<std::sync::Arc<ObservatoryCacheEntry>, String> {
-    let cur_seq = store.head_seq()?;
-    get_or_refresh_observatory_snapshot_swr_at(cfg, store, store_path, agents_opt, cur_seq, now_ms)
+pub(crate) fn spawn_observatory_bg_refresh(cfg: &ServerConfig, store: &Store, store_path: &Path) {
+    let Some(ref cache) = cfg.caches else { return };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+    let Some(_refresh_guard) = cache.0.begin_observatory_refresh(store_path) else { return };
+    let cfg_c = cfg.clone();
+    let store_c = store.clone();
+    let path_c = store_path.to_path_buf();
+    let cache_c = std::sync::Arc::clone(&cache.0);
+    handle.spawn_blocking(move || {
+        let _guard = _refresh_guard;
+        let bg_store = cache_c.background_store(&cfg_c, &store_c, &path_c);
+        if get_or_refresh_observatory_snapshot(
+            &cfg_c,
+            &bg_store,
+            &path_c,
+            None,
+            impromptu_store::epoch_now_ms(),
+        )
+        .is_err()
+        {
+            cache_c.drop_background_store(&path_c);
+        }
+    });
 }
 
+/// Stale-while-revalidate Observatory lookup for `/api/state`: returns the
+/// cached snapshot immediately whenever `models`/`quota_buckets` haven't changed, triggering at
+/// most one background refresh when TTL elapses or usage/quota/agent activity ticked.
 pub(crate) fn get_or_refresh_observatory_snapshot_swr_at(
     cfg: &ServerConfig,
     store: &Store,
@@ -643,47 +1404,63 @@ pub(crate) fn get_or_refresh_observatory_snapshot_swr_at(
     cur_seq: u64,
     now_ms: i64,
 ) -> Result<std::sync::Arc<ObservatoryCacheEntry>, String> {
+    let mut allow_stale_usage = false;
     if let Some(ref cache) = cfg.caches {
         let (cached, needs_bg) = cache.0.try_get_observatory_swr_at(store, store_path, cur_seq);
         if let Some(snap) = cached {
             if needs_bg {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    if let Some(_refresh_guard) = cache.0.begin_observatory_refresh(store_path) {
-                        let cfg_c = cfg.clone();
-                        let store_c = store.clone();
-                        let path_c = store_path.to_path_buf();
-                        let cache_c = std::sync::Arc::clone(&cache.0);
-                        handle.spawn_blocking(move || {
-                            let _guard = _refresh_guard;
-                            let bg_store = cache_c.background_store(&cfg_c, &store_c, &path_c);
-                            if get_or_refresh_observatory_snapshot(
-                                &cfg_c,
-                                &bg_store,
-                                &path_c,
-                                None,
-                                impromptu_store::epoch_now_ms(),
-                            )
-                            .is_err()
-                            {
-                                cache_c.drop_background_store(&path_c);
-                            }
-                        });
-                    }
-                }
+                spawn_observatory_bg_refresh(cfg, store, store_path);
             }
             return Ok(snap);
         }
+        allow_stale_usage = !cache.0.observatory_saw_usage_synced(store, store_path, cur_seq);
     }
-    get_or_refresh_observatory_snapshot(cfg, store, store_path, agents_opt, now_ms)
+    let snap =
+        build_observatory_snapshot(cfg, store, store_path, agents_opt, now_ms, allow_stale_usage)?;
+    if snap.usage_stale {
+        spawn_observatory_bg_refresh(cfg, store, store_path);
+    }
+    Ok(snap)
 }
 
-pub(crate) fn slim_model_for_state(m: &Value) -> Value {
+fn slim_slot_rollup(item: &Value) -> Value {
+    let mut cloned = item.clone();
+    if let Some(gb) = cloned.get_mut("guardrail_bounds").and_then(Value::as_object_mut) {
+        inject_guardrail_totals_24h(gb);
+        gb.remove("series_24h");
+    }
+    if let Some(st) = cloned.get_mut("slot_telemetry").and_then(Value::as_object_mut) {
+        st.remove("series_7d");
+    }
+    if let Some(g) = cloned.get_mut("guardrail").and_then(Value::as_object_mut) {
+        g.remove("series24h");
+    }
+    cloned
+}
+
+fn slim_quota_bucket(bucket: &Value) -> Value {
+    let mut cloned = bucket.clone();
+    if let Some(g) = cloned
+        .get_mut("meta")
+        .and_then(|m| m.get_mut("guardrail"))
+        .and_then(Value::as_object_mut)
+    {
+        g.remove("series24h");
+    }
+    cloned
+}
+
+fn slim_model_for_summary(m: &Value, rollup_slot_ids: &HashSet<String>) -> Value {
+    let has_slot_rollup = model_slot_id(m).is_some_and(|sid| rollup_slot_ids.contains(sid));
     let mut cloned = m.clone();
     if let Some(obj) = cloned.as_object_mut() {
         obj.remove("slot_telemetry");
         obj.remove("source_links");
         obj.remove("aggregate_samples");
-        if let Some(gb) = obj.get_mut("guardrail_bounds").and_then(Value::as_object_mut) {
+        obj.remove("endpoints");
+        if has_slot_rollup {
+            obj.remove("guardrail_bounds");
+        } else if let Some(gb) = obj.get_mut("guardrail_bounds").and_then(Value::as_object_mut) {
             inject_guardrail_totals_24h(gb);
             gb.remove("series_24h");
             gb.remove("source_links");
@@ -734,359 +1511,583 @@ fn inject_guardrail_totals_24h(gb: &mut serde_json::Map<String, Value>) {
     );
 }
 
-pub(crate) struct QuotaHistoryParams<'a> {
-    pub(crate) win: QuotaWindow,
-    pub(crate) endpoint: Option<&'a str>,
-    pub(crate) bucket: Option<&'a str>,
-    pub(crate) agent: Option<&'a str>,
-    pub(crate) model: Option<&'a str>,
-    pub(crate) slot: Option<&'a str>,
-    pub(crate) query: Option<&'a str>,
-    pub(crate) group_by: Option<UsageGroupBy>,
-    pub(crate) focus: Option<&'a str>,
-    pub(crate) rank_by: Option<&'a str>,
-    pub(crate) since_override: Option<i64>,
-    pub(crate) until_override: Option<i64>,
-}
-
-fn downsample_bucket_samples(samples: Vec<QuotaSample>, max_pts: usize) -> Vec<QuotaSample> {
-    let n = samples.len();
-    if n <= max_pts || max_pts < 4 {
-        return samples;
-    }
-    let t0 = samples[0].ts_ms;
-    let span = (samples[n - 1].ts_ms - t0).max(1) as f64;
-    let buckets = ((max_pts - 2) / 2).max(1);
-    let mut extrema: Vec<Option<(usize, f64, usize, f64)>> = vec![None; buckets];
-    for (idx, s) in samples.iter().enumerate().take(n - 1).skip(1) {
-        let b = ((((s.ts_ms - t0) as f64 / span) * buckets as f64).floor() as isize)
-            .clamp(0, buckets as isize - 1) as usize;
-        let val = s.remaining_fraction.unwrap_or(1.0);
-        match extrema[b] {
-            None => extrema[b] = Some((idx, val, idx, val)),
-            Some((min_i, min_v, max_i, max_v)) => {
-                let (ni, nv) = if val < min_v { (idx, val) } else { (min_i, min_v) };
-                let (xi, xv) = if val > max_v { (idx, val) } else { (max_i, max_v) };
-                extrema[b] = Some((ni, nv, xi, xv));
-            }
-        }
-    }
-    let mut keep = vec![false; n];
-    keep[0] = true;
-    keep[n - 1] = true;
-    for (min_i, _, max_i, _) in extrema.into_iter().flatten() {
-        keep[min_i] = true;
-        keep[max_i] = true;
-    }
-    samples.into_iter().enumerate().filter_map(|(i, s)| keep[i].then_some(s)).collect()
-}
-
-fn sample_to_compact_json(s: QuotaSample) -> Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("bucket_key".into(), json!(s.bucket_key));
-    obj.insert("ts_ms".into(), json!(s.ts_ms));
-    if let Some(f) = s.remaining_fraction { obj.insert("remaining_fraction".into(), json!(round4(f))); }
-    if let Some(p) = round_pct(s.remaining_fraction) { obj.insert("remaining_pct".into(), json!(p)); }
-    if s.tokens_in > 0 { obj.insert("tokens_in".into(), json!(s.tokens_in)); }
-    if s.tokens_cached > 0 { obj.insert("tokens_cached".into(), json!(s.tokens_cached)); }
-    if s.tokens_out > 0 { obj.insert("tokens_out".into(), json!(s.tokens_out)); }
-    if s.tokens_thought > 0 { obj.insert("tokens_thought".into(), json!(s.tokens_thought)); }
-    if s.requests > 0 { obj.insert("requests".into(), json!(s.requests)); }
-    if s.errors_429 > 0 { obj.insert("errors_429".into(), json!(s.errors_429)); }
-    if let Some(lat) = s.latency_p50_ms { obj.insert("latency_p50_ms".into(), json!(lat)); }
-    Value::Object(obj)
-}
-
-pub(crate) fn collect_quota_history_json(
-    cfg: &ServerConfig,
-    m: &MountedStore,
-    p: &QuotaHistoryParams<'_>,
-    now_ms: i64,
-) -> Result<Value, String> {
-    let since_ms = p.since_override.map(|s| s.max(0))
-        .unwrap_or_else(|| p.win.duration_ms().map_or(0, |d| (now_ms - d).max(0)));
-    let raw_samples = query_quota_history(&m.store, p.bucket, since_ms, None)?;
-    let earliest_sample_ms = raw_samples.iter().map(|s| s.ts_ms).min();
-    let mut by_bucket: BTreeMap<String, Vec<QuotaSample>> = BTreeMap::new();
-    for s in raw_samples { by_bucket.entry(s.bucket_key.clone()).or_default().push(s); }
-    let per_bucket_cap = if p.bucket.is_some() { 180 } else { (1200 / by_bucket.len().max(1)).clamp(60, 140) };
-    let mut cached_burn =
-        cfg.caches.as_ref().map(|c| c.0.snapshot_burn_map(&m.store_path)).unwrap_or_default();
-    let mut derived_burns: HashMap<String, Option<f64>> = HashMap::new();
-    let mut sample_vals = Vec::new();
-    for (bkey, mut list) in by_bucket {
-        list.sort_by_key(|s| s.ts_ms);
-        let burn = compute_burn_pct_per_hr(&list, now_ms)
-            .or_else(|| cached_burn.remove(&bkey).and_then(|b| b.burn_pct_per_hr_at(now_ms)));
-        derived_burns.insert(bkey, burn);
-        for s in downsample_bucket_samples(list, per_bucket_cap) {
-            sample_vals.push(sample_to_compact_json(s));
-        }
-    }
-    for (bkey, b) in cached_burn {
-        derived_burns.entry(bkey).or_insert_with(|| b.burn_pct_per_hr_at(now_ms));
-    }
-    sample_vals.sort_by_key(|v| v.get("ts_ms").and_then(Value::as_i64).unwrap_or(0));
-    let all_agents = agent_list(&m.store, None, None)?;
-    let mut agents = Vec::with_capacity(all_agents.len());
-    let mut usage_agents = Vec::with_capacity(all_agents.len());
-    for r in &all_agents {
-        let val = actor_to_ui_json(r, cfg.stale_after_secs, now_ms).3;
-        if is_roster_visible_actor(r, cfg.stale_after_secs, now_ms) {
-            agents.push(val.clone());
-        }
-        usage_agents.push(val);
-    }
-    // Reuse warm Observatory models & bucket_rows when cached to avoid 2 redundant Store scans
-    // on quota-history cold misses.
-    let cached_obs = cfg
-        .caches
-        .as_ref()
-        .and_then(|c| c.0.try_get_observatory(&m.store, &m.store_path));
-    let models = match cached_obs.as_ref() {
-        Some(obs) => obs.models.clone(),
-        None => crate::load_ui_models(cfg, &m.store, &m.store_path, now_ms)?.models,
-    };
-    let all_bucket_rows = match cached_obs.as_ref() {
-        Some(obs) => obs.bucket_rows.clone(),
-        None => list_quota_buckets(&m.store)?,
-    };
-    let bucket_rows: Vec<_> = all_bucket_rows
-        .into_iter()
-        .filter(|r| {
-            p.bucket.is_none_or(|want| r.record.bucket_key == want || r.record.bucket_id == want)
-        })
-        .collect();
-    let prefer_derived = p.since_override.is_none()
-        && p.win
-            .duration_ms()
-            .is_none_or(|d| d >= impromptu_models::QUOTA_BURN_WINDOW_MS);
-    let quota_buckets = enrich_sorted_quota_buckets(
-        &bucket_rows,
-        &agents,
-        &models,
-        &derived_burns,
-        prefer_derived,
-        now_ms,
-    );
-    let agent_models = agent_model_map(&usage_agents);
-    let model_lookup = ModelMetaLookup::from_models_and_buckets(&models, &quota_buckets);
-    let trace_report = summarize_store_usage(StoreUsageQuery {
-        store: &m.store, since_ms, until_ms: p.until_override, now_ms, is_all: p.win == QuotaWindow::WAll,
-        fixed_step_ms: p.win.fixed_step_ms(), endpoint_filter: p.endpoint, bucket_filter: p.bucket,
-        agent_filter: p.agent, model_filter: p.model, slot_filter: p.slot, query_filter: p.query,
-        group_by: p.group_by, group_focus: p.focus, rank_by: p.rank_by, fallback_earliest_ms: earliest_sample_ms,
-        agent_models: &agent_models, model_lookup: &model_lookup, include_series: true,
-    })?;
-    let mut rollups = build_slot_and_endpoint_rollups_with_buckets(
-        &models,
-        &trace_report.summary,
-        &quota_buckets,
-        p.endpoint,
-    );
-    // `cached_obs.models` strips heavy series_24h / series_7d arrays to keep /api/state and
-    // /api/models slim; rehydrate those series from `cached_obs.slot_rollups` here so
-    // `/api/quota/history` always returns the full time-series payloads without an extra Store read.
-    if let Some(obs) = cached_obs.as_ref() {
-        for sr in &mut rollups.slot_rollups {
-            let Some(sid) = sr.get("slot_id").and_then(Value::as_str).map(str::to_string) else {
-                continue;
-            };
-            let Some(full_sr) = obs
-                .slot_rollups
-                .iter()
-                .find(|r| r.get("slot_id").and_then(Value::as_str) == Some(sid.as_str()))
-            else {
-                continue;
-            };
-            if let Some(obj) = sr.as_object_mut() {
-                if let Some(gb) = full_sr.get("guardrail_bounds") {
-                    obj.insert("guardrail_bounds".into(), gb.clone());
-                }
-                if let Some(st) = full_sr.get("slot_telemetry") {
-                    obj.insert("slot_telemetry".into(), st.clone());
-                }
-                let missing_links = obj
-                    .get("source_links")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty);
-                if missing_links {
-                    if let Some(links) = full_sr.get("source_links") {
-                        obj.insert("source_links".into(), links.clone());
-                    }
-                }
-            }
-        }
-    }
-    let mut out = json!({
-        "ok": true, "store_id": m.store_id, "window": p.win.as_str(),
-        "window_ms": trace_report.window_ms, "step_ms": trace_report.step_ms,
-        "since_ms": since_ms, "until_ms": p.until_override, "now_ms": now_ms,
-        "endpoint": p.endpoint, "bucket": p.bucket, "agent": p.agent, "model": p.model,
-        "slot": p.slot, "q": p.query, "group_by": p.group_by.unwrap_or_default().as_str(),
-        "quota_buckets": quota_buckets, "samples": sample_vals,
-        "trace_buckets": trace_report.trace_buckets,
-        "by_agent_series": trace_report.by_agent_series,
-        "usage_summary": trace_report.summary,
-        "slot_rollups": rollups.slot_rollups,
-        "endpoint_rollups": rollups.endpoint_rollups,
-        "mine_usage_summary": rollups.mine_usage_summary,
-    });
-    if let (Some(gs), Some(obj)) = (trace_report.grouped_series, out.as_object_mut()) {
-        obj.insert("grouped_series".into(), Value::Array(gs));
-    }
-    Ok(out)
-}
-
 #[derive(Debug, Clone)]
-pub(crate) struct OwnedQuotaHistoryParams {
+pub(crate) struct QuotaSummaryParams {
     pub win: QuotaWindow,
-    pub endpoint: Option<String>,
-    pub bucket: Option<String>,
-    pub agent: Option<String>,
-    pub model: Option<String>,
-    pub slot: Option<String>,
-    pub query: Option<String>,
-    pub group_by: Option<UsageGroupBy>,
-    pub focus: Option<String>,
-    pub rank_by: Option<String>,
-    pub since_override: Option<i64>,
-    pub until_override: Option<i64>,
+    pub provider: Option<String>,
+    pub surface: Option<String>,
+    pub bucket_key: Option<String>,
 }
 
-impl OwnedQuotaHistoryParams {
-    pub(crate) fn default_24h() -> Self {
-        Self {
-            win: QuotaWindow::W24h,
-            endpoint: None,
-            bucket: None,
-            agent: None,
-            model: None,
-            slot: None,
-            query: None,
-            group_by: None,
-            focus: None,
-            rank_by: None,
-            since_override: None,
-            until_override: None,
-        }
-    }
-
-    pub(crate) fn as_borrowed(&self) -> QuotaHistoryParams<'_> {
-        QuotaHistoryParams {
-            win: self.win,
-            endpoint: self.endpoint.as_deref(),
-            bucket: self.bucket.as_deref(),
-            agent: self.agent.as_deref(),
-            model: self.model.as_deref(),
-            slot: self.slot.as_deref(),
-            query: self.query.as_deref(),
-            group_by: self.group_by,
-            focus: self.focus.as_deref(),
-            rank_by: self.rank_by.as_deref(),
-            since_override: self.since_override,
-            until_override: self.until_override,
-        }
-    }
-
-    pub(crate) fn cache_key(&self, m: &MountedStore) -> crate::services::QuotaHistoryCacheKey {
-        crate::services::QuotaHistoryCacheKey {
+impl QuotaSummaryParams {
+    pub(crate) fn cache_key(&self, m: &MountedStore) -> crate::services::QuotaSummaryCacheKey {
+        crate::services::QuotaSummaryCacheKey {
             store_path: m.store_path.clone(),
             store_id: m.store_id.clone(),
             window: self.win.as_str().to_string(),
-            endpoint: self.endpoint.clone(),
-            bucket: self.bucket.clone(),
-            agent: self.agent.clone(),
-            model: self.model.clone(),
-            slot: self.slot.clone(),
-            query: self.query.clone(),
-            group_by: self.group_by.map(|g| g.as_str().to_string()),
-            focus: self.focus.clone(),
-            rank_by: self.rank_by.clone(),
-            since_override: self.since_override,
-            until_override: self.until_override,
+            provider: self.provider.as_deref().map(str::to_ascii_lowercase),
+            surface: self.surface.as_deref().map(str::to_ascii_lowercase),
+            bucket_key: self.bucket_key.clone(),
         }
     }
 }
 
-fn build_and_cache_quota_history_bytes(
+fn opt_f64(v: Option<&Value>) -> Option<f64> {
+    v.and_then(Value::as_f64).filter(|n| n.is_finite())
+}
+
+fn build_axis_entry(
+    axis: &str,
+    mine: Option<f64>,
+    pool: Option<f64>,
+    min_floor: Option<f64>,
+    limit_share: Option<f64>,
+    explicit_ceiling: Option<f64>,
+    explicit_proximity: Option<f64>,
+) -> Value {
+    let effective_ceiling = explicit_ceiling.or_else(|| match (min_floor, limit_share, pool) {
+        (Some(f), Some(s), Some(p)) => Some(f.max(s * p)),
+        (None, Some(s), Some(p)) => Some(s * p),
+        (Some(f), _, _) => Some(f),
+        _ => None,
+    });
+    let share = match (mine, pool) {
+        (Some(m), Some(p)) if p > 0.0 => Some(round4(m / p)),
+        _ => None,
+    };
+    let proximity = explicit_proximity.or_else(|| match (mine, effective_ceiling) {
+        (Some(m), Some(c)) if c > 0.0 => Some(round4(m / c)),
+        _ => None,
+    });
+    json!({
+        "axis": axis,
+        "local_mine": Value::Null,
+        "account_mine": mine,
+        "pool_total": pool,
+        "share": share,
+        "limit_share": limit_share,
+        "min_floor": min_floor,
+        "effective_ceiling": effective_ceiling,
+        "proximity": proximity,
+    })
+}
+
+fn extract_guardrail_summary_fields(
+    meta: &Value,
+) -> (Vec<Value>, Option<Value>, Vec<Value>) {
+    let mut axes: Vec<Value> = Vec::new();
+    let mut uncached_axis: Option<Value> = None;
+    let mut metrics5m: Vec<Value> = meta
+        .get("metrics5m")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let gr = meta.get("guardrail");
+    let dims = gr.and_then(|g| g.get("dims")).and_then(Value::as_object);
+    let latest_series = gr
+        .and_then(|g| g.get("series24h"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last());
+    let w5m = gr
+        .and_then(|g| g.get("windows"))
+        .and_then(|w| w.get("w5m"))
+        .and_then(Value::as_object);
+
+    if let Some(dmap) = dims {
+        for axis in ["qps", "input_tps", "uncached_input_tps", "output_tps"] {
+            if let Some(dim) = dmap.get(axis).and_then(Value::as_object) {
+                let entry = build_axis_entry(
+                    axis,
+                    opt_f64(dim.get("mine")),
+                    opt_f64(dim.get("pool")),
+                    opt_f64(dim.get("minFloor").or_else(|| dim.get("min_floor"))),
+                    opt_f64(dim.get("shareFraction").or_else(|| dim.get("share_fraction"))),
+                    opt_f64(dim.get("effectiveCeiling").or_else(|| dim.get("effective_ceiling"))),
+                    opt_f64(dim.get("proximity")),
+                );
+                if axis == "uncached_input_tps" {
+                    uncached_axis = Some(entry.clone());
+                }
+                axes.push(entry);
+            }
+        }
+    }
+
+    if uncached_axis.is_none() {
+        let m5_unc = metrics5m
+            .iter()
+            .find(|m| m.get("id").and_then(Value::as_str) == Some("uncached_input_tps"));
+        let in_dim = dims.and_then(|d| d.get("input_tps")).and_then(Value::as_object);
+        let fallback_share = in_dim.and_then(|d| {
+            opt_f64(d.get("shareFraction").or_else(|| d.get("share_fraction")))
+        });
+        let fallback_floor =
+            in_dim.and_then(|d| opt_f64(d.get("minFloor").or_else(|| d.get("min_floor"))));
+        let (mine_u, pool_u, floor_u, share_u, ceil_u) = if let Some(m5) = m5_unc {
+            (
+                opt_f64(m5.get("usage")),
+                opt_f64(m5.get("pool")),
+                opt_f64(m5.get("minFloor").or_else(|| m5.get("min_floor"))).or(fallback_floor),
+                opt_f64(m5.get("shareLimit").or_else(|| m5.get("share_limit")))
+                    .or(fallback_share),
+                opt_f64(m5.get("level")),
+            )
+        } else if let Some(pt) = latest_series {
+            (
+                opt_f64(pt.get("mineUncachedInTps").or_else(|| pt.get("mine_uncached_in_tps"))),
+                opt_f64(pt.get("poolUncachedInTps").or_else(|| pt.get("pool_uncached_in_tps"))),
+                fallback_floor,
+                fallback_share,
+                None,
+            )
+        } else if let Some(w) = w5m {
+            let mu = opt_f64(w.get("mineUncachedIn").or_else(|| w.get("mine_uncached_in")))
+                .map(|v| round4(v / 300.0));
+            let pu = opt_f64(w.get("poolUncachedIn").or_else(|| w.get("pool_uncached_in")))
+                .map(|v| round4(v / 300.0));
+            (mu, pu, fallback_floor, fallback_share, None)
+        } else {
+            (None, None, None, None, None)
+        };
+        if mine_u.is_some() || pool_u.is_some() {
+            let entry = build_axis_entry(
+                "uncached_input_tps",
+                mine_u,
+                pool_u,
+                floor_u,
+                share_u,
+                ceil_u,
+                None,
+            );
+            uncached_axis = Some(entry.clone());
+            // Insert after input_tps (or at end) so axes keep canonical order.
+            let pos = axes
+                .iter()
+                .position(|a| a.get("axis").and_then(Value::as_str) == Some("output_tps"))
+                .unwrap_or(axes.len());
+            axes.insert(pos, entry);
+            if m5_unc.is_none() {
+                let mut m5_obj = serde_json::Map::new();
+                m5_obj.insert("id".into(), json!("uncached_input_tps"));
+                m5_obj.insert("label".into(), json!("Uncached input tok/s"));
+                m5_obj.insert("unit".into(), json!("tok/s"));
+                if let Some(mu) = mine_u {
+                    m5_obj.insert("usage".into(), json!(mu));
+                }
+                if let Some(pu) = pool_u {
+                    m5_obj.insert("pool".into(), json!(pu));
+                }
+                if let Some(su) = share_u {
+                    m5_obj.insert("shareLimit".into(), json!(su));
+                }
+                if let Some(fu) = floor_u {
+                    m5_obj.insert("minFloor".into(), json!(fu));
+                }
+                if let Some(ce) = ceil_u.or_else(|| match (floor_u, share_u, pool_u) {
+                    (Some(f), Some(s), Some(p)) => Some(f.max(s * p)),
+                    (None, Some(s), Some(p)) => Some(s * p),
+                    (Some(f), _, _) => Some(f),
+                    _ => None,
+                }) {
+                    m5_obj.insert("level".into(), json!(ce));
+                }
+                metrics5m.push(Value::Object(m5_obj));
+            }
+        }
+    }
+
+    (axes, uncached_axis, metrics5m)
+}
+
+fn active_guardrail_window_key(win: QuotaWindow) -> &'static str {
+    match win {
+        QuotaWindow::W5m | QuotaWindow::W15m => "w5m",
+        QuotaWindow::W1h => "w1h",
+        QuotaWindow::W6h => "w6h",
+        QuotaWindow::W24h | QuotaWindow::W30d | QuotaWindow::WAll => "w24h",
+        QuotaWindow::W7d => "w7d",
+        QuotaWindow::PeakHour => "peak_hour",
+    }
+}
+
+fn prune_summary_bucket_meta(meta: &mut Value, win: QuotaWindow, metrics5m: Vec<Value>) {
+    let Some(meta_obj) = meta.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "source_links",
+        "sourceLinks",
+        "surface_aggregate_totals",
+        "how_usage_affects_quota",
+        "mechanics",
+        "top_models",
+        "aggregate_samples",
+        "slot_telemetry",
+        "guardrail_bounds",
+    ] {
+        meta_obj.remove(key);
+    }
+    if let Some(g) = meta_obj.get_mut("guardrail").and_then(Value::as_object_mut) {
+        g.remove("series24h");
+        g.remove("sourceLinks");
+        g.remove("source_links");
+        let keep_win = active_guardrail_window_key(win);
+        if let Some(wins) = g.get_mut("windows").and_then(Value::as_object_mut) {
+            wins.retain(|k, _| k == "w5m" || k == keep_win);
+        }
+    }
+    if !metrics5m.is_empty() {
+        meta_obj.insert("metrics5m".into(), Value::Array(metrics5m));
+    }
+}
+
+fn enrich_quota_summary_bucket(
+    row: &VersionedRow<QuotaBucket>,
+    counts: &BucketAgentCounts,
+    derived_burn: Option<f64>,
+    prefer_derived: bool,
+    win: QuotaWindow,
+    now_ms: i64,
+) -> Value {
+    let mut val = enrich_quota_bucket(
+        row,
+        &counts.working,
+        &counts.assigned,
+        derived_burn,
+        prefer_derived,
+        now_ms,
+    );
+    let bkey = &row.record.bucket_key;
+    let assigned = counts.assigned.get(bkey).copied().unwrap_or(0);
+    let active = counts.active.get(bkey).copied().unwrap_or(0);
+    let working = counts.working.get(bkey).copied().unwrap_or(0);
+    let (guardrail_axes, uncached_input_tps, metrics5m) =
+        extract_guardrail_summary_fields(&row.record.meta);
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("active_agents_count");
+        obj.remove("assigned_agents_count");
+        obj.remove("reset_in_ms");
+        obj.insert("assigned_agents".into(), json!(assigned));
+        obj.insert("active_agents".into(), json!(active));
+        obj.insert("working_agents".into(), json!(working));
+        if !guardrail_axes.is_empty() {
+            obj.insert("guardrail_axes".into(), Value::Array(guardrail_axes));
+        }
+        if let Some(unc) = uncached_input_tps {
+            obj.insert("uncached_input_tps".into(), unc);
+        }
+        if let Some(meta) = obj.get_mut("meta") {
+            prune_summary_bucket_meta(meta, win, metrics5m);
+        }
+    }
+    val
+}
+
+fn strip_model_for_summary_projection(mut m: Value) -> Value {
+    if let Some(obj) = m.as_object_mut() {
+        obj.remove("slot_telemetry");
+        obj.remove("source_links");
+        obj.remove("aggregate_samples");
+        obj.remove("endpoints");
+        obj.remove("guardrail_bounds");
+    }
+    m
+}
+
+struct PreloadedQuotaSummaryInputs {
+    bucket_rows: Vec<VersionedRow<QuotaBucket>>,
+    qb_marker: u64,
+    head_seq: u64,
+    db_stamp: crate::services::DbFileStamp,
+    samples_marker: Option<(i64, String, u64)>,
+}
+
+/// Builds the slim `GET /api/quota/summary` payload WITHOUT scanning the raw `usage` table.
+/// Strictly read-only (never mutates `store.head_seq()`).
+fn collect_quota_summary_inner(
     cfg: &ServerConfig,
     m: &MountedStore,
-    params: &OwnedQuotaHistoryParams,
+    p: &QuotaSummaryParams,
+    preloaded_buckets: Option<Vec<VersionedRow<QuotaBucket>>>,
+    samples_marker: Option<Option<(i64, String, u64)>>,
     now_ms: i64,
-) -> Result<axum::body::Bytes, String> {
-    // Snapshot head_seq, db_stamp, and silent_marker BEFORE querying so a concurrent silent
-    // WAL write during collect_quota_history_json cannot be pinned as matching the pre-write body.
-    let head_seq = m.store.head_seq().unwrap_or(0);
-    let db_stamp = crate::services::db_file_stamp(&m.store_path);
-    let silent_marker = crate::services::query_silent_usage_marker(&m.store);
-    let val = collect_quota_history_json(cfg, m, &params.as_borrowed(), now_ms)?;
-    let has_usage = val
-        .get("usage_summary")
-        .and_then(|u| u.get("requests"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        > 0
-        || val
-            .get("samples")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
+) -> Result<(Value, u64), String> {
+    let cached_obs = if preloaded_buckets.is_some() {
+        None
+    } else {
+        cfg.caches.as_ref().and_then(|c| c.0.try_get_observatory(&m.store, &m.store_path))
+    };
+    let (models, default_model, all_bucket_rows) = match cached_obs.as_ref() {
+        Some(obs) => (obs.slim_models.clone(), obs.default_model.clone(), obs.bucket_rows.clone()),
+        None => {
+            let bucket_rows = match preloaded_buckets {
+                Some(rows) => rows,
+                None => list_quota_buckets_readonly(&m.store)?,
+            };
+            let cached_proj = cfg.caches.as_ref().and_then(|c| {
+                c.0.try_get_models_summary_projection(
+                    &m.store,
+                    &m.store_path,
+                    cfg.config_path.as_deref(),
+                )
+            });
+            let (models, default_model) = match cached_proj {
+                Some(pair) => pair,
+                None => {
+                    let cat = crate::load_ui_models(cfg, &m.store, &m.store_path, now_ms)?;
+                    let proj: Vec<Value> = cat
+                        .models
+                        .into_iter()
+                        .map(strip_model_for_summary_projection)
+                        .collect();
+                    if let Some(ref cache) = cfg.caches {
+                        cache.0.put_models_summary_projection(
+                            &m.store,
+                            &m.store_path,
+                            cfg.config_path.as_deref(),
+                            proj.clone(),
+                            cat.default_model.clone(),
+                        );
+                    }
+                    (proj, cat.default_model)
+                }
+            };
+            (models, default_model, bucket_rows)
+        }
+    };
+    let agents = match cfg.caches.as_ref().and_then(|c| {
+        c.0.try_get_agents_summary_projection(&m.store, &m.store_path, cfg.stale_after_secs)
+    }) {
+        Some(a) => a,
+        None => {
+            let (a, _) = collect_observatory_agents(&m.store, cfg.stale_after_secs, now_ms)?;
+            if let Some(ref cache) = cfg.caches {
+                cache.0.put_agents_summary_projection(
+                    &m.store,
+                    &m.store_path,
+                    cfg.stale_after_secs,
+                    a.clone(),
+                );
+            }
+            a
+        }
+    };
+    let filtered_rows: Vec<_> = all_bucket_rows
+        .iter()
+        .filter(|r| {
+            let b = &r.record;
+            p.provider
+                .as_deref()
+                .is_none_or(|want| b.provider.eq_ignore_ascii_case(want))
+                && p.surface
+                    .as_deref()
+                    .is_none_or(|want| b.surface.eq_ignore_ascii_case(want))
+                && p.bucket_key
+                    .as_deref()
+                    .is_none_or(|want| b.bucket_key == want || b.bucket_id == want)
+        })
+        .cloned()
+        .collect();
+    let derived_burns = resolve_missing_bucket_burns(
+        cfg,
+        &m.store,
+        &m.store_path,
+        &filtered_rows,
+        samples_marker,
+        now_ms,
+    )?;
+    let counts = count_bucket_agents(&agents, &models, &all_bucket_rows, default_model.as_deref());
+    let prefer_derived = p
+        .win
+        .duration_ms()
+        .is_none_or(|d| d >= impromptu_models::QUOTA_BURN_WINDOW_MS);
+
+    let mut ranked: Vec<(usize, f64, String, Value)> = filtered_rows
+        .iter()
+        .map(|row| {
+            let bkey = &row.record.bucket_key;
+            let working = counts.working.get(bkey).copied().unwrap_or(0);
+            let rem =
+                if row.record.no_limit { 1.0 } else { row.record.remaining_fraction.unwrap_or(0.0) };
+            let burn = derived_burns.get(bkey).copied().flatten();
+            let val = enrich_quota_summary_bucket(row, &counts, burn, prefer_derived, p.win, now_ms);
+            (working, rem, bkey.clone(), val)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2))
+    });
+    let quota_buckets: Vec<Value> = ranked.into_iter().map(|e| e.3).collect();
+
+    let matching_keys: HashSet<&str> =
+        filtered_rows.iter().map(|r| r.record.bucket_key.as_str()).collect();
+    let mut switch_plan = match cached_obs.as_ref() {
+        Some(obs) => obs.switch_plan.clone(),
+        None => build_switch_plan(&agents, &models, &all_bucket_rows, now_ms),
+    };
+    if p.provider.is_some() || p.surface.is_some() || p.bucket_key.is_some() {
+        switch_plan.retain(|rec| {
+            let cur = rec.get("current_bucket").and_then(Value::as_str);
+            let next = rec.get("recommended_bucket").and_then(Value::as_str);
+            cur.is_some_and(|k| matching_keys.contains(k))
+                || next.is_some_and(|k| matching_keys.contains(k))
+        });
+    }
+
+    let qb_marker = crate::services::quota_buckets_marker_from_rows(&all_bucket_rows);
+    Ok((
+        json!({
+            "ok": true,
+            "store_id": m.store_id,
+            "window": p.win.as_str(),
+            "default_model": default_model,
+            "quota_buckets": quota_buckets,
+            "switch_plan": switch_plan,
+        }),
+        qb_marker,
+    ))
+}
+
+fn build_and_cache_quota_summary_bytes(
+    cfg: &ServerConfig,
+    m: &MountedStore,
+    params: &QuotaSummaryParams,
+    preloaded: Option<PreloadedQuotaSummaryInputs>,
+    now_ms: i64,
+) -> Result<(axum::body::Bytes, Option<axum::body::Bytes>), String> {
+    let (head_seq, db_stamp, samples_marker, preloaded_buckets, precomputed_qb_marker) =
+        match preloaded {
+            Some(pre) => (
+                pre.head_seq,
+                pre.db_stamp,
+                pre.samples_marker,
+                Some(pre.bucket_rows),
+                Some(pre.qb_marker),
+            ),
+            None => {
+                let (rows, sm) = read_quota_buckets_and_samples_marker(&m.store)?;
+                let qb = crate::services::quota_buckets_marker_from_rows(&rows);
+                (
+                    m.store.head_seq().unwrap_or(0),
+                    crate::services::db_file_stamp(&m.store_path),
+                    sm,
+                    Some(rows),
+                    Some(qb),
+                )
+            }
+        };
+    let (val, qb_marker) = collect_quota_summary_inner(
+        cfg,
+        m,
+        params,
+        preloaded_buckets,
+        Some(samples_marker.clone()),
+        now_ms,
+    )?;
     let bytes = axum::body::Bytes::from(
-        serde_json::to_vec(&val).map_err(|e| format!("serialize quota history: {e}"))?,
+        serde_json::to_vec(&val).map_err(|e| format!("serialize quota summary: {e}"))?,
     );
+    let gz = crate::asset_pack::gzip_bytes(&bytes, flate2::Compression::fast());
     if let Some(ref cache) = cfg.caches {
-        cache.0.put_quota_history(
-            params.cache_key(m),
-            head_seq,
-            db_stamp,
-            silent_marker,
-            bytes.clone(),
-            has_usage,
+        cache.0.put_quota_summary(
+            &m.store,
+            crate::services::QuotaSummaryPut {
+                key: params.cache_key(m),
+                head_seq,
+                db_stamp,
+                silent_marker: (None, samples_marker),
+                quota_buckets_marker: Some(precomputed_qb_marker.unwrap_or(qb_marker)),
+                body: bytes.clone(),
+                gzip_body: gz.clone(),
+            },
         );
     }
-    Ok(bytes)
+    Ok((bytes, gz))
 }
 
-/// Pre-serialized `Bytes` lookup for `/api/usage/history`: returns cached `Bytes` in `< 1 ms`
-/// whenever `head_seq`/`db_stamp` haven't invalidated usage/quota/model/agent tables, spawning at
-/// most one background SWR refresh when TTL elapses or a burst sync (`>= 512` events) occurred.
-pub(crate) fn collect_quota_history_bytes_swr(
+fn spawn_quota_summary_bg_refresh(
     cfg: &ServerConfig,
     m: &MountedStore,
-    params: &OwnedQuotaHistoryParams,
-    now_ms: i64,
-) -> Result<axum::body::Bytes, String> {
-    if let Some(ref cache) = cfg.caches {
-        let key = params.cache_key(m);
-        let (cached, needs_bg) = cache.0.try_get_quota_history_swr(&m.store, &key);
-        if let Some(bytes) = cached {
-            if needs_bg {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    if let Some(_refresh_guard) = cache.0.begin_quota_history_refresh(&key) {
-                        let cfg_c = cfg.clone();
-                        let mut m_c = m.clone();
-                        let params_c = params.clone();
-                        let cache_c = std::sync::Arc::clone(&cache.0);
-                        handle.spawn_blocking(move || {
-                            let _guard = _refresh_guard;
-                            m_c.store =
-                                cache_c.background_store(&cfg_c, &m_c.store, &m_c.store_path);
-                            if build_and_cache_quota_history_bytes(
-                                &cfg_c,
-                                &m_c,
-                                &params_c,
-                                impromptu_store::epoch_now_ms(),
-                            )
-                            .is_err()
-                            {
-                                cache_c.drop_background_store(&m_c.store_path);
-                            }
-                        });
-                    }
+    params: &QuotaSummaryParams,
+    cache: &std::sync::Arc<crate::services::UiReadCache>,
+    key: &crate::services::QuotaSummaryCacheKey,
+) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Some(_refresh_guard) = cache.begin_quota_summary_refresh(key) {
+            let cfg_c = cfg.clone();
+            let mut m_c = m.clone();
+            let params_c = params.clone();
+            let cache_c = std::sync::Arc::clone(cache);
+            handle.spawn_blocking(move || {
+                let _guard = _refresh_guard;
+                m_c.store = cache_c.background_store(&cfg_c, &m_c.store, &m_c.store_path);
+                if build_and_cache_quota_summary_bytes(
+                    &cfg_c,
+                    &m_c,
+                    &params_c,
+                    None,
+                    impromptu_store::epoch_now_ms(),
+                )
+                .is_err()
+                {
+                    cache_c.drop_background_store(&m_c.store_path);
                 }
-            }
-            return Ok(bytes);
+            });
         }
     }
-    build_and_cache_quota_history_bytes(cfg, m, params, now_ms)
+}
+
+/// Stamp-validated SWR lookup for `GET /api/quota/summary` (`< 1ms` warm, `< 15ms` cold; zero
+/// raw `usage` scans).
+pub(crate) fn collect_quota_summary_bytes_swr(
+    cfg: &ServerConfig,
+    m: &MountedStore,
+    params: &QuotaSummaryParams,
+    now_ms: i64,
+) -> Result<(axum::body::Bytes, Option<axum::body::Bytes>), String> {
+    if let Some(ref cache) = cfg.caches {
+        let key = params.cache_key(m);
+        match cache.0.probe_quota_summary_swr(&m.store, &key) {
+            crate::services::QuotaSummarySwrProbe::Hit { pair, needs_bg } => {
+                if needs_bg {
+                    spawn_quota_summary_bg_refresh(cfg, m, params, &cache.0, &key);
+                }
+                return Ok(pair);
+            }
+            crate::services::QuotaSummarySwrProbe::TelemetryOnlyChanged {
+                head_seq,
+                db_stamp,
+                prev_qb_marker,
+                prev_samples_marker,
+                pair,
+                ttl_expired,
+            } => {
+                let (bucket_rows, samples_marker) = read_quota_buckets_and_samples_marker(&m.store)?;
+                let qb_marker = crate::services::quota_buckets_marker_from_rows(&bucket_rows);
+                if qb_marker == prev_qb_marker && samples_marker == prev_samples_marker {
+                    cache.0.touch_quota_summary_telemetry_stamp(&key);
+                    if ttl_expired {
+                        spawn_quota_summary_bg_refresh(cfg, m, params, &cache.0, &key);
+                    }
+                    return Ok(pair);
+                }
+                return build_and_cache_quota_summary_bytes(
+                    cfg,
+                    m,
+                    params,
+                    Some(PreloadedQuotaSummaryInputs {
+                        bucket_rows,
+                        qb_marker,
+                        head_seq,
+                        db_stamp,
+                        samples_marker,
+                    }),
+                    now_ms,
+                );
+            }
+            crate::services::QuotaSummarySwrProbe::Miss => {}
+        }
+    }
+    build_and_cache_quota_summary_bytes(cfg, m, params, None, now_ms)
 }

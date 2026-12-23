@@ -2,7 +2,7 @@
 
 use crate::config::{
     build_config_schema_with_plugins, merge_runtime_defaults, restart_required_keys,
-    validate_combined_config,
+    validate_combined_config_at,
 };
 use crate::multistore::MountedStore;
 use crate::plugins;
@@ -114,7 +114,7 @@ fn build_sources_and_summary(
 
     let summary = json!({
         "active_store": act.store_id,
-        "auth_configured": cfg.auth_token.is_some(),
+        "auth_configured": cfg.auth_token.is_some() || cfg.device_auth,
         "mounted_stores": mounted.iter().map(|m| json!({ "store_id": m.store_id, "path": m.store_path.to_string_lossy() })).collect::<Vec<_>>(),
         "models_count": models_cat.as_ref().map(|c| c.models.len()).unwrap_or(0),
         "default_model": models_cat.as_ref().and_then(|c| c.default_model.clone()),
@@ -211,7 +211,16 @@ pub(crate) async fn handle_post_config(
     } else {
         return Err(ApiErr::bad("request must provide either 'config' or 'raw'"));
     };
-    validate_combined_config(&next_val).map_err(ApiErr::bad)?;
+    validate_combined_config_at(&next_val, target_opt.as_deref()).map_err(ApiErr::bad)?;
+    if let Some(raw_auth_dir) =
+        crate::settings::effective_config_auth_dir(next_val.get("ui"), s.cfg.auth_dir.as_deref())
+    {
+        let mounted = s.mounted.borrow().clone();
+        let active_path = s.active.borrow().store_path.clone();
+        let paths = std::iter::once(active_path.as_path())
+            .chain(mounted.iter().map(|m| m.store_path.as_path()));
+        crate::auth::validate_auth_dir_outside_stores(&raw_auth_dir, paths).map_err(ApiErr::bad)?;
+    }
     if let Some(ui_obj) = next_val.get_mut("ui").and_then(Value::as_object_mut) {
         for key in ["logo_fg", "logo_bg"] {
             if let Some(val) = ui_obj.get_mut(key) {

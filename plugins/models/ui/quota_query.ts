@@ -1,4 +1,4 @@
-// Pure filtering, conditional telemetry <imp-plot> series & models.omnibox.models provider (todo/WORKBENCH.md §§2.3, 4.2).
+// Pure filtering, conditional telemetry <imp-plot> series & models.omnibox.models provider (specs/workbench.md §§2.3, 4.2).
 
 import type { OmniboxItem, OmniboxProvider, OmniboxProviderContext } from '@imp/components/omnibox';
 import type { AxisSpec, PlotMark } from '@imp/components/plot';
@@ -158,6 +158,7 @@ export interface ModelsOmniboxOptions {
   readonly onOpenQuota?: (scope?: QuotaScopeFilter, focus?: string) => void | Promise<void>;
   readonly onRefresh?: () => void | Promise<void>;
   readonly isReadOnly?: () => boolean;
+  readonly waitReady?: (signal: AbortSignal) => Promise<void>;
 }
 
 function matchesStatusToken(b: ProjectedBucket, token: string): boolean {
@@ -331,8 +332,24 @@ function extractBucketSlotSeries(
         .filter((p) => p.mine !== null || p.pool !== null);
     }
     const raw = (b.guardrail?.series24h ?? []).filter((p) => p.tsMs >= cutoff && p.tsMs <= nowMs);
-    if (raw.length === 0 || dim === 'uncached_input_tps') return [];
+    if (raw.length === 0) return [];
     const gr = b.guardrail!;
+    if (dim === 'uncached_input_tps') {
+      const rule = bounds?.perMetric.uncached_input_tps ?? gr.dims.input_tps;
+      return raw
+        .map((p) => {
+          const mine = p.mineUncachedInTps ?? null;
+          const pool = p.poolUncachedInTps ?? null;
+          return {
+            tsMs: p.tsMs,
+            mine,
+            pool,
+            ceiling: computeEffectiveCeiling(rule.shareFraction, rule.minFloor, pool, mine),
+            shareFraction: rule.shareFraction,
+          };
+        })
+        .filter((p) => p.mine !== null || p.pool !== null);
+    }
     return raw.map((p) => {
       const mine =
         dim === 'qps' ? p.mineQps : dim === 'input_tps' ? p.mineInTps : dim === 'output_tps' ? p.mineOutTps : p.mineInTps + p.mineOutTps;
@@ -795,15 +812,12 @@ export function rankOmniboxModels(
   return ranked;
 }
 
-/** Creates the `models.omnibox.models` `<imp-omnibox>` command & model picker provider (todo/WORKBENCH.md §2.3 & §4). */
+/** Creates the `models.omnibox.models` `<imp-omnibox>` command & model picker provider (specs/workbench.md §2.3 & §4). */
 export function createModelsOmniboxProvider(
   getSnapshot: () => QuotaSnapshot,
   opts?: ModelsOmniboxOptions,
 ): OmniboxProvider {
-  return {
-    id: MODELS_OMNIBOX_PROVIDER_ID,
-    triggers: ['?', '/'],
-    query(ctx: OmniboxProviderContext): readonly OmniboxItem[] {
+  const buildItems = (ctx: OmniboxProviderContext): readonly OmniboxItem[] => {
       if (ctx.signal.aborted) return [];
       const snap = getSnapshot();
       const readOnly = Boolean(opts?.isReadOnly?.());
@@ -880,6 +894,17 @@ export function createModelsOmniboxProvider(
       }
       const modelItems = rankOmniboxModels(snap, q, opts?.onSelectModel, readOnly).map((r) => r.item);
       return isModelOnly ? modelItems : [...modelItems, ...navItems];
+  };
+  return {
+    id: MODELS_OMNIBOX_PROVIDER_ID,
+    triggers: ['?', '/'],
+    query(ctx: OmniboxProviderContext): readonly OmniboxItem[] | Promise<readonly OmniboxItem[]> {
+      if (ctx.signal.aborted) return [];
+      const snap = getSnapshot();
+      if (snap.models.length === 0 && opts?.waitReady) {
+        return opts.waitReady(ctx.signal).then(() => (ctx.signal.aborted ? [] : buildItems(ctx)));
+      }
+      return buildItems(ctx);
     },
   };
 }

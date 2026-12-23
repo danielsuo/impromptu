@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stage 0: Portable OSS environment, boundary, frontend, & hygiene check
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 VERBOSE=0
 STRICT_ARCH="${STRICT_ARCH:-1}"
@@ -63,16 +64,18 @@ else
   ROOT="$(cd "${ROOT}" && pwd)"
 fi
 
+PYTHON_BIN="${PYTHON3_BIN:-python3}"
+
 if [[ "${UI_ONLY}" == "1" ]]; then
   echo "=== [doctor] Checking Impromptu UI frontend & hygiene (--ui-only) ==="
-  if ! command -v python3 >/dev/null 2>&1; then
-    echo "  ✗ Missing required binary in PATH: python3" >&2
+  if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
+    echo "  ✗ Missing required binary in PATH: ${PYTHON_BIN}" >&2
     exit 1
   fi
 else
   echo "=== [doctor] Checking Impromptu OSS environment & boundaries ==="
 
-  for bin in cargo python3; do
+  for bin in cargo "${PYTHON_BIN}"; do
     if ! command -v "${bin}" >/dev/null 2>&1; then
       echo "  ✗ Missing required binary in PATH: ${bin}" >&2
       exit 1
@@ -96,7 +99,7 @@ else
 
   # Scan production src/ directories for forbidden test doubles (Mock* / MOCK_).
   SRC_DIRS=()
-  for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/eval/src" "${ROOT}/ui/src"; do
+  for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/eval/src" "${ROOT}/ui/src" "${ROOT}/mobile/src"; do
     [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
   done
   for d in "${ROOT}"/plugins/*/src; do
@@ -107,10 +110,11 @@ else
     grep -rnE "Mock[A-Za-z0-9_]*|MOCK_" "${SRC_DIRS[@]}" >&2
     exit 1
   fi
-  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,plugins/*,eval,ui}/src"
+  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,plugins/*,eval,ui,mobile}/src"
 fi
 
-PYTHONDONTWRITEBYTECODE=1 python3 - "${ROOT}" "${VERBOSE}" "${STRICT_ARCH}" "${SCRIPT_DIR}" "${UI_ONLY}" "${SKIP_BUILD_FE}" <<'PY'
+"${PYTHON_BIN}" - "${ROOT}" "${VERBOSE}" "${STRICT_ARCH}" "${SCRIPT_DIR}" "${UI_ONLY}" "${SKIP_BUILD_FE}" <<'PY'
+import datetime
 import glob as pyglob
 import gzip
 import json
@@ -121,6 +125,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     import tomllib
@@ -139,6 +144,7 @@ plugins_dir = root / "plugins"
 store_dir = plugins_dir / "store"
 ui_dir = root / "ui"
 eval_dir = root / "eval"
+mobile_dir = root / "mobile"
 
 errors: list[str] = []
 arch_findings: list[tuple[str, str, str]] = []
@@ -201,102 +207,125 @@ def parse_cargo_deps(cargo_path: Path) -> set[str]:
     return deps
 
 
-def strip_rust_literals_and_comments(text: str) -> str:
-    """Mask comments, string literals, and char literals while preserving line numbers."""
-    out: list[str] = []
+_RUST_TOK_RE = re.compile(r'//|/\*|b?r#*"|b"|["\']')
+_RUST_BLOCK_RE = re.compile(r"/\*|\*/")
+_RUST_STR_RE = re.compile(r'["\\]')
+
+
+def _blank_preserving_nl(seg: str) -> str:
+    return "\n".join(" " * len(part) for part in seg.split("\n")) if "\n" in seg else " " * len(seg)
+
+
+def _strip_rust_views(text: str, *, need_no_comments: bool = False) -> tuple[str, str]:
+    """Return (no_comments, clean) masking comments/literals while preserving exact offsets."""
+    cl_out: list[str] = []
+    nc_out: list[str] = []
     n = len(text)
     i = 0
     block_depth = 0
     while i < n:
-        ch = text[i]
         if block_depth > 0:
-            if ch == "/" and i + 1 < n and text[i + 1] == "*":
-                block_depth += 1
-                out.append("  ")
-                i += 2
-            elif ch == "*" and i + 1 < n and text[i + 1] == "/":
-                block_depth -= 1
-                out.append("  ")
-                i += 2
-            else:
-                out.append("\n" if ch == "\n" else " ")
-                i += 1
+            m = _RUST_BLOCK_RE.search(text, i)
+            if m is None:
+                b = _blank_preserving_nl(text[i:])
+                cl_out.append(b)
+                if need_no_comments:
+                    nc_out.append(b)
+                break
+            block_depth += 1 if m.group(0) == "/*" else -1
+            b = _blank_preserving_nl(text[i : m.end()])
+            cl_out.append(b)
+            if need_no_comments:
+                nc_out.append(b)
+            i = m.end()
             continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            while i < n and text[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+        m = _RUST_TOK_RE.search(text, i)
+        if m is None:
+            seg = text[i:]
+            cl_out.append(seg)
+            if need_no_comments:
+                nc_out.append(seg)
+            break
+        s = m.start()
+        if s > i:
+            seg = text[i:s]
+            cl_out.append(seg)
+            if need_no_comments:
+                nc_out.append(seg)
+        tok = m.group(0)
+        if tok == "//":
+            nl = text.find("\n", s + 2)
+            end = n if nl == -1 else nl
+            b = " " * (end - s)
+            cl_out.append(b)
+            if need_no_comments:
+                nc_out.append(b)
+            i = end
+        elif tok == "/*":
             block_depth = 1
-            out.append("  ")
-            i += 2
-            continue
-        if (ch == "r" or (ch == "b" and i + 1 < n and text[i + 1] == "r")) and (
-            i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
-        ):
-            j = i + (2 if ch == "b" else 1)
-            hashes = 0
-            while j < n and text[j] == "#":
-                hashes += 1
-                j += 1
-            if j < n and text[j] == '"':
-                out.append(" " * (j - i + 1))
-                i = j + 1
-                end_seq = '"' + ("#" * hashes)
-                idx = text.find(end_seq, i)
-                if idx == -1:
-                    for k in range(i, n):
-                        out.append("\n" if text[k] == "\n" else " ")
-                    i = n
-                else:
-                    for k in range(i, idx + len(end_seq)):
-                        out.append("\n" if text[k] == "\n" else " ")
-                    i = idx + len(end_seq)
-                continue
-        if ch == '"' or (
-            ch == "b"
-            and i + 1 < n
-            and text[i + 1] == '"'
-            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
-        ):
-            if ch == "b":
-                out.append("  ")
-                i += 2
-            else:
-                out.append(" ")
-                i += 1
-            while i < n:
-                c = text[i]
-                if c == "\\":
-                    out.append(" ")
-                    if i + 1 < n:
-                        out.append("\n" if text[i + 1] == "\n" else " ")
-                        i += 2
-                    else:
-                        i += 1
-                elif c == '"':
-                    out.append(" ")
-                    i += 1
+            cl_out.append("  ")
+            if need_no_comments:
+                nc_out.append("  ")
+            i = s + 2
+        elif tok[0] in ("r", "b") and s > 0 and (text[s - 1].isalnum() or text[s - 1] == "_"):
+            seg = text[s : m.end() - 1]
+            cl_out.append(seg)
+            if need_no_comments:
+                nc_out.append(seg)
+            i = m.end() - 1
+        elif tok.endswith('"') and "r" in tok:
+            hashes = tok.count("#")
+            end_seq = '"' + ("#" * hashes)
+            idx = text.find(end_seq, m.end())
+            end = n if idx == -1 else idx + len(end_seq)
+            seg = text[s:end]
+            cl_out.append(_blank_preserving_nl(seg))
+            if need_no_comments:
+                nc_out.append(seg)
+            i = end
+        elif tok in ('"', 'b"'):
+            pos = m.end()
+            while pos < n:
+                ms = _RUST_STR_RE.search(text, pos)
+                if ms is None:
+                    pos = n
                     break
+                if ms.group(0) == "\\":
+                    pos = min(n, ms.start() + 2)
                 else:
-                    out.append("\n" if c == "\n" else " ")
-                    i += 1
-            continue
-        if ch == "'" and i + 1 < n:
-            if text[i + 1] == "\\":
-                end = text.find("'", i + 2)
-                if end != -1 and end - i <= 10 and "\n" not in text[i:end]:
-                    out.append(" " * (end - i + 1))
+                    pos = ms.start() + 1
+                    break
+            seg = text[s:pos]
+            cl_out.append(_blank_preserving_nl(seg))
+            if need_no_comments:
+                nc_out.append(seg)
+            i = pos
+        else:
+            if s + 1 < n and text[s + 1] == "\\":
+                end = text.find("'", s + 2)
+                if end != -1 and end - s <= 10 and "\n" not in text[s:end]:
+                    b = " " * (end - s + 1)
+                    cl_out.append(b)
+                    if need_no_comments:
+                        nc_out.append(b)
                     i = end + 1
                     continue
-            elif i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
-                out.append("   ")
-                i += 3
+            elif s + 2 < n and text[s + 2] == "'" and text[s + 1] != "\n":
+                cl_out.append("   ")
+                if need_no_comments:
+                    nc_out.append("   ")
+                i = s + 3
                 continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+            cl_out.append("'")
+            if need_no_comments:
+                nc_out.append("'")
+            i = s + 1
+    return ("".join(nc_out) if need_no_comments else ""), "".join(cl_out)
+
+
+def strip_rust_literals_and_comments(text: str) -> str:
+    """Mask comments, string literals, and char literals while preserving line numbers."""
+    return _strip_rust_views(text)[1]
 
 
 def cfg_test_line_mask(clean_lines: list[str]) -> list[bool]:
@@ -344,12 +373,326 @@ def walk_files(tops: tuple[Path, ...], exts: tuple[str, ...]):
                     yield p, p.relative_to(root).as_posix()
 
 
-oss_tops = (core_dir, imp_dir, plugins_dir, eval_dir, ui_dir)
+oss_tops = (core_dir, imp_dir, plugins_dir, eval_dir, ui_dir, mobile_dir)
+
+# Write-protection gate for deterministic UI invariant suites (runs in both full and --ui-only modes).
+UI_INVARIANT_FILE_RE = re.compile(r"^ui/tests/invariants[^/]*\.test\.ts$")
+UI_INVARIANT_CHANGE_ENV = "IMPROMPTU_UI_INVARIANT_CHANGE"
+UI_INVARIANT_REASON_ENV = "IMPROMPTU_UI_INVARIANT_REASON"
+
+
+def _find_nearest_vcs_root(start: Path) -> tuple[Path | None, bool, bool]:
+    for p in (start, *start.parents):
+        has_git = (p / ".git").exists()
+        has_jj = (p / ".jj").exists()
+        if has_git or has_jj:
+            return p, has_git, has_jj
+    return None, False, False
+
+
+_OSS_RESERVED_TOP_DIRS = frozenset({
+    "agents", "core", "dist", "docs", "eval", "imp", "mobile", "node_modules",
+    "plugins", "scripts", "skills", "specs", "target", "todo", "ui", "verifiers",
+})
+
+
+def _discover_stack_dirs(ws_root: Path) -> list[Path]:
+    """Discover optional downstream stack dirs without hardcoding vendor names.
+
+    Mirrors `discover_stack_dirs` in plugins/services/src/contracts/arch.rs and
+    `discover_stack_toolchain` in ui/scripts/build_frontend.sh.
+    """
+    out: list[Path] = []
+    for entry in sorted(ws_root.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if name.startswith((".", "bazel-")) or name in _OSS_RESERVED_TOP_DIRS:
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if (entry / "plugins").is_dir() or (entry / "verifiers" / "arch_ratchet.toml").is_file():
+            out.append(entry)
+    return out
+
+
+def _discover_probe_src_dirs(ws_root: Path) -> tuple[list[str], list[str]]:
+    """Return (existing_dirs, vcs_specs) for OSS and `<stack>/deploy/src` probe callers."""
+    existing: list[str] = []
+    vcs_specs: list[str] = []
+    for cand_rel in ("imp/src", "plugins/flywheel/src"):
+        if (ws_root / cand_rel).is_dir():
+            existing.append(cand_rel)
+            vcs_specs.append(cand_rel)
+    for sdir in _discover_stack_dirs(ws_root):
+        deploy_dir = sdir / "deploy"
+        if not deploy_dir.is_dir() or deploy_dir.is_symlink():
+            continue
+        src_dir = deploy_dir / "src"
+        if src_dir.is_symlink():
+            continue
+        rel = src_dir.relative_to(ws_root).as_posix()
+        # Keep in vcs_specs even if src/ was deleted in the pending change.
+        vcs_specs.append(rel)
+        if src_dir.is_dir():
+            existing.append(rel)
+    return existing, vcs_specs
+
+
+def _parse_jj_summary(stdout: str, rel_prefix: str) -> tuple[set[str], set[str]]:
+    def _norm(raw: str) -> str:
+        cleaned = re.sub(r"/+", "/", raw.strip()).removeprefix("./")
+        if rel_prefix and cleaned.startswith(rel_prefix):
+            cleaned = cleaned[len(rel_prefix):]
+        return cleaned
+
+    out: set[str] = set()
+    base_out: set[str] = set()
+    for line in stdout.splitlines():
+        if len(line) <= 2 or line[0] not in ("R", "C", "D", "M", "A") or line[1] != " ":
+            continue
+        kind = line[0]
+        body = line[2:].strip()
+        m_ren = re.match(r"^(.*)\{([^{}]*)\s*=>\s*([^{}]*)\}(.*)$", body)
+        if m_ren:
+            pre, old_s, new_s, post = m_ren.groups()
+            if kind == "R":
+                old_p = _norm(f"{pre}{old_s}{post}")
+                if old_p:
+                    out.add(old_p)
+                    base_out.add(old_p)
+            new_p = _norm(f"{pre}{new_s}{post}")
+            if new_p:
+                out.add(new_p)
+        else:
+            p = _norm(body)
+            if p:
+                out.add(p)
+                if kind in ("M", "D"):
+                    base_out.add(p)
+    return out, base_out
+
+
+class _VcsBase(NamedTuple):
+    kind: str
+    bin: str
+    root: Path
+    prefix: str
+    rev: str
+    base_changed: set[str]
+
+
+def _collect_vcs_changed(
+    specs: tuple[str, ...],
+) -> tuple[str | None, set[str], str | None, list[_VcsBase]]:
+    """Collects pending root-relative changes for `specs` in `.git` and/or `.jj` workspaces.
+
+    Supports non-colocated and ancestor-directory `.jj` workspaces and fails closed
+    (returning a non-empty error string) when a detected VCS cannot be queried.
+    Also returns per-backend base-revision descriptors listing changed paths that
+    existed in the base revision (excluding newly added, copied, and untracked files).
+    """
+    vcs_dir, has_git, has_jj = _find_nearest_vcs_root(root)
+    if vcs_dir is None:
+        return None, set(), None, []
+
+    changed: set[str] = set()
+    used: list[str] = []
+    vcs_errors: list[str] = []
+    bases: list[_VcsBase] = []
+
+    if has_git:
+        git_bin = shutil.which("git")
+        if not git_bin:
+            if not has_jj:
+                vcs_errors.append(f".git workspace detected at {vcs_dir}, but `git` is not in PATH")
+        else:
+            top = subprocess.run([git_bin, "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+            if top.returncode != 0 or not top.stdout.strip():
+                if not has_jj:
+                    detail = (top.stderr or top.stdout).strip().splitlines()
+                    msg = detail[-1] if detail else f"rc={top.returncode}"
+                    vcs_errors.append(f"git rev-parse failed for {vcs_dir}: {msg}")
+            else:
+                git_root = Path(top.stdout.strip()).resolve()
+                try:
+                    rel_root = root.relative_to(git_root).as_posix()
+                except ValueError:
+                    rel_root = None
+                if rel_root is None:
+                    vcs_errors.append(f"workspace root {root} is outside git root {git_root}")
+                else:
+                    pathspecs = [s if rel_root == "." else f"{rel_root}/{s}" for s in specs]
+                    pref = "" if rel_root == "." else f"{rel_root}/"
+                    head = subprocess.run(
+                        [git_bin, "-C", str(git_root), "rev-parse", "--verify", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    has_head = head.returncode == 0
+                    cmds = (
+                        (
+                            True,
+                            [git_bin, "-C", str(git_root), "diff", "--no-renames", "--name-status", "-z", "HEAD", "--", *pathspecs],
+                        )
+                        if has_head
+                        else (
+                            False,
+                            [git_bin, "-C", str(git_root), "diff", "--no-renames", "--cached", "--name-only", "-z", "--", *pathspecs],
+                        ),
+                        (False, [git_bin, "-C", str(git_root), "ls-files", "-z", "--others", "--exclude-standard", "--", *pathspecs]),
+                    )
+                    git_ok = True
+                    git_base_changed: set[str] = set()
+                    for is_name_status, cmd in cmds:
+                        res = subprocess.run(cmd, capture_output=True)
+                        if res.returncode != 0:
+                            git_ok = False
+                            err_txt = res.stderr.decode("utf-8", errors="ignore").strip().splitlines()
+                            msg = err_txt[-1] if err_txt else f"rc={res.returncode}"
+                            vcs_errors.append(f"`git {cmd[3]}` failed for {vcs_dir}: {msg}")
+                            break
+                        if is_name_status:
+                            toks = [t for t in res.stdout.split(b"\0") if t]
+                            if len(toks) % 2 != 0:
+                                git_ok = False
+                                vcs_errors.append(f"`git diff --name-status` returned malformed output for {vcs_dir}")
+                                break
+                            for ti in range(0, len(toks), 2):
+                                st = toks[ti].decode("utf-8", errors="ignore")
+                                gp = toks[ti + 1].decode("utf-8", errors="ignore")
+                                if not pref or gp.startswith(pref):
+                                    rel_p = gp[len(pref):]
+                                    changed.add(rel_p)
+                                    if not st.startswith("A"):
+                                        git_base_changed.add(rel_p)
+                        else:
+                            for raw in res.stdout.split(b"\0"):
+                                if not raw:
+                                    continue
+                                gp = raw.decode("utf-8", errors="ignore")
+                                if not pref or gp.startswith(pref):
+                                    changed.add(gp[len(pref):])
+                    if git_ok:
+                        used.append("git")
+                        if has_head:
+                            bases.append(_VcsBase("git", git_bin, git_root, pref, "HEAD", git_base_changed))
+
+    if has_jj:
+        jj_bin = shutil.which("jj")
+        if not jj_bin:
+            if not used:
+                vcs_errors.append(f".jj workspace detected at {vcs_dir}, but `jj` is not in PATH")
+        else:
+            try:
+                rel_jj = root.relative_to(vcs_dir.resolve()).as_posix()
+            except ValueError:
+                rel_jj = "."
+            rel_prefix = "" if rel_jj == "." else f"{rel_jj}/"
+            # Compare against the nearest non-root immutable ancestor so stacked mutable
+            # commits are caught; fall back to `@` vs its parent(s) in local repos whose
+            # only immutable commit is `root()` (or when `@` merges multiple immutable heads).
+            jj_rev = "heads(::@ & immutable()) ~ root()"
+            summary = subprocess.run(
+                [
+                    jj_bin,
+                    "--no-pager",
+                    "--color=never",
+                    "diff",
+                    "--summary",
+                    "--from",
+                    jj_rev,
+                    "--to",
+                    "@",
+                    "--",
+                    *specs,
+                ],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+            )
+            if summary.returncode != 0:
+                jj_rev = "@-"
+                summary = subprocess.run(
+                    [jj_bin, "--no-pager", "--color=never", "diff", "--summary", "--", *specs],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                )
+            if summary.returncode != 0:
+                detail = (summary.stderr or summary.stdout).strip().splitlines()
+                msg = detail[-1] if detail else f"rc={summary.returncode}"
+                vcs_errors.append(f"`jj diff --summary` failed for {vcs_dir}: {msg}")
+            else:
+                jj_changed, jj_base_changed = _parse_jj_summary(summary.stdout, rel_prefix)
+                changed.update(jj_changed)
+                used.append("jj")
+                bases.append(_VcsBase("jj", jj_bin, root, rel_prefix, jj_rev, jj_base_changed))
+
+    if vcs_errors:
+        return ("+".join(used) if used else None), changed, "; ".join(vcs_errors), bases
+    return ("+".join(used) if used else None), changed, None, bases
+
+
+_PROTECTED_ROOTS = ("core", "imp")
+_ui_src_dir = ui_dir / "src"
+_has_ui_router = (
+    (_ui_src_dir / "api.rs").is_file()
+    or (_ui_src_dir / "server.rs").is_file()
+    or ((ui_dir / "Cargo.toml").is_file() and _ui_src_dir.is_dir())
+)
+_probe_src_dirs, _probe_vcs_specs = _discover_probe_src_dirs(root) if _has_ui_router else ([], [])
+_vcs_spec_list = ["ui/tests"] if ui_only else ["ui/tests", *_PROTECTED_ROOTS]
+if _has_ui_router and _probe_vcs_specs:
+    _vcs_spec_list.append("ui/src")
+    for _ps in _probe_vcs_specs:
+        if not ui_only and _ps == "imp/src":
+            continue
+        _vcs_spec_list.append(_ps)
+_vcs_specs = tuple(_vcs_spec_list)
+_pending_vcs_kind, _pending_vcs_changed, _pending_vcs_err, _pending_vcs_bases = _collect_vcs_changed(_vcs_specs)
+
+
+def _collect_pending_ui_invariant_changes() -> tuple[list[str], str | None]:
+    candidates: set[str] = set()
+    env_changed = os.environ.get("IMP_CHANGED_FILES", "").strip()
+    if env_changed:
+        for raw in re.split(r"[\n,;]+", env_changed):
+            rel = raw.strip().removeprefix("./")
+            if rel:
+                candidates.add(rel)
+    candidates.update(_pending_vcs_changed)
+    return sorted(rel for rel in candidates if UI_INVARIANT_FILE_RE.match(rel)), _pending_vcs_err
+
+
+_changed_ui_invariants, _ui_inv_vcs_err = _collect_pending_ui_invariant_changes()
+_inv_opt_in = os.environ.get(UI_INVARIANT_CHANGE_ENV, "").strip() == "1"
+_inv_reason = os.environ.get(UI_INVARIANT_REASON_ENV, "").strip()
+if _ui_inv_vcs_err and not (_inv_opt_in and _inv_reason):
+    add_finding("ui-invariant-protected", "ui/tests", f"failed to inspect pending VCS changes: {_ui_inv_vcs_err}")
+if _changed_ui_invariants:
+    if _inv_opt_in and _inv_reason:
+        print(
+            f"  ⚠ UI invariant write-protection unlocked via {UI_INVARIANT_CHANGE_ENV}=1 "
+            f"({', '.join(_changed_ui_invariants)}): {_inv_reason}"
+        )
+    else:
+        _missing = (
+            f"{UI_INVARIANT_REASON_ENV}=\"<justification>\""
+            if _inv_opt_in
+            else f"{UI_INVARIANT_CHANGE_ENV}=1 and {UI_INVARIANT_REASON_ENV}=\"<justification>\""
+        )
+        for _rel in _changed_ui_invariants:
+            add_finding(
+                "ui-invariant-protected",
+                _rel,
+                f"write-protected UI invariant test modified/added/deleted; modify only when explicitly "
+                f"changing the feature or adding a new invariant without weakening existing ones, and set "
+                f"{_missing} (always requires 1/1 review)",
+            )
 
 if not ui_only:
     # 1. Retired paths & banned *Plugin suffix
     for retired in (
-        "host",
+        "host", "docs", "todo", "TODO.md",
         "core/src/plugins", "core/src/config",
         "core/src/process.rs", "core/src/policy.rs", "core/src/policy_resources.rs",
         "core/src/resources.rs", "core/src/input.rs", "core/src/tools.rs", "core/src/turn.rs",
@@ -524,50 +867,19 @@ if not ui_only:
             if ref not in amd:
                 errors.append(f"imp/README.md missing reference to {ref}")
 
-    # 4. Protected directories & README diff sync (when inside a Git repo)
-    PROTECTED_ROOTS = ("core", "imp")
+    # 4. Protected directories gate (fail-closed across both `.git` and `.jj` workspaces;
+    #    structural doc/crate/path/allowlist drift is enforced deterministically in #11m-#11p
+    #    instead of forcing boilerplate README.md edits on every code change).
+    PROTECTED_ROOTS = _PROTECTED_ROOTS
     OWNER_APPROVAL_ENV = "IMPROMPTU_OWNER_APPROVED_CORE"
 
-    def collect_git_changed() -> tuple[bool, set[str]]:
-        git_bin = shutil.which("git")
-        if not git_bin:
-            return False, set()
-        top = subprocess.run([git_bin, "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-        if top.returncode != 0 or not top.stdout.strip():
-            return False, set()
-        git_root = Path(top.stdout.strip()).resolve()
-        try:
-            rel_root = root.relative_to(git_root).as_posix()
-        except ValueError:
-            return False, set()
-        specs = ["core", "imp", "eval", "ui", "plugins", "verifiers", "Cargo.toml", "README.md"]
-        pathspecs = [s if rel_root == "." else f"{rel_root}/{s}" for s in specs]
-        changed: set[str] = set()
-
-        def to_rel(gpath: str) -> str | None:
-            if rel_root == ".":
-                return gpath
-            pref = f"{rel_root}/"
-            return gpath[len(pref):] if gpath.startswith(pref) else None
-
-        head = subprocess.run([git_bin, "-C", str(git_root), "rev-parse", "--verify", "HEAD"], capture_output=True, text=True)
-        if head.returncode == 0:
-            cmds = (
-                [git_bin, "-C", str(git_root), "diff", "--name-only", "-z", "HEAD", "--", *pathspecs],
-                [git_bin, "-C", str(git_root), "ls-files", "-z", "--others", "--exclude-standard", "--", *pathspecs],
-            )
-            for cmd in cmds:
-                res = subprocess.run(cmd, capture_output=True)
-                if res.returncode == 0:
-                    for raw in res.stdout.split(b"\0"):
-                        if raw:
-                            r = to_rel(raw.decode("utf-8", errors="ignore"))
-                            if r:
-                                changed.add(r)
-        return True, changed
-
-    in_git, changed_files = collect_git_changed()
-    if in_git and changed_files:
+    vcs_kind, changed_files, vcs_err = _pending_vcs_kind, _pending_vcs_changed, _pending_vcs_err
+    if vcs_err:
+        if os.environ.get(OWNER_APPROVAL_ENV) == "1":
+            print(f"  ⚠ Protected paths gate unlocked via {OWNER_APPROVAL_ENV}=1 (VCS check skipped: {vcs_err})")
+        else:
+            errors.append(f"Protected paths gate (fail-closed): {vcs_err}")
+    elif vcs_kind and changed_files:
         changed_protected = sorted(
             rel for rel in changed_files
             if any(rel == pr or rel.startswith(f"{pr}/") for pr in PROTECTED_ROOTS)
@@ -578,39 +890,9 @@ if not ui_only:
                 print(f"  ⚠ Protected paths gate unlocked via {OWNER_APPROVAL_ENV}=1 ({', '.join(touched)})")
             else:
                 errors.append(
-                    f"Protected paths gate: unapproved pending edits in {', '.join(touched)} "
+                    f"Protected paths gate: unapproved pending edits ({vcs_kind}) in {', '.join(touched)} "
                     f"({', '.join(changed_protected[:5])}); set {OWNER_APPROVAL_ENV}=1 once approved"
                 )
-
-        def required_readmes(rel: str) -> list[str]:
-            if Path(rel).name == "README.md":
-                return []
-            if rel == "Cargo.toml":
-                cands = ["README.md"]
-            elif rel.startswith("ui/"):
-                cands = ["ui/README.md"]
-            elif rel.startswith("core/"):
-                cands = ["core/README.md"]
-            elif rel.startswith("imp/"):
-                cands = ["imp/README.md"]
-            elif rel.startswith("eval/"):
-                cands = ["eval/README.md"]
-            elif rel.startswith("verifiers/"):
-                cands = ["verifiers/README.md"]
-            elif rel.startswith("plugins/"):
-                parts = rel.split("/")
-                cands = [f"plugins/{parts[1]}/README.md", "plugins/README.md"] if len(parts) >= 3 else ["plugins/README.md"]
-            else:
-                return []
-            return [c for c in cands if (root / c).is_file()]
-
-        missing_sync: dict[str, list[str]] = {}
-        for rel in sorted(changed_files):
-            for req_rm in required_readmes(rel):
-                if req_rm not in changed_files:
-                    missing_sync.setdefault(req_rm, []).append(rel)
-        for req_rm, triggers in sorted(missing_sync.items()):
-            errors.append(f"{req_rm} must be updated in sync with edits to {', '.join(triggers[:4])}")
 
     if errors:
         for e in errors:
@@ -669,7 +951,7 @@ if not ui_only:
             hygiene_errors.append(f"duplicate test `{tname}` across files: " + ", ".join(f"{f}:{ln}" for f, ln in locs))
 
     # 5b (G2-OSS): 0-byte doc files, stray *.orig/*.rej artifacts, & bare mkdtemp()/hardcoded /tmp in OSS tests.
-    oss_hygiene_skip = {"goo" + "gle", ".git", ".ci" + "tc", "target", "node_modules", "__pycache__"}
+    oss_hygiene_skip = {"goo" + "gle", ".git", ".jj", ".ci" + "tc", "target", "node_modules", "__pycache__"}
     for dp, dns, fns in os.walk(root):
         dns[:] = sorted(d for d in dns if d not in oss_hygiene_skip)
         for fn in sorted(fns):
@@ -786,8 +1068,8 @@ if not ui_only:
     # `impromptu_turn` is the Layer-1 turn/tool contract leaf (DoorClass, FuncToolExt, ContextTurnExt,
     # ExecPlugins) replacing `impromptu_host` for `plugins/store`'s tool/hook registration surface.
     STORE_FORBIDDEN = frozenset({
-        "impromptu", "impromptu_host", "impromptu_ui", "impromptu_eval", "impromptu_models", "impromptu_knowledge", "impromptu_feedback", "impromptu_flywheel", "impromptu_skills", "impromptu_speech2text",
-        "impromptu_shell", "impromptu_fs", "impromptu_compaction", "impromptu_cron",
+        "impromptu", "impromptu_host", "impromptu_ui", "impromptu_eval", "impromptu_models", "impromptu_knowledge", "impromptu_feedback", "impromptu_flywheel", "impromptu_tasks", "impromptu_skills", "impromptu_speech2text",
+        "impromptu_codemode", "impromptu_shell", "impromptu_fs", "impromptu_github", "impromptu_compaction", "impromptu_cron",
         "impromptu_mcp", "impromptu_net", "impromptu_services", "impromptu_swarm", "impromptu_tape",
         "impromptu_telemetry", "impromptu_workbench", "impromptu_workspace",
     })
@@ -861,8 +1143,8 @@ if not ui_only:
                     if re.match(r"^\s*impromptu_store\s*[.=]", line) and "sqlite" in line:
                         add_finding("boundary-imp-plugins", imp_manifest_rel, "imp/BUILD must keep `impromptu_store` on `default = []`; isolate SQLite to `impromptu_store_sqlite` for `imp/src/builtins.rs`")
     imp_builtins_only_crates = (
-        "impromptu_compaction", "impromptu_cron", "impromptu_feedback", "impromptu_flywheel", "impromptu_fs",
-        "impromptu_knowledge", "impromptu_mcp",
+        "impromptu_codemode", "impromptu_compaction", "impromptu_cron", "impromptu_feedback", "impromptu_flywheel", "impromptu_fs", "impromptu_github",
+        "impromptu_tasks", "impromptu_knowledge", "impromptu_mcp",
         "impromptu_net", "impromptu_shell", "impromptu_skills", "impromptu_speech2text", "impromptu_store_sqlite",
         "SqliteStoreOpener", "SqliteBackend", "DefaultStoreOpener", "open_sqlite_store",
         "open_sqlite_in_memory", "compact_sqlite_store", "temp_sqlite",
@@ -1017,6 +1299,8 @@ for fe_root in fe_roots:
         rel = js_file.relative_to(root).as_posix()
         if any(seg in rel.split("/") for seg in ("node_modules", "target")):
             continue
+        if rel == "ui/tools/build_ui.mjs":
+            continue
         if js_file.suffix == ".js" and "/dist/" in f"/{rel}":
             hdr = (js_file.read_text(encoding="utf-8", errors="ignore").splitlines()[:1] or [""])[0]
             if rel == "ui/dist/boot.js":
@@ -1041,7 +1325,7 @@ if build_fe.is_file() and (root / "tsconfig.json").is_file() and not skip_build_
 
 # 10a: zero `: any`, zero `window.__IMP_` or `window.IMP_*`/`window.TMUX_*` in pure core/components/theme and plugins/*/ui
 plugin_ui_dirs = sorted(p for p in plugins_dir.glob("*/ui") if p.is_dir()) if plugins_dir.is_dir() else []
-for ts_root_rel in ("ui/core", "ui/components", "ui/theme"):
+for ts_root_rel in ("ui/core", "ui/components", "ui/theme", "mobile/src"):
     ts_root = root / ts_root_rel
     if not ts_root.is_dir():
         continue
@@ -1105,10 +1389,72 @@ for pui in plugin_ui_dirs:
                 if "plugins/" in spec or (spec.startswith("..") and "/ui/" in spec):
                     add_finding("frontend-dag", f"{rel}:{lineno}", f"plugin UI must not cross-import another plugin (`{spec}`)")
 
-# 10d: token-and-primitive-purity (zero rogue tablists, zero !important, zero raw #hex in ESM slices + plugins/*/ui)
+# 10b-mobile: mobile/ sits outside the Cargo workspace; core/, imp/, plugins/, and ui/ must never import from it.
+_MOBILE_JS_IMPORT_RE = re.compile(
+    r"""(?:from\s+|import\s+|import\s*\(\s*|require\s*\(\s*|@import\s+(?:url\(\s*)?)['"]([^'"]+)['"]"""
+)
+_MOBILE_SPEC_RE = re.compile(r"^(?:(?:\.\./)+mobile(?:/|$)|mobile/|@imp/mobile(?:/|$)|@capacitor/)")
+_MOBILE_RS_IMPORT_RE = re.compile(
+    r"""\b(?:use|extern\s+crate)\s+impromptu_mobile\b"""
+    r"""|\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+mobile/"""
+    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+mobile/"""
+)
+_MOBILE_TOML_DEP_RE = re.compile(
+    r"""\bimpromptu_mobile\b|path\s*=\s*["'](?:\.\./)*mobile(?:/|["'])"""
+)
+_MOBILE_BUILD_DEP_RE = re.compile(r"""impromptu/mobile[:/]|["'](?:\.\./)+mobile/""")
+_mobile_guard_tops = (core_dir, imp_dir, plugins_dir, ui_dir)
+for _mp, _mrel in walk_files(_mobile_guard_tops, (".ts", ".tsx", ".js", ".mjs", ".cjs", ".css")):
+    if "/dist/" in f"/{_mrel}":
+        continue
+    _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
+    if "mobile" not in _mtxt and "@capacitor/" not in _mtxt:
+        continue
+    for _mln, _mline in enumerate(_mtxt.splitlines(), 1):
+        _mcode = strip_line_comment(_mline)
+        for _mm in _MOBILE_JS_IMPORT_RE.finditer(_mcode):
+            _mspec = _mm.group(1)
+            if _MOBILE_SPEC_RE.search(_mspec):
+                add_finding("mobile-boundary", f"{_mrel}:{_mln}", f"core/imp/plugins/ui must not import from mobile/ (`{_mspec}`)")
+if not ui_only:
+    for _mp, _mrel in walk_files(_mobile_guard_tops, (".rs", ".toml")):
+        _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
+        if "mobile" not in _mtxt:
+            continue
+        _mrx = _MOBILE_RS_IMPORT_RE if _mrel.endswith(".rs") else _MOBILE_TOML_DEP_RE
+        for _mln, _mline in enumerate(_mtxt.splitlines(), 1):
+            _mcode = strip_line_comment(_mline) if _mrel.endswith(".rs") else _mline.split("#", 1)[0]
+            if _mrx.search(_mcode):
+                add_finding("mobile-boundary", f"{_mrel}:{_mln}", "core/imp/plugins/ui must not import or depend on mobile/")
+    for _mtop in _mobile_guard_tops:
+        if not _mtop.is_dir():
+            continue
+        for _mbf in sorted(_mtop.rglob("BUILD")):
+            if any(part in ("target", "node_modules", ".git") for part in _mbf.parts):
+                continue
+            _mbtxt = _mbf.read_text(encoding="utf-8", errors="ignore")
+            if "mobile" in _mbtxt and _MOBILE_BUILD_DEP_RE.search(_mbtxt):
+                add_finding("mobile-boundary", _mbf.relative_to(root).as_posix(), "core/imp/plugins/ui BUILD must not depend on mobile/")
+    _root_cargo_p = root / "Cargo.toml"
+    if _root_cargo_p.is_file() and re.search(r'(?m)^\s*"mobile(?:/[^"]*)?",?\s*$', _root_cargo_p.read_text(encoding="utf-8", errors="ignore")):
+        add_finding("mobile-boundary", "Cargo.toml", "mobile/ must remain outside the Cargo workspace")
+
+# 10d: token-and-primitive-purity (zero rogue tablists, zero !important, zero raw #hex in ESM slices + plugins/*/ui + mobile/src)
 TABLIST_ALLOW_FILES = frozenset({"ui/components/tabs.ts"})
+# Also forbid raw native <select>/<option>/<optgroup> outside ui/components/select.ts.
+SELECT_ALLOW_FILES = frozenset({"ui/components/select.ts"})
+_RAW_SELECT_TS_RE = re.compile(
+    r"""\bcreateElement\s*\(\s*['"`](?:select|option|optgroup)['"`]"""
+    r"""|\bcreateElementNS\s*\([^,)]*,\s*['"`](?:select|option|optgroup)['"`]"""
+    r"""|\b(?:el|makeEl|mk|h)\s*\(\s*(?:[^,()]+,\s*)?['"`](?:select|option|optgroup)['"`]"""
+    r"""|\bnew\s+Option\s*\("""
+    r"""|(?<![A-Za-z0-9_$])<(?:select|option|optgroup)(?=[\s/>])"""
+    r"""|(?-i:<(?:select|option|optgroup)(?=[\s/>]))""",
+    re.I,
+)
+_RAW_SELECT_HTML_RE = re.compile(r"<(?:select|option|optgroup)(?=[\s/>])", re.I)
 for ts_file in sorted(
-    [p for sub in ("ui/core", "ui/components") if (root / sub).is_dir() for p in (root / sub).rglob("*.ts")]
+    [p for sub in ("ui/core", "ui/components", "mobile/src") if (root / sub).is_dir() for p in (root / sub).rglob("*.ts")]
     + [p for pui in plugin_ui_dirs for p in pui.rglob("*.ts") if "/dist/" not in p.as_posix() and "/tests/" not in p.as_posix()]
 ):
     rel = ts_file.relative_to(root).as_posix()
@@ -1121,6 +1467,40 @@ for ts_file in sorted(
             add_finding("token-and-primitive-purity", f"{rel}:{lineno}", "forbidden `!important` in ESM UI source")
         if re.search(r"#[0-9a-fA-F]{3,8}\b", code):
             add_finding("token-and-primitive-purity", f"{rel}:{lineno}", "raw `#hex` color forbidden in ESM UI source; use `--imp-*` tokens")
+    if rel not in SELECT_ALLOW_FILES and "/dist/" not in f"/{rel}" and "/tests/" not in f"/{rel}":
+        txt_nc = re.sub(
+            r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`""",
+            lambda m: ("\n" * m.group(0).count("\n")) if m.group(0).startswith("/") else m.group(0),
+            txt,
+            flags=re.S,
+        )
+        for ms in _RAW_SELECT_TS_RE.finditer(txt_nc):
+            lineno = txt_nc.count("\n", 0, ms.start()) + 1
+            add_finding(
+                "token-and-primitive-purity",
+                f"{rel}:{lineno}",
+                "raw native `<select>`/`<option>`/`<optgroup>` forbidden outside ui/components/select.ts; use `<imp-select>`",
+            )
+for html_file in sorted(
+    [p for sub in ("ui/core", "ui/components") if (root / sub).is_dir() for p in (root / sub).rglob("*.html")]
+    + [p for pui in plugin_ui_dirs for p in pui.rglob("*.html")]
+):
+    rel = html_file.relative_to(root).as_posix()
+    if "/dist/" in f"/{rel}" or "/tests/" in f"/{rel}":
+        continue
+    html_nc = re.sub(
+        r"<!--.*?-->",
+        lambda m: "\n" * m.group(0).count("\n"),
+        html_file.read_text(encoding="utf-8", errors="ignore"),
+        flags=re.S,
+    )
+    for ms in _RAW_SELECT_HTML_RE.finditer(html_nc):
+        lineno = html_nc.count("\n", 0, ms.start()) + 1
+        add_finding(
+            "token-and-primitive-purity",
+            f"{rel}:{lineno}",
+            "raw native `<select>`/`<option>`/`<optgroup>` forbidden outside ui/components/select.ts; use `<imp-select>`",
+        )
 
 # 10d-motion: 120Hz compositor-only CSS contract across v2 theme, components, gallery & plugins
 _COMPOSITED_MOTION_PROPS = frozenset({
@@ -1137,6 +1517,7 @@ _v2_motion_css = sorted(
     + list((ui_dir / "components").glob("*.css"))
     + list((ui_dir / "gallery").glob("*.css"))
     + list((root / "plugins").glob("*/ui/*.css"))
+    + (list((mobile_dir / "src").rglob("*.css")) if (mobile_dir / "src").is_dir() else [])
 )
 def _strip_css_parens(src: str) -> str:
     buf, depth = [], 0
@@ -1322,8 +1703,41 @@ else:
         if not (root / cited).exists():
             add_finding("feature-map-sync", "plugins/flywheel/skills/flywheel/references/ui-feature-map.md", f"stale cited path `{cited}` does not exist on disk")
 
-# 10g: bundle-and-supply-chain (zero external CDN script/style imports; sealed WIDGET_FRAME_CSP; bundle size budget; zero networked package installs)
-for sub_dir in [ui_dir / "theme", ui_dir / "components", ui_dir / "core", ui_dir / "skills"] + plugin_ui_dirs:
+# 10g: bundle-and-supply-chain (zero external CDN script/style imports; sealed WIDGET_FRAME_CSP; bundle size budget; zero npm deps)
+FORBIDDEN_NPM_FILES = frozenset({
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+})
+_npm_reported: set[str] = set()
+for _npm_root_name in sorted(FORBIDDEN_NPM_FILES):
+    if (root / _npm_root_name).exists():
+        _npm_reported.add(_npm_root_name)
+        add_finding("dep-budget", _npm_root_name, "forbidden npm/JS package manifest or lockfile (zero-npm-dep repo)")
+if (root / "node_modules").exists():
+    _npm_reported.add("node_modules")
+    add_finding("dep-budget", "node_modules", "forbidden node_modules directory (zero-npm-dep repo)")
+for _npm_dir in [ui_dir, mobile_dir] + plugin_ui_dirs:
+    if not _npm_dir.is_dir():
+        continue
+    for _dp, _dns, _fns in os.walk(_npm_dir):
+        if "node_modules" in _dns:
+            _nm_rel = (Path(_dp) / "node_modules").relative_to(root).as_posix()
+            _npm_reported.add(_nm_rel)
+            add_finding("dep-budget", _nm_rel, "forbidden node_modules directory (zero-npm-dep UI)")
+        _dns[:] = sorted(d for d in _dns if d not in (".git", ".jj", "target", "node_modules", "__pycache__"))
+        for _fn in sorted(_fns):
+            if _fn in FORBIDDEN_NPM_FILES:
+                _f_rel = (Path(_dp) / _fn).relative_to(root).as_posix()
+                _npm_reported.add(_f_rel)
+                add_finding("dep-budget", _f_rel, f"forbidden `{_fn}` in UI tree (zero-npm-dep UI)")
+
+for sub_dir in [ui_dir / "theme", ui_dir / "components", ui_dir / "core", ui_dir / "skills", mobile_dir] + plugin_ui_dirs:
     if not sub_dir.is_dir():
         continue
     for fpath in sorted(sub_dir.rglob("*")):
@@ -1331,9 +1745,10 @@ for sub_dir in [ui_dir / "theme", ui_dir / "components", ui_dir / "core", ui_dir
             continue
         rel = fpath.relative_to(root).as_posix()
         txt = fpath.read_text(encoding="utf-8", errors="ignore")
-        if re.search(r"""(?:<script[^>]+src=|<link[^>]+href=|@import\s+url\(|from\s+)['"]https?://""", txt):
+        if re.search(r"""(?:<script[^>]+src=|<link[^>]+href=|@import\s+(?:url\(\s*)?|from\s+|import\s*\(\s*)['"]https?://""", txt):
             add_finding("bundle-and-supply-chain", rel, "forbidden external http(s) script/stylesheet/module import")
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(sys.argv[4]).resolve()))
 from _js_minify import (  # noqa: E402
     EXCLUDED_CORE_BUDGET_REL as excluded_v2_core_rel,
@@ -1377,9 +1792,9 @@ if core_src_dir.is_dir():
 # Unmangled comment/whitespace-stripped budgets (ui/SPEC.md §1.2 & §8.4; zero-bundler tsc build does
 # not mangle identifiers; excludes legacy pre-M6 files, plot_math.js, sw.js, and transports/memory.js):
 #   - per-module ui/core/dist/**/*.js <= 12 KiB (12 * 1024 B) stripped-gz
-#   - cumulative 24-module @imp/core  <= 104 KiB (104 * 1024 B) joint stripped-gz (incl. lazy modules)
+#   - cumulative 27-module @imp/core  <= 114 KiB (114 * 1024 B) joint stripped-gz (incl. lazy modules)
 CORE_MODULE_BUDGET_GZ = 12 * 1024
-CORE_TOTAL_BUDGET_GZ = 104 * 1024
+CORE_TOTAL_BUDGET_GZ = 114 * 1024
 v2_core_stripped: list[bytes] = []
 for rel_c in sorted(v2_core_map):
     p = v2_core_map[rel_c]
@@ -1402,7 +1817,7 @@ if v2_core_gz_bytes > CORE_TOTAL_BUDGET_GZ:
     add_finding(
         "bundle-and-supply-chain",
         "ui/core/dist/",
-        f"@imp/core cumulative unmangled-stripped bundle {v2_core_gz_bytes}B gz exceeds 104KiB ({CORE_TOTAL_BUDGET_GZ}B) budget (ui/SPEC.md §1.2)",
+        f"@imp/core cumulative unmangled-stripped bundle {v2_core_gz_bytes}B gz exceeds 114KiB ({CORE_TOTAL_BUDGET_GZ}B) budget (ui/SPEC.md §1.2)",
     )
 
 # Flagship Exemplar #12 hard budget: <imp-plot> (plot.js + plot.css) + plot_math.js <= 18 KiB stripped-gz (ui/SPEC.md §1.2, §7.2.2, §8.4).
@@ -1865,6 +2280,10 @@ v2_css_stems = sorted(p.stem for p in (ui_dir / "components").glob("*.css")) if 
 if has_v2_theme and v2_css_stems:
     import hashlib as _hashlib
 
+    for inv_rel in ("ui/tests/invariants.test.ts", "ui/tests/invariants_cdp.test.ts"):
+        if not (root / inv_rel).is_file():
+            add_finding("ui-invariant-protected", inv_rel, f"required write-protected UI invariant suite `{inv_rel}` is missing")
+
     gen_cem_script = ui_dir / "scripts" / "gen_cem.ts"
     cem_path = ui_dir / "dist" / "custom-elements.json"
     llms_path = ui_dir / "dist" / "llms.txt"
@@ -2053,6 +2472,7 @@ if has_v2_theme and v2_css_stems:
                 f"llms.txt component table drifted from v2 components (missing={miss_l[:5]}, extra={extra_l[:5]})",
             )
         llms_tokens = set(re.findall(r"--imp-[a-z0-9-]+", llms_txt))
+        want_tokens: set[str] = set()
         theme_ts_file = ui_dir / "theme" / "theme.ts"
         if theme_ts_file.is_file():
             m_tok = re.search(r"THEME_TOKEN_NAMES\s*=\s*Object\.freeze\(\[([\s\S]*?)\]", theme_ts_file.read_text(encoding="utf-8", errors="ignore"))
@@ -2061,6 +2481,36 @@ if has_v2_theme and v2_css_stems:
                 miss_tok = sorted(want_tokens - llms_tokens)
                 if miss_tok:
                     add_finding("cem-llms-and-fixture-parity", "ui/dist/llms.txt", f"llms.txt missing semantic theme token(s): {miss_tok[:5]}")
+        # D6: single-source generated-doc parity across llms.txt, ui/README.md, and ui/skills/**/*.md.
+        for core_js in sorted(set(re.findall(r"^- `(ui/core/[a-z0-9_/]+\.js)`:", llms_txt, flags=re.M))):
+            core_ts = core_js[:-3] + ".ts"
+            if not (root / core_ts).is_file():
+                add_finding("docs-generated-parity", "ui/dist/llms.txt", f"listed core module `{core_js}` has no matching `{core_ts}`")
+        m_llms_comp = re.search(r"\b(\d+)\s+<imp-\*>\s+components\b", llms_txt)
+        if m_llms_comp and int(m_llms_comp.group(1)) != len(v2_css_stems):
+            add_finding("docs-generated-parity", "ui/dist/llms.txt", f"header claims {m_llms_comp.group(1)} components, expected {len(v2_css_stems)}")
+        m_llms_tok = re.search(r"\b(\d+)\s+OKLCH\s+tokens\b", llms_txt)
+        if want_tokens and m_llms_tok and int(m_llms_tok.group(1)) != len(want_tokens):
+            add_finding("docs-generated-parity", "ui/dist/llms.txt", f"header claims {m_llms_tok.group(1)} OKLCH tokens, expected {len(want_tokens)}")
+        ui_readme = ui_dir / "README.md"
+        if ui_readme.is_file():
+            ui_rm_txt = ui_readme.read_text(encoding="utf-8", errors="ignore")
+            m_rm_comp = re.search(r"\b(\d+)\s+Light-DOM\s+`<imp-\*>`", ui_rm_txt)
+            if m_rm_comp and int(m_rm_comp.group(1)) != len(v2_css_stems):
+                add_finding("docs-generated-parity", "ui/README.md", f"claims {m_rm_comp.group(1)} `<imp-*>` components, expected {len(v2_css_stems)} (from gen_cem.ts/llms.txt)")
+            m_rm_tok = re.search(r"\b(\d+)\s+semantic\s+OKLCH\s+tokens\b", ui_rm_txt)
+            if want_tokens and m_rm_tok and int(m_rm_tok.group(1)) != len(want_tokens):
+                add_finding("docs-generated-parity", "ui/README.md", f"claims {m_rm_tok.group(1)} semantic OKLCH tokens, expected {len(want_tokens)}")
+            for gen_ref in ("ui/scripts/gen_cem.ts", "ui/dist/custom-elements.json", "ui/dist/llms.txt"):
+                if gen_ref not in ui_rm_txt:
+                    add_finding("docs-generated-parity", "ui/README.md", f"missing single-source generated-doc reference `{gen_ref}`")
+        if (ui_dir / "skills").is_dir() and expected_tags:
+            valid_cem_tags = set(expected_tags.values())
+            for sk_md in sorted((ui_dir / "skills").rglob("*.md")):
+                sk_rel = sk_md.relative_to(root).as_posix()
+                sk_txt = sk_md.read_text(encoding="utf-8", errors="ignore")
+                for bad_tag in sorted(set(re.findall(r"<(imp-[a-z0-9-]+)", sk_txt)) - valid_cem_tags):
+                    add_finding("docs-generated-parity", sk_rel, f"references unknown `<{bad_tag}>` absent from CEM/llms.txt (ui/scripts/gen_cem.ts)")
 
     # Initial boot payload budgets (verifiers/_js_minify.{minify_js_bytes,minify_css}, gzip -9 mtime=0; ui/SPEC.md §§1.2, 9):
     #   (i)  Packed initial boot (ui/dist/theme.css + ui/dist/boot.css + ui/dist/boot.js) <= 30,720 B (30 KiB).
@@ -2523,9 +2973,9 @@ if not ui_only:
     BASELINE_CROSS_CRATE_IMP_ENV = frozenset({
         "IMP_AGENT_ID", "IMP_CONFIG_PATH", "IMP_DIE_WITH_PARENT",
         "IMP_FS_HOT_RELOAD", "IMP_FS_WATCH_PATHS", "IMP_HEADLESS", "IMP_PARENT_AGENT_ID",
-        "IMP_PRINCIPAL", "IMP_REPO_ROOT", "IMP_SPAWN_DEPTH", "IMP_STATE_DIR",
+        "IMP_PRINCIPAL", "IMP_REPO_ROOT", "IMP_SESSION_ID", "IMP_SPAWN_DEPTH", "IMP_STATE_DIR",
         "IMP_STORE_ADMIN_TOKEN", "IMP_STORE_AUTH_TOKEN", "IMP_STORE_PATH",
-        "IMP_STORE_TARGET", "IMP_TAPE_MODEL", "IMP_UI_AUTH_TOKEN",
+        "IMP_STORE_TARGET", "IMP_TAPE_MODEL", "IMP_UI_ASSETS_ROOT", "IMP_UI_AUTH_TOKEN",
     })
     env_var_crates: dict[str, set[str]] = {}
     crate_scan_dirs = [
@@ -2640,7 +3090,7 @@ if not ui_only:
         return False
 
     def _is_graph_sk(k: str) -> bool:
-        return k in ("nodes", "edges", "events") or k.startswith(
+        return k in ("nodes", "edges", "events", "head_seq") or k.startswith(
             ("node:", "node?", "nodes?", "edge:", "edge?", "edges?", "event:", "event?", "events?", "tag_entries:", "table:")
         )
 
@@ -2796,7 +3246,7 @@ if not ui_only:
         "adapter.rs", "backend.rs",
         "daemon.rs", "hooks.rs", "lib.rs", "memory.rs", "orm.rs",
         "plugin_bridge.rs", "policy.rs", "pubsub.rs", "rpc.rs", "rpc_backend.rs",
-        "rpc_server.rs", "scratch.rs", "sqlite.rs", "sqlite_orm.rs", "sqlite_util.rs",
+        "rpc_server.rs", "rpc_server/auth.rs", "scratch.rs", "sqlite.rs", "sqlite_orm.rs", "sqlite_util.rs",
         "store.rs", "tags.rs", "tools.rs", "watcher.rs",
     })
     if (store_dir / "src").is_dir():
@@ -2849,7 +3299,7 @@ if not ui_only:
                     add_finding("security-door-class", f"{rel_sh}:{idx}", "networked package install forbidden in build/verifier scripts (use internal packages)")
 
     # 11h: docs-skill-paths (all repo-relative paths cited in plugins/flywheel/skills/flywheel and ui/skills/**/*.md exist on disk; 0 dead refs)
-    SKILL_PATH_ROOTS = ("core", "host", "imp", "plugins", "ui", "eval", "skills", "verifiers")
+    SKILL_PATH_ROOTS = ("core", "host", "imp", "plugins", "ui", "eval", "mobile", "skills", "specs", "verifiers")
     dead_skill_refs = ("plugins/agent", "plugins/config", "impromptu_config", "impromptu_host")
     for legacy_dev_skill in ("developing-impromptu", "developing-impromptu-ui"):
         if (root / "skills" / legacy_dev_skill).exists():
@@ -2871,6 +3321,8 @@ if not ui_only:
     ]
     if (root / "ui" / "skills").is_dir():
         skill_md_targets.extend(sorted((root / "ui" / "skills").rglob("*.md")))
+    if (root / "skills" / "create-plugin" / "SKILL.md").is_file():
+        skill_md_targets.append(root / "skills" / "create-plugin" / "SKILL.md")
     for smd in skill_md_targets:
         if not smd.is_file():
             add_finding("docs-skill-paths", smd.relative_to(root).as_posix(), "missing skill/feature-map file")
@@ -2924,6 +3376,38 @@ if feature_map_md.is_file() and create_layout_md.is_file() and ui_widgets_md.is_
             rel_sk = skill_md.relative_to(root).as_posix()
             if rel_sk not in api_sk_txt:
                 add_finding("ui-skills-inventory-sync", "ui/src/api_skills.rs", f"shipped UI skill `{rel_sk}` is not registered in BUNDLED_UI_SKILLS")
+        for reg_sk in sorted(set(re.findall(r'"(ui/skills/[a-z0-9_-]+/SKILL\.md)"', api_sk_txt))):
+            if not (root / reg_sk).is_file():
+                add_finding("ui-skills-inventory-sync", "ui/src/api_skills.rs", f"registered UI skill `{reg_sk}` does not exist on disk")
+
+_ui_skills_dir = root / "ui" / "skills"
+_ui_skill_names = sorted(p.parent.name for p in _ui_skills_dir.glob("*/SKILL.md")) if _ui_skills_dir.is_dir() else []
+if _ui_skill_names and (ui_dir / "README.md").is_file():
+    _ui_rm_sk = (ui_dir / "README.md").read_text(encoding="utf-8", errors="ignore")
+    for _sk in _ui_skill_names:
+        if f"`{_sk}`" not in _ui_rm_sk:
+            add_finding("ui-skills-inventory-sync", "ui/README.md", f"missing bundled UI skill `{_sk}` from ui/skills/ list")
+_skills_readme = root / "skills" / "README.md"
+if _skills_readme.is_file():
+    _sk_rm_txt = _skills_readme.read_text(encoding="utf-8", errors="ignore")
+    _oss_skill_names = sorted(p.parent.name for p in (root / "skills").glob("*/SKILL.md"))
+    _listed_oss_skills = set(re.findall(r"(?m)^-\s+`([a-z0-9_-]+)/`:", _sk_rm_txt))
+    for _sk in _oss_skill_names:
+        if _sk not in _listed_oss_skills:
+            add_finding("ui-skills-inventory-sync", "skills/README.md", f"missing OSS skill entry `{_sk}/`")
+    for _sk in sorted(_listed_oss_skills - set(_oss_skill_names)):
+        add_finding("ui-skills-inventory-sync", "skills/README.md", f"listed OSS skill `skills/{_sk}/SKILL.md` does not exist on disk")
+    if _ui_skill_names:
+        _m_ui_cnt = re.search(r"\b(\d+)\s+bundled\s+UI\s+skills\b", _sk_rm_txt)
+        if _m_ui_cnt and int(_m_ui_cnt.group(1)) != len(_ui_skill_names):
+            add_finding(
+                "ui-skills-inventory-sync",
+                "skills/README.md",
+                f"claims {_m_ui_cnt.group(1)} bundled UI skills, expected {len(_ui_skill_names)} in ui/skills/",
+            )
+        for _sk in _ui_skill_names:
+            if f"`{_sk}`" not in _sk_rm_txt:
+                add_finding("ui-skills-inventory-sync", "skills/README.md", f"missing bundled UI skill `{_sk}`")
 
 if not ui_only:
     # 11j: agents-md-sync (concise OSS-pure AGENTS.md synced with unified flywheel skill primitives & protected roots)
@@ -2988,10 +3472,185 @@ if not ui_only:
             if req_tok not in agents_txt:
                 add_finding("agents-md-sync", "AGENTS.md", f"missing required contract token `{req_tok}`")
 
-    # 11k (G1-OSS): TODO.md & todo/*.md internal-symbol leak guard & .github/workflows/release.yml local path existence
-    todo_targets = [p for p in (root / "TODO.md", *sorted((root / "todo").glob("*.md"))) if p.is_file()]
-    if todo_targets:
-        todo_leak_re = re.compile(
+    # 11j-2 (R7): skill-agent-budgets (deterministic SKILL.md / AGENT.md frontmatter & line/byte caps,
+    # single source of truth parsed from eval/src/skill_suite.rs; matches `eval check-skill-budgets`).
+    skill_suite_rs = root / "eval" / "src" / "skill_suite.rs"
+    if skill_suite_rs.is_file():
+        ss_txt = skill_suite_rs.read_text(encoding="utf-8", errors="ignore")
+        budget_consts: dict[str, int] = {}
+        for cname in (
+            "DEFAULT_SKILL_WARN_LINES",
+            "DEFAULT_SKILL_MAX_LINES",
+            "DEFAULT_SKILL_WARN_BYTES",
+            "DEFAULT_SKILL_MAX_BYTES",
+            "DEFAULT_AGENT_WARN_LINES",
+            "DEFAULT_AGENT_MAX_LINES",
+            "DEFAULT_AGENT_WARN_BYTES",
+            "DEFAULT_AGENT_MAX_BYTES",
+            "DEFAULT_DESCRIPTION_WARN_BYTES",
+            "DEFAULT_DESCRIPTION_MAX_BYTES",
+        ):
+            mc = re.search(rf"pub const {cname}:\s*usize\s*=\s*([0-9_]+);", ss_txt)
+            if not mc:
+                add_finding("skill-agent-budgets", "eval/src/skill_suite.rs", f"missing budget constant `{cname}`")
+            else:
+                budget_consts[cname] = int(mc.group(1).replace("_", ""))
+
+        def _parse_doc_fm(raw_txt: str) -> tuple[str | None, str | None, str | None]:
+            flines = raw_txt.splitlines()
+            if not flines or flines[0].rstrip() != "---":
+                return None, None, "missing opening `---` YAML frontmatter delimiter"
+            close_idx = next((idx for idx in range(1, len(flines)) if flines[idx].rstrip() == "---"), -1)
+            if close_idx < 0:
+                return None, None, "unclosed YAML frontmatter (missing closing `---`)"
+            body = flines[1:close_idx]
+            if all(not ln.strip() or ln.lstrip().startswith("#") for ln in body):
+                return None, None, "empty YAML frontmatter"
+            seen: set[str] = set()
+            vals: dict[str, str] = {}
+            bi = 0
+            while bi < len(body):
+                ln = body[bi]
+                st = ln.strip()
+                if not st or st.startswith("#"):
+                    bi += 1
+                    continue
+                if ln.startswith("\t"):
+                    return None, None, f"line {bi + 2}: tab indentation in YAML frontmatter"
+                if ln.startswith(" "):
+                    return None, None, f"line {bi + 2}: unexpected indented line in YAML frontmatter"
+                if ":" not in ln:
+                    return None, None, f"line {bi + 2}: expected `key: value` in YAML frontmatter"
+                rk, rv = ln.split(":", 1)
+                key = rk.strip()
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key):
+                    return None, None, f"line {bi + 2}: invalid YAML frontmatter key `{key}`"
+                if key in seen:
+                    return None, None, f"line {bi + 2}: duplicate YAML frontmatter key `{key}`"
+                seen.add(key)
+                vt = rv.strip()
+                is_block = vt in (">", ">-", ">+", "|", "|-", "|+")
+                if is_block or vt == "":
+                    parts: list[str] = []
+                    bi += 1
+                    while bi < len(body):
+                        nxt = body[bi]
+                        if nxt.startswith("\t"):
+                            return None, None, f"line {bi + 2}: tab indentation in YAML frontmatter"
+                        if not nxt.strip():
+                            if is_block:
+                                parts.append("")
+                            bi += 1
+                            continue
+                        if nxt.startswith(" "):
+                            parts.append(nxt.strip())
+                            bi += 1
+                        else:
+                            break
+                    if not is_block:
+                        if key in ("name", "description") and parts:
+                            return None, None, f"line {bi + 1}: `{key}` must be a scalar string"
+                        val = ""
+                    elif vt.startswith(">"):
+                        val = " ".join(p for p in parts if p)
+                    else:
+                        while parts and not parts[-1]:
+                            parts.pop()
+                        val = "\n".join(parts)
+                else:
+                    if vt[0] in ('"', "'"):
+                        q = vt[0]
+                        if len(vt) < 2 or not vt.endswith(q):
+                            return None, None, f"line {bi + 2}: unclosed quoted scalar"
+                        val = vt[1:-1]
+                    else:
+                        val = re.split(r"\s+#", vt, maxsplit=1)[0].rstrip()
+                        if key in ("name", "description") and val[:1] in ("[", "{"):
+                            return None, None, f"line {bi + 2}: `{key}` must be a scalar string"
+                    bi += 1
+                if key in ("name", "description"):
+                    vals[key] = val.strip()
+            nm = vals.get("name", "")
+            ds = vals.get("description", "")
+            if not nm or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", nm):
+                return None, None, f"missing or invalid frontmatter `name` `{nm}`"
+            if not ds:
+                return None, None, "missing or empty frontmatter `description`"
+            return nm, ds, None
+
+        if len(budget_consts) == 10:
+            reserved_top = _OSS_RESERVED_TOP_DIRS
+            skip_walk = {".git", ".jj", "dist", "node_modules", "target"}
+            inst_roots: list[Path] = []
+            for base_layer in [root] + sorted(
+                d for d in root.iterdir()
+                if d.is_dir() and not d.name.startswith((".", "bazel-"))
+                and d.name not in reserved_top and d.name not in skip_walk
+            ):
+                for sub in ("skills", "agents"):
+                    cand = base_layer / sub
+                    if cand.is_dir():
+                        inst_roots.append(cand)
+                pdir = base_layer / "plugins"
+                if pdir.is_dir():
+                    for pd in sorted(pdir.iterdir()):
+                        if pd.is_dir() and not pd.name.startswith(".") and pd.name not in skip_walk:
+                            for sub in ("skills", "agents"):
+                                cand = pd / sub
+                                if cand.is_dir():
+                                    inst_roots.append(cand)
+            for sub in ("ui/skills", "ui/agents"):
+                cand = root / sub
+                if cand.is_dir():
+                    inst_roots.append(cand)
+
+            seen_inst: set[str] = set()
+            for iroot in sorted(inst_roots, key=lambda p: p.relative_to(root).as_posix()):
+                for dirpath, dirnames, filenames in os.walk(iroot):
+                    dirnames[:] = sorted(d for d in dirnames if d not in skip_walk and not (Path(dirpath) / d).is_symlink())
+                    for fn in sorted(filenames):
+                        if fn not in ("SKILL.md", "AGENT.md"):
+                            continue
+                        fp = Path(dirpath) / fn
+                        rel_fp = fp.relative_to(root).as_posix()
+                        if rel_fp in seen_inst:
+                            continue
+                        seen_inst.add(rel_fp)
+                        raw_b = fp.read_bytes()
+                        try:
+                            raw_t = raw_b.decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            add_finding("skill-agent-budgets", rel_fp, f"invalid UTF-8: {exc}")
+                            continue
+                        nlines = len(raw_t.splitlines())
+                        nbytes = len(raw_b)
+                        pref = "DEFAULT_SKILL" if fn == "SKILL.md" else "DEFAULT_AGENT"
+                        wl, ml = budget_consts[f"{pref}_WARN_LINES"], budget_consts[f"{pref}_MAX_LINES"]
+                        wb, mb = budget_consts[f"{pref}_WARN_BYTES"], budget_consts[f"{pref}_MAX_BYTES"]
+                        if nlines > ml:
+                            add_finding("skill-agent-budgets", rel_fp, f"lines {nlines} exceeds hard budget {ml}")
+                        elif nlines > wl:
+                            add_warning("skill-agent-budgets", rel_fp, f"lines {nlines} exceeds warning threshold {wl} (hard cap {ml})")
+                        if nbytes > mb:
+                            add_finding("skill-agent-budgets", rel_fp, f"bytes {nbytes} exceeds hard budget {mb}")
+                        elif nbytes > wb:
+                            add_warning("skill-agent-budgets", rel_fp, f"bytes {nbytes} exceeds warning threshold {wb} (hard cap {mb})")
+                        _, desc, fm_err = _parse_doc_fm(raw_t)
+                        if fm_err:
+                            add_finding("skill-agent-budgets", rel_fp, fm_err)
+                        elif desc is not None:
+                            db = len(desc.encode("utf-8"))
+                            dw, dm = budget_consts["DEFAULT_DESCRIPTION_WARN_BYTES"], budget_consts["DEFAULT_DESCRIPTION_MAX_BYTES"]
+                            if db > dm:
+                                add_finding("skill-agent-budgets", rel_fp, f"frontmatter description bytes {db} exceeds hard budget {dm}")
+                            elif db > dw:
+                                add_warning("skill-agent-budgets", rel_fp, f"frontmatter description bytes {db} exceeds warning threshold {dw} (hard cap {dm})")
+
+    # 11k (G1-OSS): specs/**/*.md internal-symbol leak guard & .github/workflows/release.yml local path existence
+    specs_dir = root / "specs"
+    spec_targets = sorted(p for p in specs_dir.rglob("*.md") if p.is_file()) if specs_dir.is_dir() else []
+    if spec_targets:
+        spec_leak_re = re.compile(
             r"//(?:" + "de" + r"pot|" + "experi" + r"mental|" + "proto" + r"types|" + "third_" + r"party)/"
             r"|(?<![A-Za-z0-9_.-])" + "goo" + r"gle3(?:/|\b)"
             r"|(?<![A-Za-z0-9_.-])" + "goo" + r"gle/"
@@ -3003,12 +3662,582 @@ if not ui_only:
             r"|ci" + r"tc|stu" + r"bby|bo" + r"rgcfg|gc" + r"ert|pi" + r"per)\b",
             re.IGNORECASE,
         )
-        for todo_md in todo_targets:
-            rel_todo = todo_md.relative_to(root).as_posix()
-            for lineno, line in enumerate(todo_md.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-                m_tl = todo_leak_re.search(line)
-                if m_tl:
-                    add_finding("oss-leak-guard", f"{rel_todo}:{lineno}", f"forbidden internal reference `{m_tl.group(0)}` in OSS {rel_todo}")
+        for spec_md in spec_targets:
+            rel_spec = spec_md.relative_to(root).as_posix()
+            for lineno, line in enumerate(spec_md.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                m_sl = spec_leak_re.search(line)
+                if m_sl:
+                    add_finding("oss-leak-guard", f"{rel_spec}:{lineno}", f"forbidden internal reference `{m_sl.group(0)}` in OSS {rel_spec}")
+
+    # 11l: specs-index-sync (specs/*.md YAML frontmatter schema & 1:1 bijection with specs/README.md)
+    if specs_dir.is_dir():
+        SPEC_STATUSES = ("draft", "review", "active", "landed")
+        SPEC_REQUIRED_KEYS = ("title", "status", "summary", "updated")
+        spec_slug_re = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
+        spec_kv_re = re.compile(r"^([a-z][a-z0-9_-]*):(?:\s+(.*)|\s*)$")
+        spec_date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+        spec_files: set[str] = set()
+        spec_meta: dict[str, tuple[str, str, str]] = {}
+
+        for sp in sorted(specs_dir.glob("*.md")):
+            if not sp.is_file() or sp.name == "README.md":
+                continue
+            spec_files.add(sp.name)
+            rel_sp = sp.relative_to(root).as_posix()
+            if not spec_slug_re.match(sp.name):
+                add_finding("specs-index-sync", rel_sp, f"spec filename `{sp.name}` must be lowercase kebab-case `<slug>.md`")
+            sp_lines = sp.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if not sp_lines or sp_lines[0].strip() != "---":
+                add_finding("specs-index-sync", f"{rel_sp}:1", "missing opening YAML frontmatter `---`")
+                continue
+            end_idx = None
+            for idx in range(1, len(sp_lines)):
+                if sp_lines[idx].strip() == "---":
+                    end_idx = idx
+                    break
+            if end_idx is None:
+                add_finding("specs-index-sync", f"{rel_sp}:1", "unclosed YAML frontmatter (missing closing `---`)")
+                continue
+            fm: dict[str, str] = {}
+            fm_ok = True
+            for idx in range(1, end_idx):
+                raw_fm = sp_lines[idx]
+                if not raw_fm.strip() or raw_fm.lstrip().startswith("#"):
+                    continue
+                m_kv = spec_kv_re.match(raw_fm)
+                if not m_kv:
+                    add_finding("specs-index-sync", f"{rel_sp}:{idx + 1}", f"malformed single-line frontmatter entry `{raw_fm.strip()}`")
+                    fm_ok = False
+                    continue
+                k = m_kv.group(1)
+                v = (m_kv.group(2) or "").strip()
+                if k in fm:
+                    add_finding("specs-index-sync", f"{rel_sp}:{idx + 1}", f"duplicate frontmatter key `{k}`")
+                    fm_ok = False
+                    continue
+                if v in ("|", "|-", "|+", ">", ">-", ">+"):
+                    add_finding("specs-index-sync", f"{rel_sp}:{idx + 1}", f"frontmatter key `{k}` must be a single-line scalar")
+                    fm_ok = False
+                    continue
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1].strip()
+                fm[k] = v
+            for req_k in SPEC_REQUIRED_KEYS:
+                if not fm.get(req_k):
+                    add_finding("specs-index-sync", rel_sp, f"missing or empty required frontmatter key `{req_k}`")
+                    fm_ok = False
+            st = fm.get("status", "")
+            if st and st not in SPEC_STATUSES:
+                add_finding("specs-index-sync", rel_sp, f"invalid status `{st}` (expected one of {', '.join(SPEC_STATUSES)})")
+                fm_ok = False
+            upd = fm.get("updated", "")
+            if upd:
+                valid_date = bool(spec_date_re.match(upd))
+                if valid_date:
+                    try:
+                        datetime.date.fromisoformat(upd)
+                    except ValueError:
+                        valid_date = False
+                if not valid_date:
+                    add_finding("specs-index-sync", rel_sp, f"invalid updated date `{upd}` (expected valid YYYY-MM-DD)")
+                    fm_ok = False
+            if fm_ok:
+                spec_meta[sp.name] = (st, fm["summary"], upd)
+
+        specs_readme = specs_dir / "README.md"
+        if not specs_readme.is_file():
+            add_finding("specs-index-sync", "specs/README.md", "missing specs/README.md index")
+        else:
+            rm_lines = specs_readme.read_text(encoding="utf-8", errors="ignore").splitlines()
+            in_index = False
+            saw_index = False
+            in_fence = False
+            cur_section: str | None = None
+            seen_sections: set[str] = set()
+            indexed: dict[str, tuple[str, str, str, int]] = {}
+            sec_re = re.compile(r"^###\s+`([a-z]+)`\s*$")
+            row_re = re.compile(r"^\|\s*\[`([^`]+)`\]\((?:\./)?([^)]+)\)\s*\|\s*(.*?)\s*\|\s*(\S+)\s*\|$")
+            sep_re = re.compile(r"^\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|$")
+            hdr_re = re.compile(r"^\|\s*Spec\s*\|\s*Summary\s*\|\s*Updated\s*\|$")
+            for lineno, raw_rm in enumerate(rm_lines, 1):
+                s_rm = raw_rm.strip()
+                if s_rm.startswith(("```", "~~~")):
+                    in_fence = not in_fence
+                    continue
+                if in_fence:
+                    continue
+                if s_rm == "## Index":
+                    in_index = True
+                    saw_index = True
+                    cur_section = None
+                    continue
+                if in_index and s_rm.startswith("## "):
+                    in_index = False
+                    cur_section = None
+                    continue
+                if not in_index:
+                    continue
+                if s_rm.startswith("### "):
+                    m_sec = sec_re.match(s_rm)
+                    if not m_sec or m_sec.group(1) not in SPEC_STATUSES:
+                        add_finding("specs-index-sync", f"specs/README.md:{lineno}", f"unexpected index section `{s_rm}` (expected ### `draft|review|active|landed`)")
+                        cur_section = None
+                    else:
+                        cur_section = m_sec.group(1)
+                        if cur_section in seen_sections:
+                            add_finding("specs-index-sync", f"specs/README.md:{lineno}", f"duplicate index section `{cur_section}`")
+                        seen_sections.add(cur_section)
+                    continue
+                if s_rm.startswith("|"):
+                    if hdr_re.match(s_rm) or sep_re.match(s_rm):
+                        continue
+                    m_row = row_re.match(s_rm)
+                    if not m_row or cur_section is None:
+                        add_finding("specs-index-sync", f"specs/README.md:{lineno}", f"malformed spec index row `{s_rm}`")
+                        continue
+                    label, target, row_summary, row_updated = m_row.groups()
+                    if label != target:
+                        add_finding("specs-index-sync", f"specs/README.md:{lineno}", f"index link label `{label}` does not match target `{target}`")
+                    if target in indexed:
+                        add_finding("specs-index-sync", f"specs/README.md:{lineno}", f"duplicate index entry for `{target}` (first at line {indexed[target][3]})")
+                        continue
+                    indexed[target] = (cur_section, row_summary, row_updated, lineno)
+            if not saw_index:
+                add_finding("specs-index-sync", "specs/README.md", "missing `## Index` heading")
+            else:
+                for req_sec in SPEC_STATUSES:
+                    if req_sec not in seen_sections:
+                        add_finding("specs-index-sync", "specs/README.md", f"missing `### `{req_sec}`` section under `## Index`")
+            for name in sorted(spec_files):
+                if name not in indexed:
+                    add_finding("specs-index-sync", f"specs/{name}", "missing from specs/README.md index")
+                elif name in spec_meta:
+                    st, summ, upd = spec_meta[name]
+                    row_sec, row_summ, row_upd, row_ln = indexed[name]
+                    if row_sec != st:
+                        add_finding("specs-index-sync", f"specs/README.md:{row_ln}", f"`{name}` indexed under `{row_sec}` but frontmatter status is `{st}`")
+                    if row_summ != summ:
+                        add_finding("specs-index-sync", f"specs/README.md:{row_ln}", f"`{name}` summary mismatch vs frontmatter")
+                    if row_upd != upd:
+                        add_finding("specs-index-sync", f"specs/README.md:{row_ln}", f"`{name}` updated mismatch (`{row_upd}` vs frontmatter `{upd}`)")
+            for name in sorted(indexed):
+                if name not in spec_files:
+                    add_finding("specs-index-sync", f"specs/README.md:{indexed[name][3]}", f"indexed spec `specs/{name}` does not exist on disk")
+
+    # 11m (R2): deterministic repo-wide OSS `.md` path allowlist (blocks unsolicited markdown sprawl)
+    #           + D6 zero duplicate generated `llms.txt` / `custom-elements.json` outside `ui/dist/`
+    #           + D5 zero npm manifests/lockfiles/node_modules anywhere in OSS.
+    OSS_ROOT_CANONICAL_MD = frozenset({
+        "README.md",
+        "AGENTS.md",
+        "ARCHITECTURE.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "GLOSSARY.md",
+        "SPEC.md",
+        "LICENSE.md",
+    })
+    _OSS_SKILL_ROOT = r"(?:skills|ui/skills|plugins/[a-z0-9_-]+/skills|agents/(?:[a-z0-9_-]+/)+skills)"
+    OSS_MD_ALLOW_RES = tuple(re.compile(pat) for pat in (
+        r"^specs/(?:README|[a-z0-9]+(?:-[a-z0-9]+)*)\.md$",
+        r"^specs/adr/[a-z0-9][a-z0-9_-]*\.md$",
+        r"^(?:core|imp|eval|ui|plugins|skills|agents|verifiers)/(?:README|SPEC)\.md$",
+        r"^mobile/(?:ios/)?README\.md$",
+        r"^plugins/[a-z0-9_-]+/(?:README|SPEC)\.md$",
+        r"^plugins/[a-z0-9_-]+/ui/README\.md$",
+        r"^ui/(?:components|core|theme|gallery|embedded_assets)/README\.md$",
+        r"^imp/tests/common/README\.md$",
+        r"^agents/(?:[a-z0-9_-]+/)+AGENT\.md$",
+        rf"^{_OSS_SKILL_ROOT}/[a-z0-9_-]+/SKILL\.md$",
+        rf"^{_OSS_SKILL_ROOT}/[a-z0-9_-]+/references/(?:[a-z0-9_-]+/)*[a-z0-9_-]+\.md$",
+        r"^skills/references/(?:[a-z0-9_-]+/)*[a-z0-9_-]+\.md$",
+        r"^eval/tasks/[A-Za-z0-9._-]+/(?:TASK|defects)\.md$",
+        r"^eval/suites/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/(?:TASK|defects)\.md$",
+    ))
+    _oss_scan_skip = frozenset({"goo" + "gle", ".git", ".jj", ".ci" + "tc", "target", "node_modules", "__pycache__", "dist"})
+    _build_out_prefix = "bla" + "ze-"
+    _oss_scan_files: list[tuple[Path, str]] = []
+    _oss_cargo_files: list[tuple[Path, str]] = []
+    _SCAN_EXTS = frozenset({".md", ".rs", ".ts", ".js", ".mjs", ".sh", ".py", ".toml", ".bzl", ".css"})
+    for _dp, _dns, _fns in os.walk(root):
+        if "node_modules" in _dns:
+            _nm_rel = (Path(_dp) / "node_modules").relative_to(root).as_posix()
+            if _nm_rel not in _npm_reported:
+                _npm_reported.add(_nm_rel)
+                add_finding("dep-budget", _nm_rel, "forbidden node_modules directory (zero-npm-dep repo)")
+        _dns[:] = sorted(
+            d for d in _dns
+            if d not in _oss_scan_skip
+            and not d.startswith(_build_out_prefix)
+            and not (d == "www" and Path(_dp) == mobile_dir)
+        )
+        for _fn in sorted(_fns):
+            _p = Path(_dp) / _fn
+            if _p.is_symlink() or not _p.is_file():
+                continue
+            _rel = _p.relative_to(root).as_posix()
+            if _fn in FORBIDDEN_NPM_FILES and _rel not in _npm_reported:
+                _npm_reported.add(_rel)
+                add_finding("dep-budget", _rel, f"forbidden `{_fn}` (zero-npm-dep repo)")
+            if _fn in ("llms.txt", "custom-elements.json"):
+                add_finding(
+                    "docs-generated-parity",
+                    _rel,
+                    f"duplicate `{_fn}` outside `ui/dist/` (single source is generated by ui/scripts/gen_cem.ts)",
+                )
+            if _fn == "Cargo.toml":
+                _oss_cargo_files.append((_p, _rel))
+            _suf_low = _p.suffix.lower()
+            if _suf_low in (".md", ".markdown"):
+                if _rel not in OSS_ROOT_CANONICAL_MD and not any(rx.fullmatch(_rel) for rx in OSS_MD_ALLOW_RES):
+                    add_finding(
+                        "md-path-allowlist",
+                        _rel,
+                        "markdown file outside deterministic allowlist (use root canonical docs, specs/*.md, specs/adr/*.md, package README.md/SPEC.md, agents/**/AGENT.md, or **/skills/*/SKILL.md + references/)",
+                    )
+            if _suf_low in _SCAN_EXTS or _fn == "BUILD":
+                _oss_scan_files.append((_p, _rel))
+
+    # 11n (R2/D6): 1:1 workspace crate inventory (ARCHITECTURE.md & plugins/README.md),
+    #              plugins/README.md 6-primitive parity, and spec constant parity.
+    _root_cargo_data: dict | None = None
+    if tomllib is None:
+        add_finding("dep-budget", "Cargo.toml", "Python >= 3.11 (tomllib) required to audit Cargo.toml manifests")
+    else:
+        try:
+            _root_cargo_data = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+        except Exception as exc:
+            add_finding("dep-budget", "Cargo.toml", f"failed to parse Cargo.toml: {exc}")
+
+    _ws_crates: dict[str, str] = {}
+    if _root_cargo_data is not None:
+        _ws_tbl = _root_cargo_data.get("workspace", {}) if isinstance(_root_cargo_data.get("workspace"), dict) else {}
+        _ws_excl = {str(x).strip("/") for x in _ws_tbl.get("exclude", []) if isinstance(x, str)}
+        for _pat in _ws_tbl.get("members", []) if isinstance(_ws_tbl.get("members"), list) else []:
+            if not isinstance(_pat, str):
+                continue
+            for _mdir in sorted(root.glob(_pat)):
+                if not _mdir.is_dir():
+                    continue
+                _mrel = _mdir.relative_to(root).as_posix()
+                if _mrel in _ws_excl or _mrel.startswith("goo" + "gle/"):
+                    continue
+                _mcargo = _mdir / "Cargo.toml"
+                if _mcargo.is_file():
+                    try:
+                        _mdata = tomllib.loads(_mcargo.read_text(encoding="utf-8"))
+                    except Exception as exc:
+                        add_finding("crate-inventory-sync", f"{_mrel}/Cargo.toml", f"failed to parse Cargo.toml: {exc}")
+                        continue
+                    _pkg_name = _mdata.get("package", {}).get("name") if isinstance(_mdata.get("package"), dict) else None
+                    if isinstance(_pkg_name, str) and _pkg_name:
+                        _ws_crates[_mrel] = _pkg_name
+
+    _arch_md = root / "ARCHITECTURE.md"
+    if not _arch_md.is_file():
+        add_finding("crate-inventory-sync", "ARCHITECTURE.md", "missing ARCHITECTURE.md crate inventory")
+    else:
+        _arch_txt = _arch_md.read_text(encoding="utf-8", errors="ignore")
+        _m_inv = re.search(r"(?ms)^### Crate Inventory & Direct Workspace Dependencies\s*\n(.*?)(?=^#{2,3}\s|\Z)", _arch_txt)
+        if not _m_inv:
+            add_finding("crate-inventory-sync", "ARCHITECTURE.md", "missing `### Crate Inventory & Direct Workspace Dependencies` section")
+        else:
+            _arch_crates: dict[str, str] = {}
+            for _m_row in re.finditer(r"(?m)^\s*-\s+`([a-z0-9_/-]+)/`\s+\(`([a-z0-9_-]+)`(?=[,)\s])", _m_inv.group(1)):
+                _cdir, _cpkg = _m_row.group(1), _m_row.group(2)
+                if _cdir in _arch_crates:
+                    add_finding("crate-inventory-sync", "ARCHITECTURE.md", f"duplicate crate inventory entry `{_cdir}/`")
+                _arch_crates[_cdir] = _cpkg
+            for _cdir in sorted(_ws_crates):
+                if _cdir not in _arch_crates:
+                    add_finding("crate-inventory-sync", "ARCHITECTURE.md", f"missing workspace crate `{_cdir}/` (`{_ws_crates[_cdir]}`)")
+                elif _arch_crates[_cdir] != _ws_crates[_cdir]:
+                    add_finding(
+                        "crate-inventory-sync",
+                        "ARCHITECTURE.md",
+                        f"crate `{_cdir}/` lists package `{_arch_crates[_cdir]}`, expected `{_ws_crates[_cdir]}`",
+                    )
+            for _cdir in sorted(set(_arch_crates) - set(_ws_crates)):
+                add_finding("crate-inventory-sync", "ARCHITECTURE.md", f"stale crate inventory entry `{_cdir}/` not in workspace Cargo.toml members")
+
+    _plugins_rm = plugins_dir / "README.md"
+    if _plugins_rm.is_file():
+        _prm_txt = _plugins_rm.read_text(encoding="utf-8", errors="ignore")
+        for _stale_tok in ("4 primitives", "core::process", "`ToolPolicy` and `get_input`\n    live in `core/`", "`ToolPolicy` and `get_input` live in `core/`"):
+            if _stale_tok in _prm_txt:
+                add_finding("crate-inventory-sync", "plugins/README.md", f"stale kernel claim `{_stale_tok.replace(chr(10), ' ')}`")
+        for _prim in ("Context", "Event", "Func", "Source", "emit", "Plugin"):
+            if re.search(rf"\b{re.escape(_prim)}\b", _prm_txt) is None:
+                add_finding("crate-inventory-sync", "plugins/README.md", f"missing kernel primitive `{_prim}`")
+        if "core::child" not in _prm_txt:
+            add_finding("crate-inventory-sync", "plugins/README.md", "missing `core::child` reference")
+        _m_cat = re.search(r"(?ms)^## 4\. Current Plugin Catalog[^\n]*\n(.*?)(?=^##\s|\Z)", _prm_txt)
+        if not _m_cat:
+            add_finding("crate-inventory-sync", "plugins/README.md", "missing `## 4. Current Plugin Catalog` section")
+        else:
+            _cat_plugins: set[str] = set()
+            for _m_pe in re.finditer(r"(?m)^\s*-\s+\*\*`([a-z0-9_-]+)`\*\*\s+\(`plugins/([a-z0-9_-]+)/`\):", _m_cat.group(1)):
+                _plbl, _pdir = _m_pe.group(1), _m_pe.group(2)
+                if _plbl != _pdir:
+                    add_finding("crate-inventory-sync", "plugins/README.md", f"catalog label `{_plbl}` does not match `plugins/{_pdir}/`")
+                if _pdir in _cat_plugins:
+                    add_finding("crate-inventory-sync", "plugins/README.md", f"duplicate catalog entry `plugins/{_pdir}/`")
+                _cat_plugins.add(_pdir)
+            _actual_plugins = {d.name for d in self_plugins}
+            for _pn in sorted(_actual_plugins - _cat_plugins):
+                add_finding("crate-inventory-sync", "plugins/README.md", f"§4 catalog missing plugin crate `plugins/{_pn}/`")
+            for _pn in sorted(_cat_plugins - _actual_plugins):
+                add_finding("crate-inventory-sync", "plugins/README.md", f"§4 catalog lists stale plugin crate `plugins/{_pn}/`")
+
+    _ui_spec = ui_dir / "SPEC.md"
+    _ui_auth = ui_dir / "src" / "auth.rs"
+    if _ui_spec.is_file() and _ui_auth.is_file():
+        _auth_raw = _ui_auth.read_text(encoding="utf-8", errors="ignore")
+        _auth_lines = _auth_raw.splitlines()
+        _auth_tmask = cfg_test_line_mask(strip_rust_literals_and_comments(_auth_raw).splitlines())
+        _auth_ss = {
+            m.group(1)
+            for idx, ln in enumerate(_auth_lines)
+            if idx < len(_auth_tmask) and not _auth_tmask[idx]
+            for m in re.finditer(r"\bSameSite=(Lax|Strict|None)\b", ln)
+        }
+        _spec_ss = set(re.findall(r"\bSameSite=(Lax|Strict|None)\b", _ui_spec.read_text(encoding="utf-8", errors="ignore")))
+        if _auth_ss and _spec_ss and _spec_ss != _auth_ss:
+            add_finding(
+                "docs-generated-parity",
+                "ui/SPEC.md",
+                f"cookie SameSite={sorted(_spec_ss)} drifts from ui/src/auth.rs SameSite={sorted(_auth_ss)}",
+            )
+
+    # 11o (R2): repo-wide dead `host/{src,tests}/`, retired `docs/`/`todo/`/`TODO.md`,
+    #           broken markdown links, broken `specs/*.md` refs, & broken in-repo path scan.
+    _DEAD_HOST_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./:-])(?:\.\.?/)*host/(?:src|tests)/")
+    _RETIRED_DOC_REF_RE = re.compile(
+        r"(?<![A-Za-z0-9_./:-])(?:\.\.?/)*(?:"
+        r"(?:docs|todo)/[A-Za-z0-9_./*-]*\.(?:md|markdown|rst|txt)\b"
+        r"|(?:docs|todo)/(?:adr|specs|wayfinder)/"
+        r"|TODO\.md\b"
+        r")"
+    )
+    _BARE_RETIRED_DIR_RE = re.compile(r"`(?:docs|todo)/`")
+    _SPEC_REF_RE = re.compile(r"(?<![A-Za-z0-9_./:-])specs/([A-Za-z0-9_/-]+\.md)\b")
+    _MD_LINK_RE = re.compile(r'\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
+    _MD_INLINE_CODE_RE = re.compile(r"(`+)[^`]*?\1")
+    _REPO_PATH_ROOTS = ("core", "imp", "plugins", "ui", "eval", "mobile", "skills", "specs", "agents", "verifiers")
+    _BT_REPO_PATH_RE = re.compile(r"`((?:" + "|".join(_REPO_PATH_ROOTS) + r")/[A-Za-z0-9_./-]+)`")
+    _EXTLESS_REPO_FILES = frozenset({"BUILD", "LICENSE", "OWNERS", "METADATA"})
+    _OPTIONAL_LAZY_DIRS = frozenset({"specs/adr", "mobile/dist", "mobile/www"})
+    _VERIFIER_SELF_SKIP = frozenset({
+        "verifiers/doctor.sh",
+        "verifiers/doctor_gates_test.py",
+        "verifiers/test_oss_gates.sh",
+        "verifiers/test_pre_push_audit.sh",
+    })
+    # Generic OSS docs-only classifier intentionally accepts docs/, todo/, and TODO.md
+    # for downstream/external repos and historical deletion ranges.
+    _RETIRED_DOC_CODE_ALLOW = frozenset({"plugins/flywheel/src/ui_assets.rs"})
+    # Specs explicitly documenting the retirement of legacy docs/ and todo/ directories.
+    _BARE_RETIRED_DIR_PROSE_ALLOW = frozenset({"specs/README.md", "specs/agent-docs.md", "specs/user-docs.md"})
+    # Frozen protected-root doc-comment/README drift reserved for owner-approved core/imp cleanup.
+    _PROTECTED_LEGACY_HOST_REFS = frozenset({"core/src/child.rs"})
+    _PROTECTED_LEGACY_DOC_PATHS = frozenset({
+        ("imp/README.md", "imp/src/lifecycle.rs"),
+        ("imp/README.md", "imp/src/supervisor.rs"),
+    })
+    _BUDGET_CONSTS_KIB = {
+        "CORE_MODULE_BUDGET_GZ": CORE_MODULE_BUDGET_GZ // 1024,
+        "CORE_TOTAL_BUDGET_GZ": CORE_TOTAL_BUDGET_GZ // 1024,
+    }
+    _BUDGET_CLAIM_RE = re.compile(r"\b(CORE_MODULE_BUDGET_GZ|CORE_TOTAL_BUDGET_GZ)\s*=\s*(\d+)\s*KiB\b")
+
+    def _is_oss_test_path(rel_p: str) -> bool:
+        fn_p = Path(rel_p).name
+        return (
+            "/tests/" in f"/{rel_p}"
+            or fn_p.endswith(("_test.rs", "_test.py", "_test.sh", ".test.ts", ".test.js", "tests.rs"))
+        )
+
+    def _is_canonical_live_md(rel_p: str) -> bool:
+        if rel_p.startswith("specs/") or rel_p == "ui/SPEC.md" or rel_p.endswith("/SPEC.md"):
+            return False
+        return (
+            rel_p in OSS_ROOT_CANONICAL_MD
+            or rel_p.endswith(("/README.md", "/AGENT.md", "/SKILL.md"))
+            or "/references/" in rel_p
+        )
+
+    for _p, _rel in _oss_scan_files:
+        if _rel in _VERIFIER_SELF_SKIP or _rel.startswith(("eval/tasks/", "eval/suites/")):
+            continue
+        _is_test = _is_oss_test_path(_rel)
+        _is_md = _rel.endswith(".md")
+        _txt = _p.read_text(encoding="utf-8", errors="ignore")
+        if not _is_md:
+            if _is_test:
+                if "host/" not in _txt:
+                    continue
+            elif not any(_k in _txt for _k in ("host/", "docs/", "todo/", "TODO.md", "specs/")):
+                continue
+        _in_fence = False
+        _check_bt = _is_md and _is_canonical_live_md(_rel)
+        for _ln, _line in enumerate(_txt.splitlines(), 1):
+            _m_host = _DEAD_HOST_PATH_RE.search(_line)
+            if _m_host and _rel not in _PROTECTED_LEGACY_HOST_REFS:
+                add_finding("docs-dead-paths", f"{_rel}:{_ln}", f"dead reference to deleted `{_m_host.group(0)}`")
+            if not _is_test and _rel not in _RETIRED_DOC_CODE_ALLOW:
+                _m_ret = _RETIRED_DOC_REF_RE.search(_line)
+                if _m_ret:
+                    add_finding("docs-dead-paths", f"{_rel}:{_ln}", f"reference to retired path `{_m_ret.group(0)}` (use `specs/`)")
+                if _is_md and _rel not in _BARE_RETIRED_DIR_PROSE_ALLOW:
+                    _m_bare = _BARE_RETIRED_DIR_RE.search(_line)
+                    if _m_bare:
+                        add_finding("docs-dead-paths", f"{_rel}:{_ln}", f"reference to retired directory {_m_bare.group(0)} (use `specs/`)")
+            if not _is_test:
+                for _m_sp in _SPEC_REF_RE.finditer(_line):
+                    _sp_rel = f"specs/{_m_sp.group(1)}"
+                    if not (root / _sp_rel).is_file():
+                        add_finding("docs-dead-paths", f"{_rel}:{_ln}", f"broken spec reference `{_sp_rel}`")
+            if not _is_md:
+                continue
+            for _m_bg in _BUDGET_CLAIM_RE.finditer(_line):
+                _bname, _bval = _m_bg.group(1), int(_m_bg.group(2))
+                if _bval != _BUDGET_CONSTS_KIB[_bname]:
+                    add_finding(
+                        "docs-generated-parity",
+                        f"{_rel}:{_ln}",
+                        f"`{_bname} = {_bval} KiB` drifts from doctor.sh ({_BUDGET_CONSTS_KIB[_bname]} KiB)",
+                    )
+            _stripped_md = _line.lstrip()
+            if _stripped_md.startswith(("```", "~~~")):
+                _in_fence = not _in_fence
+                continue
+            if _in_fence:
+                continue
+            _no_code = _MD_INLINE_CODE_RE.sub("", _line)
+            for _m_lk in _MD_LINK_RE.finditer(_no_code):
+                _url = _m_lk.group(1)
+                if re.match(r"^(?:https?:|mailto:|#|aux://|//|/|data:)", _url):
+                    continue
+                _target = _url.split("#", 1)[0].split("?", 1)[0]
+                if not _target or any(ch in _target for ch in "<>*{}"):
+                    continue
+                if not (_p.parent / _target).exists():
+                    add_finding("docs-dead-paths", f"{_rel}:{_ln}", f"broken markdown link `{_url}`")
+            if _check_bt and "[planned" not in _line.lower():
+                for _m_bt in _BT_REPO_PATH_RE.finditer(_line):
+                    _tok = _m_bt.group(1)
+                    if ".." in _tok:
+                        continue
+                    _cand = _tok.rstrip("/")
+                    if _cand in _OPTIONAL_LAZY_DIRS or (_rel, _cand) in _PROTECTED_LEGACY_DOC_PATHS:
+                        continue
+                    _leaf = _cand.rsplit("/", 1)[-1]
+                    # Skip two-segment RPC method names (e.g. `skills/reload`) that lack a trailing
+                    # slash, file extension, or known extensionless filename.
+                    if not _tok.endswith("/") and "." not in _leaf and _leaf not in _EXTLESS_REPO_FILES and _cand.count("/") == 1:
+                        continue
+                    if not (root / _cand).exists() and not (_p.parent / _cand).exists():
+                        add_finding("docs-dead-paths", f"{_rel}:{_ln}", f"cited in-repo path `{_tok}` does not exist on disk")
+
+    # 11p (D5): lean Cargo.toml external-crate ceiling & audit check (workspace + member manifests).
+    MAX_WORKSPACE_EXTERNAL_CRATES = 38
+    AUDITED_WORKSPACE_EXTERNAL_CRATES = frozenset({
+        "arc-swap", "async-trait", "axum", "base64", "boa_engine", "chrono",
+        "clap", "dirs", "flate2", "globset", "grep-matcher", "grep-regex",
+        "grep-searcher", "hex", "ignore", "infer", "json5", "nix", "notify",
+        "process-wrap", "pulldown-cmark", "reqwest", "rusqlite", "schemars",
+        "serde", "serde_json", "serde_yaml", "sha2", "shellexpand", "shlex",
+        "subtle", "tempfile", "tokio", "tokio-stream", "tokio-util", "toml",
+        "toml_edit", "walkdir",
+    })
+    MAX_MEMBER_DIRECT_PROD_CRATES = 2
+    AUDITED_MEMBER_DIRECT_PROD_CRATES = frozenset({"strsim", "url"})
+    MAX_MEMBER_DIRECT_DEV_CRATES = 2
+    AUDITED_MEMBER_DIRECT_DEV_CRATES = frozenset({"proptest", "stateright"})
+
+    def _audit_dep_spec(loc: str, key: str, val: object) -> str | None:
+        if isinstance(val, dict):
+            if "path" in val or val.get("workspace") is True:
+                return None
+            if "git" in val:
+                add_finding("dep-budget", loc, f"external dependency `{key}` must not use a `git` source")
+            if val.get("version") == "*":
+                add_finding("dep-budget", loc, f"external dependency `{key}` must not use wildcard version `*`")
+            pkg = val.get("package")
+            return pkg if isinstance(pkg, str) and pkg else key
+        if isinstance(val, str):
+            if val.strip() == "*":
+                add_finding("dep-budget", loc, f"external dependency `{key}` must not use wildcard version `*`")
+            return key
+        return key
+
+    if _root_cargo_data is not None:
+        _ws_deps = (
+            _root_cargo_data.get("workspace", {}).get("dependencies", {})
+            if isinstance(_root_cargo_data.get("workspace"), dict)
+            else {}
+        )
+        _ws_ext: set[str] = set()
+        if isinstance(_ws_deps, dict):
+            for _dk, _dv in sorted(_ws_deps.items()):
+                _crate = _audit_dep_spec("Cargo.toml", _dk, _dv)
+                if _crate is not None:
+                    _ws_ext.add(_crate)
+        if len(_ws_ext) > MAX_WORKSPACE_EXTERNAL_CRATES:
+            add_finding(
+                "dep-budget",
+                "Cargo.toml",
+                f"{len(_ws_ext)} external crates in [workspace.dependencies] exceeds ceiling {MAX_WORKSPACE_EXTERNAL_CRATES}",
+            )
+        _unaudited_ws = sorted(_ws_ext - AUDITED_WORKSPACE_EXTERNAL_CRATES)
+        if _unaudited_ws:
+            add_finding(
+                "dep-budget",
+                "Cargo.toml",
+                f"unaudited external crate(s) in [workspace.dependencies]: {', '.join(_unaudited_ws)} (justify & update AUDITED_WORKSPACE_EXTERNAL_CRATES)",
+            )
+        _mem_prod: set[str] = set()
+        _mem_dev: set[str] = set()
+        for _cp, _crel in _oss_cargo_files:
+            if _crel == "Cargo.toml":
+                continue
+            try:
+                _cdata = tomllib.loads(_cp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                add_finding("dep-budget", _crel, f"failed to parse Cargo.toml: {exc}")
+                continue
+            _dep_containers = [_cdata]
+            if isinstance(_cdata.get("target"), dict):
+                _dep_containers.extend(v for v in _cdata["target"].values() if isinstance(v, dict))
+            for _cont in _dep_containers:
+                for _sec in ("dependencies", "build-dependencies", "dev-dependencies"):
+                    _tbl = _cont.get(_sec)
+                    if not isinstance(_tbl, dict):
+                        continue
+                    for _dk, _dv in sorted(_tbl.items()):
+                        _crate = _audit_dep_spec(_crel, _dk, _dv)
+                        if _crate is None:
+                            continue
+                        if _sec == "dev-dependencies":
+                            _mem_dev.add(_crate)
+                            if _crate not in AUDITED_MEMBER_DIRECT_DEV_CRATES:
+                                add_finding(
+                                    "dep-budget",
+                                    _crel,
+                                    f"unaudited direct non-workspace dev-dependency `{_crate}` (declare in root [workspace.dependencies] with `workspace = true`)",
+                                )
+                        else:
+                            _mem_prod.add(_crate)
+                            if _crate not in AUDITED_MEMBER_DIRECT_PROD_CRATES:
+                                add_finding(
+                                    "dep-budget",
+                                    _crel,
+                                    f"unaudited direct non-workspace dependency `{_crate}` in [{_sec}] (declare in root [workspace.dependencies] with `workspace = true`)",
+                                )
+        if len(_mem_prod) > MAX_MEMBER_DIRECT_PROD_CRATES:
+            add_finding("dep-budget", "Cargo.toml", f"{len(_mem_prod)} direct member external prod crates exceeds ceiling {MAX_MEMBER_DIRECT_PROD_CRATES}")
+        if len(_mem_dev) > MAX_MEMBER_DIRECT_DEV_CRATES:
+            add_finding("dep-budget", "Cargo.toml", f"{len(_mem_dev)} direct member external dev crates exceeds ceiling {MAX_MEMBER_DIRECT_DEV_CRATES}")
 
     release_yml = root / ".github" / "workflows" / "release.yml"
     if release_yml.is_file():
@@ -3158,6 +4387,682 @@ if not ui_only:
                             break
                 ci += 1
 
+    # 11q: flywheel-rollback-attribution (shift-left guard for incident:canary_rollback:binary).
+    # Every non-test rollback/canary-failure JSON payload in plugins/flywheel/src/ must carry
+    # non-tier, non-null `culprit_class` and `failed_targets` so unrelated failures never
+    # collapse onto a bare BatchTier fingerprint (e.g. `binary`).
+    _fw_src_dir = root / "plugins" / "flywheel" / "src"
+    if _fw_src_dir.is_dir():
+        _fw_trace_re = re.compile(
+            r"\bEVENT_TRACE_(?:FLYWHEEL_)?PROMOTE_TRAIN\b|trace\.flywheel_promote_train"
+        )
+        _fw_json_open_re = re.compile(r"\bjson!\s*\(\s*\{")
+        _fw_rb_field_re = re.compile(
+            r'"(?:canary_failed|rollback)"\s*:(?!\s*false\b)'
+            r'|"(?:outcome|event|status)"\s*:\s*"[^"]*'
+            r'(?:rollback|canary_fail|bisect_culprit|promote_failed)[^"]*"'
+        )
+        _fw_culprit_re = re.compile(r'"culprit_class"\s*:\s*([^,}\n]+)')
+        _fw_bare_culprit_re = re.compile(
+            r'^(?:"(?i:|binary|ui[_-]only|docs[_-]only)"'
+            r"|null|None(?:::<[^>]*>)?|(?:serde_json::)?Value::Null"
+            r"|BatchTier::\w+(?:\.as_str\(\))?"
+            r"|(?:[A-Za-z0-9_]*_)?tier(?:\.as_str\(\))?)$"
+        )
+        _fw_targets_re = re.compile(r'"failed_targets"\s*:')
+        _fw_block_comment_re = re.compile(r"/\*.*?\*/", re.S)
+        for _fw_rs in sorted(_fw_src_dir.rglob("*.rs")):
+            if not _fw_rs.is_file():
+                continue
+            _fw_rel = _fw_rs.relative_to(root).as_posix()
+            if is_test_rs_file(_fw_rel):
+                continue
+            _fw_raw = _fw_rs.read_text(encoding="utf-8", errors="ignore")
+            if not _fw_trace_re.search(_fw_raw):
+                continue
+            _fw_clean = strip_rust_literals_and_comments(_fw_raw)
+            _fw_raw_lines = _fw_raw.splitlines()
+            _fw_clean_lines = _fw_clean.splitlines()
+            _fw_tmask = cfg_test_line_mask(_fw_clean_lines)
+            for _m_json in _fw_json_open_re.finditer(_fw_clean):
+                _start_ln = _fw_clean.count("\n", 0, _m_json.start())
+                if _start_ln < len(_fw_tmask) and _fw_tmask[_start_ln]:
+                    continue
+                _depth = 1
+                _pos = _m_json.end()
+                while _pos < len(_fw_clean) and _depth > 0:
+                    _ch = _fw_clean[_pos]
+                    if _ch == "{":
+                        _depth += 1
+                    elif _ch == "}":
+                        _depth -= 1
+                    _pos += 1
+                if _depth != 0:
+                    continue
+                _end_ln = _fw_clean.count("\n", 0, _pos)
+                _blk = "\n".join(
+                    strip_line_comment(_fw_raw_lines[_li])
+                    for _li in range(_start_ln, min(_end_ln + 1, len(_fw_raw_lines)))
+                )
+                _blk = _fw_block_comment_re.sub(" ", _blk)
+                if not _fw_rb_field_re.search(_blk):
+                    continue
+                _loc = f"{_fw_rel}:{_start_ln + 1}"
+                _m_culp = _fw_culprit_re.search(_blk)
+                if not _m_culp:
+                    add_finding(
+                        "flywheel-rollback-attribution",
+                        _loc,
+                        "promote-train rollback/canary-failure payload must include `culprit_class` (use `classify_promote_failure`)",
+                    )
+                else:
+                    _rhs = _m_culp.group(1).strip()
+                    if _fw_bare_culprit_re.match(_rhs):
+                        add_finding(
+                            "flywheel-rollback-attribution",
+                            _loc,
+                            f"promote-train rollback `culprit_class` must not be empty, null, or a bare tier (`{_rhs}`)",
+                        )
+                if not _fw_targets_re.search(_blk):
+                    add_finding(
+                        "flywheel-rollback-attribution",
+                        _loc,
+                        "promote-train rollback/canary-failure payload must include `failed_targets`",
+                    )
+
+# 11r: probe-route-compat (shift-left guard for incident:canary_rollback:stage_dev_exit_1).
+# Runs in both full and --ui-only modes (so pre_push_audit.sh --fast catches ui/src/ diffs)
+# and exits non-zero even under STRICT_ARCH=0 (so stacked merge-train checks block skew).
+# Enforces:
+#   (a) every non-test local HTTP probe in imp/src/, plugins/flywheel/src/, and optional
+#       downstream <stack>/deploy/src/ matches a mounted route/method in ui/src/;
+#   (b) two-phase expand-contract across pending .git/.jj diffs: a single change or mutable
+#       stack may not drop a route/method that was both mounted and probed in the base rev,
+#       because the already-installed promoter binary still probes the candidate on it.
+if _has_ui_router and _probe_vcs_specs:
+    _PROBE_PATH_RE = re.compile(
+        r"^/(?:healthz|readyz|api/[A-Za-z0-9_./{}-]+|\.well-known/[A-Za-z0-9_./{}-]+)$"
+    )
+    _PROBE_FMT_TPL_RE = re.compile(
+        r"^(?P<prefix>\{[A-Za-z0-9_]*\}|https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::(?:\d+|\{[A-Za-z0-9_]*\}))?)"
+        r"(?P<tail>/[^\"?#\s]*|\{[A-Za-z0-9_]*\})(?:[?#][^\"\s]*)?$"
+    )
+    _ROUTE_OPEN_RE = re.compile(r"\.\s*route(_service)?\s*\(")
+    _FALLBACK_RE = re.compile(r"\.\s*fallback(?:_service)?\s*\(")
+    _ROUTE_METHOD_RE = re.compile(
+        r"\b(get|post|put|patch|delete|head|options|trace|any)(?:_service)?\s*\("
+    )
+    _METHOD_FILTER_RE = re.compile(
+        r"\bMethodFilter::(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)\b"
+    )
+    _CONST_STR_CLEAN_RE = re.compile(
+        r"\b(?:const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^=;{}]+=\s*;"
+    )
+    _CONST_STR_VAL_RE = re.compile(r'=\s*"([^"\n]*)"\s*;$')
+    _STR_LIT_RE = re.compile(r'"([^"\n]*)"')
+    _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    _HTTP_RECV_RE = re.compile(r"client|http|reqwest", re.I)
+    _RECV_TAIL_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*$")
+    _FN_HDR_RE = re.compile(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*")
+    _PROBE_FMT_HINT_RE = re.compile(
+        r'"(?:\{[A-Za-z0-9_]*\}|https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::(?:\d+|\{[A-Za-z0-9_]*\}))?)'
+        r'(?:/(?:healthz|readyz|api/[^"?#\s]+|\.well-known/[^"?#\s]+)|/|\{[A-Za-z0-9_]*\})(?:[?#][^"\s]*)?"'
+    )
+    _CFG_TEST_HINT_RE = re.compile(r"#!?\s*\[\s*cfg\b[^\]]*\btest\b")
+    _PROBE_EVENT_RE = re.compile(
+        r"\bfor\s+(?P<for_var>[A-Za-z_][A-Za-z0-9_]*)\s+in\b"
+        r"|\blet\s+(?:mut\s+)?(?P<let_var>[A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*[^=;{}]+)?="
+        r"|\b(?P<probe_ok>probe_http_ok)\s*\("
+        r"|(?:\.|::)\s*(?P<meth>get|post|put|patch|delete|head)\s*\("
+        r"|(?P<fmt>\bformat!\s*\()"
+    )
+    _LEAD_FMT_RE = re.compile(r"\s*(format!)\s*\(")
+    _LEAD_REF_FMT_RE = re.compile(r"\s*&?\s*(format!)\s*\(")
+    _LEAD_VAR_ARG_RE = re.compile(
+        r"\s*&?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\.\s*(?:as_str|clone|to_string)\s*\(\s*\))?\s*[,)]"
+    )
+    _PROBE_DIFF_REM_RE = re.compile(
+        r'/(?:api|healthz|readyz|\.well-known)\b|/["?#]|\}\{|\bformat!\b|\bprobe_http_ok\b'
+        r"|(?:\.|::)\s*(?:get|post|put|patch|delete|head)\b"
+    )
+    _UI_DIFF_REM_RE = re.compile(
+        r'\.(?:route|fallback)(?:_service)?\b|/(?:api|healthz|readyz|\.well-known)\b|/"'
+        r"|\b(?:get|post|put|patch|delete|head|options|trace|any)(?:_service)?\b"
+        r"|\bMethodFilter::"
+    )
+    _MASK_DIFF_ADD_RE = re.compile(r"#\[\s*cfg\b|/\*")
+    _LEAD_BRACKET_RE = re.compile(r"\s*&?\s*\[")
+    _LEAD_SEMI_RE = re.compile(r"\s*;")
+
+    def _find_matching_delim(clean: str, start: int, open_ch: str, close_ch: str) -> int:
+        depth = 1
+        pos = start
+        n = len(clean)
+        while pos < n:
+            ch = clean[pos]
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return pos
+            pos += 1
+        return -1
+
+    def _split_top_level_args(clean: str, start: int, end: int) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        depth = 0
+        seg_start = start
+        for pos in range(start, end):
+            ch = clean[pos]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                spans.append((seg_start, pos))
+                seg_start = pos + 1
+        spans.append((seg_start, end))
+        return spans
+
+    def _rust_nontest_views(raw: str) -> tuple[str, str]:
+        no_comments, clean = _strip_rust_views(raw, need_no_comments=True)
+        if not _CFG_TEST_HINT_RE.search(clean):
+            return no_comments, clean
+        clean_lines = clean.split("\n")
+        nc_lines = no_comments.split("\n")
+        tmask = cfg_test_line_mask(clean_lines)
+        for idx, is_test in enumerate(tmask):
+            if is_test:
+                blank = " " * len(clean_lines[idx])
+                clean_lines[idx] = blank
+                nc_lines[idx] = blank
+        return "\n".join(nc_lines), "\n".join(clean_lines)
+
+    def _extract_const_strings(nc: str, clean: str) -> dict[str, str]:
+        consts: dict[str, str] = {}
+        for m_c in _CONST_STR_CLEAN_RE.finditer(clean):
+            m_v = _CONST_STR_VAL_RE.search(nc[m_c.start() : m_c.end()])
+            if m_v:
+                consts[m_c.group(1)] = m_v.group(1)
+        return consts
+
+    def _extract_ui_routes(raw: str) -> tuple[dict[str, set[str]], bool]:
+        if ("route" not in raw and "fallback" not in raw) or (
+            not _ROUTE_OPEN_RE.search(raw) and not _FALLBACK_RE.search(raw)
+        ):
+            return {}, False
+        nc, clean = _rust_nontest_views(raw)
+        has_fb = bool(_FALLBACK_RE.search(clean))
+        consts: dict[str, str] | None = None
+        routes: dict[str, set[str]] = {}
+        for m_rt in _ROUTE_OPEN_RE.finditer(clean):
+            close_idx = _find_matching_delim(clean, m_rt.end(), "(", ")")
+            if close_idx == -1:
+                continue
+            args = _split_top_level_args(clean, m_rt.end(), close_idx)
+            if len(args) < 2:
+                continue
+            p_expr = nc[args[0][0] : args[0][1]].strip()
+            r_path: str | None = None
+            if len(p_expr) >= 3 and p_expr[0] == '"' and p_expr[-1] == '"' and p_expr[1] == "/":
+                r_path = p_expr[1:-1]
+            elif _IDENT_RE.match(p_expr):
+                if consts is None:
+                    consts = _extract_const_strings(nc, clean)
+                if consts.get(p_expr, "").startswith("/"):
+                    r_path = consts[p_expr]
+            if not r_path:
+                continue
+            if m_rt.group(1):
+                methods = {"ANY"}
+            else:
+                h_clean = clean[args[1][0] : args[1][1]]
+                # Blank nested call/closure bodies so e.g. `map.get(...)` inside
+                # `post(|map| ...)` is never misread as a mounted GET handler.
+                top_chars: list[str] = []
+                depth = 0
+                for ch in h_clean:
+                    if ch in "([{":
+                        top_chars.append(ch if depth == 0 else " ")
+                        depth += 1
+                    elif ch in ")]}":
+                        depth -= 1
+                        top_chars.append(ch if depth == 0 else " ")
+                    else:
+                        top_chars.append(ch if depth == 0 else " ")
+                top_h = "".join(top_chars)
+                methods = {m.upper() for m in _ROUTE_METHOD_RE.findall(top_h)}
+                if not methods and re.search(r"\bon(?:_service)?\s*\(", top_h):
+                    methods = set(_METHOD_FILTER_RE.findall(h_clean))
+                if not methods:
+                    methods = {"ANY"}
+            routes.setdefault(r_path, set()).update(methods)
+        return routes, has_fb
+
+    def _norm_probe_path(raw_path: str) -> str | None:
+        base_p = raw_path.split("?", 1)[0].split("#", 1)[0]
+        if base_p == "/" or _PROBE_PATH_RE.match(base_p):
+            return base_p
+        return None
+
+    def _extract_probe_calls(raw: str) -> list[tuple[str | None, str, int]]:
+        if "format!" not in raw:
+            return []
+        if not any(tok in raw for tok in ("/api/", "/healthz", "/readyz", "/.well-known/", '/"', "/?", "/#")):
+            return []
+        if not _PROBE_FMT_HINT_RE.search(raw):
+            return []
+        nc, clean = _rust_nontest_views(raw)
+        hint_starts = [m.start() for m in _PROBE_FMT_HINT_RE.finditer(nc)]
+        if not hint_starts:
+            return []
+        const_paths: dict[str, list[str]] | None = None
+
+        def _get_const_paths() -> dict[str, list[str]]:
+            nonlocal const_paths
+            if const_paths is None:
+                const_paths = {}
+                for cname, cval in _extract_const_strings(nc, clean).items():
+                    np = _norm_probe_path(cval)
+                    if np is not None:
+                        const_paths[cname] = [np]
+            return const_paths
+
+        local_paths: dict[str, list[str]] = {}
+        active_urls: dict[str, tuple[list[str], int, bool]] = {}
+        consumed_fmt: set[int] = set()
+        emitted: list[tuple[str | None, str, int]] = []
+
+        def _flush_url(name: str) -> None:
+            entry = active_urls.pop(name, None)
+            if entry is None:
+                return
+            u_paths, u_ln, used = entry
+            if used:
+                return
+            for p in u_paths:
+                if p != "/":
+                    emitted.append((None, p, u_ln))
+
+        def _flush_all_urls() -> None:
+            for name in list(active_urls):
+                _flush_url(name)
+
+        def _parse_fmt_paths(paren_end: int) -> list[str]:
+            close_idx = _find_matching_delim(clean, paren_end, "(", ")")
+            if close_idx == -1:
+                return []
+            args = _split_top_level_args(clean, paren_end, close_idx)
+            if not args:
+                return []
+            first = nc[args[0][0] : args[0][1]].strip()
+            if len(first) < 2 or first[0] != '"' or first[-1] != '"':
+                return []
+            m_tpl = _PROBE_FMT_TPL_RE.match(first[1:-1])
+            if not m_tpl:
+                return []
+            tail = m_tpl.group("tail")
+            if tail.startswith("/"):
+                np = _norm_probe_path(tail)
+                return [np] if np is not None else []
+            vname = tail[1:-1]
+            if not vname:
+                pos_idx = 2 if "{}" in m_tpl.group("prefix") else 1
+                if pos_idx >= len(args):
+                    return []
+                cand = clean[args[pos_idx][0] : args[pos_idx][1]].strip().lstrip("&").strip()
+                if not _IDENT_RE.match(cand):
+                    return []
+                vname = cand
+            if vname in local_paths:
+                return list(local_paths[vname])
+            return list(_get_const_paths().get(vname, ()))
+
+        fn_bounds = [0, *(m.start() for m in _FN_HDR_RE.finditer(clean)), len(clean)]
+        hi = 0
+        n_hints = len(hint_starts)
+        for bi in range(len(fn_bounds) - 1):
+            sp_start = fn_bounds[bi]
+            sp_end = fn_bounds[bi + 1]
+            while hi < n_hints and hint_starts[hi] < sp_start:
+                hi += 1
+            if hi >= n_hints:
+                break
+            if hint_starts[hi] >= sp_end or clean.find("format!", sp_start, sp_end) == -1:
+                continue
+            local_paths.clear()
+            for m_ev in _PROBE_EVENT_RE.finditer(clean, sp_start, sp_end):
+                if m_ev.group("for_var") is not None:
+                    fvar = m_ev.group("for_var")
+                    local_paths.pop(fvar, None)
+                    m_br = _LEAD_BRACKET_RE.match(clean, m_ev.end())
+                    if m_br:
+                        br_open = m_br.end()
+                        br_close = _find_matching_delim(clean, br_open, "[", "]")
+                        if br_close != -1:
+                            vals = [
+                                np
+                                for lit in _STR_LIT_RE.findall(nc[br_open:br_close])
+                                if (np := _norm_probe_path(lit)) is not None
+                            ]
+                            if vals:
+                                local_paths[fvar] = vals
+                elif m_ev.group("let_var") is not None:
+                    lvar = m_ev.group("let_var")
+                    if lvar == "_":
+                        continue
+                    _flush_url(lvar)
+                    local_paths.pop(lvar, None)
+                    m_fmt = _LEAD_FMT_RE.match(clean, m_ev.end())
+                    if m_fmt:
+                        fmt_start = m_fmt.start(1)
+                        paths = _parse_fmt_paths(m_fmt.end())
+                        if paths:
+                            ln = clean.count("\n", 0, m_ev.start()) + 1
+                            active_urls[lvar] = (paths, ln, False)
+                            consumed_fmt.add(fmt_start)
+                    else:
+                        m_semi = _LEAD_SEMI_RE.match(clean, m_ev.end())
+                        if m_semi:
+                            rhs = nc[m_ev.end() : m_semi.end() - 1].strip()
+                            if len(rhs) >= 2 and rhs[0] == '"' and rhs[-1] == '"':
+                                np = _norm_probe_path(rhs[1:-1])
+                                if np is not None:
+                                    local_paths[lvar] = [np]
+                elif m_ev.group("probe_ok") is not None or m_ev.group("meth") is not None:
+                    is_probe_ok = m_ev.group("probe_ok") is not None
+                    method = "GET" if is_probe_ok else m_ev.group("meth").upper()
+                    if is_probe_ok or method != "GET":
+                        is_http_recv = True
+                    else:
+                        m_recv = _RECV_TAIL_RE.search(clean, max(0, m_ev.start() - 256), m_ev.start())
+                        is_http_recv = bool(m_recv and _HTTP_RECV_RE.search(m_recv.group(1)))
+                    m_fmt = _LEAD_REF_FMT_RE.match(clean, m_ev.end())
+                    if m_fmt:
+                        fmt_start = m_fmt.start(1)
+                        paths = _parse_fmt_paths(m_fmt.end())
+                        if paths:
+                            ln = clean.count("\n", 0, m_ev.start()) + 1
+                            for p in paths:
+                                if p == "/" and not is_http_recv:
+                                    continue
+                                emitted.append((method, p, ln))
+                                consumed_fmt.add(fmt_start)
+                    elif is_http_recv:
+                        m_var = _LEAD_VAR_ARG_RE.match(clean, m_ev.end())
+                        if m_var and m_var.group(1) in active_urls:
+                            u_name = m_var.group(1)
+                            u_paths, u_ln, _ = active_urls[u_name]
+                            active_urls[u_name] = (u_paths, u_ln, True)
+                            ln = clean.count("\n", 0, m_ev.start()) + 1
+                            for p in u_paths:
+                                emitted.append((method, p, ln))
+                elif m_ev.group("fmt") is not None:
+                    if m_ev.start() in consumed_fmt:
+                        continue
+                    paths = [p for p in _parse_fmt_paths(m_ev.end()) if p != "/"]
+                    if paths:
+                        ln = clean.count("\n", 0, m_ev.start()) + 1
+                        for p in paths:
+                            emitted.append((None, p, ln))
+            _flush_all_urls()
+
+        # Deduplicate per file; drop untyped (None, path) when a typed method exists.
+        typed_paths = {p for meth, p, _ in emitted if meth is not None}
+        dedup: dict[tuple[str | None, str], int] = {}
+        for meth, p, ln in emitted:
+            if meth is None and p in typed_paths:
+                continue
+            dedup.setdefault((meth, p), ln)
+        return [(meth, p, ln) for (meth, p), ln in sorted(dedup.items(), key=lambda kv: (kv[1], kv[0][1], kv[0][0] or ""))]
+
+    def _method_matches(allowed: set[str], method: str | None) -> bool:
+        if method is None:
+            return bool(allowed)
+        if "ANY" in allowed or method in allowed:
+            return True
+        return method == "HEAD" and "GET" in allowed
+
+    def _route_matches(
+        routes: dict[str, set[str]], has_fb: bool, method: str | None, path: str
+    ) -> bool:
+        if path == "/":
+            if "/" in routes and _method_matches(routes["/"], method):
+                return True
+            return has_fb and method in (None, "GET", "HEAD")
+        if path in routes and _method_matches(routes[path], method):
+            return True
+        p_segs = path.split("/")
+        for r_path, allowed in routes.items():
+            if "{" not in r_path or not _method_matches(allowed, method):
+                continue
+            r_segs = r_path.split("/")
+            if r_segs[-1].startswith("{*") and r_segs[-1].endswith("}"):
+                if len(p_segs) < len(r_segs) or (len(p_segs) == len(r_segs) and not p_segs[-1]):
+                    continue
+                cmp_r, cmp_p = r_segs[:-1], p_segs[: len(r_segs) - 1]
+            else:
+                if len(r_segs) != len(p_segs):
+                    continue
+                cmp_r, cmp_p = r_segs, p_segs
+            if all(
+                rs == ps or (rs.startswith("{") and rs.endswith("}") and bool(ps))
+                for rs, ps in zip(cmp_r, cmp_p)
+            ):
+                return True
+        return False
+
+    def _vcs_show_base_file(base: _VcsBase, rel: str) -> tuple[str | None, str | None]:
+        kind, vbin, vroot, pref, rev, _ = base
+        if kind == "jj":
+            cmd = [vbin, "--no-pager", "--color=never", "--ignore-working-copy", "file", "show", "-r", rev, "--", rel]
+            res = subprocess.run(cmd, cwd=str(vroot), capture_output=True, text=True, errors="ignore")
+        else:
+            cmd = [vbin, "-C", str(vroot), "show", f"{rev}:{pref}{rel}"]
+            res = subprocess.run(cmd, capture_output=True, text=True, errors="ignore")
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip().splitlines()
+            msg = detail[-1] if detail else f"rc={res.returncode}"
+            return None, f"`{kind}` failed to read base revision `{rev}` for `{rel}`: {msg}"
+        return res.stdout, None
+
+    def _vcs_filter_diff_candidates(
+        base: _VcsBase, rels: list[str], rem_re: re.Pattern[str]
+    ) -> tuple[list[str], str | None]:
+        if len(rels) <= 1:
+            return list(rels), None
+        kind, vbin, vroot, pref, rev, _ = base
+        if kind == "jj":
+            cmd = [
+                vbin, "--no-pager", "--color=never", "--ignore-working-copy",
+                "diff", "--git", "--context=0", "--from", rev, "--to", "@", "--", *rels,
+            ]
+            res = subprocess.run(cmd, cwd=str(vroot), capture_output=True, text=True, errors="ignore")
+        else:
+            cmd = [
+                vbin, "-C", str(vroot), "-c", "core.quotepath=false",
+                "diff", "--no-renames", "--no-color", "-U0", rev, "--",
+                *(f"{pref}{r}" for r in rels),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, errors="ignore")
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip().splitlines()
+            msg = detail[-1] if detail else f"rc={res.returncode}"
+            return [], f"`{kind}` diff against `{rev}` failed: {msg}"
+        rel_set = set(rels)
+        hits: set[str] = set()
+        cur_rel: str | None = None
+        in_hunk = False
+        for line in res.stdout.splitlines():
+            if line.startswith("diff --git "):
+                cur_rel = None
+                in_hunk = False
+            elif not in_hunk and line.startswith("--- "):
+                hdr = line[4:].split("\t", 1)[0].strip()
+                if hdr.startswith("a/"):
+                    p = hdr[2:]
+                    if pref and p.startswith(pref):
+                        p = p[len(pref) :]
+                    cur_rel = p if p in rel_set else None
+                else:
+                    cur_rel = None
+            elif line.startswith("@@ "):
+                in_hunk = True
+            elif not in_hunk or cur_rel is None:
+                continue
+            elif line.startswith("-") and rem_re.search(line[1:]):
+                hits.add(cur_rel)
+            elif line.startswith("+") and _MASK_DIFF_ADD_RE.search(line[1:]):
+                hits.add(cur_rel)
+        return sorted(hits), None
+
+    def _iter_nontest_rs(base_dir: Path, base_rel: str, *, allow_file_symlinks: bool) -> list[tuple[str, str]]:
+        """List sorted (rel_posix, abs_path) non-test .rs files via scandir d_type."""
+        found: list[tuple[str, str]] = []
+        stack: list[tuple[str, str]] = [(str(base_dir), base_rel)]
+        while stack:
+            dpath, drel = stack.pop()
+            with os.scandir(dpath) as it:
+                for ent in it:
+                    name = ent.name
+                    if ent.is_dir(follow_symlinks=False):
+                        stack.append((ent.path, f"{drel}/{name}"))
+                    elif name.endswith(".rs") and ent.is_file(follow_symlinks=allow_file_symlinks):
+                        rel = f"{drel}/{name}"
+                        if not is_test_rs_file(rel):
+                            found.append((rel, ent.path))
+        found.sort()
+        return found
+
+    _cur_routes: dict[str, set[str]] = {}
+    _cur_has_fb = False
+    for _ui_rel, _ui_path in _iter_nontest_rs(_ui_src_dir, "ui/src", allow_file_symlinks=True):
+        with open(_ui_path, encoding="utf-8", errors="ignore") as _fh:
+            _f_routes, _f_fb = _extract_ui_routes(_fh.read())
+        for _rp, _ms in _f_routes.items():
+            _cur_routes.setdefault(_rp, set()).update(_ms)
+        _cur_has_fb = _cur_has_fb or _f_fb
+
+    # (a) Static parity: every current probe call must match a mounted ui/src/ route.
+    for _pdir_rel in _probe_src_dirs:
+        for _prel, _ppath in _iter_nontest_rs(root / _pdir_rel, _pdir_rel, allow_file_symlinks=False):
+            with open(_ppath, encoding="utf-8", errors="ignore") as _fh:
+                _p_calls = _extract_probe_calls(_fh.read())
+            for _meth, _path, _ln in _p_calls:
+                if not _route_matches(_cur_routes, _cur_has_fb, _meth, _path):
+                    _label = f"{_meth} {_path}" if _meth else _path
+                    add_finding(
+                        "probe-route-compat",
+                        f"{_prel}:{_ln}",
+                        f"probe targets `{_label}`, which is not mounted in ui/src/ (add the route/method or update the probe)",
+                    )
+
+    # (b) Two-phase expand-contract across pending .git/.jj changes (0 extra VCS calls
+    #     unless both ui/src/ and a probe source dir have modified/deleted/renamed files).
+    if _pending_vcs_err:
+        add_finding(
+            "probe-route-compat",
+            "ui/src",
+            f"failed to inspect pending VCS changes for probe-route expand-contract check: {_pending_vcs_err}",
+        )
+    else:
+        _seen_skew: set[tuple[str, str | None, str]] = set()
+        for _base in _pending_vcs_bases:
+            _bchanged = _base.base_changed
+            _ui_bc = sorted(
+                r for r in _bchanged
+                if r.startswith("ui/src/") and r.endswith(".rs") and not is_test_rs_file(r)
+            )
+            _probe_bc = sorted(
+                r for r in _bchanged
+                if any(r.startswith(f"{d}/") for d in _probe_vcs_specs)
+                and r.endswith(".rs")
+                and not is_test_rs_file(r)
+            )
+            if not _ui_bc or not _probe_bc:
+                continue
+            _probe_cands, _pdiff_err = _vcs_filter_diff_candidates(_base, _probe_bc, _PROBE_DIFF_REM_RE)
+            if _pdiff_err:
+                add_finding("probe-route-compat", "ui/src", _pdiff_err)
+                continue
+            _missing_base: list[tuple[str, int, str | None, str]] = []
+            for _prel in _probe_cands:
+                _btxt, _berr = _vcs_show_base_file(_base, _prel)
+                if _berr is not None or _btxt is None:
+                    add_finding("probe-route-compat", _prel, _berr or "missing base file")
+                    continue
+                for _meth, _path, _ln in _extract_probe_calls(_btxt):
+                    if not _route_matches(_cur_routes, _cur_has_fb, _meth, _path):
+                        _missing_base.append((_prel, _ln, _meth, _path))
+            if not _missing_base:
+                continue
+            _ui_cands, _udiff_err = _vcs_filter_diff_candidates(_base, _ui_bc, _UI_DIFF_REM_RE)
+            if _udiff_err:
+                add_finding("probe-route-compat", "ui/src", _udiff_err)
+                continue
+            _ui_cands.sort(key=lambda r: (0 if r in ("ui/src/api.rs", "ui/src/server.rs") else 1, r))
+            _base_routes: dict[str, set[str]] = {}
+            _base_has_fb = False
+            for _urel in _ui_cands:
+                if all(_route_matches(_base_routes, _base_has_fb, m, p) for _, _, m, p in _missing_base):
+                    break
+                _utxt, _uerr = _vcs_show_base_file(_base, _urel)
+                if _uerr is not None or _utxt is None:
+                    add_finding("probe-route-compat", _urel, _uerr or "missing base file")
+                    continue
+                _ur, _ufb = _extract_ui_routes(_utxt)
+                for _rp, _ms in _ur.items():
+                    _base_routes.setdefault(_rp, set()).update(_ms)
+                _base_has_fb = _base_has_fb or _ufb
+            for _prel, _ln, _meth, _path in _missing_base:
+                if (_prel, _meth, _path) in _seen_skew:
+                    continue
+                if _route_matches(_base_routes, _base_has_fb, _meth, _path):
+                    _seen_skew.add((_prel, _meth, _path))
+                    _label = f"{_meth} {_path}" if _meth else _path
+                    add_finding(
+                        "probe-route-compat",
+                        f"{_prel}:{_ln}",
+                        f"pending change removes `{_label}` from ui/src/ while the base revision still probes it "
+                        f"(two-phase expand-contract required: switch probes and promote the new binary first, "
+                        f"then remove the legacy route in a follow-up change)",
+                    )
+
+# 12: Path-encoded execution-zone guards (*_hot.rs & *_render.ts).
+# Single source of truth in verifiers/_path_guards.py (shared with downstream).
+# Record a fail-closed finding (rather than aborting before printing earlier
+# arch_findings) when a minimal scratch fixture omits _path_guards.py.
+_pg_script_dir = Path(sys.argv[4]).resolve()
+_pg_dir = (
+    _pg_script_dir
+    if (_pg_script_dir / "_path_guards.py").is_file()
+    else (root / "verifiers")
+)
+if not (_pg_dir / "_path_guards.py").is_file():
+    add_finding(
+        "hot-path-guard",
+        "verifiers/_path_guards.py",
+        f"missing shared verifiers/_path_guards.py (checked {_pg_script_dir} and {root / 'verifiers'})",
+    )
+else:
+    if str(_pg_dir) not in sys.path:
+        sys.path.insert(0, str(_pg_dir))
+    from _path_guards import scan_path_encoded_files  # noqa: E402
+
+    _pg_tops = (
+        [ui_dir] + plugin_ui_dirs
+        if ui_only
+        else [root / "core", root / "imp", root / "plugins", ui_dir, root / "eval"]
+    )
+    for _pg_cat, _pg_loc, _pg_msg in scan_path_encoded_files(
+        root,
+        _pg_tops,
+        include_rust=not ui_only,
+        include_ts=True,
+    ):
+        add_finding(_pg_cat, _pg_loc, _pg_msg)
+
 if arch_warnings:
     by_warn: dict[str, list[tuple[str, str]]] = {}
     for cat, loc, detail in arch_warnings:
@@ -3167,6 +5072,7 @@ if arch_warnings:
         for loc, detail in items:
             print(f"      - {loc}: {detail}")
 
+_HARD_FAIL_CATEGORIES = frozenset({"probe-route-compat"})
 mode_label = "STRICT" if strict_arch else "AUDIT"
 print(f"=== [arch-audit] Impromptu architecture & boundary audit [{mode_label}] ===")
 if not arch_findings:
@@ -3180,6 +5086,74 @@ else:
         lim = len(items) if verbose else min(5, len(items))
         for loc, detail in items[:lim]:
             print(f"      - {loc}: {detail}")
-    if strict_arch:
+    if strict_arch or any(cat in _HARD_FAIL_CATEGORIES for cat in by_cat):
         sys.exit(1)
 PY
+
+if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${ROOT}/imp/Cargo.toml" ]]; then
+  echo "=== [arch-ratchet] Checking architecture health gates (G1-G11) ==="
+  if [[ -f "${SCRIPT_DIR}/_cargo_env.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SCRIPT_DIR}/_cargo_env.sh"
+    scope_cargo_target_dir "$(cd "${SCRIPT_DIR}/.." && pwd)"
+  fi
+  _arch_is_fresh() {
+    local bin="$1"
+    [[ -x "${bin}" ]] || return 1
+    "${bin}" inspect arch --help >/dev/null 2>&1 || return 1
+    local src
+    for src in \
+      "${ROOT}/plugins/services/src/contracts/arch.rs" \
+      "${ROOT}/plugins/services/src/contracts/arch_gates.rs" \
+      "${ROOT}/imp/src/cli/inspect.rs" \
+      "${ROOT}/plugins/services/Cargo.toml"; do
+      if [[ -f "${src}" && "${src}" -nt "${bin}" ]]; then
+        return 1
+      fi
+    done
+    return 0
+  }
+  ARCH_IMP_BIN=""
+  if [[ -n "${IMP_BIN:-}" && -x "${IMP_BIN}" ]] && "${IMP_BIN}" inspect arch --help >/dev/null 2>&1; then
+    ARCH_IMP_BIN="${IMP_BIN}"
+  else
+    _repo_target="${CARGO_TARGET_DIR:-${ROOT}/target}"
+    for _cand in "${_repo_target}/release/imp" "${_repo_target}/debug/imp" "${ROOT}/target/release/imp" "${ROOT}/target/debug/imp"; do
+      if _arch_is_fresh "${_cand}"; then
+        ARCH_IMP_BIN="${_cand}"
+        break
+      fi
+    done
+    if [[ -z "${ARCH_IMP_BIN}" ]] && command -v imp >/dev/null 2>&1; then
+      _path_imp="$(command -v imp)"
+      if _arch_is_fresh "${_path_imp}"; then
+        ARCH_IMP_BIN="${_path_imp}"
+      fi
+    fi
+  fi
+  if [[ -z "${ARCH_IMP_BIN}" ]]; then
+    if [[ "${STRICT_ARCH:-1}" == "0" ]]; then
+      echo "  ⚠ WARN [arch-ratchet]: no up-to-date imp binary found and STRICT_ARCH=0; skipping cold cargo build"
+    else
+      if [[ -f "${SCRIPT_DIR}/_cargo_env.sh" ]]; then
+        unset CARGO_TARGET_DIR || true
+        scope_cargo_target_dir "${ROOT}"
+      fi
+      cargo build -q --manifest-path "${ROOT}/Cargo.toml" -p impromptu --bin imp
+      _repo_target="${CARGO_TARGET_DIR:-${ROOT}/target}"
+      ARCH_IMP_BIN="${_repo_target}/debug/imp"
+    fi
+  fi
+  if [[ -n "${ARCH_IMP_BIN}" ]]; then
+    _arch_args=(inspect arch --root "${ROOT}" --ratchet "${ROOT}/verifiers/arch_ratchet.toml" --check)
+    if [[ "${VERBOSE}" == "1" ]]; then
+      _arch_args+=(-v)
+    fi
+    if ! "${ARCH_IMP_BIN}" "${_arch_args[@]}"; then
+      echo "  ✗ [arch-ratchet] Architecture ratchet failed! Run \`imp inspect arch -v\` for violations." >&2
+      exit 1
+    fi
+    echo "  ✓ Architecture ratchet (G1-G11) passed"
+  fi
+fi
+

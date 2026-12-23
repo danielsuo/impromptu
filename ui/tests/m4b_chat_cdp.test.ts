@@ -1088,9 +1088,34 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       const noScript = msg.querySelectorAll('script').length === 0;
       const noJsHref = !Array.from(msg.querySelectorAll('a')).some((a) => (a.getAttribute('href') || '').startsWith('javascript:'));
 
-      // Failed + tainted + pending + reply & retry actions.
+      // Optional author-badge sits between author and time, stays outside interactive author button, and adds 0px height.
       const actions = [];
       msg.addEventListener('imp-action', (e) => actions.push(e.detail.id));
+      const authorBadgeEl = msg.querySelector('[data-part="author-badge"]');
+      const abInitHidden = Boolean(authorBadgeEl?.hidden && getComputedStyle(authorBadgeEl).display === 'none');
+      msg.authorBadge = '  Agent  ';
+      const abCs = getComputedStyle(authorBadgeEl);
+      const abVisible = !authorBadgeEl.hidden && abCs.display !== 'none';
+      const abText = authorBadgeEl.textContent;
+      const abAttr = msg.getAttribute('author-badge');
+      const abTransform = abCs.textTransform;
+      const abRadiusPx = parseFloat(abCs.borderTopLeftRadius);
+      const abFontPx = parseFloat(abCs.fontSize);
+      const abHeightShift = Math.abs(msg.getBoundingClientRect().height - hRest);
+      msg.authorInteractive = true;
+      const authorBtn = msg.querySelector('[data-part="author"]');
+      const abSameNode = msg.querySelector('[data-part="author-badge"]') === authorBadgeEl;
+      const abOrderOk = authorBtn?.nextElementSibling === authorBadgeEl && authorBadgeEl?.nextElementSibling === timeEl;
+      const abAuthorClean = authorBtn?.tagName === 'BUTTON' && authorBtn.textContent === 'Mira Chen' && authorBtn.getAttribute('aria-label') === 'View Mira Chen profile';
+      authorBadgeEl.click();
+      const abClickSilent = actions.length === 0;
+      msg.setAttribute('author-badge', '   ');
+      const abBlankHidden = Boolean(authorBadgeEl.hidden && authorBadgeEl.textContent === '');
+      msg.authorBadge = '';
+      const abClearedAttr = !msg.hasAttribute('author-badge');
+      msg.authorInteractive = false;
+
+      // Failed + tainted + pending + reply & retry actions.
       msg.querySelector('[data-part="reply"]').click();
       msg.status = 'failed';
       msg.tainted = true;
@@ -1176,6 +1201,8 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
         xss: window.__xss, directSlotted,
         focusHeightShift: Math.abs(hFocus - hRest), neighborShift: Math.abs(nFocus - nRest), barVisibleOnFocus,
         hasIso, tabularTime, hasAvatar, noScript, noJsHref,
+        abInitHidden, abVisible, abText, abAttr, abTransform, abRadiusPx, abFontPx,
+        abHeightShift, abSameNode, abOrderOk, abAuthorClean, abClickSilent, abBlankHidden, abClearedAttr,
         failedBadge, failedIcon, taintedBadge, taintedIcon, retryVisible, actions,
         compPopOpen, compMentionVal, rejects, hasNotice: noticeText.length > 0, chipCount,
         focusOnAdjacentChip, focusBackOnTextarea,
@@ -1209,6 +1236,20 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     assert.equal(res['hasAvatar'], true);
     assert.equal(res['noScript'], true);
     assert.equal(res['noJsHref'], true);
+    assert.equal(res['abInitHidden'], true);
+    assert.equal(res['abVisible'], true);
+    assert.equal(res['abText'], 'Agent');
+    assert.equal(res['abAttr'], 'Agent');
+    assert.equal(res['abTransform'], 'uppercase');
+    assert.ok((res['abRadiusPx'] as number) >= 0 && (res['abRadiusPx'] as number) <= 8, `author-badge radius ${res['abRadiusPx']}px should use --imp-radius-xs`);
+    assert.ok((res['abFontPx'] as number) >= 11, `author-badge font-size ${res['abFontPx']}px below 11px floor`);
+    assert.ok((res['abHeightShift'] as number) < 0.5, `author-badge height shift ${res['abHeightShift']}px`);
+    assert.equal(res['abSameNode'], true);
+    assert.equal(res['abOrderOk'], true);
+    assert.equal(res['abAuthorClean'], true);
+    assert.equal(res['abClickSilent'], true);
+    assert.equal(res['abBlankHidden'], true);
+    assert.equal(res['abClearedAttr'], true);
     assert.match(String(res['failedBadge']), /Failed/i);
     assert.equal(res['failedIcon'], true);
     assert.match(String(res['taintedBadge']), /Tainted|Untrusted/i);
@@ -1248,7 +1289,7 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       }));
       feed.unreadAfterKey = 'f-28';
       const msg = document.createElement('imp-message');
-      msg.author = 'Assistant'; msg.timestamp = Date.UTC(2026, 5, 1, 13, 0);
+      msg.author = 'Assistant'; msg.authorBadge = 'Agent'; msg.timestamp = Date.UTC(2026, 5, 1, 13, 0);
       msg.status = 'failed'; msg.tainted = true; msg.replyCount = 2; msg.body = 'Status check complete.';
       const comp = document.createElement('imp-composer');
       comp.id = 'a11y-comp';
@@ -1326,6 +1367,7 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
               ['omnibox-opt-idle', 'imp-omnibox [data-part="option"]:not([data-active]) .imp-omnibox-option-label'],
               ['feed-jump', 'imp-feed .imp-feed-jump'],
               ['msg-author', 'imp-message [data-part="author"]'],
+              ['msg-author-badge', '#stage > imp-message [data-part="author-badge"]'],
               ['msg-time', 'imp-message [data-part="time"]'],
               ['msg-reply', 'imp-message [data-part="reply"]'],
               ['msg-retry', 'imp-message [data-part="retry"]'],
@@ -2657,5 +2699,512 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     assert.ok((r['topDriftOnTail'] as number) <= 1, `expected <= 1px tail drift, got ${r['topDriftOnTail']}`);
     assert.equal(r['unreadAfterTail'], 1);
     assert.equal(r['pinnedAfterTail'], false);
+  });
+
+  it('task-75: <imp-omnibox> & <imp-composer> delete full token body up to trigger on Backspace (desktop & mobile)', async (t) => {
+    if (!cdp) return t.skip('Chrome unavailable');
+    const pressKey = async (key: string, code: string, modifiers = 0, commands?: string[]): Promise<void> => {
+      const vk = key === 'Backspace' ? 8 : key === 'Enter' ? 13 : key === 'Escape' ? 27 : key.toLowerCase() === 'z' ? 90 : 0;
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, modifiers, windowsVirtualKeyCode: vk, ...(commands ? { commands } : {}) });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, modifiers, windowsVirtualKeyCode: vk });
+    };
+    const typeText = async (txt: string): Promise<void> => {
+      for (const ch of txt) await cdp.send('Input.insertText', { text: ch });
+    };
+    const setOmni = (val: string, start = val.length, end = start) => cdp.eval(
+      `(() => { const { omni, inp } = window.__t75; omni.value = ${JSON.stringify(val)}; inp.focus(); inp.setSelectionRange(${start}, ${end}); })()`,
+    );
+    const readOmni = () => cdp.eval<{ val: string; sel: number; open: boolean; opts: number }>(
+      `(() => { const { omni, inp } = window.__t75; return { val: omni.value, sel: inp.selectionStart, open: omni.popupOpen, opts: omni.querySelectorAll('[role="option"]').length }; })()`,
+    );
+    const softBs = (which: 'inp' | 'ta', isComposing = false) => cdp.eval<boolean>(
+      `(() => { const ev = new InputEvent('beforeinput', { inputType: 'deleteContentBackward', bubbles: true, cancelable: true, isComposing: ${isComposing} }); window.__t75.${which}.dispatchEvent(ev); return ev.defaultPrevented; })()`,
+    );
+    const setComp = (val: string, start = val.length, end = start) => cdp.eval(
+      `(() => { const { comp, ta } = window.__t75; comp.value = ${JSON.stringify(val)}; ta.focus(); ta.setSelectionRange(${start}, ${end}); })()`,
+    );
+    const readComp = () => cdp.eval<{ val: string; sel: number; open: boolean; opts: number }>(
+      `(() => { const { comp, ta } = window.__t75; return { val: comp.value, sel: ta.selectionStart, open: ta.getAttribute('aria-expanded') === 'true', opts: comp.querySelectorAll('[role="option"]').length }; })()`,
+    );
+
+    await cdp.eval(`(() => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      window.__mods.omnibox.clearOmniboxPersistence();
+      const omni = document.createElement('imp-omnibox');
+      omni.providers = [
+        { id: 'm', triggers: ['@'], query: () => [
+          { id: 'a:w', label: '@worker', insertText: '@worker ' },
+          { id: 'a:w1', label: '@worker-task-1', insertText: '@worker-task-1 ' },
+          { id: 'r:w', label: '@role:worker', insertText: '@role:worker ' },
+        ] },
+        { id: 's', triggers: ['?', '/'], query: () => [
+          { id: 'c:help', label: '/help', insertText: '/help' },
+          { id: 'c:mr', label: '/mark-read', insertText: '/mark-read' },
+          { id: 'c:split', label: 'Split layout', keywords: ['split'] },
+        ] },
+      ];
+      const comp = document.createElement('imp-composer');
+      comp.mentions = [
+        { id: 'a:w', label: 'worker', trigger: '@' },
+        { id: 'a:w1', label: 'worker-task-1', trigger: '@' },
+        { id: 'c:help', label: 'help', trigger: '/' },
+        { id: 'c:mr', label: 'mark-read', trigger: '/' },
+      ];
+      stage.append(omni, comp);
+      window.__t75 = { omni, inp: omni.inputElement, comp, ta: comp.inputElement };
+    })()`);
+
+    try {
+      // 1. Desktop (1440x900) hardware Backspace across @, /, ? + bare-trigger second Backspace.
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      for (const [val, trig] of [['@worker', '@'], ['@worker-task-1', '@'], ['@role:worker', '@'], ['/help', '/'], ['/mark-read', '/'], ['?split', '?']] as const) {
+        await setOmni(val);
+        await pressKey('Backspace', 'Backspace');
+        const mid = await readOmni();
+        assert.equal(mid.val, trig, `${val} -> ${trig}`);
+        assert.equal(mid.sel, 1, `${val} caret right after ${trig}`);
+        assert.equal(mid.open, true, `${val} refreshes/opens ${trig} popup`);
+        assert.ok(mid.opts >= 3, `${val} shows unfiltered ${trig} options (got ${mid.opts})`);
+        await pressKey('Backspace', 'Backspace');
+        const empty = await readOmni();
+        assert.equal(empty.val, '', `second Backspace removes bare ${trig}`);
+        assert.equal(empty.open, false);
+      }
+
+      // 2. Autocomplete-inserted mention (trailing space), dismissed popup reopen, mid-sentence, and Undo.
+      await setOmni('');
+      await typeText('hi @worker-t');
+      await pressKey('Enter', 'Enter');
+      assert.equal((await readOmni()).val, 'hi @worker-task-1 ');
+      await pressKey('Backspace', 'Backspace');
+      assert.equal((await readOmni()).val, 'hi @worker-task-1');
+      await pressKey('Escape', 'Escape');
+      assert.equal((await readOmni()).open, false);
+      await pressKey('Backspace', 'Backspace');
+      const reopened = await readOmni();
+      assert.equal(reopened.val, 'hi @');
+      assert.equal(reopened.sel, 4);
+      assert.equal(reopened.open, true);
+      await pressKey('z', 'KeyZ', 2); // Ctrl+Z restores full token body + caret
+      const undone = await readOmni();
+      assert.equal(undone.val, 'hi @worker-task-1');
+      assert.equal(undone.sel, 17);
+
+      await setOmni('hi @worker there', 10);
+      await pressKey('Backspace', 'Backspace');
+      const midSent = await readOmni();
+      assert.equal(midSent.val, 'hi @ there');
+      assert.equal(midSent.sel, 4);
+      assert.equal(midSent.open, true);
+
+      // 3. Non-collapsed selection, IME composition, non-token strings, code spans/fences, empty next line, and 1. revert.
+      await setOmni('@worker', 4, 7);
+      await pressKey('Backspace', 'Backspace');
+      assert.equal((await readOmni()).val, '@wor');
+
+      await setOmni('@worker');
+      assert.equal(await softBs('inp', true), false);
+      assert.equal((await readOmni()).val, '@worker');
+      const imeKd = await cdp.eval<boolean>(`(() => {
+        const { inp } = window.__t75;
+        inp.dispatchEvent(new CompositionEvent('compositionstart'));
+        const ev = new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true });
+        inp.dispatchEvent(ev);
+        inp.dispatchEvent(new CompositionEvent('compositionend'));
+        return ev.defaultPrevented;
+      })()`);
+      assert.equal(imeKd, false);
+      assert.equal((await readOmni()).val, '@worker');
+
+      for (const [val, exp] of [['user@example.com', 'user@example.co'], ['https://a.b/path', 'https://a.b/pat'], ['foo/bar', 'foo/ba'], ['/usr/local/bin', '/usr/local/bi'], ['`@worker', '`@worke'], ['`foo @worker', '`foo @worke']] as const) {
+        await setOmni(val);
+        await pressKey('Backspace', 'Backspace');
+        assert.equal((await readOmni()).val, exp, `non-token ${val} deletes 1 char`);
+      }
+      await setOmni('```\n@worker\n```', 11);
+      await pressKey('Backspace', 'Backspace');
+      assert.equal((await readOmni()).val, '```\n@worke\n```');
+
+      await setOmni('@worker');
+      await pressKey('Enter', 'Enter', 8); // Shift+Enter creates empty <p> below
+      await pressKey('Backspace', 'Backspace');
+      assert.equal((await readOmni()).val, '@worker', 'Backspace on empty line after @worker merges line without deleting token');
+
+      await setOmni('');
+      await typeText('1. ');
+      await pressKey('Backspace', 'Backspace');
+      assert.equal((await readOmni()).val, '1.');
+
+      // 4. Mobile (443x862) thread-targeted omnibox + soft-keyboard beforeinput(deleteContentBackward) + historyUndo.
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+      await cdp.eval(`window.__t75.omni.target = { id: 'thread:msg-1', label: 'Thread #1' }`);
+      for (const [val, trig] of [['@worker-task-1', '@'], ['/help', '/'], ['?split', '?']] as const) {
+        await setOmni(val);
+        assert.equal(await softBs('inp'), true, `mobile beforeinput handles ${val}`);
+        const after = await readOmni();
+        assert.equal(after.val, trig);
+        assert.equal(after.sel, 1);
+        assert.equal(after.open, true);
+        assert.equal(await softBs('inp'), false, `mobile beforeinput leaves bare ${trig} to browser`);
+      }
+      const histUndone = await cdp.eval<boolean>(`(() => {
+        const ev = new InputEvent('beforeinput', { inputType: 'historyUndo', bubbles: true, cancelable: true });
+        window.__t75.inp.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      })()`);
+      assert.equal(histUndone, true);
+      assert.equal((await readOmni()).val, '?split');
+
+      // 5. <imp-composer> (textarea): @, inline /, autocomplete, bare trigger, mobile beforeinput, non-matches, and native Undo.
+      await setComp('');
+      await typeText('hi @worker-t');
+      await pressKey('Enter', 'Enter');
+      assert.equal((await readComp()).val, 'hi @worker-task-1 ');
+      await pressKey('Backspace', 'Backspace');
+      assert.equal((await readComp()).val, 'hi @worker-task-1');
+      await pressKey('Backspace', 'Backspace');
+      const cMid = await readComp();
+      assert.equal(cMid.val, 'hi @');
+      assert.equal(cMid.sel, 4);
+      assert.equal(cMid.open, true);
+      assert.equal(cMid.opts, 2);
+      await pressKey('z', 'KeyZ', 2, ['undo']);
+      assert.equal((await readComp()).val, 'hi @worker-task-1', 'composer native Undo restores token body');
+
+      await setComp('see /help');
+      assert.equal(await softBs('ta'), true);
+      const cSlash = await readComp();
+      assert.equal(cSlash.val, 'see /');
+      assert.equal(cSlash.sel, 5);
+      assert.equal(cSlash.open, true);
+      assert.equal(cSlash.opts, 2);
+      assert.equal(await softBs('ta'), false);
+      await pressKey('Backspace', 'Backspace');
+      assert.equal((await readComp()).val, 'see ');
+
+      await setComp('@worker', 4, 7);
+      await pressKey('Backspace', 'Backspace');
+      assert.equal((await readComp()).val, '@wor');
+      await setComp('@worker');
+      assert.equal(await softBs('ta', true), false);
+      for (const [val, exp] of [['user@example.com', 'user@example.co'], ['https://a.b/path', 'https://a.b/pat'], ['foo/bar', 'foo/ba'], ['`foo @worker', '`foo @worke']] as const) {
+        await setComp(val);
+        await pressKey('Backspace', 'Backspace');
+        assert.equal((await readComp()).val, exp);
+      }
+      await setComp('`foo @worker`', 12);
+      await pressKey('Backspace', 'Backspace');
+      assert.equal((await readComp()).val, '`foo @worke`');
+    } finally {
+      await cdp.send('Emulation.clearDeviceMetricsOverride');
+      await cdp.eval(`(() => { delete window.__t75; document.getElementById('stage')?.replaceChildren(); })()`);
+    }
+  });
+
+  it('task-72: <imp-feed> & <imp-scroll> restore exact anchor/pin across display:none, hidden updates & width reflow without spurious load-more', async () => {
+    const r = await cdp.eval<Record<string, unknown>>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const frames = async (n = 3) => { for (let i = 0; i < n; i++) await new Promise((res) => requestAnimationFrame(res)); };
+      const dist = (sc) => Math.max(0, sc.scrollHeight - sc.clientHeight - sc.scrollTop);
+      const mk = (id, h, text = id) => ({ id, h, text });
+
+      // 1. Fresh mount while hidden + late height growth settles pinned at bottom.
+      const host = document.createElement('div');
+      host.style.cssText = 'display:none;inline-size:480px;block-size:260px;';
+      const feed = document.createElement('imp-feed');
+      feed.style.cssText = 'inline-size:100%;block-size:100%;';
+      feed.renderItem = (it, _i, prev) => {
+        const el = prev ?? document.createElement('div');
+        el.dataset.id = it.id;
+        el.style.blockSize = it.h ? it.h + 'px' : 'auto';
+        el.style.lineHeight = '20px';
+        el.textContent = it.text;
+        return el;
+      };
+      let loads = 0;
+      feed.hasMore = true;
+      feed.onLoadOlder = async () => { loads++; };
+      let rows = Array.from({ length: 40 }, (_, i) => mk('m-' + i, i === 18 ? 420 : (i % 3 === 0 ? 92 : 56)));
+      feed.items = rows;
+      host.appendChild(feed);
+      stage.appendChild(host);
+      await frames(3);
+      host.style.display = 'block';
+      await frames(4);
+      const sc = feed.scrollerElement;
+      const freshHiddenDist = dist(sc);
+      const lastEl = feed.querySelector('[data-id="m-39"]');
+      lastEl.style.blockSize = '220px';
+      await frames(4);
+      const lateGrowDist = dist(sc);
+
+      // 2. Mid-feed -> display:none -> hidden saveScroll/scroll + prepend & append -> transient scrollTop=0 -> re-show.
+      feed.scrollToItem('m-18', { align: 'start' });
+      await frames(2);
+      sc.scrollTop += 260; // deep inside 420px tall item (negative relTop)
+      sc.dispatchEvent(new Event('scroll'));
+      await frames(2);
+      const snapBefore = feed.saveScroll();
+      const relBefore = feed.querySelector('[data-key="m-18"]').getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      host.style.display = 'none';
+      await frames(3);
+      sc.dispatchEvent(new Event('scroll'));
+      const snapWhileHidden = feed.saveScroll();
+      const older = Array.from({ length: 6 }, (_, i) => mk('old-' + i, 68));
+      rows = [...older, ...rows, mk('m-40', 80)];
+      feed.items = rows;
+      await frames(2);
+      host.style.display = 'block';
+      sc.dispatchEvent(new Event('scroll')); // transient scrollTop=0 before RO
+      await frames(4);
+      const m18 = feed.querySelector('[data-key="m-18"]');
+      const midDrift = m18 ? Math.abs((m18.getBoundingClientRect().top - sc.getBoundingClientRect().top) - relBefore) : 9999;
+      const midPinned = feed.pinned.value;
+      const midUnread = feed.unreadCount.value;
+      const loadsAfterMid = loads;
+
+      // 3. Stream replace (fresh channel) pins to bottom; restoreScroll(snap) recovers tall negative-relTop anchor.
+      feed.items = Array.from({ length: 25 }, (_, i) => mk('ops-' + i, 64));
+      await frames(3);
+      const replaceDist = dist(sc);
+      feed.items = rows;
+      feed.jumpToLatest();
+      feed.restoreScroll(snapBefore);
+      await frames(3);
+      const m18Back = feed.querySelector('[data-key="m-18"]');
+      const restoreTallDrift = m18Back ? Math.abs((m18Back.getBoundingClientRect().top - sc.getBoundingClientRect().top) - relBefore) : 9999;
+
+      // 4. Bottom-pinned -> display:none -> append while hidden -> re-show stays pinned at bottom.
+      feed.jumpToLatest();
+      await frames(2);
+      host.style.display = 'none';
+      await frames(3);
+      rows = [...rows, mk('m-41', 110), mk('m-42', 95)];
+      feed.items = rows;
+      await frames(2);
+      host.style.display = 'block';
+      sc.dispatchEvent(new Event('scroll'));
+      await frames(4);
+      const pinnedBackDist = dist(sc);
+      const pinnedBackFlag = feed.pinned.value;
+      const pinnedBackUnread = feed.unreadCount.value;
+
+      // 5. Width reflow while unpinned preserves anchor within <= 1px.
+      const wrapRows = Array.from({ length: 30 }, (_, i) => mk('w-' + i, 0, ('word-' + i + ' ').repeat(18)));
+      feed.items = wrapRows;
+      await frames(3);
+      feed.scrollToItem('w-12', { align: 'start' });
+      await frames(2);
+      sc.scrollTop += 15;
+      sc.dispatchEvent(new Event('scroll'));
+      await frames(2);
+      feed.saveScroll();
+      const wRel0 = feed.querySelector('[data-key="w-12"]').getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      host.style.inlineSize = '240px';
+      await frames(4);
+      const wRel1 = feed.querySelector('[data-key="w-12"]').getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      host.style.inlineSize = '480px';
+      await frames(4);
+      const wRel2 = feed.querySelector('[data-key="w-12"]').getBoundingClientRect().top - sc.getBoundingClientRect().top;
+
+      // 6. Standalone <imp-scroll> mid-scroll across display:none restores scrollTop with 0 spurious loadMore.
+      const soloHost = document.createElement('div');
+      soloHost.style.cssText = 'inline-size:300px;block-size:200px;';
+      const solo = document.createElement('imp-scroll');
+      solo.style.cssText = 'inline-size:100%;block-size:100%;';
+      solo.pin = 'bottom';
+      solo.hasMore = true;
+      let soloLoads = 0;
+      solo.onLoadMore = async () => { soloLoads++; };
+      const body = document.createElement('div');
+      body.style.blockSize = '1200px';
+      solo.appendChild(body);
+      soloHost.appendChild(solo);
+      stage.appendChild(soloHost);
+      await frames(3);
+      solo.scrollTop = 420;
+      solo.dispatchEvent(new Event('scroll'));
+      await frames(2);
+      soloHost.style.display = 'none';
+      await frames(3);
+      soloHost.style.display = 'block';
+      solo.dispatchEvent(new Event('scroll'));
+      await frames(4);
+      const soloRestored = solo.scrollTop;
+
+      stage.replaceChildren();
+      return {
+        freshHiddenDist, lateGrowDist,
+        hiddenSnapKept: snapWhileHidden?.anchors?.[0]?.key === 'm-18' && snapWhileHidden.top > 0,
+        midDrift, midPinned, midUnread, loadsAfterMid,
+        replaceDist, restoreTallDrift,
+        pinnedBackDist, pinnedBackFlag, pinnedBackUnread, totalLoads: loads,
+        wDriftNarrow: Math.abs(wRel1 - wRel0), wDriftWide: Math.abs(wRel2 - wRel0),
+        soloRestored, soloLoads,
+      };
+    })()`);
+    assert.ok((r['freshHiddenDist'] as number) <= 1, `fresh hidden mount dist=${r['freshHiddenDist']}`);
+    assert.ok((r['lateGrowDist'] as number) <= 1, `late growth dist=${r['lateGrowDist']}`);
+    assert.equal(r['hiddenSnapKept'], true);
+    assert.ok((r['midDrift'] as number) <= 1, `mid-feed hidden drift=${r['midDrift']}`);
+    assert.equal(r['midPinned'], false);
+    assert.equal(r['midUnread'], 1);
+    assert.equal(r['loadsAfterMid'], 0);
+    assert.ok((r['replaceDist'] as number) <= 1, `stream replace dist=${r['replaceDist']}`);
+    assert.ok((r['restoreTallDrift'] as number) <= 1, `tall anchor restore drift=${r['restoreTallDrift']}`);
+    assert.ok((r['pinnedBackDist'] as number) <= 1, `pinned back dist=${r['pinnedBackDist']}`);
+    assert.equal(r['pinnedBackFlag'], true);
+    assert.equal(r['pinnedBackUnread'], 0);
+    assert.equal(r['totalLoads'], 0);
+    assert.ok((r['wDriftNarrow'] as number) <= 1, `narrow reflow drift=${r['wDriftNarrow']}`);
+    assert.ok((r['wDriftWide'] as number) <= 1, `wide reflow drift=${r['wDriftWide']}`);
+    assert.ok(Math.abs((r['soloRestored'] as number) - 420) <= 1, `solo scroll restored=${r['soloRestored']}`);
+    assert.equal(r['soloLoads'], 0);
+  });
+
+  it('task-234: <imp-message> scopes Ctrl+A and native selectAll strictly to message body in real Chromium', async () => {
+    const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const base = window.__leakSnapshot();
+      const settle = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const sel = window.getSelection();
+      const mkMsg = (author, body, opts = {}) => {
+        const m = document.createElement('imp-message');
+        m.author = author;
+        m.timestamp = Date.UTC(2026, 5, 1, 16, 24, 0);
+        m.replyCount = 2;
+        if (body) m.body = body;
+        const act = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Reply' });
+        act.dataset.slot = 'actions';
+        m.appendChild(act);
+        if (opts.wrapNone) {
+          const art = document.createElement('article');
+          art.style.userSelect = 'none';
+          art.appendChild(m);
+          return { host: art, m, act };
+        }
+        return { host: m, m, act };
+      };
+
+      const top = Object.assign(document.createElement('header'), { textContent: 'Workbench Header' });
+      const a = mkMsg('Alice', 'Alpha **one**\\n\\nAlpha two');
+      const b = mkMsg('Bob', '', { wrapNone: true });
+      const rich = document.createElement('div');
+      const richMd = document.createElement('imp-markdown');
+      richMd.style.userSelect = 'text';
+      richMd.src = 'Beta [link](#ok) body';
+      const richRef = Object.assign(document.createElement('button'), { type: 'button', textContent: 'chip-99' });
+      rich.append(richMd, richRef);
+      b.m.appendChild(rich);
+      const inlineTa = Object.assign(document.createElement('textarea'), { value: 'edit me' });
+      a.m.appendChild(inlineTa);
+      const c = mkMsg('Cara', 'Gamma three');
+      const bot = Object.assign(document.createElement('footer'), { textContent: 'Workbench Footer' });
+      stage.append(top, a.host, b.host, c.host, bot);
+      await settle();
+
+      // 1. Native execCommand('selectAll') (mirrors OS/mobile menu Select All) from partial selection in a.
+      const aText = a.m.querySelector('.imp-message-body p').firstChild;
+      sel.setBaseAndExtent(aText, 0, aText, 5);
+      await settle();
+      const partial = sel.toString();
+      let scCount = 0;
+      const onSc = () => { scCount++; };
+      document.addEventListener('selectionchange', onSc);
+      document.execCommand('selectAll');
+      await settle();
+      const nativeA = sel.toString();
+      const nativeACount = scCount;
+      // Repeated Select All remains confined to a's body.
+      document.execCommand('selectAll');
+      await settle();
+      const repeatA = sel.toString();
+      document.removeEventListener('selectionchange', onSc);
+
+      // 2. Rich slotted body wrapped in user-select:none excludes header, actions, footer, and chip-99.
+      const bText = richMd.querySelector('p').firstChild;
+      sel.collapse(bText, 2);
+      await settle();
+      document.execCommand('selectAll');
+      await settle();
+      const nativeB = sel.toString();
+
+      // 3. Inline textarea keeps native self-scoped Select All.
+      inlineTa.focus();
+      inlineTa.setSelectionRange(1, 1);
+      await settle();
+      const taEv = new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true });
+      inlineTa.dispatchEvent(taEv);
+      document.execCommand('selectAll');
+      await settle();
+      const taPrevented = taEv.defaultPrevented;
+      const taSel = inlineTa.value.slice(inlineTa.selectionStart, inlineTa.selectionEnd);
+      inlineTa.blur();
+
+      // 4. Focus inside c (action button) -> Ctrl+A selects c's body only.
+      c.act.focus();
+      await settle();
+      const cEv = new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true });
+      c.act.dispatchEvent(cEv);
+      await settle();
+      const keyC = sel.toString();
+      const keyCPrevented = cEv.defaultPrevented;
+
+      // 5. Link click inside b still fires cleanly.
+      let linkClicks = 0;
+      const link = richMd.querySelector('a');
+      link.addEventListener('click', (e) => { e.preventDefault(); linkClicks++; });
+      link.click();
+
+      // 6. Single-message document: native selectAll excludes standalone header/timestamp/footer.
+      stage.replaceChildren();
+      const solo = mkMsg('Dana', 'Only message');
+      stage.appendChild(solo.host);
+      await settle();
+      const sText = solo.m.querySelector('.imp-message-body p').firstChild;
+      sel.collapse(sText, 1);
+      await settle();
+      document.execCommand('selectAll');
+      await settle();
+      const nativeSolo = sel.toString();
+
+      // 7. Outside selection keeps full-page native selectAll.
+      stage.replaceChildren(top, solo.host, bot);
+      await settle();
+      top.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', button: 0 }));
+      top.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'mouse', button: 0 }));
+      sel.collapse(top.firstChild, 1);
+      await settle();
+      document.execCommand('selectAll');
+      await settle();
+      const outsideAll = sel.toString();
+
+      // 8. Disconnect leaves zero leaked global listeners.
+      stage.replaceChildren();
+      sel.removeAllRanges();
+      await settle();
+      const end = window.__leakSnapshot();
+      return {
+        partial, nativeA, nativeACount, repeatA, nativeB,
+        taPrevented, taSel, keyC, keyCPrevented, linkClicks,
+        nativeSolo, outsideAll, leaked: end.listeners - base.listeners,
+      };
+    })()`);
+    assert.equal(res['partial'], 'Alpha');
+    assert.equal(res['nativeA'], 'Alpha one\n\nAlpha two');
+    assert.ok((res['nativeACount'] as number) <= 3, `unexpected selectionchange count: ${res['nativeACount']}`);
+    assert.equal(res['repeatA'], 'Alpha one\n\nAlpha two');
+    assert.equal(res['nativeB'], 'Beta link body');
+    assert.equal(res['taPrevented'], false);
+    assert.equal(res['taSel'], 'edit me');
+    assert.equal(res['keyCPrevented'], true);
+    assert.equal(res['keyC'], 'Gamma three');
+    assert.equal(res['linkClicks'], 1);
+    assert.equal(res['nativeSolo'], 'Only message');
+    assert.match(String(res['outsideAll']), /Workbench Header[\s\S]*Only message[\s\S]*Workbench Footer/);
+    assert.equal(res['leaked'], 0);
   });
 });

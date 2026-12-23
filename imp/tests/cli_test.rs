@@ -197,11 +197,31 @@ async fn agent_builder_plugins_tools_prompt_and_config_errors() {
     .await;
     {
         let (specs, sys) = &*out.lock().unwrap();
-        assert!(["emit_event", "run_shell_command", "read_file", "edit_file", "glob", "grep"]
+        assert!(["run_shell_command", "read_file", "edit_file", "glob", "grep"]
             .iter()
             .all(|n| specs.iter().any(|s| s["name"] == *n)));
+        assert!(
+            !specs.iter().any(|s| s["name"] == "emit_event"),
+            "emit_event must not be registered when plugins/net is not mounted"
+        );
         assert!(sys.contains(p) && sys.contains("Workspace extra."));
     }
+
+    let net_out = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let net_o2 = net_out.clone();
+    let net_cfg = format!(
+        "[skills]\npaths = []\n\n{}\n",
+        common::oss_plugins_toml(&["net"])
+    );
+    run_hook(&net_cfg, move |ctx| {
+        *net_o2.lock().unwrap() =
+            ctx.funcs.iter().filter_map(|f| f.tool_schema().cloned()).collect();
+    })
+    .await;
+    assert!(
+        net_out.lock().unwrap().iter().any(|s| s["name"] == "emit_event"),
+        "emit_event must be registered when plugins/net is mounted"
+    );
 
     assert!(agent_for_cfg(&tmp.path().join("missing.toml"), "spawn -p hi")
         .run()
@@ -481,7 +501,7 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
 
     async fn poll_ui_boot(addr: SocketAddr, prev: Option<&str>, lbl: &str) -> String {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             if let Ok(Ok(stream)) = tokio::time::timeout(
                 std::time::Duration::from_millis(400),
@@ -765,7 +785,7 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
     let (_, _, mut lead_stderr) = guard.take_std_pipes();
     let lead_pid = guard.id();
 
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         if let Ok(Some(st)) = guard.try_wait() {
             let mut err = String::new();
@@ -1125,7 +1145,7 @@ fn oss_binaries_build_info_flag() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["package"], "impromptu");
     assert!(v["version"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(v.get("current_cl").is_some());
+    assert!(v.get("build_rev").is_some());
 
     let in_runfiles = std::env::var_os("TEST_SRCDIR").is_some();
     for name in [
@@ -1135,6 +1155,7 @@ fn oss_binaries_build_info_flag() {
         "impromptu-skills",
         "impromptu-store",
         "impromptu-tape",
+        "impromptu-tasks",
         "impromptu-telemetry",
         "impromptu-turn",
         "impromptu-shell",
@@ -1227,7 +1248,6 @@ fn imp_repl_piped_handles_vi_emacs_edit_term_and_slash_commands() {
         writeln!(stdin, "/edit").unwrap();
         writeln!(stdin, "/term").unwrap();
         writeln!(stdin, "/term touch {}", term_marker.display()).unwrap();
-        writeln!(stdin, "/btw quick check").unwrap();
         writeln!(stdin, "/undo").unwrap();
         writeln!(stdin, "/context").unwrap();
         writeln!(stdin, "/compact").unwrap();

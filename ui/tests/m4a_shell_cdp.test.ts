@@ -1719,4 +1719,211 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
     assert.equal(r['downExhausted'], 'exhausted');
     assert.deepEqual(cdp.errors, []);
   });
+
+  it('task-58: <imp-shell> + <imp-scroll> rise and settle with mobile keyboard (iOS visualViewport + Android layout resize) with 0 spurious load-more/pin flip/leaks', async () => {
+    await cdp.setViewport(443, 862, { mobile: true });
+    const r = await cdp.eval<Record<string, unknown>>(`(async () => {
+      const st = document.getElementById('stage'); st.replaceChildren();
+      const root = document.documentElement;
+      const realVv = window.visualViewport;
+      const vvListeners = { resize: new Set(), scroll: new Set() };
+      const mockVv = {
+        width: 443, height: 862, offsetTop: 0, offsetLeft: 0, pageTop: 0, pageLeft: 0, scale: 1,
+        addEventListener(t, fn, opts) {
+          vvListeners[t]?.add(fn);
+          opts?.signal?.addEventListener('abort', () => vvListeners[t]?.delete(fn), { once: true });
+        },
+        removeEventListener(t, fn) { vvListeners[t]?.delete(fn); },
+      };
+      const fireVv = () => {
+        for (const fn of [...vvListeners.resize]) fn(new Event('resize'));
+        for (const fn of [...vvListeners.scroll]) fn(new Event('scroll'));
+      };
+      Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => mockVv });
+      root.style.setProperty('--imp-inset-bottom', '34px');
+      try {
+        const sh = document.createElement('imp-shell');
+        const main = document.createElement('main'); main.dataset.slot = 'main';
+        main.style.cssText = 'display:flex;flex-direction:column;block-size:100%;min-block-size:0;';
+        const sc = document.createElement('imp-scroll');
+        sc.pin = 'bottom'; sc.hasMore = true; sc.loadDir = 'start';
+        sc.style.cssText = 'flex:1 1 auto;min-block-size:0;';
+        let loadMoreCalls = 0;
+        const pinEvents = [];
+        sc.onLoadMore = () => { loadMoreCalls++; };
+        sc.addEventListener('imp-pin-change', (e) => pinEvents.push(e.detail.pinned));
+        for (let i = 0; i < 40; i++) {
+          const row = document.createElement('div');
+          row.dataset.key = 'r-' + i;
+          row.style.blockSize = '60px';
+          row.textContent = 'Row ' + i;
+          sc.appendChild(row);
+        }
+        main.appendChild(sc);
+        const bot = document.createElement('footer'); bot.dataset.slot = 'bottombar';
+        const inp = document.createElement('input'); inp.style.blockSize = '40px';
+        bot.appendChild(inp);
+        sh.append(main, bot);
+        st.appendChild(sh);
+        await window.__frames(2);
+        sh.measure();
+        await window.__frames(2);
+
+        const baseCh = sc.clientHeight;
+        const baseBotPad = parseFloat(getComputedStyle(bot).paddingBottom);
+        const dist = () => Math.max(0, sc.scrollHeight - sc.clientHeight - sc.scrollTop);
+
+        // 1. Bottom-pinned through iOS visualViewport shrink + offsetTop=28 -> dismiss.
+        inp.focus();
+        mockVv.offsetTop = 28; mockVv.height = 534; // bottom inset = 300
+        fireVv();
+        await window.__frames(2);
+        const pinnedOpenDist = dist();
+        const pinnedOpenKb = sh.keyboardOpen.value;
+        const pinnedOpenBotBottom = Math.round(bot.getBoundingClientRect().bottom);
+        const pinnedOpenBotPad = parseFloat(getComputedStyle(bot).paddingBottom);
+        const pinnedOpenMainTop = Math.round(main.getBoundingClientRect().top);
+        const pinnedOpenUnread = sc.unreadCount.value;
+        const pinnedPinEvents = pinEvents.length;
+
+        inp.blur();
+        mockVv.offsetTop = 0; mockVv.height = 862;
+        fireVv();
+        await window.__frames(2);
+        const pinnedCloseDist = dist();
+        const restoredBotPad = parseFloat(getComputedStyle(bot).paddingBottom);
+
+        // 2. Near-bottom mid-history (dist ~100px): stays unpinned & restores exact scrollTop.
+        const nearBotStart = Math.max(0, sc.scrollHeight - sc.clientHeight - 100);
+        sc.scrollTop = nearBotStart;
+        await window.__frames(2);
+        pinEvents.length = 0;
+        const nearBotLine = sc.scrollTop + sc.clientHeight;
+        inp.focus();
+        for (const h of [780, 620, 562, 518]) { mockVv.height = h; fireVv(); await window.__frames(1); }
+        await window.__frames(1);
+        const nearBotOpenDrift = Math.abs((sc.scrollTop + sc.clientHeight) - nearBotLine);
+        inp.blur();
+        for (const h of [650, 810, 862]) { mockVv.height = h; fireVv(); await window.__frames(1); }
+        await window.__frames(2);
+        const nearBotCloseDrift = Math.abs(sc.scrollTop - nearBotStart);
+        const nearBotPinEvents = pinEvents.length;
+        const nearBotAtBottom = sc.atBottom.value;
+
+        // 3. Near-top (scrollTop=40 <= LOAD_MORE_THRESHOLD_PX): open & dismiss without triggering loadMore.
+        sc.scrollToOffset(40);
+        await window.__frames(2);
+        loadMoreCalls = 0;
+        inp.focus();
+        mockVv.height = 562; fireVv();
+        await window.__frames(2);
+        const nearTopOpen = sc.scrollTop;
+        const nearTopOpenCh = sc.clientHeight;
+        inp.blur();
+        mockVv.height = 862; fireVv();
+        await window.__frames(2);
+        const nearTopClose = sc.scrollTop;
+        const nearTopLoadMore = loadMoreCalls;
+
+        // 4. Address-bar micro-resize (36px, unfocused): zero jitter.
+        sc.scrollToOffset(500);
+        await window.__frames(2);
+        mockVv.height = 826; fireVv();
+        await window.__frames(2);
+        const microTop = sc.scrollTop;
+        const microCh = sc.clientHeight;
+        mockVv.height = 862; fireVv();
+        await window.__frames(2);
+
+        // 5. Disconnect leaks 0 visualViewport listeners.
+        st.replaceChildren();
+        await window.__frames(1);
+        const leakedVv = vvListeners.resize.size + vvListeners.scroll.size;
+
+        return {
+          baseCh, baseBotPad, pinnedOpenDist, pinnedOpenKb, pinnedOpenBotBottom, pinnedOpenBotPad,
+          pinnedOpenMainTop, pinnedOpenUnread, pinnedPinEvents, pinnedCloseDist, restoredBotPad,
+          nearBotOpenDrift, nearBotCloseDrift, nearBotPinEvents, nearBotAtBottom,
+          nearTopOpenDrift: Math.abs((nearTopOpen + nearTopOpenCh) - (40 + baseCh)),
+          nearTopClose, nearTopLoadMore, microTop, microChDiff: Math.abs(microCh - baseCh), leakedVv,
+        };
+      } finally {
+        root.style.removeProperty('--imp-inset-bottom');
+        Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => realVv });
+      }
+    })()`);
+    assert.equal(r['baseBotPad'], 34);
+    assert.ok((r['pinnedOpenDist'] as number) <= 1, `pinned open dist=${r['pinnedOpenDist']}`);
+    assert.equal(r['pinnedOpenKb'], true);
+    assert.equal(r['pinnedOpenBotBottom'], 562);
+    assert.equal(r['pinnedOpenBotPad'], 0);
+    assert.equal(r['pinnedOpenMainTop'], 28);
+    assert.equal(r['pinnedOpenUnread'], 0);
+    assert.equal(r['pinnedPinEvents'], 0);
+    assert.ok((r['pinnedCloseDist'] as number) <= 1, `pinned close dist=${r['pinnedCloseDist']}`);
+    assert.equal(r['restoredBotPad'], 34);
+    assert.ok((r['nearBotOpenDrift'] as number) <= 1, `near-bottom open drift=${r['nearBotOpenDrift']}`);
+    assert.ok((r['nearBotCloseDrift'] as number) <= 1, `near-bottom close drift=${r['nearBotCloseDrift']}`);
+    assert.equal(r['nearBotPinEvents'], 0);
+    assert.equal(r['nearBotAtBottom'], false);
+    assert.ok((r['nearTopOpenDrift'] as number) <= 1, `near-top open drift=${r['nearTopOpenDrift']}`);
+    assert.ok(Math.abs((r['nearTopClose'] as number) - 40) <= 1, `near-top close=${r['nearTopClose']}`);
+    assert.equal(r['nearTopLoadMore'], 0);
+    assert.equal(r['microTop'], 500);
+    assert.equal(r['microChDiff'], 0);
+    assert.equal(r['leakedVv'], 0);
+
+    // 6. Android Chrome interactive-widget=resizes-content (layout + visualViewport both shrink, 0 double-shrink).
+    await cdp.eval(`(async () => {
+      const st = document.getElementById('stage'); st.replaceChildren();
+      document.documentElement.style.setProperty('--imp-inset-bottom', '24px');
+      const sh = document.createElement('imp-shell'); sh.id = 'andr-sh';
+      const main = document.createElement('main'); main.dataset.slot = 'main';
+      main.style.cssText = 'display:flex;flex-direction:column;block-size:100%;min-block-size:0;';
+      const sc = document.createElement('imp-scroll'); sc.id = 'andr-sc';
+      sc.style.cssText = 'flex:1 1 auto;min-block-size:0;';
+      const box = document.createElement('div'); box.style.blockSize = '2400px';
+      sc.appendChild(box); main.appendChild(sc);
+      const bot = document.createElement('footer'); bot.id = 'andr-bot'; bot.dataset.slot = 'bottombar';
+      const inp = document.createElement('input'); inp.id = 'andr-inp'; inp.style.blockSize = '40px';
+      bot.appendChild(inp); sh.append(main, bot); st.appendChild(sh);
+      await window.__frames(2);
+      sc.scrollTop = 600;
+      await window.__frames(2);
+      window.__andrLine = sc.scrollTop + sc.clientHeight;
+      inp.focus();
+    })()`);
+    await cdp.setViewport(443, 562, { mobile: true });
+    const andrOpen = await cdp.eval<{ kbOpen: boolean; insetKb: string; botBottom: number; botPad: number; drift: number }>(`(async () => {
+      await window.__frames(3);
+      const sh = document.getElementById('andr-sh'), sc = document.getElementById('andr-sc'), bot = document.getElementById('andr-bot');
+      return {
+        kbOpen: sh.keyboardOpen.value,
+        insetKb: sh.style.getPropertyValue('--imp-inset-kb'),
+        botBottom: Math.round(bot.getBoundingClientRect().bottom),
+        botPad: parseFloat(getComputedStyle(bot).paddingBottom),
+        drift: Math.abs((sc.scrollTop + sc.clientHeight) - window.__andrLine),
+      };
+    })()`);
+    assert.equal(andrOpen.kbOpen, true);
+    assert.equal(andrOpen.insetKb, '0px');
+    assert.equal(andrOpen.botBottom, 562);
+    assert.equal(andrOpen.botPad, 0);
+    assert.ok(andrOpen.drift <= 1, `android open drift=${andrOpen.drift}`);
+    await cdp.eval(`document.getElementById('andr-inp').blur()`);
+    await cdp.setViewport(443, 862, { mobile: true });
+    const andrClose = await cdp.eval<{ kbOpen: boolean; top: number; botPad: number }>(`(async () => {
+      await window.__frames(3);
+      const sh = document.getElementById('andr-sh'), sc = document.getElementById('andr-sc'), bot = document.getElementById('andr-bot');
+      const out = { kbOpen: sh.keyboardOpen.value, top: sc.scrollTop, botPad: parseFloat(getComputedStyle(bot).paddingBottom) };
+      document.documentElement.style.removeProperty('--imp-inset-bottom');
+      delete window.__andrLine;
+      document.getElementById('stage').replaceChildren();
+      return out;
+    })()`);
+    assert.equal(andrClose.kbOpen, false);
+    assert.ok(Math.abs(andrClose.top - 600) <= 1, `android close top=${andrClose.top}`);
+    assert.equal(andrClose.botPad, 24);
+    assert.deepEqual(cdp.errors, []);
+  });
 });

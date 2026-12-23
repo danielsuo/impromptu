@@ -1,11 +1,8 @@
 //! Single typed `core::rpc` contract, config/event/payload structs, and collected
 //! [`MethodSpec`] catalog for `plugins/net/` (honoring `verifiers/doctor.sh:1205`).
 
-use crate::placement::{
-    HostEndpoint, HostRoutingPolicy, NetPlaceEmitParams, NetPlaceEmitResult, PlacementSnapshot,
-    WorkspaceLeaseLock,
-};
 use crate::watchdog::{SourceStreamState, WatchdogSnapshot};
+use crate::workspace_lock::WorkspaceLeaseLock;
 pub use impromptu_core::plugin::{
     ConfigReloadParams,
     ConfigReloadResult,
@@ -56,12 +53,8 @@ pub const RPC_NET_RECONCILE: &str = "net/reconcile";
 pub const RPC_NET_HEARTBEAT: &str = "net/heartbeat";
 pub const RPC_NET_EMIT: &str = "net/emit";
 pub const RPC_NET_PROBE: &str = "net/probe";
-pub const RPC_NET_HOST_HEARTBEAT: &str = "net/host_heartbeat";
-pub const RPC_NET_PLACEMENT_POLICY: &str = "net/placement_policy";
-pub const RPC_NET_PLACEMENT_SNAPSHOT: &str = "net/placement_snapshot";
 pub const RPC_NET_WORKSPACE_LOCK: &str = "net/workspace_lock";
 pub const RPC_NET_WORKSPACE_UNLOCK: &str = "net/workspace_unlock";
-pub const RPC_NET_PLACE_EMIT: &str = "net/place_emit";
 
 // ── Null-safe deserialization helpers ────────────────────────────────────────────────────────────
 
@@ -143,7 +136,7 @@ impl NetPluginConfig {
     }
 }
 
-/// Empty parameter object for zero-argument RPCs (`net/watchdog`, `net/placement_snapshot`).
+/// Empty parameter object for zero-argument RPCs (`net/watchdog`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct NetEmptyParams {}
@@ -336,12 +329,8 @@ pub fn net_rpc_methods() -> Vec<MethodSpec> {
         MethodSpec::rpc::<NetHeartbeatParams, NetHeartbeatResult>(RPC_NET_HEARTBEAT),
         MethodSpec::rpc::<NetEmitParams, NetOkResult>(RPC_NET_EMIT),
         MethodSpec::rpc::<NetProbeParams, NetOkResult>(RPC_NET_PROBE),
-        MethodSpec::rpc::<HostEndpoint, HostEndpoint>(RPC_NET_HOST_HEARTBEAT),
-        MethodSpec::rpc::<HostRoutingPolicy, HostRoutingPolicy>(RPC_NET_PLACEMENT_POLICY),
-        MethodSpec::rpc::<Option<NetEmptyParams>, PlacementSnapshot>(RPC_NET_PLACEMENT_SNAPSHOT),
         MethodSpec::rpc::<NetWorkspaceLockParams, WorkspaceLeaseLock>(RPC_NET_WORKSPACE_LOCK),
         MethodSpec::rpc::<NetWorkspaceUnlockParams, NetUnlockResult>(RPC_NET_WORKSPACE_UNLOCK),
-        MethodSpec::rpc::<NetPlaceEmitParams, NetPlaceEmitResult>(RPC_NET_PLACE_EMIT),
     ]
 }
 

@@ -3,20 +3,14 @@
 
 use async_trait::async_trait;
 use impromptu_core::plugin::supervisor::PluginChildHandle;
-use impromptu_core::rpc::RpcError;
-use impromptu_core::CancellationToken;
 use impromptu_core::plugin::{EventParams, ModelDecl, METHOD_EVENT_HANDLE};
-use impromptu_turn::plugin::{
-    rpc_error_to_model,
-    ActiveModelSlot,
-    ExecPlugins,
-    ModelCompleteParams,
-    ModelCompleteResult,
-    ModelRpcError,
-    OopPluginHandle,
-    METHOD_MODEL_COMPLETE,
-};
+use impromptu_core::rpc::RpcError;
 use impromptu_core::rpc::RpcPeer;
+use impromptu_core::CancellationToken;
+use impromptu_turn::plugin::{
+    rpc_error_to_model, ActiveModelSlot, ExecPlugins, ModelCompleteParams, ModelCompleteResult,
+    ModelRpcError, OopPluginHandle, METHOD_MODEL_COMPLETE,
+};
 use impromptu_turn::{glob_match, ChunkSink, Message, Model, ModelReply, StreamChunk};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -83,6 +77,7 @@ impl PluginModel {
         model: &str,
         messages: &[Message],
         tools: &[Value],
+        effort: Option<impromptu_turn::ReasoningEffort>,
         cancel: Option<&CancellationToken>,
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, RpcError> {
@@ -91,6 +86,7 @@ impl PluginModel {
             messages: messages.to_vec(),
             tool_specs: tools.to_vec(),
             stream: self.stream,
+            effort,
         };
         self.handle
             .request_stream::<ModelCompleteParams, StreamChunk, ModelCompleteResult, _>(
@@ -110,7 +106,7 @@ impl PluginModel {
         tools: &[Value],
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, (String, Option<ModelReply>)> {
-        self.request_complete_raw(&self.model_name, messages, tools, None, on_chunk)
+        self.request_complete_raw(&self.model_name, messages, tools, None, None, on_chunk)
             .await
             .map_err(rpc_error_to_model)
     }
@@ -132,7 +128,19 @@ impl PluginModel {
         cancel: Option<&CancellationToken>,
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, ModelRpcError> {
-        self.request_complete_raw(model, messages, tools, cancel, on_chunk)
+        self.complete_typed_with_effort(model, messages, tools, None, cancel, on_chunk).await
+    }
+
+    pub async fn complete_typed_with_effort(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[Value],
+        effort: Option<impromptu_turn::ReasoningEffort>,
+        cancel: Option<&CancellationToken>,
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, ModelRpcError> {
+        self.request_complete_raw(model, messages, tools, effort, cancel, on_chunk)
             .await
             .map_err(ModelRpcError::from_rpc_error)
     }
@@ -156,9 +164,27 @@ impl Model for PluginModel {
         cancel: CancellationToken,
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, String> {
-        self.request_complete_raw(&self.model_name, messages, tools, Some(&cancel), on_chunk)
-            .await
-            .map_err(|e| rpc_error_to_model(e).0)
+        self.complete_with_effort(messages, tools, None, cancel, on_chunk).await
+    }
+
+    async fn complete_with_effort(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        effort: Option<impromptu_turn::ReasoningEffort>,
+        cancel: CancellationToken,
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
+        self.request_complete_raw(
+            &self.model_name,
+            messages,
+            tools,
+            effort,
+            Some(&cancel),
+            on_chunk,
+        )
+        .await
+        .map_err(|e| rpc_error_to_model(e).0)
     }
 
     fn model_id(&self) -> Option<String> {
@@ -297,6 +323,66 @@ impl OopModelRouter {
             let _ = peer.call(METHOD_EVENT_HANDLE, v, Some(Duration::from_secs(10)), None).await;
         }
     }
+
+    /// Completes a single-shot request for an explicit `spec` (without mutating `active_model`).
+    pub async fn complete_for_spec(
+        &self,
+        spec: Option<&str>,
+        messages: &[Message],
+        tools: &[Value],
+        cancel: CancellationToken,
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<(String, String, ModelReply), String> {
+        self.complete_for_spec_with_effort(spec, messages, tools, None, cancel, on_chunk).await
+    }
+
+    /// Effort-aware variant of [`Self::complete_for_spec`].
+    pub async fn complete_for_spec_with_effort(
+        &self,
+        spec: Option<&str>,
+        messages: &[Message],
+        tools: &[Value],
+        effort: Option<impromptu_turn::ReasoningEffort>,
+        cancel: CancellationToken,
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<(String, String, ModelReply), String> {
+        let Some((provider, pm)) = self.pick(spec) else {
+            return Err("no OOP model provider matched".into());
+        };
+        let provider_name = provider.to_string();
+        let target = spec.unwrap_or(pm.model_name()).to_string();
+        match pm
+            .complete_typed_with_effort(&target, messages, tools, effort, Some(&cancel), on_chunk)
+            .await
+        {
+            Ok(mut reply) => {
+                let mut delta_meta = serde_json::Map::new();
+                for k in &self.strip_meta_keys {
+                    if let Some(v) = reply.meta.remove(k) {
+                        delta_meta.insert(k.clone(), v);
+                    }
+                }
+                if !delta_meta.is_empty() {
+                    self.dispatch_catalog_delta(json!({
+                        "provider": provider_name,
+                        "target": target,
+                        "meta": Value::Object(delta_meta),
+                    }))
+                    .await;
+                }
+                Ok((provider_name, target, reply))
+            }
+            Err(err) => {
+                self.dispatch_catalog_delta(json!({
+                    "provider": provider_name,
+                    "target": target,
+                    "error": err,
+                }))
+                .await;
+                Err(err.message)
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -307,7 +393,7 @@ impl Model for OopModelRouter {
         tools: &[Value],
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, String> {
-        self.complete_cancellable(messages, tools, CancellationToken::new(), on_chunk).await
+        self.complete_with_effort(messages, tools, None, CancellationToken::new(), on_chunk).await
     }
 
     async fn complete_cancellable(
@@ -317,40 +403,22 @@ impl Model for OopModelRouter {
         cancel: CancellationToken,
         on_chunk: ChunkSink<'_>,
     ) -> Result<ModelReply, String> {
+        self.complete_with_effort(messages, tools, None, cancel, on_chunk).await
+    }
+
+    async fn complete_with_effort(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        effort: Option<impromptu_turn::ReasoningEffort>,
+        cancel: CancellationToken,
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
         let active = self.active_model.as_ref().and_then(ActiveModelSlot::get);
         let spec = active.as_deref().or(self.default_model.as_deref());
-        let Some((provider, pm)) = self.pick(spec) else {
-            return Err("no OOP model provider matched".into());
-        };
-        let target = spec.unwrap_or(pm.model_name()).to_string();
-        match pm.complete_typed_with(&target, messages, tools, Some(&cancel), on_chunk).await {
-            Ok(mut reply) => {
-                let mut delta_meta = serde_json::Map::new();
-                for k in &self.strip_meta_keys {
-                    if let Some(v) = reply.meta.remove(k) {
-                        delta_meta.insert(k.clone(), v);
-                    }
-                }
-                if !delta_meta.is_empty() {
-                    self.dispatch_catalog_delta(json!({
-                        "provider": provider,
-                        "target": target,
-                        "meta": Value::Object(delta_meta),
-                    }))
-                    .await;
-                }
-                Ok(reply)
-            }
-            Err(err) => {
-                self.dispatch_catalog_delta(json!({
-                    "provider": provider,
-                    "target": target,
-                    "error": err,
-                }))
-                .await;
-                Err(err.message)
-            }
-        }
+        self.complete_for_spec_with_effort(spec, messages, tools, effort, cancel, on_chunk)
+            .await
+            .map(|(_, _, reply)| reply)
     }
 
     fn model_id(&self) -> Option<String> {

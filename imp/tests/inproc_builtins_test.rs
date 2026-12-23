@@ -5,8 +5,10 @@
 use agent_test_common::{copy_executable, find_runfile, retry_etxtbsy, write_executable};
 use impromptu::{register_oss_builtins, OSS_BUILTIN_PLUGIN_NAMES};
 use impromptu_core::plugin::lookup_builtin_plugin;
-use impromptu_feedback::{promoted_task_id_for_feedback, FEEDBACK_NODE_KIND};
-use impromptu_store::{Caller, Handle, NodePutReq, RpcStoreOpener, StoreOpener, StoreTarget};
+use impromptu_feedback::FEEDBACK_NODE_KIND;
+use impromptu_store::{
+    Caller, CommitOp, Handle, NodePutReq, Precondition, RpcStoreOpener, StoreOpener, StoreTarget,
+};
 use impromptu_turn::plugin::ExecPlugins;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,9 +81,9 @@ done
 }
 
 #[tokio::test] // allow_core_test
-async fn all_20_oss_builtins_registered_and_spawn_in_process_without_child_pids() {
+async fn all_23_oss_builtins_registered_and_spawn_in_process_without_child_pids() {
     register_oss_builtins();
-    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 20);
+    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 23);
     for &name in OSS_BUILTIN_PLUGIN_NAMES {
         let entry = lookup_builtin_plugin(name)
             .unwrap_or_else(|| panic!("missing registered OSS built-in plugin `{name}`"));
@@ -144,17 +146,22 @@ async fn all_20_oss_builtins_registered_and_spawn_in_process_without_child_pids(
     );
     agent_exec.shutdown().await;
 
-    // 2. Store-scoped built-ins (`rbac`, `swarm`, `feedback`, `flywheel`) also resolve & prepare in-process.
+    // 2. Store-scoped built-ins (`rbac`, `swarm`, `tasks`, `flywheel`) resolve & prepare in-process
+    //    (`feedback` is purely agent-scoped after deleting `FeedbackFlywheel`).
     let mut store_exec = ExecPlugins::from_store_config_with_roots(Some(&cfg_path), &[])
         .expect("load store-scoped built-ins")
         .with_extra_env(extra_env);
     let store_names: BTreeSet<String> = store_exec.specs().iter().map(|s| s.name.clone()).collect();
-    for expected in ["rbac", "swarm", "feedback", "flywheel"] {
+    for expected in ["rbac", "swarm", "tasks", "flywheel"] {
         assert!(
             store_names.contains(expected),
             "missing store-scoped built-in `{expected}` in {store_names:?}"
         );
     }
+    assert!(
+        !store_names.contains("feedback"),
+        "`feedback` must not register store-scoped hooks: {store_names:?}"
+    );
     store_exec.prepare().await.expect("prepare store-scoped OSS built-ins in-process");
     for name in &store_names {
         assert_eq!(
@@ -231,6 +238,10 @@ protected_kinds = ["vault"]
 enabled = true
 grant_manifest = true
 
+[plugins.tasks]
+enabled = true
+grant_manifest = true
+
 [plugins.feedback]
 enabled = true
 grant_manifest = true
@@ -256,9 +267,8 @@ grant_manifest = true
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let daemon = KillOnDrop(
-        retry_etxtbsy(|| cmd.spawn()).expect("spawn isolated `imp store --listen`"),
-    );
+    let daemon =
+        KillOnDrop(retry_etxtbsy(|| cmd.spawn()).expect("spawn isolated `imp store --listen`"));
     let daemon_pid = daemon.0.id();
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -334,7 +344,51 @@ grant_manifest = true
             .expect_err("in-process swarm task_dag must veto self-dependency");
         assert!(!cycle_err.is_empty());
 
-        // 3. `feedback` store.commit.after flywheel: open feedback auto-promotes to a P0 task.
+        // 2b. `tasks` M1.3 `task_dag` is active by default: bare `depends_on` without
+        //     `tasks:dag_epoch` is vetoed, and bumping `tasks:dag_epoch` atomically succeeds.
+        for id in ["t1", "t2"] {
+            store
+                .node_put(
+                    &owner,
+                    NodePutReq {
+                        id: Some(id.into()),
+                        tags: vec!["task".into(), "status:todo".into()],
+                        body: json!({"title": id}),
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+        }
+        let bare_err = store
+            .edge_put_kind(&owner, "t2", &Handle::Node("t1".into()), "depends_on")
+            .expect_err("M1.3 tasks task_dag must veto bare depends_on without tasks:dag_epoch");
+        assert!(
+            bare_err.contains("tasks:dag_epoch"),
+            "unexpected bare depends_on error: {bare_err}"
+        );
+        store
+            .commit_as(
+                &owner,
+                &[Precondition::NodeVersion { id: "tasks:dag_epoch".into(), expected: 0 }],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("tasks:dag_epoch".into()),
+                        tags: vec!["state".into()],
+                        owner: owner.principal.clone(),
+                        body: json!({"epoch": 1}),
+                    },
+                    CommitOp::PutEdge {
+                        actor: owner.principal.clone(),
+                        src: "t2".into(),
+                        dst: Handle::Node("t1".into()),
+                        kind: Some("depends_on".into()),
+                    },
+                ],
+            )
+            .expect("depends_on with tasks:dag_epoch bump must succeed");
+
+        // 3. Open feedback persists cleanly without auto-spawning duplicate `task-fb-*` tasks
+        //    (task promotion is owned exclusively by `plugins/flywheel`).
         let fb = store
             .node_put(
                 &owner,
@@ -350,18 +404,9 @@ grant_manifest = true
                 },
             )
             .unwrap();
-        let task_id = promoted_task_id_for_feedback(&fb.id);
-        let wait_until = Instant::now() + Duration::from_secs(10);
-        let mut promoted = None;
-        while Instant::now() < wait_until {
-            if let Some(node) = store.node_get(&task_id).unwrap() {
-                promoted = Some(node);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let task = promoted.expect("in-process feedback_flywheel must promote feedback to P0 task");
-        assert_eq!(task.body["priority"], json!(0));
+        let persisted = store.node_get(&fb.id).unwrap().expect("feedback node must persist");
+        assert!(persisted.tags.iter().any(|t| t == "status:open"));
+        assert!(store.node_get(&format!("task-fb-{}", fb.id)).unwrap().is_none());
     })
     .await
     .unwrap();
@@ -474,4 +519,200 @@ async fn third_party_external_oop_plugin_and_explicit_cmd_override_spawn_child_p
     assert!(root_exec.plugin_pid("fs").is_some());
     root_exec.shutdown().await;
     assert!(root_marker.is_file());
+}
+
+#[tokio::test] // allow_core_test
+async fn profile_oss_builtins_inproc_duplex_startup_and_rpc_roundtrip() {
+    register_oss_builtins();
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let cfg_path = tmp.path().join("all_builtins.toml");
+    let mut cfg = String::from("[plugins]\npaths = []\n");
+    for &name in OSS_BUILTIN_PLUGIN_NAMES {
+        cfg.push_str(&format!("\n[plugins.{name}]\nenabled = true\ngrant_manifest = true\n"));
+    }
+    fs::write(&cfg_path, cfg).unwrap();
+
+    let sample = tmp.path().join("bench_sample.txt");
+    fs::write(&sample, "hello-duplex-bench\n").unwrap();
+    let sample_path = sample.to_string_lossy().into_owned();
+
+    let mut extra_env = BTreeMap::new();
+    extra_env.insert("IMP_STATE_DIR".into(), state_dir.to_string_lossy().into_owned());
+    extra_env.insert("IMP_CONFIG_PATH".into(), cfg_path.to_string_lossy().into_owned());
+
+    let mut prepare_ms = Vec::new();
+    let mut rpc_ms = Vec::new();
+    let mut shutdown_ms = Vec::new();
+    for _ in 0..3 {
+        let mut exec = ExecPlugins::load_from_config(Some(&cfg_path))
+            .unwrap()
+            .with_extra_env(extra_env.clone());
+        let t_prep = Instant::now();
+        exec.prepare().await.unwrap();
+        prepare_ms.push(t_prep.elapsed().as_secs_f64() * 1000.0);
+
+        let fs_proxy = exec.plugin_proxy("fs").unwrap();
+        let t_rpc = Instant::now();
+        for _ in 0..100 {
+            let out = fs_proxy
+                .call_tool("read_file", json!({ "file_path": &sample_path }), 1, false, None)
+                .await
+                .unwrap();
+            assert!(out.value.to_string().contains("hello-duplex-bench"));
+        }
+        rpc_ms.push(t_rpc.elapsed().as_secs_f64() * 1000.0);
+
+        let t_down = Instant::now();
+        exec.shutdown().await;
+        shutdown_ms.push(t_down.elapsed().as_secs_f64() * 1000.0);
+    }
+    prepare_ms.sort_by(f64::total_cmp);
+    rpc_ms.sort_by(f64::total_cmp);
+    shutdown_ms.sort_by(f64::total_cmp);
+    println!(
+        "[perf:builtins] plugins={} prepare_median_ms={:.2} rpc_100x_median_ms={:.2} ({:.1} us/rpc) shutdown_median_ms={:.2}",
+        OSS_BUILTIN_PLUGIN_NAMES.len(),
+        prepare_ms[1],
+        rpc_ms[1],
+        (rpc_ms[1] * 1000.0) / 100.0,
+        shutdown_ms[1]
+    );
+}
+
+#[tokio::test] // allow_core_test
+async fn default_oss_tool_diet_prunes_schema_bytes_and_preserves_deterministic_prefix() {
+    use impromptu_core::{Context, EventQueue};
+    use impromptu_services::{ContextPolicyExt, ToolPolicy};
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, ToolCall, Turn};
+
+    register_oss_builtins();
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let cfg_path = tmp.path().join("default_diet.toml");
+    let mut cfg = String::from("[plugins]\npaths = []\n");
+    for &name in OSS_BUILTIN_PLUGIN_NAMES {
+        cfg.push_str(&format!("\n[plugins.{name}]\nenabled = true\ngrant_manifest = true\n"));
+    }
+    fs::write(&cfg_path, cfg).unwrap();
+
+    let mut extra_env = BTreeMap::new();
+    extra_env.insert("IMP_STATE_DIR".into(), state_dir.to_string_lossy().into_owned());
+    extra_env.insert("IMP_CONFIG_PATH".into(), cfg_path.to_string_lossy().into_owned());
+
+    let mut exec_all = ExecPlugins::load_with_roots(Some(&cfg_path), &[])
+        .unwrap()
+        .with_extra_env(extra_env.clone());
+    exec_all.prepare().await.unwrap();
+
+    // Baseline: all authorized default OSS tools without deferral (`defer_tools = []`).
+    let mut ctx_all = Context::default()
+        .with_tool_policy(ToolPolicy::default().with_defer_tools(std::iter::empty::<&str>()));
+    ctx_all.install(&Turn::default()).unwrap();
+    ctx_all.install(&exec_all).unwrap();
+    let bt_all = ctx_all.base_tool_specs();
+    ctx_all.update_turn_state(|s| s.tool_specs = bt_all);
+    ctx_all.apply_tool_policy_now();
+    let all_specs = ctx_all.turn_state().tool_specs;
+    let all_bytes = serde_json::to_vec(&all_specs).unwrap().len();
+    let all_names: Vec<String> =
+        all_specs.iter().filter_map(|s| s["name"].as_str().map(str::to_string)).collect();
+    exec_all.shutdown().await;
+
+    // Default diet: `ToolPolicy::default()` defers secondary tools while keeping `codemode` active.
+    let mut exec =
+        ExecPlugins::load_with_roots(Some(&cfg_path), &[]).unwrap().with_extra_env(extra_env);
+    exec.prepare().await.unwrap();
+    let mut ctx_diet = Context::default().with_tool_policy(ToolPolicy::default());
+    ctx_diet.install(&Turn::default()).unwrap();
+    ctx_diet.install(&exec).unwrap();
+    let bt_diet = ctx_diet.base_tool_specs();
+    ctx_diet.update_turn_state(|s| s.tool_specs = bt_diet);
+    ctx_diet.apply_tool_policy_now();
+    let diet_specs = ctx_diet.turn_state().tool_specs;
+    let diet_bytes = serde_json::to_vec(&diet_specs).unwrap().len();
+    let diet_names: Vec<String> =
+        diet_specs.iter().filter_map(|s| s["name"].as_str().map(str::to_string)).collect();
+
+    println!(
+        "[diet:oss] all_tools={} all_bytes={} visible_tools={} visible_bytes={} reduction_pct={:.1}% visible={diet_names:?}",
+        all_names.len(),
+        all_bytes,
+        diet_names.len(),
+        diet_bytes,
+        (1.0 - (diet_bytes as f64 / all_bytes as f64)) * 100.0
+    );
+
+    assert!(
+        all_names.len() >= 35,
+        "expected full default OSS tool surface, got {}: {all_names:?}",
+        all_names.len()
+    );
+    assert!(
+        diet_names.len() <= 20,
+        "expected <= 20 hot default OSS tools, got {}: {diet_names:?}",
+        diet_names.len()
+    );
+    assert!(
+        diet_bytes * 2 <= all_bytes,
+        "expected >=50% schema byte reduction ({diet_bytes} vs {all_bytes})"
+    );
+    assert!(
+        diet_names.iter().any(|n| n == "tool_search")
+            && diet_names.iter().any(|n| n == "tool_execute")
+    );
+
+    let mut sorted = diet_names.clone();
+    sorted.sort();
+    assert_eq!(diet_names, sorted, "tool_specs must stay strictly BTreeMap-sorted");
+
+    // Prefix stability across codemode `tool_search` + `tool_execute` discovery & execution.
+    let before_json = serde_json::to_string(&ctx_diet.turn_state().tool_specs).unwrap();
+    let q = EventQueue::default();
+    let stop = ctx_diet.cancel.clone();
+    let search_out = ctx_diet
+        .invoke_tool_checked(
+            ToolCall {
+                id: "ts-1".into(),
+                name: "tool_search".into(),
+                args: json!({ "query": "fs_list_watches" }),
+                signature: None,
+            },
+            1,
+            0,
+            &q,
+            &stop,
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(search_out.contains("fs_list_watches"), "got: {search_out}");
+    let exec_out = ctx_diet
+        .invoke_tool_checked(
+            ToolCall {
+                id: "te-1".into(),
+                name: "tool_execute".into(),
+                args: json!({ "code": "return call('fs_list_watches', {});" }),
+                signature: None,
+            },
+            2,
+            0,
+            &q,
+            &stop,
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(exec_out.contains("watches"), "got: {exec_out}");
+    let after_json = serde_json::to_string(&ctx_diet.turn_state().tool_specs).unwrap();
+    assert_eq!(
+        before_json, after_json,
+        "codemode discovery/execution must never mutate top-level tool_specs prefix"
+    );
+
+    exec.shutdown().await;
 }

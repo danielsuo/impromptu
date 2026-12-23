@@ -1,50 +1,74 @@
 //! Non-native telemetry runtime (`Console`, `Telemetry`, `JsonlOutput`), typed [`usage`] tracking,
 //! `stats()` summary, and `impromptu-telemetry` NDJSON plugin runner.
 
-pub mod backfill;
 pub mod contract;
+pub mod events;
 pub mod ingest;
 pub mod query;
+pub mod quota_types;
 pub mod rollups;
+pub mod rollups_store;
 pub mod usage;
-pub mod usage_store;
+pub mod usage_cursors;
+pub mod usage_events_store;
 pub mod views;
 
 use chrono::Utc;
 use contract::{
-    declared_callbacks, parse_null_default, usage_table_decl, TelemetryIoStdoutPayload,
-    TelemetryJsonlEvent, TelemetryPluginConfig, CONFIG_SECTION, EVENT_APP_SHUTDOWN,
-    EVENT_IO_STDOUT, EVENT_MODEL_CHUNK, EVENT_MODEL_ERROR, EVENT_MODEL_THOUGHT, EVENT_STEP_DONE,
-    EVENT_TOOL_DONE, EVENT_TURN_DENIED, EVENT_TURN_DONE, EVENT_TURN_START, PLUGIN_NAME,
-    PLUGIN_VERSION, TABLE_MODELS, TABLE_USAGE,
+    declared_callbacks, declared_tables, parse_null_default, IngestQuotaParams, IngestQuotaResult,
+    IngestUsageParams, IngestUsageResult, TelemetryIoStdoutPayload, TelemetryJsonlEvent,
+    TelemetryPluginConfig, CONFIG_SECTION, EVENT_APP_SHUTDOWN, EVENT_APP_START, EVENT_IO_STDOUT,
+    EVENT_MODEL_CHUNK, EVENT_MODEL_ERROR, EVENT_MODEL_THOUGHT, EVENT_STEP_DONE, EVENT_TOOL_DONE,
+    EVENT_TURN_DENIED, EVENT_TURN_DONE, EVENT_TURN_START, METHOD_TELEMETRY_INGEST_QUOTA,
+    METHOD_TELEMETRY_INGEST_USAGE, PLUGIN_NAME, PLUGIN_VERSION, TABLE_MODELS, TABLE_QUOTA_PROFILES,
+    TABLE_QUOTA_SNAPSHOTS, TABLE_USAGE_EVENTS, TABLE_USAGE_SOURCE_CURSORS,
+};
+pub use events::{
+    harness_transcript_event_id, live_turn_event_id, provider_sync_event_id, CallOutcome,
+    CapabilityValue, ContextTier, CostAccounting, DerivationKind, GuardrailAxis, GuardrailAxisKind,
+    GuardrailCompleteness, ModalityTokens, ModelTargetRef, ObservationProvenance, OverflowPolicy,
+    PoolHealthSignals, QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaSnapshot, RateAxisLimit,
+    RateLimitSource, SharingScope, SourceKind, TokenUsage, UnavailableReason, UnmeteredReason,
+    UsageEvent, WeightedUnits,
 };
 use impromptu_core::config::{opt_trimmed, resolve_path, state_dir, try_load_config_section};
-use impromptu_core::redact::{redact_json, redact_secrets};
 use impromptu_core::lock_or_recover;
 use impromptu_core::plugin::{EmitMsg, EventParams, PluginPeerSlot};
-use impromptu_turn::plugin::{EventHandleResult, PluginBuilder};
-use impromptu_store::rpc::{
-    StoreTableFormat, StoreTableGetParams, StoreTablePutParams, METHOD_STORE_TABLE_GET,
-    METHOD_STORE_TABLE_PUT,
-};
+use impromptu_core::redact::{redact_json, redact_secrets};
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use impromptu_store::rpc::{
+    StoreTableDeleteParams, StoreTableFormat, StoreTableGetParams, StoreTablePutParams,
+    StoreTableQueryParams, METHOD_STORE_TABLE_DELETE, METHOD_STORE_TABLE_GET,
+    METHOD_STORE_TABLE_PUT, METHOD_STORE_TABLE_QUERY,
+};
+use impromptu_store::{open_store_path, Caller};
+use impromptu_turn::plugin::{EventHandleResult, PluginBuilder};
+pub use impromptu_turn::TokenJob;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, oneshot};
 pub use usage::{
     reply_usage, set_reply_usage, usage_from_map, usage_from_value, write_usage_meta, CostSnapshot,
     CostSource, Usage, UsageAccumulator,
 };
-pub use usage_store::{
-    append_usage_batch, append_usage_record, build_step_usage_record, ensure_usage_tables,
-    migrate_legacy_usage_from_primary, prune_usage_records, query_usage_window, telemetry_store,
-    UsageQuery, UsageRecord, MAX_USAGE_QUERY_LIMIT,
+pub use usage_cursors::{
+    cursor_key, cursor_matches_file_stat, cursor_matches_stat, cursor_overlaps_minutes,
+    ensure_usage_cursor_table, file_stat, file_stat_full, load_usage_cursors,
+    migrate_legacy_usage_cursors_from_primary, safe_tail_seek_offset, FileStat, UsageSourceCursor,
+};
+pub use usage_events_store::{
+    agent_model_from_row, build_live_usage_event, ensure_usage_events_tables,
+    ensure_usage_events_tables as ensure_telemetry_tables, ingest_quota, ingest_usage,
+    migrate_legacy_usage_to_events, prune_usage_events, query_quota_profiles,
+    query_quota_snapshots, query_usage_events, query_usage_events_filtered, read_str_step,
+    telemetry_store, IngestQuotaStats, IngestUsageStats, LiveEventContext, QuotaProfileRecord,
+    QuotaSnapshotRecord, UsageEventQuery, UsageEventRecord, MAX_USAGE_QUERY_LIMIT,
 };
 pub const TELEMETRY_DB_FILENAME: &str = "telemetry.db";
 
@@ -53,19 +77,31 @@ pub fn telemetry_db_path_for_store(store_path: &Path) -> PathBuf {
     impromptu_core::config::sibling_db_path_for_store(store_path, TELEMETRY_DB_FILENAME)
 }
 
-pub use backfill::{
-    backfill_usage_to_store, backfill_usage_to_store_with_models, cursor_path,
-    load_backfill_cursor, save_backfill_cursor, BackfillModelMeta,
-};
 pub use query::{ModelMetaLookup, UsageGroupBy};
+pub use quota_types::{
+    compute_errors_429_cap, slot_windows_serde, BudgetRule, BudgetUnit, ContextSummary,
+    CostSummary, LatencyStats, QuotaCardState, QuotaCardView, QuotaLedger, QuotaUsageResponse,
+    QuotaWindow, RequestSummary, ResetKind, RollingBudget, SummaryReport, TokenSummary, UsageRow,
+    DEFAULT_USAGE_WINDOW_MS,
+};
 pub use rollups::{
     build_slot_and_endpoint_rollups, build_slot_and_endpoint_rollups_with_buckets,
     project_quota_bucket_rollups, RollupBundle, COARSE_QUOTA_STALE_AFTER_MS,
     DEFAULT_QUOTA_STALE_AFTER_MS,
 };
+pub use rollups_store::{
+    build_rollup_commit_ops, ensure_usage_rollup_tables, hist_bin_index, hist_merge,
+    hist_percentile_u64, latency_stats_from_hist, prune_usage_rollups, query_rollup_tier_rows,
+    query_rollup_tier_rows_versioned, rebuild_usage_rollups_from_events,
+    rollup_backfill_pending_frontier, rollup_backfill_step, rollup_backfill_step_paced,
+    RollupBackfillStep, RollupTier, UsageRollup1dRecord, UsageRollup1hRecord, UsageRollup1mRecord,
+    UsageRollupRow, CONTEXT_IN_HIST_EDGES, HIST_BINS, LATENCY_HIST_EDGES, ROLLUP_1H_RETENTION_MS,
+    ROLLUP_1M_RETENTION_MS,
+};
+pub use usage_events_store::USAGE_EVENT_RETENTION_MS;
 pub use views::{
-    agent_effective_model, agent_model_map, live_store_agent_working, summarize_store_usage,
-    QuotaWindow, StoreUsageQuery, StoreUsageReport,
+    agent_effective_model, agent_model_map, live_store_agent_working, query_usage_events_by_filter,
+    query_usage_series, query_usage_summary, UsageEventsFilter, UsageQuery, UsageReport,
 };
 
 #[derive(Debug, Default)]
@@ -100,15 +136,21 @@ impl Console {
                 if !self.thought.trim().is_empty() {
                     let s = p["step"].as_u64().unwrap_or(0);
                     let taken = std::mem::take(&mut self.thought);
-                    out.push((format!("[{}] #{turn}.{s} thought: {}", self.prefix, clip(&taken)), true));
+                    out.push((
+                        format!("[{}] #{turn}.{s} thought: {}", self.prefix, clip(&taken)),
+                        true,
+                    ));
                 }
-                if let (true, Some(ft)) = (
-                    kind == EVENT_TURN_DONE,
-                    p["final_text"].as_str().filter(|s| !s.is_empty()),
-                ) {
+                if let (true, Some(ft)) =
+                    (kind == EVENT_TURN_DONE, p["final_text"].as_str().filter(|s| !s.is_empty()))
+                {
                     let red = redact_secrets(ft);
                     out.push((
-                        format!("[{}] #{turn}: {}", self.prefix, clip(red.lines().next().unwrap_or(""))),
+                        format!(
+                            "[{}] #{turn}: {}",
+                            self.prefix,
+                            clip(red.lines().next().unwrap_or(""))
+                        ),
                         true,
                     ));
                 }
@@ -117,7 +159,11 @@ impl Console {
                 let s = p["event"]["payload"]["text"].as_str().or(p["user_input"].as_str());
                 let red = s.map(redact_secrets);
                 out.push((
-                    format!("[{}] {}", self.prefix, red.as_deref().unwrap_or("").lines().next().unwrap_or("")),
+                    format!(
+                        "[{}] {}",
+                        self.prefix,
+                        red.as_deref().unwrap_or("").lines().next().unwrap_or("")
+                    ),
                     true,
                 ));
             }
@@ -131,6 +177,15 @@ pub struct Telemetry {
     file: File,
     usage: Arc<Mutex<UsageAccumulator>>,
     env: BTreeMap<String, String>,
+    default_agent: Option<String>,
+    default_prefix: Option<String>,
+    trace_id: Option<String>,
+}
+
+fn clean_agent_name(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let t = t.strip_prefix("agent:").unwrap_or(t).trim();
+    (!t.is_empty()).then(|| t.to_string())
 }
 
 impl Telemetry {
@@ -140,7 +195,15 @@ impl Telemetry {
             file: OpenOptions::new().create(true).append(true).open(path)?,
             usage: Arc::new(Mutex::new(UsageAccumulator::default())),
             env: BTreeMap::new(),
+            default_agent: None,
+            default_prefix: None,
+            trace_id: None,
         })
+    }
+
+    pub fn with_trace_id(mut self, trace_id: Option<String>) -> Self {
+        self.trace_id = trace_id.and_then(|s| opt_trimmed(Some(&s)));
+        self
     }
 
     pub fn usage_handle(&self) -> Arc<Mutex<UsageAccumulator>> {
@@ -154,6 +217,7 @@ impl Telemetry {
                 | EVENT_STEP_DONE
                 | EVENT_TOOL_DONE
                 | EVENT_TURN_DONE
+                | "model.judge.completed"
                 | "trace.quota_cooldown"
         ) {
             return;
@@ -172,12 +236,23 @@ impl Telemetry {
             let _ = usage.finish_turn();
         }
         drop(usage);
+        let is_specific = |name: &String| self.default_prefix.as_deref() != Some(name.as_str());
+        let env_agent = |key: &str| {
+            impromptu_core::plugin::env_or_process(&self.env, key)
+                .and_then(|s| clean_agent_name(&s))
+        };
         let agent_fallback = || {
-            impromptu_core::plugin::env_or_process(&self.env, "IMP_AGENT_ID")
-                .or_else(|| impromptu_core::plugin::env_or_process(&self.env, "SWARM_AGENT_ID"))
-                .or_else(|| impromptu_core::plugin::env_or_process(&self.env, "IMP_PRINCIPAL"))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let candidates = [
+                env_agent("IMP_AGENT_ID"),
+                env_agent("SWARM_AGENT_ID"),
+                env_agent("IMP_PRINCIPAL"),
+            ];
+            candidates
+                .iter()
+                .flatten()
+                .find(|c| is_specific(c))
+                .cloned()
+                .or_else(|| candidates.into_iter().flatten().next())
         };
         let model_fallback = || {
             impromptu_core::plugin::env_or_process(&self.env, "IMP_MODEL")
@@ -185,20 +260,23 @@ impl Telemetry {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
-        let agent_val = p["agent"].as_str().map(str::to_string).or_else(agent_fallback);
+        let payload_agent_id = p["agent_id"].as_str().and_then(clean_agent_name);
+        let payload_agent = p["agent"].as_str().and_then(clean_agent_name);
+        let agent_val = payload_agent_id
+            .or_else(|| payload_agent.clone().filter(is_specific))
+            .or_else(|| self.default_agent.clone().filter(is_specific))
+            .or_else(agent_fallback)
+            .or_else(|| self.default_agent.clone())
+            .or(payload_agent);
         let model_val = p["model"]
             .as_str()
             .or_else(|| p["reply"]["model"].as_str())
             .map(str::to_string)
             .or_else(model_fallback);
-        let provider_val = p["provider"]
-            .as_str()
-            .or_else(|| p["reply"]["provider"].as_str())
-            .map(str::to_string);
-        let endpoint_val = p["endpoint"]
-            .as_str()
-            .or_else(|| p["reply"]["endpoint"].as_str())
-            .map(str::to_string);
+        let provider_val =
+            p["provider"].as_str().or_else(|| p["reply"]["provider"].as_str()).map(str::to_string);
+        let endpoint_val =
+            p["endpoint"].as_str().or_else(|| p["reply"]["endpoint"].as_str()).map(str::to_string);
         let (out_kind, mut row) = match kind {
             EVENT_STEP_DONE if p["error"].is_string() => (
                 EVENT_MODEL_ERROR,
@@ -220,6 +298,7 @@ impl Telemetry {
                     "tokens_cached": p["tokens_cached"],
                     "tokens_cache_write_5m": p["tokens_cache_write_5m"],
                     "tokens_cache_write_1h": p["tokens_cache_write_1h"],
+                    "tokens_cache_write_other": p["tokens_cache_write_other"],
                     "model_ms": p["ms"],
                     "ttft_ms": p["ttft_ms"],
                     "cost_usd": p["cost_usd"],
@@ -238,10 +317,9 @@ impl Telemetry {
                 EVENT_TURN_DENIED,
                 json!({"trigger_event": p["event"], "plugin": p["plugin"], "reason": p["reason"]}),
             ),
-            EVENT_TURN_DONE => (
-                EVENT_TURN_DONE,
-                json!({"status": p["status"], "steps": p["steps"]}),
-            ),
+            EVENT_TURN_DONE => {
+                (EVENT_TURN_DONE, json!({"status": p["status"], "steps": p["steps"]}))
+            }
             "trace.quota_cooldown" => (
                 "trace.quota_cooldown",
                 json!({
@@ -275,6 +353,27 @@ impl Telemetry {
                 ("turn".into(), json!(turn)),
                 ("step".into(), p["step"].clone()),
             ]);
+            if let Some(ref tid) = self.trace_id {
+                m.insert("trace_id".into(), json!(tid));
+                let has_tokens = [
+                    "tokens_in",
+                    "tokens_out",
+                    "tokens_thought",
+                    "tokens_cache_write_5m",
+                    "tokens_cache_write_1h",
+                    "tokens_cache_write_other",
+                    "tokens_tool_use",
+                ]
+                .iter()
+                .any(|k| p.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0);
+                if out_kind == EVENT_STEP_DONE
+                    && p.get("error").is_none_or(Value::is_null)
+                    && has_tokens
+                {
+                    let step_num = p["step"].as_u64().unwrap_or(0);
+                    m.insert("dedup_key".into(), json!(format!("turn:{tid}:{turn}:{step_num}")));
+                }
+            }
         }
         let row = redact_json(&row);
         let _ = writeln!(self.file, "{row}");
@@ -315,7 +414,8 @@ impl JsonlOutput {
             payload: redact_json(payload),
             trace_id: self.trace_id.as_deref().and_then(|s| opt_trimmed(Some(s))),
         };
-        serde_json::to_value(ev).unwrap_or_else(|_| json!({ "event": kind, "turn": turn, "step": cur }))
+        serde_json::to_value(ev)
+            .unwrap_or_else(|_| json!({ "event": kind, "turn": turn, "step": cur }))
     }
 }
 
@@ -341,16 +441,14 @@ impl TelemetryRuntime {
         use impromptu_core::plugin::env_or_process;
         let hello_cfg = match hello {
             Some(h) => {
-                let parsed: TelemetryPluginConfig = parse_null_default(h.config.clone())
-                    .map_err(|e| {
+                let parsed: TelemetryPluginConfig =
+                    parse_null_default(h.config.clone()).map_err(|e| {
                         RpcError::new(
                             RpcErrorCode::InvalidParams,
                             format!("invalid telemetry config: {e}"),
                         )
                     })?;
-                parsed
-                    .validate()
-                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                parsed.validate().map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 parsed
             }
             None => TelemetryPluginConfig::default(),
@@ -359,15 +457,16 @@ impl TelemetryRuntime {
         let resolved_cfg = cfg_path
             .map(Path::to_path_buf)
             .or_else(|| hello.and_then(|h| h.host.config_path.clone()))
-            .or_else(|| env_or_process(env, "IMP_CONFIG_PATH").filter(|v| !v.is_empty()).map(PathBuf::from));
+            .or_else(|| {
+                env_or_process(env, "IMP_CONFIG_PATH").filter(|v| !v.is_empty()).map(PathBuf::from)
+            });
         let sec: TelemetryPluginConfig = match resolved_cfg.as_deref() {
             Some(p) => try_load_config_section(p, CONFIG_SECTION)
                 .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?,
             None => TelemetryPluginConfig::default(),
         };
-        let default_state_dir = hello
-            .and_then(|h| h.host.state_dir.clone())
-            .unwrap_or_else(state_dir);
+        let default_state_dir =
+            hello.and_then(|h| h.host.state_dir.clone()).unwrap_or_else(state_dir);
         let enabled_cfg = hello_cfg.enabled.or(sec.enabled);
         let tel_path = match env_or_process(env, "IMP_TELEMETRY_PATH") {
             Some(v) if v.trim().is_empty() => None,
@@ -390,18 +489,31 @@ impl TelemetryRuntime {
                     .unwrap_or_else(|| default_state_dir.join("telemetry.jsonl")),
             ),
         };
-        let mut telemetry = tel_path
-            .as_deref()
-            .map(Telemetry::open)
-            .transpose()
-            .map_err(|e| {
-                RpcError::new(
-                    RpcErrorCode::InternalError,
-                    format!("failed to open telemetry.jsonl: {e}"),
-                )
-            })?;
+        let mut telemetry = tel_path.as_deref().map(Telemetry::open).transpose().map_err(|e| {
+            RpcError::new(
+                RpcErrorCode::InternalError,
+                format!("failed to open telemetry.jsonl: {e}"),
+            )
+        })?;
+        let trace_id = env_or_process(env, "IMP_TRACE_ID")
+            .and_then(|s| opt_trimmed(Some(&s)))
+            .or_else(|| opt_trimmed(hello_cfg.trace_id.as_deref()))
+            .or_else(|| hello.and_then(|h| opt_trimmed(h.host.trace_id.as_deref())))
+            .or_else(|| opt_trimmed(sec.trace_id.as_deref()));
+        let managed_trace_id = trace_id.clone().or_else(|| {
+            hello
+                .and_then(|h| h.host.store_target.as_deref())
+                .and_then(|s| opt_trimmed(Some(s)))
+                .map(|_| format!("live-{}-{}", std::process::id(), Utc::now().timestamp_millis()))
+        });
         if let Some(ref mut tel) = telemetry {
             tel.env = env.clone();
+            tel.default_prefix = opt_trimmed(hello_cfg.default_prefix.as_deref());
+            tel.default_agent = hello
+                .and_then(|h| h.host.principal.as_deref())
+                .and_then(clean_agent_name)
+                .or_else(|| hello.and_then(|h| clean_agent_name(&h.agent_id)));
+            tel.trace_id = managed_trace_id.clone();
         }
         let console_on = env_bool(env, "IMP_TELEMETRY_CONSOLE")
             .or(sec.console)
@@ -418,18 +530,14 @@ impl TelemetryRuntime {
             .or_else(|| opt_trimmed(sec.console_prefix.as_deref()))
             .or_else(|| opt_trimmed(hello_cfg.console_prefix.as_deref()))
             .or_else(|| opt_trimmed(hello_cfg.default_prefix.as_deref()))
-            .or_else(|| env_or_process(env, "IMP_TELEMETRY_DEFAULT_PREFIX").and_then(|s| opt_trimmed(Some(&s))))
+            .or_else(|| {
+                env_or_process(env, "IMP_TELEMETRY_DEFAULT_PREFIX")
+                    .and_then(|s| opt_trimmed(Some(&s)))
+            })
             .unwrap_or_else(|| "imp".into());
         let console = console_on.then(|| Console::new(prefix, verbose));
-        let jsonl_on = env_bool(env, "IMP_TELEMETRY_JSONL")
-            .or(hello_cfg.jsonl)
-            .or(sec.jsonl)
-            .unwrap_or(false);
-        let trace_id = env_or_process(env, "IMP_TRACE_ID")
-            .and_then(|s| opt_trimmed(Some(&s)))
-            .or_else(|| opt_trimmed(hello_cfg.trace_id.as_deref()))
-            .or_else(|| hello.and_then(|h| opt_trimmed(h.host.trace_id.as_deref())))
-            .or_else(|| opt_trimmed(sec.trace_id.as_deref()));
+        let jsonl_on =
+            env_bool(env, "IMP_TELEMETRY_JSONL").or(hello_cfg.jsonl).or(sec.jsonl).unwrap_or(false);
         let jsonl = jsonl_on.then(|| JsonlOutput::new(trace_id));
         Ok(Self { telemetry, console, jsonl })
     }
@@ -469,8 +577,19 @@ pub fn plugin_builder(cfg_path: Option<&Path>) -> PluginBuilder {
     plugin_builder_with_runtime(cfg_path, Arc::default(), BTreeMap::new()).0
 }
 
+struct UsageRecordJob {
+    principal: String,
+    role: Option<String>,
+    trace_id: Option<String>,
+    model_hint: Option<String>,
+    turn: u64,
+    is_error_event: bool,
+    payload: Value,
+}
+
 enum UsageJob {
-    Record { principal: String, model_hint: Option<String>, payload: Value },
+    Record(UsageRecordJob),
+    RegisterManagedSessions { actor: String, session_ids: Vec<String> },
     Flush(oneshot::Sender<()>),
 }
 
@@ -482,22 +601,33 @@ fn plugin_builder_with_runtime(
     #[derive(Clone, Default)]
     struct HostUsageMeta {
         principal: Option<String>,
+        role: Option<String>,
+        trace_id: Option<String>,
         model: Option<String>,
+        state_dir: Option<PathBuf>,
+        store_target: Option<String>,
     }
     let cfg_owned = cfg_path.map(Path::to_path_buf);
     let slot = PluginPeerSlot::new();
     let host_meta: Arc<Mutex<HostUsageMeta>> = Arc::default();
     let (usage_tx, mut usage_rx) = mpsc::channel::<UsageJob>(256);
     let worker_slot = slot.clone();
+    let worker_hm = host_meta.clone();
     let usage_worker = tokio::spawn(async move {
         while let Some(job) = usage_rx.recv().await {
             match job {
-                UsageJob::Record { principal, model_hint, payload } => {
-                    persist_step_usage_via_rpc(
+                UsageJob::Record(rec) => {
+                    let st = lock_or_recover(&worker_hm).store_target.clone();
+                    persist_step_usage_via_rpc(&worker_slot, st.as_deref(), rec).await;
+                }
+                UsageJob::RegisterManagedSessions { actor, session_ids } => {
+                    let st = lock_or_recover(&worker_hm).store_target.clone();
+                    persist_managed_sessions_via_rpc(
                         &worker_slot,
-                        &principal,
-                        model_hint.as_deref(),
-                        &payload,
+                        st.as_deref(),
+                        &actor,
+                        &session_ids,
+                        Utc::now().timestamp_millis(),
                     )
                     .await;
                 }
@@ -511,7 +641,9 @@ fn plugin_builder_with_runtime(
     let (env_h, env_obs, env_ev) = (env.clone(), env.clone(), env);
     let (rt_h, cfg_h, hm_h) = (runtime.clone(), cfg_owned.clone(), host_meta.clone());
     let (rt_obs, cfg_obs, slot_obs, hm_obs, utx_obs) =
-        (runtime.clone(), cfg_owned.clone(), slot.clone(), host_meta, usage_tx.clone());
+        (runtime.clone(), cfg_owned.clone(), slot.clone(), host_meta.clone(), usage_tx.clone());
+    let (slot_iu, hm_iu) = (slot.clone(), host_meta.clone());
+    let (slot_iq, hm_iq) = (slot.clone(), host_meta);
     let (rt_ev, cfg_ev, utx_ev) = (runtime, cfg_owned, usage_tx.clone());
 
     let get_or_init = |rt: &Arc<Mutex<Option<TelemetryRuntime>>>,
@@ -530,14 +662,22 @@ fn plugin_builder_with_runtime(
         Ok(r.on_event(&_ev.kind, _ev.turn, &_ev.payload))
     };
 
-    let builder = PluginBuilder::new(PLUGIN_NAME)
+    let mut builder = PluginBuilder::new(PLUGIN_NAME)
         .version(PLUGIN_VERSION)
         .with_slot(slot)
-        .callbacks(declared_callbacks())
-        .table(usage_table_decl())
+        .callbacks(declared_callbacks());
+    for decl in declared_tables() {
+        builder = builder.table(decl);
+    }
+    let builder = builder
         .config::<TelemetryPluginConfig>()
         .on_hello(move |hello, _reply, _| {
             let initialized = TelemetryRuntime::from_hello(cfg_h.as_deref(), Some(&hello), &env_h)?;
+            let effective_trace_id = initialized
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.trace_id.clone())
+                .or_else(|| hello.host.trace_id.clone());
             *lock_or_recover(&rt_h) = Some(initialized);
             *lock_or_recover(&hm_h) = HostUsageMeta {
                 principal: hello
@@ -545,10 +685,51 @@ fn plugin_builder_with_runtime(
                     .principal
                     .clone()
                     .or_else(|| (!hello.agent_id.is_empty()).then(|| hello.agent_id.clone())),
+                role: hello.host.role.clone(),
+                trace_id: effective_trace_id,
                 model: hello.host.model.clone(),
+                state_dir: hello.host.state_dir.clone(),
+                store_target: hello.host.store_target.clone(),
             };
             Ok(())
         })
+        .rpc_method::<IngestUsageParams, IngestUsageResult, _, _>(
+            METHOD_TELEMETRY_INGEST_USAGE,
+            move |params: IngestUsageParams| {
+                let slot = slot_iu.clone();
+                let hm = hm_iu.clone();
+                async move {
+                    let meta = lock_or_recover(&hm).clone();
+                    ingest_usage_via_rpc_or_local(
+                        &slot,
+                        meta.principal.as_deref(),
+                        meta.store_target.as_deref(),
+                        meta.state_dir.as_deref(),
+                        &params.events,
+                    )
+                    .await
+                }
+            },
+        )
+        .rpc_method::<IngestQuotaParams, IngestQuotaResult, _, _>(
+            METHOD_TELEMETRY_INGEST_QUOTA,
+            move |params: IngestQuotaParams| {
+                let slot = slot_iq.clone();
+                let hm = hm_iq.clone();
+                async move {
+                    let meta = lock_or_recover(&hm).clone();
+                    ingest_quota_via_rpc_or_local(
+                        &slot,
+                        meta.principal.as_deref(),
+                        meta.store_target.as_deref(),
+                        meta.state_dir.as_deref(),
+                        &params.profiles,
+                        &params.snapshots,
+                    )
+                    .await
+                }
+            },
+        )
         .on_event_observe(move |ev: EventParams| {
             let (rt, cfg, slot, hm, utx, env_map) = (
                 rt_obs.clone(),
@@ -559,7 +740,42 @@ fn plugin_builder_with_runtime(
                 env_obs.clone(),
             );
             async move {
-                if ev.kind == EVENT_STEP_DONE {
+                if ev.kind == EVENT_APP_START || ev.kind == EVENT_TURN_START {
+                    let hm = lock_or_recover(&hm).clone();
+                    if hm.store_target.is_some() {
+                        let mut session_ids: Vec<String> = Vec::new();
+                        for cand in [
+                            hm.trace_id.clone(),
+                            ev.state
+                                .as_ref()
+                                .and_then(|s| s.pointer("/plugin_state/tape/session_id"))
+                                .and_then(Value::as_str)
+                                .and_then(|s| opt_trimmed(Some(s))),
+                            ev.payload
+                                .get("tape_session_id")
+                                .and_then(Value::as_str)
+                                .and_then(|s| opt_trimmed(Some(s))),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if !session_ids.contains(&cand) {
+                                session_ids.push(cand);
+                            }
+                        }
+                        if !session_ids.is_empty() {
+                            let actor = hm
+                                .principal
+                                .as_deref()
+                                .and_then(clean_agent_name)
+                                .unwrap_or_else(|| PLUGIN_NAME.to_string());
+                            let _ = utx
+                                .send(UsageJob::RegisterManagedSessions { actor, session_ids })
+                                .await;
+                        }
+                    }
+                }
+                if ev.kind == EVENT_STEP_DONE || ev.kind == EVENT_MODEL_ERROR {
                     let hm = lock_or_recover(&hm).clone();
                     let principal = ev
                         .payload
@@ -569,14 +785,18 @@ fn plugin_builder_with_runtime(
                         .unwrap_or("")
                         .to_string();
                     if let Err(e) = utx
-                        .send(UsageJob::Record {
+                        .send(UsageJob::Record(UsageRecordJob {
                             principal,
-                            model_hint: hm.model.clone(),
+                            role: hm.role,
+                            trace_id: hm.trace_id,
+                            model_hint: hm.model,
+                            turn: ev.turn,
+                            is_error_event: ev.kind == EVENT_MODEL_ERROR,
                             payload: ev.payload.clone(),
-                        })
+                        }))
                         .await
                     {
-                        eprintln!("[telemetry] usage queue closed before step.done flush: {e}");
+                        eprintln!("[telemetry] usage queue closed before {} flush: {e}", ev.kind);
                     }
                 }
                 for (text, newline) in get_or_init(&rt, &cfg, &env_map, &ev)? {
@@ -601,7 +821,9 @@ fn plugin_builder_with_runtime(
                 let out_emits = get_or_init(&rt, &cfg, &env_map, &ev)?
                     .into_iter()
                     .filter_map(|(text, newline)| {
-                        let payload = serde_json::to_value(TelemetryIoStdoutPayload { text, newline }).ok()?;
+                        let payload =
+                            serde_json::to_value(TelemetryIoStdoutPayload { text, newline })
+                                .ok()?;
                         Some(EmitMsg {
                             kind: EVENT_IO_STDOUT.into(),
                             payload,
@@ -620,7 +842,10 @@ fn plugin_builder_with_runtime(
 fn is_store_unattached_or_denied(err: &impromptu_core::rpc::RpcError) -> bool {
     matches!(
         err.error_code(),
-        Some(impromptu_core::rpc::RpcErrorCode::Forbidden | impromptu_core::rpc::RpcErrorCode::NotFound)
+        Some(
+            impromptu_core::rpc::RpcErrorCode::Forbidden
+                | impromptu_core::rpc::RpcErrorCode::NotFound
+        )
     ) || err.message.contains("Store is not configured")
 }
 
@@ -642,7 +867,11 @@ async fn store_table_get_flat(
     .ok()?;
     match peer.call(METHOD_STORE_TABLE_GET, req, Some(Duration::from_secs(2)), None).await {
         Ok(val) => {
-            if val.is_null() { None } else { Some(val) }
+            if val.is_null() {
+                None
+            } else {
+                Some(val)
+            }
         }
         Err(e) => {
             if !is_store_unattached_or_denied(&e) {
@@ -653,12 +882,21 @@ async fn store_table_get_flat(
     }
 }
 
+fn local_sqlite_store_path(store_target: Option<&str>) -> Option<PathBuf> {
+    let raw = store_target.map(str::trim).filter(|s| !s.is_empty())?;
+    if impromptu_store::is_remote_store_target(raw) || impromptu_store::is_memory_target(raw) {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
 async fn persist_step_usage_via_rpc(
     slot: &PluginPeerSlot,
-    principal: &str,
-    model_hint: Option<&str>,
-    payload: &Value,
+    store_target: Option<&str>,
+    job: UsageRecordJob,
 ) {
+    let UsageRecordJob { principal, role, trace_id, model_hint, turn, is_error_event, payload } =
+        job;
     let Some(peer) = slot.wait().await else { return };
     let clean_agent = principal.trim().strip_prefix("agent:").unwrap_or(principal.trim());
     let agent_row = if clean_agent.is_empty() {
@@ -674,9 +912,9 @@ async fn persist_step_usage_via_rpc(
         .ok()
         .and_then(|res| res.get("value")?.get("body").cloned())
     };
-    let model_id = usage_store::read_str_step(payload, &["model"])
-        .or_else(|| model_hint.and_then(|s| opt_trimmed(Some(s))))
-        .or_else(|| agent_row.as_ref().and_then(usage_store::agent_model_from_row))
+    let model_id = read_str_step(&payload, &["model"])
+        .or_else(|| model_hint.as_deref().and_then(|s| opt_trimmed(Some(s))))
+        .or_else(|| agent_row.as_ref().and_then(agent_model_from_row))
         .unwrap_or_default();
     let model_row = if model_id.is_empty() || model_id == "unknown" {
         None
@@ -688,41 +926,574 @@ async fn persist_step_usage_via_rpc(
         None
     };
     let ts_ms = Utc::now().timestamp_millis();
-    let rec = match usage_store::build_step_usage_record(
-        ts_ms,
-        clean_agent,
-        model_hint,
-        model_row.as_ref(),
-        agent_row.as_ref(),
-        payload,
-    )
-    .normalized()
-    {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("[telemetry] invalid UsageRecord on step.done: {e}");
-            return;
+
+    // Canonical per-attempt `usage_events` row on `model.error` (every retryable/terminal HTTP
+    // error attempt) and successful `step.done` (without `"error"`, avoiding double-counting the
+    // terminal failed attempt already emitted via `model.error`).
+    let step_has_error = !is_error_event && payload.get("error").is_some_and(|v| !v.is_null());
+    if !step_has_error {
+        let host = std::env::var("HOSTNAME")
+            .ok()
+            .and_then(|s| opt_trimmed(Some(&s)))
+            .unwrap_or_else(|| "local".into());
+        let task_id_hint = read_str_step(&payload, &["task_id"]);
+        let ctx = LiveEventContext {
+            ts_ms,
+            host: &host,
+            agent_id: clean_agent,
+            role: role.as_deref(),
+            session_id: trace_id.as_deref(),
+            task_id: task_id_hint.as_deref(),
+            turn_seq: (turn > 0).then_some(turn),
+            model_hint: model_hint.as_deref(),
+            model_row: model_row.as_ref(),
+            agent_row: agent_row.as_ref(),
+            is_error_event,
+        };
+        let ev = build_live_usage_event(&ctx, &payload);
+        let mut managed_sids: Vec<String> = Vec::new();
+        for cand in [
+            ev.provenance.session_id.clone(),
+            read_str_step(&payload, &["harness_session_id"]),
+            read_str_step(&payload, &["tape_session_id"]),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !managed_sids.contains(&cand) {
+                managed_sids.push(cand);
+            }
         }
-    };
-    let Ok(row) = serde_json::to_value(&rec) else { return };
-    let Ok(req) = serde_json::to_value(StoreTablePutParams {
-        table: TABLE_USAGE.into(),
-        pk: Some(Value::String(rec.id)),
-        row,
-        expected_version: None,
-        format: None,
-        store_id: None,
-        file: Some(TELEMETRY_DB_FILENAME.into()),
-    }) else {
-        return;
-    };
-    if let Err(e) =
-        peer.call(METHOD_STORE_TABLE_PUT, req, Some(Duration::from_secs(2)), None).await
-    {
-        if !is_store_unattached_or_denied(&e) {
-            eprintln!("[telemetry] usage store/table_put error: {e}");
+        let managed_cursors = build_managed_session_cursors(&managed_sids, ts_ms);
+        if let Some(store_path) = local_sqlite_store_path(store_target) {
+            let actor = if clean_agent.is_empty() {
+                PLUGIN_NAME.to_string()
+            } else {
+                clean_agent.to_string()
+            };
+            let res = tokio::task::spawn_blocking(move || {
+                static LAST_LIVE_PRUNE_MS: std::sync::atomic::AtomicI64 =
+                    std::sync::atomic::AtomicI64::new(0);
+                let store = open_store_path(&store_path)?;
+                let caller = Caller::new(&actor);
+                let out = ingest_usage(&store, &caller, &[ev])?;
+                if !managed_cursors.is_empty() {
+                    if let Ok(target) = telemetry_store(&store) {
+                        let _ = target.ensure_record_table::<UsageSourceCursor>();
+                        for cur in &managed_cursors {
+                            let _ = target.table_put(&caller, cur, None, true);
+                        }
+                    }
+                }
+                let prev = LAST_LIVE_PRUNE_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if ts_ms.saturating_sub(prev) >= 3_600_000
+                    && LAST_LIVE_PRUNE_MS
+                        .compare_exchange(
+                            prev,
+                            ts_ms,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    let _ = prune_usage_rollups(&store, &caller, ts_ms);
+                }
+                Ok::<_, String>(out)
+            })
+            .await;
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => eprintln!("[telemetry] usage_events local store ingest error: {e}"),
+                Err(e) => eprintln!("[telemetry] usage_events local join error: {e}"),
+            }
+        } else if let Err(e) = ingest_usage_via_rpc_peer(peer, &[ev]).await {
+            if !is_store_unattached_or_denied(&e) {
+                eprintln!("[telemetry] usage_events store ingest error: {e}");
+            }
+        } else if !managed_cursors.is_empty() {
+            for cur in &managed_cursors {
+                if let Ok(row) = serde_json::to_value(cur) {
+                    let _ = store_table_put_in_telemetry_db(
+                        peer,
+                        TABLE_USAGE_SOURCE_CURSORS,
+                        &cur.key,
+                        row,
+                    )
+                    .await;
+                }
+            }
         }
     }
+}
+
+fn build_managed_session_cursors(session_ids: &[String], ts_ms: i64) -> Vec<UsageSourceCursor> {
+    session_ids
+        .iter()
+        .map(|sid| UsageSourceCursor {
+            key: cursor_key("managed_session", std::path::Path::new(sid)),
+            source_id: "managed_session".into(),
+            path: sid.clone(),
+            mtime_ms: 0,
+            size_bytes: 0,
+            byte_offset: 0,
+            processed_count: 1,
+            min_ts_ms: ts_ms,
+            max_ts_ms: ts_ms,
+            updated_at_ms: ts_ms,
+            inode: 0,
+        })
+        .collect()
+}
+
+async fn persist_managed_sessions_via_rpc(
+    slot: &PluginPeerSlot,
+    store_target: Option<&str>,
+    actor: &str,
+    session_ids: &[String],
+    ts_ms: i64,
+) {
+    if session_ids.is_empty() {
+        return;
+    }
+    let managed_cursors = build_managed_session_cursors(session_ids, ts_ms);
+    if let Some(store_path) = local_sqlite_store_path(store_target) {
+        let actor_owned = actor.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            let store = open_store_path(&store_path)?;
+            let caller = Caller::new(&actor_owned);
+            if let Ok(target) = telemetry_store(&store) {
+                let _ = target.ensure_record_table::<UsageSourceCursor>();
+                for cur in &managed_cursors {
+                    let _ = target.table_put(&caller, cur, None, true);
+                }
+            }
+            Ok::<_, String>(())
+        })
+        .await;
+        return;
+    }
+    let Some(peer) = tokio::time::timeout(std::time::Duration::from_millis(50), slot.wait())
+        .await
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    for cur in &managed_cursors {
+        if let Ok(row) = serde_json::to_value(cur) {
+            let _ =
+                store_table_put_in_telemetry_db(peer, TABLE_USAGE_SOURCE_CURSORS, &cur.key, row)
+                    .await;
+        }
+    }
+}
+
+fn is_store_method_unavailable(err: &RpcError) -> bool {
+    matches!(err.error_code(), Some(RpcErrorCode::MethodNotFound))
+        || err.message.contains("Store is not configured")
+}
+
+async fn store_table_get_in_telemetry_db(
+    peer: &impromptu_core::rpc::RpcPeer,
+    table: &str,
+    pk: &str,
+) -> Result<Option<Value>, RpcError> {
+    let req = serde_json::to_value(StoreTableGetParams {
+        table: table.into(),
+        pk: Value::String(pk.into()),
+        format: Some(StoreTableFormat::Flat),
+        store_id: None,
+        file: Some(TELEMETRY_DB_FILENAME.into()),
+    })
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+    let val = peer.call(METHOD_STORE_TABLE_GET, req, Some(Duration::from_secs(5)), None).await?;
+    Ok((!val.is_null()).then_some(val))
+}
+
+async fn store_table_query_in_telemetry_db(
+    peer: &impromptu_core::rpc::RpcPeer,
+    table: &str,
+    limit: usize,
+) -> Result<Vec<Value>, RpcError> {
+    let req = serde_json::to_value(StoreTableQueryParams {
+        table: table.into(),
+        limit: Some(limit),
+        format: Some(StoreTableFormat::Flat),
+        store_id: None,
+        file: Some(TELEMETRY_DB_FILENAME.into()),
+    })
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+    let val = peer.call(METHOD_STORE_TABLE_QUERY, req, Some(Duration::from_secs(5)), None).await?;
+    Ok(val.as_array().cloned().unwrap_or_default())
+}
+
+async fn store_table_put_in_telemetry_db(
+    peer: &impromptu_core::rpc::RpcPeer,
+    table: &str,
+    pk: &str,
+    row: Value,
+) -> Result<(), RpcError> {
+    let req = serde_json::to_value(StoreTablePutParams {
+        table: table.into(),
+        pk: Some(Value::String(pk.into())),
+        row,
+        expected_version: None,
+        format: Some(StoreTableFormat::Flat),
+        store_id: None,
+        file: Some(TELEMETRY_DB_FILENAME.into()),
+    })
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+    peer.call(METHOD_STORE_TABLE_PUT, req, Some(Duration::from_secs(5)), None).await.map(|_| ())
+}
+
+async fn store_table_delete_in_telemetry_db(
+    peer: &impromptu_core::rpc::RpcPeer,
+    table: &str,
+    pk: &str,
+) -> Result<(), RpcError> {
+    let req = serde_json::to_value(StoreTableDeleteParams {
+        table: table.into(),
+        pk: Value::String(pk.into()),
+        expected_version: None,
+        format: Some(StoreTableFormat::Flat),
+        store_id: None,
+        file: Some(TELEMETRY_DB_FILENAME.into()),
+    })
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+    peer.call(METHOD_STORE_TABLE_DELETE, req, Some(Duration::from_secs(5)), None).await.map(|_| ())
+}
+
+fn is_unique_or_conflict_rpc_err(err: &RpcError) -> bool {
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("unique constraint failed")
+        || lower.contains("already_exists")
+        || lower.contains("already exists")
+}
+
+async fn ingest_usage_via_rpc_or_local(
+    slot: &PluginPeerSlot,
+    principal: Option<&str>,
+    store_target: Option<&str>,
+    state_dir: Option<&Path>,
+    events: &[UsageEvent],
+) -> Result<IngestUsageResult, RpcError> {
+    // Validate first so invalid input always maps to `InvalidParams` regardless of backend path.
+    for ev in events {
+        ev.clone().normalized().map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+    }
+    if let Some(store_path) = local_sqlite_store_path(store_target) {
+        let actor =
+            principal.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(PLUGIN_NAME).to_string();
+        let events_owned = events.to_vec();
+        let stats = tokio::task::spawn_blocking(move || {
+            let store = open_store_path(&store_path)?;
+            ingest_usage(&store, &Caller::new(actor), &events_owned)
+        })
+        .await
+        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+        return Ok(IngestUsageResult {
+            inserted: stats.inserted,
+            upgraded: stats.upgraded,
+            deduped: stats.deduped,
+        });
+    }
+    if let Some(peer) = slot.wait().await {
+        match ingest_usage_via_rpc_peer(peer, events).await {
+            Ok(res) => return Ok(res),
+            Err(err) if is_store_method_unavailable(&err) && state_dir.is_some() => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let Some(dir) = state_dir else {
+        return Err(RpcError::new(
+            RpcErrorCode::InternalError,
+            "telemetry store unavailable (no attached store RPC or state_dir)",
+        ));
+    };
+    let db_path = dir.join(TELEMETRY_DB_FILENAME);
+    let actor =
+        principal.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(PLUGIN_NAME).to_string();
+    let events_owned = events.to_vec();
+    let stats = tokio::task::spawn_blocking(move || {
+        let store = open_store_path(&db_path)?;
+        ingest_usage(&store, &Caller::new(actor), &events_owned)
+    })
+    .await
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+    Ok(IngestUsageResult {
+        inserted: stats.inserted,
+        upgraded: stats.upgraded,
+        deduped: stats.deduped,
+    })
+}
+
+async fn ingest_usage_via_rpc_peer(
+    peer: &impromptu_core::rpc::RpcPeer,
+    events: &[UsageEvent],
+) -> Result<IngestUsageResult, RpcError> {
+    let mut normalized = Vec::with_capacity(events.len());
+    for ev in events {
+        normalized.push(
+            UsageEventRecord::from_event(ev)
+                .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?,
+        );
+    }
+    let mut by_eid: Vec<UsageEventRecord> = Vec::with_capacity(normalized.len());
+    let mut eid_pos: HashMap<String, usize> = HashMap::new();
+    let mut res = IngestUsageResult::default();
+    for rec in normalized {
+        if let Some(&idx) = eid_pos.get(&rec.event_id) {
+            res.deduped += 1;
+            if usage_events_store::should_replace_record(&by_eid[idx], &rec) {
+                by_eid[idx] = rec;
+            }
+        } else {
+            eid_pos.insert(rec.event_id.clone(), by_eid.len());
+            by_eid.push(rec);
+        }
+    }
+    let mut winners: Vec<UsageEventRecord> = Vec::with_capacity(by_eid.len());
+    let mut dk_pos: HashMap<String, usize> = HashMap::new();
+    for rec in by_eid {
+        if let Some(ref dk) = rec.dedup_key {
+            if let Some(&idx) = dk_pos.get(dk) {
+                res.deduped += 1;
+                if usage_events_store::should_replace_record(&winners[idx], &rec) {
+                    winners[idx] = rec;
+                }
+                continue;
+            }
+            dk_pos.insert(dk.clone(), winners.len());
+        }
+        winners.push(rec);
+    }
+    if winners.is_empty() {
+        return Ok(res);
+    }
+
+    // Lazily populate `existing_by_dk` ONLY if an O(1) `put` collides on `dedup_key`, avoiding an
+    // O(N) 5,000-row full-table scan on every live capture or RPC batch.
+    let mut scanned_dk_cache: Option<HashMap<String, UsageEventRecord>> = None;
+
+    for rec in winners {
+        let existing_eid =
+            store_table_get_in_telemetry_db(peer, TABLE_USAGE_EVENTS, &rec.event_id).await?;
+        if let Some(existing_val) = existing_eid {
+            let replace = serde_json::from_value::<UsageEventRecord>(existing_val.clone())
+                .map(|existing| usage_events_store::should_replace_record(&existing, &rec))
+                .unwrap_or_else(|_| {
+                    existing_val
+                        .get("precedence")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|p| rec.precedence > p)
+                });
+            if replace {
+                let row = serde_json::to_value(&rec)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+                store_table_put_in_telemetry_db(peer, TABLE_USAGE_EVENTS, &rec.event_id, row)
+                    .await?;
+                if let (Some(dk), Some(cache)) = (rec.dedup_key.as_ref(), scanned_dk_cache.as_mut())
+                {
+                    cache.insert(dk.clone(), rec);
+                }
+                res.upgraded += 1;
+            } else {
+                res.deduped += 1;
+            }
+            continue;
+        }
+
+        // Fast O(1) path: attempt direct `put` without scanning up to 5,000 rows upfront.
+        let row = serde_json::to_value(&rec)
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+        match store_table_put_in_telemetry_db(peer, TABLE_USAGE_EVENTS, &rec.event_id, row.clone())
+            .await
+        {
+            Ok(()) => {
+                if let (Some(dk), Some(cache)) = (rec.dedup_key.as_ref(), scanned_dk_cache.as_mut())
+                {
+                    cache.insert(dk.clone(), rec);
+                }
+                res.inserted += 1;
+                continue;
+            }
+            Err(err) if is_unique_or_conflict_rpc_err(&err) && rec.dedup_key.is_some() => {}
+            Err(err) => return Err(err),
+        }
+
+        // Collision on `dedup_key`: try O(1) deterministic `provider_sync` PK lookup first, then
+        // lazy cached scan (up to 5,000 rows) only if needed.
+        let dk = rec.dedup_key.as_deref().unwrap_or("");
+        let mut dk_match: Option<UsageEventRecord> = None;
+        let sync_eid = provider_sync_event_id(dk, 0);
+        if let Some(sync_row) =
+            store_table_get_in_telemetry_db(peer, TABLE_USAGE_EVENTS, &sync_eid).await?
+        {
+            if let Ok(parsed) = serde_json::from_value::<UsageEventRecord>(sync_row) {
+                if parsed.dedup_key.as_deref() == Some(dk) {
+                    dk_match = Some(parsed);
+                }
+            }
+        }
+        if dk_match.is_none() {
+            let cache = match scanned_dk_cache {
+                Some(ref mut c) => c,
+                None => {
+                    let mut map = HashMap::new();
+                    for row in
+                        store_table_query_in_telemetry_db(peer, TABLE_USAGE_EVENTS, 5000).await?
+                    {
+                        if let Ok(parsed) = serde_json::from_value::<UsageEventRecord>(row) {
+                            if let Some(ref rdk) = parsed.dedup_key {
+                                map.insert(rdk.clone(), parsed);
+                            }
+                        }
+                    }
+                    scanned_dk_cache.insert(map)
+                }
+            };
+            dk_match = cache.get(dk).cloned();
+        }
+
+        match dk_match {
+            Some(existing) if usage_events_store::should_replace_record(&existing, &rec) => {
+                if existing.event_id != rec.event_id {
+                    store_table_delete_in_telemetry_db(
+                        peer,
+                        TABLE_USAGE_EVENTS,
+                        &existing.event_id,
+                    )
+                    .await?;
+                }
+                store_table_put_in_telemetry_db(peer, TABLE_USAGE_EVENTS, &rec.event_id, row)
+                    .await?;
+                if let Some(cache) = scanned_dk_cache.as_mut() {
+                    cache.insert(dk.to_string(), rec);
+                }
+                res.upgraded += 1;
+            }
+            Some(_) | None => {
+                // Either lower/equal precedence or colliding row past the 5,000-row unindexed
+                // RPC window on a filter-less bridge — never fail with an unhandled unique error.
+                res.deduped += 1;
+            }
+        }
+    }
+    Ok(res)
+}
+
+async fn ingest_quota_via_rpc_or_local(
+    slot: &PluginPeerSlot,
+    principal: Option<&str>,
+    store_target: Option<&str>,
+    state_dir: Option<&Path>,
+    profiles: &[QuotaProfile],
+    snapshots: &[QuotaSnapshot],
+) -> Result<IngestQuotaResult, RpcError> {
+    for p in profiles {
+        QuotaProfileRecord::from_profile(p)
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+    }
+    for s in snapshots {
+        QuotaSnapshotRecord::from_snapshot(s)
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+    }
+    if let Some(store_path) = local_sqlite_store_path(store_target) {
+        let actor =
+            principal.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(PLUGIN_NAME).to_string();
+        let profiles_owned = profiles.to_vec();
+        let snapshots_owned = snapshots.to_vec();
+        let stats = tokio::task::spawn_blocking(move || {
+            let store = open_store_path(&store_path)?;
+            ingest_quota(&store, &Caller::new(actor), &profiles_owned, &snapshots_owned)
+        })
+        .await
+        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+        return Ok(IngestQuotaResult {
+            profiles_upserted: stats.profiles_upserted,
+            snapshots_upserted: stats.snapshots_upserted,
+        });
+    }
+    if let Some(peer) = slot.wait().await {
+        match ingest_quota_via_rpc_peer(peer, profiles, snapshots).await {
+            Ok(res) => return Ok(res),
+            Err(err) if is_store_method_unavailable(&err) && state_dir.is_some() => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let Some(dir) = state_dir else {
+        return Err(RpcError::new(
+            RpcErrorCode::InternalError,
+            "telemetry store unavailable (no attached store RPC or state_dir)",
+        ));
+    };
+    let db_path = dir.join(TELEMETRY_DB_FILENAME);
+    let actor =
+        principal.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(PLUGIN_NAME).to_string();
+    let profiles_owned = profiles.to_vec();
+    let snapshots_owned = snapshots.to_vec();
+    let stats = tokio::task::spawn_blocking(move || {
+        let store = open_store_path(&db_path)?;
+        ingest_quota(&store, &Caller::new(actor), &profiles_owned, &snapshots_owned)
+    })
+    .await
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+    Ok(IngestQuotaResult {
+        profiles_upserted: stats.profiles_upserted,
+        snapshots_upserted: stats.snapshots_upserted,
+    })
+}
+
+async fn ingest_quota_via_rpc_peer(
+    peer: &impromptu_core::rpc::RpcPeer,
+    profiles: &[QuotaProfile],
+    snapshots: &[QuotaSnapshot],
+) -> Result<IngestQuotaResult, RpcError> {
+    let mut res = IngestQuotaResult::default();
+    let mut dedup_profiles: HashMap<String, QuotaProfileRecord> = HashMap::new();
+    for p in profiles {
+        let rec = QuotaProfileRecord::from_profile(p)
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+        match dedup_profiles.get(&rec.bucket_key) {
+            Some(prev) if prev.updated_ms > rec.updated_ms => {}
+            _ => {
+                dedup_profiles.insert(rec.bucket_key.clone(), rec);
+            }
+        }
+    }
+    for (_, rec) in dedup_profiles {
+        let existing =
+            store_table_get_in_telemetry_db(peer, TABLE_QUOTA_PROFILES, &rec.bucket_key).await?;
+        let skip = existing
+            .as_ref()
+            .and_then(|v| v.get("updated_ms"))
+            .and_then(Value::as_i64)
+            .is_some_and(|u| u > rec.updated_ms);
+        if !skip {
+            let row = serde_json::to_value(&rec)
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+            store_table_put_in_telemetry_db(peer, TABLE_QUOTA_PROFILES, &rec.bucket_key, row)
+                .await?;
+            res.profiles_upserted += 1;
+        }
+    }
+    let mut dedup_snaps: HashMap<String, QuotaSnapshotRecord> = HashMap::new();
+    for s in snapshots {
+        let rec = QuotaSnapshotRecord::from_snapshot(s)
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+        dedup_snaps.insert(rec.id.clone(), rec);
+    }
+    for (_, rec) in dedup_snaps {
+        let row = serde_json::to_value(&rec)
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+        store_table_put_in_telemetry_db(peer, TABLE_QUOTA_SNAPSHOTS, &rec.id, row).await?;
+        res.snapshots_upserted += 1;
+    }
+    Ok(res)
 }
 
 pub async fn run_plugin_io<R, W>(

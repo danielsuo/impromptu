@@ -1,5 +1,5 @@
 //! Schema-default parity test across core (`host`/`ui`/`imp`) and all 18 built-in `plugins/*/plugin.toml`
-//! manifests + `[[groups]]` (`todo/WORKBENCH.md` §3.2, §4.1, §6.1 `W0`/`W1`).
+//! manifests + `[[groups]]` (`specs/workbench.md` §3.2, §4.1, §6.1 `W0`/`W1`).
 //!
 //! Proves mechanically that every declared setting's `defaultValue` in the rolled-up
 //! `SettingsCatalog` matches the actual Rust `Default` / `serde` default of the owning config
@@ -10,9 +10,10 @@ use impromptu_compaction::CompactionConfig;
 use impromptu_core::config::try_load_config_section;
 use impromptu_core::plugin::{load_specs_from_paths, PluginSpec, PluginsConfig};
 use impromptu_core::rpc::validate_json_schema;
-use impromptu_feedback::{FeedbackConfig, FeedbackFlywheelConfig};
+use impromptu_feedback::FeedbackConfig;
 use impromptu_flywheel::FlywheelConfig;
 use impromptu_fs::{FsWatchConfig, SafeFs};
+use impromptu_github::GithubPluginConfig;
 use impromptu_knowledge::KnowledgeConfig;
 use impromptu_mcp::{McpConfig, McpReconnectConfig};
 use impromptu_models::gemini::{GeminiConfig, GeminiGroupConfig};
@@ -20,7 +21,7 @@ use impromptu_models::QuotaGuard;
 use impromptu_net::{NetPluginConfig, SafeNet};
 use impromptu_services::auto_update::UpgradeConfig;
 use impromptu_services::elevations::ElevationsConfig;
-use impromptu_services::policy::ToolPolicyConfig;
+use impromptu_services::policy::{AutoModeConfig, ToolPolicyConfig};
 use impromptu_services::rbac::RbacConfig;
 use impromptu_services::settings::{
     build_config_provenance, is_secret_setting_key, ProvenanceLayerKind, ReloadMode,
@@ -38,6 +39,7 @@ use impromptu_speech2text::Speech2TextConfig;
 use impromptu_store::{StoreConfig, StoreWatchFilter};
 use impromptu_swarm::spawn::SpawnFileConfig;
 use impromptu_tape::{stdio_plugin::TapeHelloConfig, Lightbulb, TapeRetentionConfig};
+use impromptu_tasks::{TaskFreshnessConfig, TasksConfig};
 use impromptu_telemetry::contract::TelemetryPluginConfig;
 use impromptu_turn::{TurnConfig, TurnRetry};
 use impromptu_ui::api_settings::build_core_settings_catalog;
@@ -60,6 +62,7 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "feedback",
     "flywheel",
     "fs",
+    "github",
     "knowledge",
     "mcp",
     "models",
@@ -71,6 +74,7 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "store",
     "swarm",
     "tape",
+    "tasks",
     "telemetry",
     "turn",
     "workbench",
@@ -158,7 +162,7 @@ fn check_default(errs: &mut Vec<String>, catalog: &SettingsCatalog, path: &str, 
 
 /// Checks that every key produced by `serde_json::from_str::<T>("{}")` (and `rust_default` for
 /// symmetry, excluding `skip` keys) exists under `section_prefix.<key>` in `catalog` and has the
-/// exact same `defaultValue` (`todo/WORKBENCH.md` §3.2).
+/// exact same `defaultValue` (`specs/workbench.md` §3.2).
 fn check_serde_and_struct_defaults<T: Serialize + DeserializeOwned>(
     errs: &mut Vec<String>,
     catalog: &SettingsCatalog,
@@ -371,36 +375,75 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     // ── 3. `cron` ──
     check_default(&mut errs, &catalog, "plugins.cron.enabled", json!(true));
 
-    // ── 4. `feedback` + `feedback_flywheel` ──
+    // ── 4. `feedback` ──
     check_struct_defaults(&mut errs, &catalog, "plugins.feedback", &FeedbackConfig::default(), &[]);
-    check_struct_defaults(
-        &mut errs,
-        &catalog,
-        "plugins.feedback_flywheel",
-        &FeedbackFlywheelConfig::default(),
-        &["enabled"],
-    );
-    check_default(
-        &mut errs,
-        &catalog,
-        "plugins.feedback_flywheel.enabled",
-        json!(serde_json::from_str::<FeedbackFlywheelConfig>("{}").unwrap().enabled),
-    );
 
-    // ── 4b. `flywheel` ──
+    // ── 4b. `plugins.flywheel` ──
     let fw_def = FlywheelConfig::default();
     check_struct_defaults(
         &mut errs,
         &catalog,
-        "flywheel",
+        "plugins.flywheel",
         &fw_def,
-        &["workspace", "verify", "landing", "promotion", "cleanup"],
+        &[
+            "workspace",
+            "verify",
+            "landing",
+            "promotion",
+            "cleanup",
+            "media",
+            "health",
+            "shift_left",
+        ],
     );
-    check_struct_defaults(&mut errs, &catalog, "flywheel.workspace", &fw_def.workspace, &[]);
-    check_struct_defaults(&mut errs, &catalog, "flywheel.verify", &fw_def.verify, &[]);
-    check_struct_defaults(&mut errs, &catalog, "flywheel.landing", &fw_def.landing, &[]);
-    check_struct_defaults(&mut errs, &catalog, "flywheel.promotion", &fw_def.promotion, &[]);
-    check_struct_defaults(&mut errs, &catalog, "flywheel.cleanup", &fw_def.cleanup, &[]);
+    check_struct_defaults(&mut errs, &catalog, "plugins.flywheel.workspace", &fw_def.workspace, &[]);
+    check_struct_defaults(&mut errs, &catalog, "plugins.flywheel.verify", &fw_def.verify, &[]);
+    check_struct_defaults(&mut errs, &catalog, "plugins.flywheel.landing", &fw_def.landing, &[]);
+    check_struct_defaults(&mut errs, &catalog, "plugins.flywheel.promotion", &fw_def.promotion, &[]);
+    check_struct_defaults(&mut errs, &catalog, "plugins.flywheel.cleanup", &fw_def.cleanup, &[]);
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.flywheel.health",
+        &fw_def.health,
+        &["suites"],
+    );
+    check_default(&mut errs, &catalog, "plugins.flywheel.health.suites", json!([]));
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.flywheel.shift_left",
+        &fw_def.shift_left,
+        &[],
+    );
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.flywheel.media",
+        &fw_def.media,
+        &["brief", "audio", "budget"],
+    );
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.flywheel.media.brief",
+        &fw_def.media.brief,
+        &[],
+    );
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.flywheel.media.audio",
+        &fw_def.media.audio,
+        &[],
+    );
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.flywheel.media.budget",
+        &fw_def.media.budget,
+        &[],
+    );
 
     // ── 5. `fs` + `safe_fs` ──
     let fs_def: FsWatchConfig = serde_json::from_str("{}").unwrap();
@@ -409,6 +452,12 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     check_default(&mut errs, &catalog, "fs.debounce_ms", json!(fs_def.debounce_ms));
     check_default(&mut errs, &catalog, "plugins.safe_fs.enabled", json!(true));
     check_struct_defaults(&mut errs, &catalog, "plugins.safe_fs", &safe_fs_def, &["search_scope"]);
+
+    // ── 5b. `github` ──
+    let gh_def = GithubPluginConfig::default();
+    check_default(&mut errs, &catalog, "plugins.github.enabled", json!(false));
+    check_struct_defaults(&mut errs, &catalog, "plugins.github", &gh_def, &["enabled"]);
+    check_default(&mut errs, &catalog, "github.repos", json!(gh_def.repos));
 
     // ── 6. `gemini` (capability group inside `plugins/models`) ──
     let gem_def = GeminiConfig::default();
@@ -430,6 +479,44 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     assert_eq!(catalog.field("gemini.api_key").unwrap().control, SettingControlKind::Secret);
     check_default(&mut errs, &catalog, "gemini.google_search", json!(gem_plug_def.google_search));
     check_default(&mut errs, &catalog, "gemini.url_context", json!(gem_plug_def.url_context));
+
+    // ── 6b. `tasks` + `task_freshness` ──
+    let tasks_def = TasksConfig::default();
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.tasks",
+        &tasks_def,
+        &["enabled", "badge", "organize"],
+    );
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.tasks.enabled",
+        json!(serde_json::from_str::<TasksConfig>("{}").unwrap().enabled),
+    );
+    check_struct_defaults(&mut errs, &catalog, "plugins.tasks.badge", &tasks_def.badge, &["tags"]);
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.tasks.badge.tags",
+        &tasks_def.badge.tags,
+        &[],
+    );
+    check_struct_defaults(&mut errs, &catalog, "plugins.tasks.organize", &tasks_def.organize, &[]);
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.task_freshness",
+        &TaskFreshnessConfig::default(),
+        &["enabled"],
+    );
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.task_freshness.enabled",
+        json!(serde_json::from_str::<TaskFreshnessConfig>("{}").unwrap().enabled),
+    );
 
     // ── 7. `knowledge` ──
     check_struct_defaults(
@@ -492,12 +579,19 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     check_default(&mut errs, &catalog, "plugins.safe_net.enabled", json!(true));
     check_struct_defaults(&mut errs, &catalog, "plugins.safe_net", &SafeNet::default(), &[]);
 
-    // ── 11. `services` (`tools`, `plugins.tool_policy`, `rbac`, `elevations`) ──
+    // ── 11. `services` (`tools`, `plugins.tool_policy`, `auto_mode`, `rbac`, `elevations`) ──
     check_struct_defaults(
         &mut errs,
         &catalog,
         "plugins.tool_policy",
         &ToolPolicyConfig::default(),
+        &["auto_mode"],
+    );
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.tool_policy.auto_mode",
+        &AutoModeConfig::default(),
         &[],
     );
     check_struct_defaults(
@@ -575,7 +669,16 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     );
     check_default(&mut errs, &catalog, "swarm.count", json!(3));
     check_default(&mut errs, &catalog, "plugins.actor_liveness.ttl_ms", json!(300_000));
-    check_default(&mut errs, &catalog, "plugins.task_dag.unblocked_status", json!("status:todo"));
+    let tasks_def = TasksConfig::default();
+    check_default(&mut errs, &catalog, "plugins.tasks.default_tab", json!(tasks_def.default_tab));
+    check_default(&mut errs, &catalog, "plugins.tasks.expose_task_crud", json!(true));
+    check_default(&mut errs, &catalog, "plugins.tasks.badge.preset", json!(tasks_def.badge.preset));
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.tasks.organize.mode",
+        json!(tasks_def.organize.mode),
+    );
     check_default(&mut errs, &catalog, "plugins.path_locks.default_ttl_ms", json!(900_000));
     check_default(&mut errs, &catalog, "plugins.review_gate.block_self_approve", json!(true));
     check_default(
@@ -782,4 +885,56 @@ fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_c
         .expect_err(&format!("{bogus} must be rejected"));
         assert_eq!(err.code.as_str(), "E_SETTING_UNKNOWN", "failed on {bogus}");
     }
+}
+
+#[test]
+fn role_agent_bundles_and_store_swarm_recipe_enforce_axiom_5_contract() {
+    use impromptu_swarm::agent_bundle::strip_yaml_frontmatter;
+
+    let bundles = [
+        ("lead", include_str!("../../agents/lead/AGENT.md")),
+        ("worker", include_str!("../../agents/worker/AGENT.md")),
+        ("reviewer", include_str!("../../agents/reviewer/AGENT.md")),
+        ("pm", include_str!("../../agents/pm/AGENT.md")),
+    ];
+    let mut total_tokens = 0usize;
+    for (role, raw) in bundles {
+        let lines = raw.lines().count();
+        assert!(lines <= 40, "agents/{role}/AGENT.md has {lines} lines (max 40)");
+        let raw_tokens = raw.len().div_ceil(4);
+        assert!(
+            raw_tokens <= 550,
+            "agents/{role}/AGENT.md uses ~{raw_tokens} tokens ({} B, max 550)",
+            raw.len()
+        );
+        total_tokens += raw_tokens;
+
+        let body = strip_yaml_frontmatter(raw);
+        assert!(!body.trim().is_empty() && body.len() < raw.len(), "{role} must strip frontmatter");
+        assert!(body.contains("PromoteTrain"), "agents/{role}/AGENT.md must name PromoteTrain");
+        for forbidden in [
+            "TaskDispatcher",
+            "claim_if_unassigned",
+            "channel_subscribe",
+            "channel_unsubscribe",
+            "worker1",
+            "final-response",
+        ] {
+            assert!(
+                !raw.contains(forbidden),
+                "agents/{role}/AGENT.md contains stale/mode-bleed token {forbidden:?}"
+            );
+        }
+    }
+    assert!(
+        total_tokens <= 2200,
+        "agents/{{lead,worker,reviewer,pm}}/AGENT.md total ~{total_tokens} tokens (max 2200)"
+    );
+
+    let recipe = include_str!("../recipes/store_swarm.toml");
+    let _parsed: toml::Value = toml::from_str(recipe).expect("valid store_swarm.toml");
+    assert!(
+        !recipe.contains("final-response"),
+        "eval-only final-response prose must stay in eval/, not imp/recipes/store_swarm.toml"
+    );
 }

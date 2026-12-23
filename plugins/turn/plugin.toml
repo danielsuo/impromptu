@@ -77,6 +77,7 @@ lifecycle_emits = [
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.turn"
 
 [groups.config_schema.properties]
 max_model_retries = { type = "integer", minimum = 0, default = 2, description = "Maximum model retries per step." }
@@ -84,6 +85,8 @@ max_steps_per_turn = { type = "integer", minimum = 0, default = 100, description
 max_compactions_per_turn = { type = "integer", minimum = 0, default = 3, description = "Maximum compaction rewrites per turn (0 disables)." }
 max_identical_tool_steps = { type = "integer", minimum = 0, default = 4, description = "Maximum consecutive identical tool-call batches per turn (0 disables)." }
 timezone = { type = "string", default = "UTC", description = "IANA timezone name (e.g. UTC, America/Los_Angeles) for the now: envelope stamp." }
+effort = { type = ["string", "null"], enum = ["low", "medium", "high"], title = "Default reasoning effort", description = "Optional default reasoning effort tier for model completions (low, medium, high)." }
+token_job = { type = ["string", "null"], enum = ["scouting", "coding", "review", "verify", "triage", "memory", "interactive", "other"], title = "Default token job", description = "Optional default token job classification for telemetry attribution." }
 
 [[groups]]
 name = "turn_retry"
@@ -98,6 +101,7 @@ state_writes = ["turn.error_guard"]
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.turn_retry"
 
 [groups.config_schema.properties]
 max_model_retries = { type = "integer", minimum = 0, default = 2, description = "Maximum transient model retries per step.", "x-reload" = "hot" }

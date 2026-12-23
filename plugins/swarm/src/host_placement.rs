@@ -314,7 +314,8 @@ impl HostPlacement {
     }
 
     /// Role-aware variant of [`Self::from_config_path`], honoring `[host_placement]`,
-    /// `[plugins].disabled`, `[plugins.host_placement]`, and
+    /// `[plugins].disabled`, `[plugins.host_placement]`,
+    /// `[agents.<id>.config.plugins.host_placement]`, and legacy
     /// `[roles.<role>.plugins.host_placement]`.
     pub fn from_config_path_for_role(
         config_path: Option<&Path>,
@@ -323,7 +324,8 @@ impl HostPlacement {
         let Some(path) = config_path.filter(|p| p.exists()) else {
             return Ok(None);
         };
-        let root_val = impromptu_core::config::load_config_json(path)?;
+        let raw_root = impromptu_core::config::load_config_json(path)?;
+        let root_val = crate::agent_types::config_root_with_agent_role_overlay(&raw_root, path, role)?;
         let root = root_val.as_object();
         if let Some(obj) = root {
             impromptu_core::config::reject_legacy_plugin_config_keys(obj, Some(path))?;

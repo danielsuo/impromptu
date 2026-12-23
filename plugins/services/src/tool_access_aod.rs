@@ -9,7 +9,8 @@ use super::{
 };
 use crate::elevations::{eval_rbac_runtime_allow_at, RuntimeAllowEval};
 use crate::inbox::{
-    create_inbox_node_and_emit, InboxCreateSpec, INBOX_KIND_TOOL_ACCESS_REQUEST, INBOX_NODE_KIND,
+    create_inbox_node_and_emit, InboxCreateSpec, InboxItemKind, InboxItemStatus, InboxNode,
+    INBOX_KIND_TOOL_ACCESS_REQUEST, INBOX_NODE_KIND,
 };
 use impromptu_shell::path_guard::{extract_shell_clauses, tokenize_clause, unquote_word};
 use impromptu_core::{lock_or_recover, Context, Func, Output};
@@ -443,37 +444,55 @@ pub fn resolve_tool_access_inbox_node(
     let node = store
         .node_get(inbox_node_id)?
         .ok_or_else(|| format!("inbox node '{inbox_node_id}' not found"))?;
-    if !node.has_tag(INBOX_NODE_KIND) {
+    if !node.has_tag(INBOX_NODE_KIND) || node.has_tag("task") {
         return Err(format!("node '{inbox_node_id}' is not an inbox approval node"));
     }
-    if node.body["kind"].as_str() != Some("tool_access_request") {
+    let mut inbox = InboxNode::from_node_compat(&node)?;
+    if inbox.inbox_kind != InboxItemKind::ToolAccessRequest {
         return Err(format!("inbox node '{inbox_node_id}' is not a tool_access_request"));
     }
-    if node.body["status"].as_str() != Some("pending") {
+    if !inbox.status.is_pending() {
         return Err(format!("inbox node '{inbox_node_id}' is already resolved"));
     }
     let principal = validate_non_empty(
         "principal",
-        node.body["principal"].as_str().ok_or("inbox node missing principal")?,
+        inbox
+            .payload
+            .get("principal")
+            .and_then(Value::as_str)
+            .ok_or("inbox node missing principal")?,
     )?
     .to_string();
-    let raw_scope = node.body["scope"].as_str().ok_or("inbox node missing scope")?;
-    let scope = validate_inbox_aod_scope(store, raw_scope, node.body["tool"].as_str())?;
+    let raw_scope = inbox
+        .payload
+        .get("scope")
+        .and_then(Value::as_str)
+        .ok_or("inbox node missing scope")?;
+    let scope = validate_inbox_aod_scope(
+        store,
+        raw_scope,
+        inbox.payload.get("tool").and_then(Value::as_str),
+    )?;
     let target = amended_target
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| node.body["target"].as_str())
+        .or_else(|| inbox.payload.get("target").and_then(Value::as_str))
         .map(str::to_string);
-    let reason = node.body["reason"].as_str().unwrap_or("approved via inbox");
+    let reason = inbox
+        .payload
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("approved via inbox")
+        .to_string();
 
-    let mut next_body = node.body.clone();
     if decision == AoDDecision::Deny {
-        next_body["status"] = json!("denied");
+        let (next_tags, next_body) =
+            inbox.transition_tags_and_body(&node.tags, InboxItemStatus::Denied)?;
         let ops = [
             CommitOp::PutNode {
                 id: Some(inbox_node_id.to_string()),
-                tags: Vec::new(),
-                owner: caller.principal.clone(),
+                tags: next_tags,
+                owner: node.owner.clone(),
                 body: next_body.clone(),
             },
             CommitOp::EmitEvent {
@@ -505,7 +524,7 @@ pub fn resolve_tool_access_inbox_node(
         AoDDecision::AllowOnce => 60_000i64,
         AoDDecision::AllowSession | AoDDecision::Amend => {
             let secs = ttl_secs
-                .or_else(|| node.body["ttl_secs"].as_u64())
+                .or_else(|| inbox.payload.get("ttl_secs").and_then(Value::as_u64))
                 .unwrap_or(1800)
                 .max(1);
             (secs as i64).saturating_mul(1000)
@@ -519,18 +538,19 @@ pub fn resolve_tool_access_inbox_node(
         target,
         effect: ToolGrantEffect::Allow.as_str().to_string(),
         granted_by: caller.principal.trim().to_string(),
-        reason: Some(reason.to_string()),
+        reason: Some(reason),
         expires_at: Some(now.saturating_add(ttl_ms)),
         revoked: false,
         created_at: now,
     };
-    next_body["status"] = json!("approved");
-    next_body["grant_id"] = json!(grant_id);
+    inbox.payload.insert("grant_id".into(), json!(grant_id));
+    let (next_tags, next_body) =
+        inbox.transition_tags_and_body(&node.tags, InboxItemStatus::Approved)?;
     let ops = [
         CommitOp::PutNode {
             id: Some(inbox_node_id.to_string()),
-            tags: Vec::new(),
-            owner: caller.principal.clone(),
+            tags: next_tags,
+            owner: node.owner.clone(),
             body: next_body.clone(),
         },
         CommitOp::table_put(&caller.principal, &grant, false)?,

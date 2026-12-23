@@ -3,19 +3,15 @@ import type { Dispatcher } from '@imp/core/dispatch';
 import { type ReadonlySignal, effect, untrack } from '@imp/core/reactive';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
+import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers';
 import '@imp/components/tooltip';
 import type { ImpTooltip } from '@imp/components/tooltip';
-import { type ChromeSlotContribution, attachBarRoving } from './topbar';
+import { type ChromeSlotContribution, attachBarRoving, formatNavBadgeCount } from './topbar';
+
+export { formatNavBadgeCount };
 
 /** Viewport width threshold where navigation promotes from phone bottom row to a vertical start rail. */
 export const RAIL_BREAKPOINT_PX = 600;
-
-/** Formats a non-negative navigation badge count (`''` when `< 1`, capped at `'99+'`). */
-export function formatNavBadgeCount(count: number): string {
-  if (!Number.isFinite(count) || count < 1) return '';
-  const n = Math.floor(count);
-  return n > 99 ? '99+' : String(n);
-}
 
 const BUILTIN_NAV_IDS: ReadonlySet<string> = new Set(['back', 'chat', 'settings']);
 
@@ -31,6 +27,7 @@ export interface WorkbenchBottombarOptions {
   readonly canGoBack: ReadonlySignal<boolean>;
   readonly unreadMention: ReadonlySignal<boolean>;
   readonly unreadCount?: ReadonlySignal<number>;
+  readonly unreadMentionCount?: ReadonlySignal<number>;
   readonly pendingRestartCount: ReadonlySignal<number>;
   readonly keyboardOpen: ReadonlySignal<boolean>;
   readonly slots?: ReadonlySignal<readonly ChromeSlotContribution[]>;
@@ -88,7 +85,7 @@ function makeIconSlot(
     wrap.className = 'imp-wb-icon-wrap';
     badge = doc.createElement('imp-badge') as ImpBadge;
     badge.className = 'imp-wb-nav-badge';
-    badge.variant = 'solid';
+    badge.variant = 'soft';
     badge.tone = 'accent';
     badge.size = 'sm';
     badge.dataset['corner'] = 'top-end';
@@ -160,6 +157,7 @@ export function mountWorkbenchBottombar(
     chat.tooltip,
     settings.tooltip,
   );
+  attachKeyboardScrollAnchor(nav, { signal: opts.signal, enabled: () => nav.dataset['orientation'] === 'vertical' });
 
   const omniboxHost = doc.createElement('div');
   omniboxHost.dataset['part'] = 'omnibox-host';
@@ -339,13 +337,31 @@ export function mountWorkbenchBottombar(
     icon.size = 'md';
     icon.setAttribute('aria-hidden', 'true');
 
+    const wrap = doc.createElement('span');
+    wrap.className = 'imp-wb-icon-wrap';
+    const makeCornerBadge = (corner: 'top-end' | 'bottom-end', part: string, tone: 'accent' | 'danger'): ImpBadge => {
+      const el = doc.createElement('imp-badge') as ImpBadge;
+      el.className = 'imp-wb-nav-badge';
+      el.variant = 'solid';
+      el.tone = tone;
+      el.size = 'sm';
+      el.dataset['corner'] = corner;
+      el.dataset['part'] = part;
+      el.setAttribute('aria-hidden', 'true');
+      el.hidden = true;
+      return el;
+    };
+    const badge = makeCornerBadge('top-end', 'count', 'accent');
+    const secondaryBadge = makeCornerBadge('bottom-end', 'secondary-count', 'danger');
+    wrap.append(icon, badge, secondaryBadge);
+
     const pip = doc.createElement('span');
     pip.className = 'imp-wb-slot-pip';
     pip.dataset['part'] = 'indicator';
     pip.setAttribute('aria-hidden', 'true');
     pip.hidden = true;
 
-    btn.append(icon, pip);
+    btn.append(wrap, pip);
 
     const tip = doc.createElement('imp-tooltip') as ImpTooltip;
     tip.setAttribute('anchor', btn.id);
@@ -374,14 +390,14 @@ export function mountWorkbenchBottombar(
 
       const label = (ind?.ariaLabel || slot.ariaLabel).trim() || slot.id;
       const tipText = (ind?.tooltip || label).trim();
-      btn.setAttribute('aria-label', label);
-      tip.setAttribute('text', tipText);
+      if (btn.getAttribute('aria-label') !== label) btn.setAttribute('aria-label', label);
+      if (tip.getAttribute('text') !== tipText) tip.setAttribute('text', tipText);
 
       if (ind?.sprite) {
         const nextSprite = ind.sprite();
         nextSprite.setAttribute('aria-hidden', 'true');
         if (spriteEl) spriteEl.replaceWith(nextSprite);
-        else btn.insertBefore(nextSprite, pip);
+        else wrap.insertBefore(nextSprite, badge);
         spriteEl = nextSprite;
         icon.hidden = true;
       } else {
@@ -390,7 +406,29 @@ export function mountWorkbenchBottombar(
         icon.hidden = false;
       }
 
-      if (ind?.glyph) {
+      const rawCount = ind?.count ?? 0;
+      const badgeText = formatNavBadgeCount(rawCount, ind?.cap);
+      const hideBadge = badgeText === '';
+      const badgeTone = ind?.tone ?? 'accent';
+      if (badge.tone !== badgeTone) badge.tone = badgeTone;
+      if (badge.hidden !== hideBadge) badge.hidden = hideBadge;
+      if (badge.textContent !== badgeText) badge.textContent = badgeText;
+
+      const sec = ind?.secondary;
+      const secText = sec ? formatNavBadgeCount(sec.count, sec.cap ?? ind?.cap) : '';
+      const hideSec = secText === '';
+      const secTone = sec?.tone ?? 'danger';
+      if (secondaryBadge.tone !== secTone) secondaryBadge.tone = secTone;
+      if (secondaryBadge.hidden !== hideSec) secondaryBadge.hidden = hideSec;
+      if (secondaryBadge.textContent !== secText) secondaryBadge.textContent = secText;
+
+      if (!hideBadge && !hideSec) {
+        if (wrap.dataset['dualBadge'] !== 'true') wrap.dataset['dualBadge'] = 'true';
+      } else if (wrap.dataset['dualBadge'] !== undefined) {
+        delete wrap.dataset['dualBadge'];
+      }
+
+      if (ind?.glyph && hideBadge) {
         pip.hidden = false;
         pip.dataset['glyph'] = ind.glyph;
         pip.dataset['tone'] = ind.tone;
@@ -440,6 +478,10 @@ export function mountWorkbenchBottombar(
     const unread = opts.unreadMention.value;
     const rawUnreadCount = opts.unreadCount?.value ?? 0;
     const unreadCount = Number.isFinite(rawUnreadCount) && rawUnreadCount >= 1 ? Math.floor(rawUnreadCount) : 0;
+    const rawMentionCount = opts.unreadMentionCount?.value ?? 0;
+    const mentionCount = Number.isFinite(rawMentionCount) && rawMentionCount >= 1
+      ? Math.min(unreadCount, Math.floor(rawMentionCount))
+      : 0;
     const restartCount = opts.pendingRestartCount.value;
     const kbOpen = opts.keyboardOpen.value;
 
@@ -452,19 +494,41 @@ export function mountWorkbenchBottombar(
     chat.button.dataset['active'] = onChat ? 'true' : 'false';
     if (onChat) chat.button.setAttribute('aria-current', 'page');
     else chat.button.removeAttribute('aria-current');
-    const chatLabel = unreadCount > 0
-      ? `Chat \u00b7 ${unreadCount} unread ${unreadCount === 1 ? 'message' : 'messages'}`
-      : 'Chat';
+    const showMentionPip = !onChat && unread && unreadCount === 0;
+    let chatLabel = 'Chat';
+    if (mentionCount > 0) {
+      const mp = `${mentionCount} unread ${mentionCount === 1 ? 'mention' : 'mentions'}`;
+      const other = unreadCount - mentionCount;
+      chatLabel = other > 0
+        ? `Chat \u00b7 ${mp}, ${other} other unread ${other === 1 ? 'message' : 'messages'}`
+        : `Chat \u00b7 ${mp}`;
+    } else if (unreadCount > 0) {
+      chatLabel = `Chat \u00b7 ${unreadCount} unread ${unreadCount === 1 ? 'message' : 'messages'}`;
+    } else if (showMentionPip) {
+      chatLabel = 'Chat \u00b7 unread mention';
+    }
     if (chat.button.getAttribute('aria-label') !== chatLabel) chat.button.setAttribute('aria-label', chatLabel);
     if (chat.tooltip.getAttribute('text') !== chatLabel) chat.tooltip.setAttribute('text', chatLabel);
     if (chat.badge) {
-      const badgeText = formatNavBadgeCount(unreadCount);
+      const hasMention = mentionCount > 0;
+      const badgeText = hasMention ? `@${formatNavBadgeCount(mentionCount)}` : formatNavBadgeCount(unreadCount);
       const hideBadge = badgeText === '';
+      const wantTone = hasMention ? 'warn' : 'accent';
+      const wantVariant = hasMention ? 'solid' : 'soft';
+      const wantKind = hasMention ? 'mention' : (hideBadge ? '' : 'unread');
+      if (chat.badge.tone !== wantTone) chat.badge.tone = wantTone;
+      if (chat.badge.variant !== wantVariant) chat.badge.variant = wantVariant;
+      if (wantKind) {
+        if (chat.badge.dataset['kind'] !== wantKind) chat.badge.dataset['kind'] = wantKind;
+      } else if (chat.badge.dataset['kind'] !== undefined) {
+        delete chat.badge.dataset['kind'];
+      }
       if (chat.badge.hidden !== hideBadge) chat.badge.hidden = hideBadge;
       if (chat.badge.textContent !== badgeText) chat.badge.textContent = badgeText;
     }
-    chat.pip.hidden = onChat || !unread || unreadCount > 0;
-    chat.pip.dataset['tone'] = 'accent';
+    chat.pip.hidden = !showMentionPip;
+    chat.pip.dataset['tone'] = 'warn';
+    chat.pip.dataset['glyph'] = 'diamond';
 
     const onSettings = v === 'settings';
     settings.button.dataset['active'] = onSettings ? 'true' : 'false';

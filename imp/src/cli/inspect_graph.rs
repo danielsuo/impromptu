@@ -216,6 +216,7 @@ fn ingest_inproc_agent_groups(
     if graph.groups.iter().any(|g| g.scope == EntityScope::Store) {
         let mut store_ctx = impromptu_core::Context::new();
         let _ = store_ctx.install(&impromptu_store::ProtectedWrites::default());
+        crate::builtins::install_builtin_store_contract_plugins(&mut store_ctx);
         let _ = store_ctx.install(&impromptu_swarm::Swarm::default());
         let live_store = ContractGraph::from_context(&store_ctx, EntityScope::Store);
         for lg in live_store.groups {

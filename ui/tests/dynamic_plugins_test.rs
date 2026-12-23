@@ -835,7 +835,6 @@ additionalProperties = false
         "group:store:task_dag",
         "group:store:path_locks",
         "group:store:review_gate",
-        "group:store:pool_caps",
         "group:store:actor_liveness",
         "group:store:wake_router",
         "group:store:attention_cap",
@@ -887,7 +886,7 @@ additionalProperties = false
     let dry_json: Value = serde_json::from_str(dry.body()).unwrap();
     assert_eq!(
         dry_json["impact"]["connected_group"],
-        json!(["wake_router", "attention_cap", "review_gate", "task_dag"])
+        json!(["wake_router", "attention_cap", "review_gate"])
     );
 
     let unforced = u
@@ -910,9 +909,10 @@ additionalProperties = false
         )
         .await;
     assert_eq!(casc_off.status, 200, "{}", casc_off.body());
-    for g in ["wake_router", "attention_cap", "review_gate", "task_dag"] {
+    for g in ["wake_router", "attention_cap", "review_gate"] {
         assert!(!live_store.hooks().unwrap().is_group_enabled(g), "expected live Store group {g} off");
     }
+    assert!(live_store.hooks().unwrap().is_group_enabled("task_dag"));
     let chk_off = u.http("GET", "/api/plugin_graph/check?strict=true", &auth, None).await;
     assert_eq!(chk_off.status, 200, "{}", chk_off.body());
     assert_eq!(serde_json::from_str::<Value>(chk_off.body()).unwrap()["ok"], true, "{}", chk_off.body());
@@ -926,7 +926,7 @@ additionalProperties = false
         )
         .await;
     assert_eq!(casc_on.status, 200, "{}", casc_on.body());
-    for g in ["wake_router", "attention_cap", "review_gate", "task_dag"] {
+    for g in ["wake_router", "attention_cap", "review_gate"] {
         assert!(live_store.hooks().unwrap().is_group_enabled(g), "expected live Store group {g} on");
     }
 

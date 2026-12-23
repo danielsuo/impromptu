@@ -7,7 +7,7 @@
  *   and zero leakage of unpaired legacy v1 files or `ui/gallery/*` into prod bundles.
  * - Negative-oracle 1-byte mutation drift checks for `gen_cem.ts --check` and `doctor.sh #10h`.
  * - Critical initial boot payload budget strictly `<= 30 KiB` (30,720 B) stripped-gzipped
- *   (`todo/UI.md` M4 Gate & `todo/WORKBENCH.md §6.1`).
+ *   (`specs/ui-roadmap.md` M4 Gate & `specs/workbench.md §6.1`).
  * - Dev-only `ui/gallery/index.ts` auto-discovery & 3-dialect fixture normalization contract.
  */
 

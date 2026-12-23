@@ -15,21 +15,17 @@ use crate::virtual_model::{
     resolve_branch_lineage_from_state, save_branch_virtual_state, BranchScope, BranchVirtualState,
     DeclarativeVirtualModel, RouteReason, VirtualModelState, EVENT_MODEL_FORK, STATE_MODELS_BRANCH,
 };
-use impromptu_core::{Func, Output, StateFn, StatePutFn};
-use impromptu_core::config::{resolve_role_and_swarm_models, try_load_config};
-use impromptu_core::redact::redact_secrets;
-use impromptu_core::plugin::{EventParams, ModelDecl, PluginPeerSlot};
-use impromptu_turn::plugin::{
-    EventHandleResult,
-    ModelCompleteParams,
-    ModelCompleteResult,
-    ModelRpcError,
-    PluginBuilder,
-};
 use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
+use impromptu_core::config::{resolve_role_and_swarm_models, try_load_config};
+use impromptu_core::plugin::{EventParams, ModelDecl, PluginPeerSlot};
+use impromptu_core::redact::redact_secrets;
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
-use impromptu_turn::{FuncToolExt, InputTurnExt, Message, ModelReply, OutputTurnExt, StreamChunk};
+use impromptu_core::{Func, Output, StateFn, StatePutFn};
 use impromptu_store::{open_store_target, Store};
+use impromptu_turn::plugin::{
+    EventHandleResult, ModelCompleteParams, ModelCompleteResult, ModelRpcError, PluginBuilder,
+};
+use impromptu_turn::{FuncToolExt, InputTurnExt, Message, ModelReply, OutputTurnExt, StreamChunk};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -71,11 +67,15 @@ impl ExecModel {
         &self,
         msgs: &[Message],
         tools: &[Value],
+        effort: Option<impromptu_turn::ReasoningEffort>,
         on_chunk: &mut (dyn FnMut(StreamChunk) + Send),
     ) -> Result<ModelReply, String> {
         let t0 = Instant::now();
-        let body = serde_json::to_vec(&json!({"messages": msgs, "tools": tools}))
-            .map_err(|e| e.to_string())?;
+        let mut payload = json!({"messages": msgs, "tools": tools});
+        if let Some(ef) = effort {
+            payload["effort"] = json!(ef.as_str());
+        }
+        let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
         let mut pc = Command::new("bash");
         pc.args(["-c", &self.cmd]);
         let secs = self.timeout_secs.max(1);
@@ -163,7 +163,8 @@ struct OopVirtualInFlight {
 /// Validated `[plugins.models]` capability-group config overlay.
 ///
 /// Uses `exec_cmd` rather than `cmd` so it never collides with the host-reserved
-/// `PLUGIN_POLICY_KEYS` (`cmd = ["..."]` OOP binary override in `host/src/plugin/manifest`).
+/// `PLUGIN_POLICY_KEYS` (`cmd = ["..."]` OOP binary override in `core/src/plugin/lifecycle.rs`,
+/// enforced in `core/src/plugin/manifest.rs`).
 /// Permits additional keys (matching `additionalProperties = true` in `plugin.toml`) because
 /// `resolve_named_plugin_group` layers open root `[models]` / `[models.<provider>]` tables first.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -193,9 +194,7 @@ impl ModelsGroupConfig {
             return Err("invalid [plugins.models] config: exec_cmd must not be empty".into());
         }
         if parsed.timeout_secs.is_some_and(|t| t == 0 || t > 3600) {
-            return Err(
-                "invalid [plugins.models] config: timeout_secs must be in 1..=3600".into(),
-            );
+            return Err("invalid [plugins.models] config: timeout_secs must be in 1..=3600".into());
         }
         if parsed.quota_dial.as_deref().is_some_and(|s| s.trim().is_empty()) {
             return Err("invalid [plugins.models] config: quota_dial must not be empty".into());
@@ -488,8 +487,7 @@ fn apply_models_group_configs(
         } else {
             None
         };
-        let next_gemini_enabled =
-            group_configs.get(GEMINI_NAME).map(|c| c.enabled).unwrap_or(true);
+        let next_gemini_enabled = group_configs.get(GEMINI_NAME).map(|c| c.enabled).unwrap_or(true);
         let next_gemini_cfg = if next_gemini_enabled {
             let raw_gemini =
                 group_configs.get(GEMINI_NAME).map(|c| &c.config).unwrap_or(&Value::Null);
@@ -764,7 +762,18 @@ async fn resolve_oop_virtual_call(
 ) -> Result<(OopVirtualInFlight, Option<(String, Value)>), String> {
     let sf = slot_state_fn(slot);
     let lineage = resolve_branch_lineage_from_state(&sf).await?;
-    let scope = lineage.as_ref().map(|l| l.scope.clone()).unwrap_or_default();
+    let scope = match lineage.as_ref() {
+        Some(l) => l.scope.clone(),
+        None => {
+            let env_sid = ["IMP_SESSION_ID", "SWARM_AGENT_ID", "SWARM_AGENT", "IMP_AGENT_ID"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+            match env_sid {
+                Some(sid) => BranchScope::root(sid),
+                None => BranchScope::default(),
+            }
+        }
+    };
     let step = ev.payload["step"].as_u64().unwrap_or(1);
     let attempt = ev.payload["attempt"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     let reason = RouteReason::from_turn_step(step, attempt, has_tool_results);
@@ -833,13 +842,13 @@ async fn resolve_oop_virtual_call(
     } else {
         None
     };
+    let ordered_candidates = vm.ordered_candidates_for_scope(&scope);
     let chosen = match sticky_hit {
         Some(s) => s,
-        None => vm
-            .candidates
+        None => ordered_candidates
             .iter()
             .find(|c| is_healthy(c.as_str()))
-            .or_else(|| vm.candidates.first())
+            .or_else(|| ordered_candidates.first())
             .cloned()
             .ok_or_else(|| format!("virtual model '{}' has no candidates", vm.id))?,
     };
@@ -1091,7 +1100,7 @@ fn build_models_plugin_inner(seeded_gemini: Option<GeminiRuntime>) -> PluginBuil
                         Err(ModelRpcError::invalid_config(err.clone()).into_rpc_error())
                     }
                     ActiveModelRuntime::Exec(exec) => exec
-                        .complete(&params.messages, &params.tool_specs, &mut sink_fn)
+                        .complete(&params.messages, &params.tool_specs, params.effort, &mut sink_fn)
                         .await
                         .map_err(|e| RpcError::new(RpcErrorCode::Upstream, e)),
                     ActiveModelRuntime::Echo { default_spec } => match spec {
@@ -1846,15 +1855,12 @@ mod tests {
     use crate::models::list_active_models;
     use crate::quota::{list_quota_buckets, query_quota_history};
     use impromptu_core::plugin::{
-        HelloParams,
-        HostContext,
-        METHOD_EVENT_HANDLE,
-        METHOD_PLUGIN_HELLO,
+        HelloParams, HostContext, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
     };
-    use impromptu_turn::plugin::METHOD_MODEL_COMPLETE;
     use impromptu_core::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_turn::Message;
     use impromptu_store::open_store_path;
+    use impromptu_turn::plugin::METHOD_MODEL_COMPLETE;
+    use impromptu_turn::Message;
     use tokio::io::BufReader;
 
     async fn spawn_duplex_models_peer() -> (RpcPeer, tokio::task::JoinHandle<Result<(), String>>) {
@@ -1914,6 +1920,7 @@ mod tests {
                         messages: vec![Message::user("ping")],
                         tool_specs: Vec::new(),
                         stream: false,
+                        effort: None,
                     },
                     None,
                     None,
@@ -1935,6 +1942,7 @@ mod tests {
                         messages: vec![Message::user("hello-oop")],
                         tool_specs: Vec::new(),
                         stream: false,
+                        effort: None,
                     },
                     None,
                     None,
@@ -1963,6 +1971,7 @@ mod tests {
                     messages: vec![Message::user("hi")],
                     tool_specs: Vec::new(),
                     stream: false,
+                    effort: None,
                 },
                 None,
                 None,
@@ -1979,6 +1988,7 @@ mod tests {
                     messages: vec![Message::user("hi")],
                     tool_specs: Vec::new(),
                     stream: false,
+                    effort: None,
                 },
                 None,
                 None,
@@ -1992,8 +2002,7 @@ mod tests {
     #[tokio::test]
     async fn oop_models_catalog_delta_refresh_and_rehello_store_target_switch() {
         use crate::catalog_rpc::{
-            CatalogBucketEntry, CatalogDelta, CatalogModelEntry, CatalogSampleEntry,
-            CatalogUsageEvent,
+            CatalogBucketEntry, CatalogDelta, CatalogHealthEvent, CatalogModelEntry,
         };
         let tmp = tempfile::tempdir().unwrap();
         let db_a = tmp.path().join("a.db");
@@ -2020,6 +2029,7 @@ mod tests {
         };
         let delta = CatalogDelta {
             provider: "gemini".into(),
+            discovered_at_ms: 1_700_000_000_000,
             models: vec![CatalogModelEntry {
                 id: "gemini/gemini-2.5-flash".into(),
                 bare_id: "gemini-2.5-flash".into(),
@@ -2034,17 +2044,8 @@ mod tests {
                 quota_pct: Some(75.0),
                 ..Default::default()
             }],
-            buckets: vec![bucket.clone()],
-            samples: vec![CatalogSampleEntry {
-                id: "s-1".into(),
-                bucket_key: "gemini:127.0.0.1:rpm-bucket".into(),
-                ts_ms: 1_700_000_000_000,
-                remaining_fraction: Some(0.75),
-                tokens_in: 120,
-                tokens_out: 30,
-                ..Default::default()
-            }],
-            usage_events: vec![CatalogUsageEvent {
+            buckets: vec![bucket],
+            health_events: vec![CatalogHealthEvent {
                 model_id: "gemini/gemini-2.5-flash".into(),
                 bare_model: "gemini-2.5-flash".into(),
                 provider: "gemini".into(),
@@ -2052,9 +2053,6 @@ mod tests {
                 tier: "paid".into(),
                 ts_ms: 1_700_000_000_000,
                 http_status: 200,
-                tokens_in: 120,
-                tokens_out: 30,
-                quota: Some(bucket),
                 ..Default::default()
             }],
             ..Default::default()
@@ -2122,10 +2120,7 @@ mod tests {
             EVENT_TRACE_QUOTA_WARNING, MODELS_NAME, QUOTA_GUARD_NAME, STATE_QUOTA_BUDGET,
         };
         use impromptu_core::plugin::{
-            ConfigReloadParams,
-            ConfigReloadResult,
-            GroupConfigEntry,
-            METHOD_CONFIG_RELOAD,
+            ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, METHOD_CONFIG_RELOAD,
         };
         use serde_json::json;
         use std::collections::BTreeMap;
@@ -2269,6 +2264,7 @@ mod tests {
                     messages: vec![Message::user("still-works")],
                     tool_specs: Vec::new(),
                     stream: false,
+                    effort: None,
                 })
                 .unwrap(),
                 None,

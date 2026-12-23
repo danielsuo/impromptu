@@ -15,6 +15,10 @@ path = "src/bin/eval.rs"
 name = "eval_test"
 path = "tests/eval_test.rs"
 
+[[test]]
+name = "agency_calibration_test"
+path = "tests/agency_calibration_test.rs"
+
 [dependencies]
 chrono.workspace = true
 clap.workspace = true

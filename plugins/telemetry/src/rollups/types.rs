@@ -14,7 +14,7 @@ pub struct RollupBundle {
 pub(super) struct Counts {
     pub requests: u64,
     pub errors_429: u64,
-    pub untracked_429: bool,
+    pub requests_429_tracked: u64,
     pub tokens_in: u64,
     pub tokens_cached: u64,
     pub tokens_out: u64,
@@ -31,10 +31,12 @@ impl Counts {
         let get_u = |k: &str| obj.get(k).and_then(Value::as_u64).unwrap_or(0);
         let reqs = get_u("requests");
         let e429 = get_u("errors_429");
-        let untracked_429 = reqs > 0
-            && e429 == 0
-            && (obj.get("errors_429_tracked").and_then(Value::as_bool) == Some(false)
-                || obj.get("errors429Tracked").and_then(Value::as_bool) == Some(false));
+        let explicitly_untracked = obj.get("errors_429_tracked").and_then(Value::as_bool) == Some(false)
+            || obj.get("errors429Tracked").and_then(Value::as_bool) == Some(false);
+        let requests_429_tracked = obj
+            .get("requests_429_tracked")
+            .and_then(Value::as_u64)
+            .unwrap_or(if e429 > 0 || !explicitly_untracked { reqs } else { 0 });
         let tin = get_u("tokens_in");
         let tc = get_u("tokens_cached").min(tin);
         let tout = get_u("tokens_out");
@@ -47,7 +49,7 @@ impl Counts {
         Self {
             requests: reqs,
             errors_429: e429,
-            untracked_429,
+            requests_429_tracked,
             tokens_in: tin,
             tokens_cached: tc,
             tokens_out: tout,
@@ -60,11 +62,7 @@ impl Counts {
     pub fn merge(&mut self, o: &Self) {
         self.requests += o.requests;
         self.errors_429 += o.errors_429;
-        if o.requests > 0 && o.untracked_429 && self.errors_429 == 0 {
-            self.untracked_429 = true;
-        } else if self.errors_429 > 0 {
-            self.untracked_429 = false;
-        }
+        self.requests_429_tracked += o.requests_429_tracked;
         self.tokens_in += o.tokens_in;
         self.tokens_cached = self.tokens_cached.saturating_add(o.tokens_cached).min(self.tokens_in);
         self.tokens_out += o.tokens_out;
@@ -75,8 +73,8 @@ impl Counts {
 
     pub fn to_json_win(&self, window_mins: Option<f64>) -> Value {
         let round2 = |x: f64| (x * 100.0).round() / 100.0;
-        let tracked = self.errors_429 > 0 || !self.untracked_429;
-        let denom = self.requests.saturating_add(self.errors_429);
+        let tracked = self.errors_429 > 0 || self.requests_429_tracked > 0 || self.requests == 0;
+        let denom = self.requests_429_tracked.max(self.errors_429);
         let throttle_pct = if denom > 0 && tracked {
             round2((self.errors_429 as f64 / denom as f64) * 100.0)
         } else {
@@ -84,6 +82,7 @@ impl Counts {
         };
         let mut obj = serde_json::Map::new();
         obj.insert("requests".into(), json!(self.requests));
+        obj.insert("requests_429_tracked".into(), json!(self.requests_429_tracked));
         obj.insert("errors_429".into(), json!(self.errors_429));
         obj.insert("errors_429_tracked".into(), json!(tracked));
         obj.insert("throttle_pct".into(), json!(throttle_pct));
@@ -91,6 +90,10 @@ impl Counts {
             obj.insert("rpm".into(), json!(round2(self.requests as f64 / mins)));
         }
         obj.insert("tokens_in".into(), json!(self.tokens_in));
+        obj.insert(
+            "uncached_input_tokens".into(),
+            json!(self.tokens_in.saturating_sub(self.tokens_cached)),
+        );
         obj.insert("tokens_cached".into(), json!(self.tokens_cached));
         obj.insert("tokens_out".into(), json!(self.tokens_out));
         obj.insert("tokens_thought".into(), json!(self.tokens_thought));

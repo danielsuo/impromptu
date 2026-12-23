@@ -2854,7 +2854,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
     // (4) Clicking the dial opens directly on Shared slots (task-6313) WITHOUT auto-opening the slide-over drawer (task-6268)
     assert.equal(res.drilldown.focusedBucketKey, null);
     assert.equal(res.drilldown.selectedTab, 'shared-slot');
-    assert.equal(res.drilldown.selectedWindow, '24h');
+    assert.equal(res.drilldown.selectedWindow, '5m');
     assert.deepEqual(cdp.consoleErrors, []);
     assert.deepEqual(cdp.pageErrors, []);
   });
@@ -3531,6 +3531,10 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         slotsCardsAfterRoundTrip: number;
         url1h: string;
         selected1h: boolean;
+        url6h: string;
+        selected6h: boolean;
+        url24h: string;
+        selected24h: boolean;
         url5m: string;
         selected5m: boolean;
         hasRulesTab: boolean;
@@ -3563,6 +3567,8 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
           return { url: navLog.at(-1)?.url ?? '', selected: after?.getAttribute('aria-selected') === 'true' };
         };
         const r1h = await clickWin('1h');
+        const r6h = await clickWin('6h');
+        const r24h = await clickWin('24h');
         const r5m = await clickWin('5m');
         // Round-trip through Models and back to Slots; hidden slot pools stay excluded and Rules stays removed.
         const scopeTabs = view.querySelector('[data-part="scope-tabs"]');
@@ -3577,6 +3583,10 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
           slotsCardsAfterRoundTrip: view.querySelectorAll('[data-part="slot-card"][data-compact]').length,
           url1h: r1h.url,
           selected1h: r1h.selected,
+          url6h: r6h.url,
+          selected6h: r6h.selected,
+          url24h: r24h.url,
+          selected24h: r24h.selected,
           url5m: r5m.url,
           selected5m: r5m.selected,
           hasRulesTab,
@@ -3596,7 +3606,11 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       assert.equal(slotsLayout443.slotsCardsAfterRoundTrip, 4);
       assert.equal(slotsLayout443.url1h, '?view=quota&tab=slots&window=1h');
       assert.equal(slotsLayout443.selected1h, true);
-      assert.equal(slotsLayout443.url5m, '?view=quota&tab=slots&window=5m');
+      assert.equal(slotsLayout443.url6h, '?view=quota&tab=slots&window=6h');
+      assert.equal(slotsLayout443.selected6h, true);
+      assert.equal(slotsLayout443.url24h, '?view=quota&tab=slots&window=24h');
+      assert.equal(slotsLayout443.selected24h, true);
+      assert.equal(slotsLayout443.url5m, '?view=quota&tab=slots');
       assert.equal(slotsLayout443.selected5m, true);
       assert.equal(slotsLayout443.hasRulesTab, false, 'Rules tab must be removed');
       assert.equal(slotsLayout443.hasGuardrailPolicy, false);
@@ -3717,6 +3731,12 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       afterAllUpdateScope: string;
       afterAllInputValue: string;
       afterBackToBareScope: string;
+      hydratedWindow: string;
+      after6hUpdateWindow: string;
+      after6hUpdateTab: string;
+      afterInvalidWindow: string;
+      after24hWindow: string;
+      afterBackToBareWindow: string;
       openAllUrl: string;
       openBareUrl: string;
       explicitModelsScope: string;
@@ -3819,8 +3839,21 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       titleBtn.textContent = origTitle;
       host.style.width = '';
 
-      // Explicit switch to Models + filter input survives subsequent live quota_buckets updates.
-      mw.setParams({ view: 'quota', tab: 'models' });
+      const hydratedWindow = view.window;
+
+      // Explicit switch to 6h survives live quota_buckets updates; invalid ?window= resets to 5m.
+      mw.setParams({ view: 'quota', window: '6h' });
+      await new Promise((r) => requestAnimationFrame(r));
+      bucketsSig.value = { completeness: 'complete', items: [perUser, slotBucket(1.1)] };
+      await new Promise((r) => requestAnimationFrame(r));
+      const after6hUpdateWindow = view.window + ':' + view.snapshot.windowId;
+      const after6hUpdateTab = view.querySelector('[data-part="slot-window-tabs"]')?.value ?? '';
+      mw.setParams({ view: 'quota', window: 'bogus' });
+      await new Promise((r) => requestAnimationFrame(r));
+      const afterInvalidWindow = view.window + ':' + (view.querySelector('[data-part="slot-window-tabs"]')?.value ?? '');
+
+      // Explicit switch to Models + filter input + 24h window survives subsequent live quota_buckets updates.
+      mw.setParams({ view: 'quota', tab: 'models', window: '24h' });
       await new Promise((r) => requestAnimationFrame(r));
       const inp = view.querySelector('[data-part="filter-input"] input, imp-input input');
       inp.value = 'Alpha';
@@ -3829,11 +3862,13 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       await new Promise((r) => requestAnimationFrame(r));
       const afterAllUpdateScope = view.scope;
       const afterAllInputValue = inp.value;
+      const after24hWindow = view.window + ':' + view.snapshot.windowId;
 
-      // Returning to bare ?view=quota (e.g. dial tap or browser Back) returns to shared-slot.
+      // Returning to bare ?view=quota (e.g. dial tap or browser Back) returns to shared-slot and default 5m.
       mw.setParams({ view: 'quota', channel: 'imp::flywheel', thread: '' });
       await new Promise((r) => requestAnimationFrame(r));
       const afterBackToBareScope = view.scope;
+      const afterBackToBareWindow = view.window + ':' + (view.querySelector('[data-part="slot-window-tabs"]')?.value ?? '');
 
       // models.quota.open({ scope: 'models' }) emits explicit tab=models while {} stays bare ?view=quota.
       const caller = { source: 'omnibox', target: view };
@@ -3882,6 +3917,12 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         afterAllUpdateScope,
         afterAllInputValue,
         afterBackToBareScope,
+        hydratedWindow,
+        after6hUpdateWindow,
+        after6hUpdateTab,
+        afterInvalidWindow,
+        after24hWindow,
+        afterBackToBareWindow,
         openAllUrl,
         openBareUrl,
         explicitModelsScope,
@@ -3902,6 +3943,12 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
     assert.equal(res.afterAllUpdateScope, 'models');
     assert.equal(res.afterAllInputValue, 'Alpha');
     assert.equal(res.afterBackToBareScope, 'shared-slot');
+    assert.equal(res.hydratedWindow, '5m');
+    assert.equal(res.after6hUpdateWindow, '6h:6h');
+    assert.equal(res.after6hUpdateTab, '6h');
+    assert.equal(res.afterInvalidWindow, '5m:5m');
+    assert.equal(res.after24hWindow, '24h:24h');
+    assert.equal(res.afterBackToBareWindow, '5m:5m');
     assert.equal(res.openAllUrl, '?view=quota&tab=models');
     assert.equal(res.openBareUrl, '?view=quota');
     assert.equal(res.explicitModelsScope, 'models');

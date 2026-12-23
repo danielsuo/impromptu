@@ -6,33 +6,67 @@ cmd = ["impromptu-flywheel"]
 handshake = true
 handshake_timeout_ms = 5000
 consumes = ["store.commit.before", "store.commit.after"]
-emits = ["trace.flywheel_landing_blocked", "trace.flywheel_cleanup"]
+reads_edges = ["replies_to", "working_on"]
+emits = [
+    "trace.flywheel_landing_blocked",
+    "trace.flywheel_cleanup",
+    "task.promoted",
+    "trace.flywheel_promote_train",
+    "flywheel.batch.assembled",
+    "flywheel.batch.peeled",
+    "flywheel.batch.verified",
+    "flywheel.batch.submitted",
+    "flywheel.batch.promoted",
+    "trace.flywheel_triage",
+    "trace.flywheel_health",
+    "trace.flywheel_shift_left_proposed",
+    "trace.flywheel_media_quarantined",
+    "trace.flywheel_media_budget",
+]
+isolated_edge_kinds = ["derived_from"]
 # Colocated skills under `skills/*/SKILL.md` are auto-discovered by the plugin manifest loader.
 
 [capabilities]
-allow = ["tools", "skills", "events.blocking", "events.emit"]
+allow = ["tools", "tools.invoke", "skills", "events.blocking", "events.emit"]
 emit_allow = [
     "store.commit.apply",
     "trace.flywheel_landing_blocked",
     "trace.flywheel_cleanup",
+    "task.promoted",
+    "trace.flywheel_promote_train",
+    "flywheel.batch.assembled",
+    "flywheel.batch.peeled",
+    "flywheel.batch.verified",
+    "flywheel.batch.submitted",
+    "flywheel.batch.promoted",
+    "trace.flywheel_triage",
+    "trace.flywheel_health",
+    "trace.flywheel_shift_left_proposed",
+    "trace.flywheel_media_quarantined",
+    "trace.flywheel_media_budget",
 ]
 allow_in_subagent = true
 
 [config_schema]
 type = "object"
 additionalProperties = false
-"x-section" = "flywheel"
+"x-section" = "plugins.flywheel"
 "x-category" = "plugins"
 "x-title" = "Flywheel"
 "x-description" = "Fast-landing change gate, isolated workspace/verify/landing/promotion hooks, imp::flywheel channel, and automatic self-cleanup."
 "x-order" = 45
 
 [config_schema.properties]
-enabled = { type = "boolean", default = true, title = "Enable flywheel", description = "Enable the flywheel landing gate, imp::flywheel channel, and cleanup policies.", "x-reload" = "hot" }
 show_in_chat = { type = "boolean", default = true, title = "Show in chat", description = "Show the imp::flywheel task activity channel in Chat.", "x-reload" = "hot" }
 require_submitted_on_done = { type = "boolean", default = true, title = "Require submitted change on done", description = "Block closing a task with pending_cl as status:done without a verified submitted_cl unless hold_pending or an exempt resolution is set.", "x-reload" = "hot" }
 require_dev_gate = { type = ["boolean", "null"], title = "Require dev gate", description = "Require a dev_verified receipt before closing code tasks as status:done (defaults to true when promotion.dev_url is configured, false otherwise).", "x-reload" = "hot" }
 default_required_approvals = { type = "integer", minimum = 0, maximum = 10, default = 1, title = "Default required approvals", description = "Default single-pass approval quorum for flywheel code tasks.", "x-reload" = "hot" }
+executors = { type = "array", items = { type = "object" }, default = [], title = "Executors", description = "Configured flywheel execution backends displayed in the Flywheel dashboard.", "x-reload" = "hot", "x-advanced" = true }
+sources = { type = "array", items = { type = "object" }, default = [], title = "Sources", description = "Configured flywheel intake sources displayed in the Flywheel dashboard.", "x-reload" = "hot", "x-advanced" = true }
+scope_channels = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Scoped flywheel channels", description = "Optional explicit list of task channels owned by flywheel automation (empty defaults to imp::flywheel, main, and untagged tasks while excluding all other channels such as cos).", "x-reload" = "hot" }
+scope_repos = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Scoped flywheel repositories", description = "Optional repository names or path prefixes owned by flywheel; tasks targeting other repos stay untouched.", "x-reload" = "hot" }
+scope_tags = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Scoped flywheel tags", description = "Optional explicit task tags enrolling tasks into flywheel scope when posted on main.", "x-reload" = "hot" }
+health = { type = "object", additionalProperties = false, properties = { enabled = { type = "boolean", default = true }, ratchet_warn_pct = { type = "integer", minimum = 1, maximum = 100, default = 80 }, history_limit = { type = "integer", minimum = 1, maximum = 500, default = 40 }, suites = { type = "array", items = { type = "object" }, default = [] } }, default = { enabled = true, ratchet_warn_pct = 80, history_limit = 40 }, title = "Health", description = "Repo-generic project health suites, monotonic ratchets, and triage emission.", "x-reload" = "hot", "x-advanced" = true }
 
 [[config_schema."x-channels"]]
 id = "imp::flywheel"
@@ -48,7 +82,7 @@ order = 10
 [[config_schema."x-sections"]]
 type = "object"
 additionalProperties = false
-"x-section" = "flywheel.workspace"
+"x-section" = "plugins.flywheel.workspace"
 "x-category" = "plugins"
 "x-title" = "Flywheel Workspace"
 "x-description" = "Isolated per-task workspace backend and lifecycle commands."
@@ -65,7 +99,7 @@ stale_ttl_secs = { type = "integer", minimum = 0, default = 86400, title = "Stal
 [[config_schema."x-sections"]]
 type = "object"
 additionalProperties = false
-"x-section" = "flywheel.verify"
+"x-section" = "plugins.flywheel.verify"
 "x-category" = "plugins"
 "x-title" = "Flywheel Verify"
 "x-description" = "Fast inner-loop and full verification command slots."
@@ -78,7 +112,7 @@ test_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 
 [[config_schema."x-sections"]]
 type = "object"
 additionalProperties = false
-"x-section" = "flywheel.landing"
+"x-section" = "plugins.flywheel.landing"
 "x-category" = "plugins"
 "x-title" = "Flywheel Landing"
 "x-description" = "Draft upload, submit, and submission verification command slots."
@@ -86,14 +120,25 @@ additionalProperties = false
 
 [config_schema."x-sections".properties]
 upload_draft_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Upload draft command", description = "Optional argv command uploading a pending draft change.", "x-reload" = "hot", "x-advanced" = true }
+pre_submit_guard_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Pre-submit guard command", description = "Optional fast argv guard executed before submit_cmd (e.g. bundle budget or doctor check).", "x-reload" = "hot", "x-advanced" = true }
 submit_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Submit command", description = "Optional argv command submitting an approved change.", "x-reload" = "hot", "x-advanced" = true }
 verify_submitted_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Verify submitted command", description = "Optional argv command verifying submitted_cl before status:done is allowed (receives FLYWHEEL_TASK_ID and FLYWHEEL_SUBMITTED_CL).", "x-reload" = "hot", "x-advanced" = true }
 eval_extract_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Eval extract command", description = "Optional argv command harvesting multi-feedback completed tasks into eval bundles (receives FLYWHEEL_TASK_ID and FLYWHEEL_SUBMITTED_CL).", "x-reload" = "hot", "x-advanced" = true }
+merge_train_enabled = { type = "boolean", default = true, title = "Enable speculative merge train", description = "Speculatively merge, verify in parallel, and peel conflicts for Batch K+1 in a dedicated integration workspace while Batch K promotes.", "x-reload" = "hot" }
+integration_workspace_root = { type = ["string", "null"], minLength = 1, title = "Integration workspace root", description = "Dedicated isolated repository root for speculative Batch K+1 merging and pre-submit verification.", "x-reload" = "hot", "x-advanced" = true }
+integration_prepare_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Integration prepare command", description = "Optional argv command resetting and preparing integration_workspace_root onto latest HEAD (treating FLYWHEEL_BASE_REV, when set, as a minimum revision floor).", "x-reload" = "hot", "x-advanced" = true }
+integration_stack_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Integration stack command", description = "Optional argv command speculatively stacking one approved pending change onto the Batch K+1 integration tree.", "x-reload" = "hot", "x-advanced" = true }
+integration_rebase_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Integration rebase command", description = "Optional argv command checking external HEAD advancement and rebasing Batch K+1 before submit.", "x-reload" = "hot", "x-advanced" = true }
+pre_submit_verify_cmds = { type = "array", items = { type = "array", items = { type = "string", minLength = 1 } }, default = [], title = "Parallel pre-submit verify commands", description = "Optional list of argv commands run concurrently across separate OS processes against the merged Batch K+1 integration tree.", "x-reload" = "hot", "x-advanced" = true }
+max_concurrent_submits = { type = "integer", minimum = 1, maximum = 32, default = 4, title = "Max concurrent submits", description = "Maximum number of disjoint-scope approved tasks submitted concurrently.", "x-reload" = "hot" }
+submit_timeout_secs = { type = "integer", minimum = 1, default = 300, title = "Submit command timeout (seconds)", description = "Hard wall-clock timeout for each submit_cmd invocation.", "x-reload" = "hot" }
+retry_backoff_ms = { type = "integer", minimum = 0, default = 30000, title = "Submit retry backoff (ms)", description = "Per-task retry backoff on transient EX_TEMPFAIL submit failures.", "x-reload" = "hot" }
+max_consecutive_failures = { type = "integer", minimum = 1, default = 3, title = "Max consecutive submit failures", description = "Number of consecutive non-conflict submit failures before returning a task to in_progress.", "x-reload" = "hot" }
 
 [[config_schema."x-sections"]]
 type = "object"
 additionalProperties = false
-"x-section" = "flywheel.promotion"
+"x-section" = "plugins.flywheel.promotion"
 "x-category" = "plugins"
 "x-title" = "Flywheel Promotion"
 "x-description" = "Optional isolated dev -> main server promotion endpoints and hooks."
@@ -105,11 +150,20 @@ main_url = { type = ["string", "null"], minLength = 1, title = "Main server URL"
 stage_dev_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Stage dev command", description = "Optional argv command deploying a candidate build to dev_url.", "x-reload" = "hot", "x-advanced" = true }
 promote_main_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Promote main command", description = "Optional argv command atomically promoting a verified build to main_url.", "x-reload" = "hot", "x-advanced" = true }
 rollback_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Rollback command", description = "Optional argv command rolling back main_url on promotion failure.", "x-reload" = "hot", "x-advanced" = true }
+diff_range_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Diff range command", description = "Optional argv command listing changed files across (from_rev, to_rev] for tiered fast-path classification.", "x-reload" = "hot", "x-advanced" = true }
+docs_verify_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Docs-only verify command", description = "Optional fast argv command verifying docs-only batches without building or restarting.", "x-reload" = "hot", "x-advanced" = true }
+ui_promote_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "UI-only promote command", description = "Optional fast argv command rebuilding/smoking dist/ and hot-swapping UI assets without a Rust rebuild.", "x-reload" = "hot", "x-advanced" = true }
+workspace_root = { type = ["string", "null"], minLength = 1, title = "Promoter workspace root", description = "Optional repository root used by the coalesced promoter for diff classification and local assets.", "x-reload" = "hot", "x-advanced" = true }
+plugin_roots = { type = "array", items = { type = "string", minLength = 1 }, default = ["plugins"], title = "UI plugin roots", description = "Repository-relative plugin root prefixes whose <root>/*/ui/ trees participate in UI-only fast-path classification.", "x-reload" = "hot", "x-advanced" = true }
+canary_timeout_secs = { type = "integer", minimum = 1, default = 1200, title = "Canary timeout (seconds)", description = "Hard wall-clock timeout for stage_dev_cmd / promote_main_cmd / ui_promote_cmd.", "x-reload" = "hot" }
+poll_interval_ms = { type = "integer", minimum = 50, default = 2000, title = "Train poll interval (ms)", description = "Fallback sweep interval (ms) for PromoteTrain between instant commit wakeups.", "x-reload" = "hot" }
+max_canary_failures = { type = "integer", minimum = 1, default = 3, title = "Max canary failures", description = "Maximum consecutive non-tempfail canary failures before halting promotion of a broken batch.", "x-reload" = "hot" }
+auto_bisect = { type = "boolean", default = true, title = "Auto-bisect failed batches", description = "Binary-search multi-CL batches on canary failure to promote the clean prefix and isolate the culprit CL.", "x-reload" = "hot" }
 
 [[config_schema."x-sections"]]
 type = "object"
 additionalProperties = false
-"x-section" = "flywheel.cleanup"
+"x-section" = "plugins.flywheel.cleanup"
 "x-category" = "plugins"
 "x-title" = "Flywheel Cleanup"
 "x-description" = "Automatic and on-demand worker, workspace, and scratch directory cleanup settings."
@@ -124,29 +178,152 @@ tmp_prefixes = { type = "array", items = { type = "string", minLength = 1 }, def
 tmp_grace_secs = { type = "integer", minimum = 0, default = 300, title = "Scratch grace period (seconds)", description = "Minimum age in seconds before a closed-task scratch directory is pruned.", "x-reload" = "hot" }
 preserve_dirty = { type = "boolean", default = true, title = "Preserve dirty workspaces", description = "Always preserve workspaces with uncommitted/untracked edits or failing status checks.", "x-reload" = "hot" }
 
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.flywheel.media"
+"x-category" = "plugins"
+"x-title" = "Flywheel Media"
+"x-description" = "Opt-in external media distillation loop filing human-triaged source:media GitHub issues."
+"x-order" = 51
+
+[config_schema."x-sections".properties]
+enabled = { type = "boolean", default = false, title = "Enable Flywheel Media", description = "Enable external media ingestion, two-stage distillation, and source:media issue filing.", "x-reload" = "hot" }
+sink = { type = "string", enum = ["github_issues", "store_draft", "dry_run"], default = "github_issues", title = "Proposal sink", description = "Where passing proposals are routed: GitHub issues (manual triage), local Store drafts, or dry-run.", "x-reload" = "hot" }
+target_repo = { type = ["string", "null"], minLength = 1, title = "Target repository", description = "Target <owner>/<repo> slug where source:media GitHub issues are filed.", "x-reload" = "hot" }
+self_hosts = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Self-loop guard hosts", description = "Additional mirror/docs hostnames ignored by acquisition to prevent self-loops.", "x-reload" = "hot" }
+issue_granularity = { type = "string", enum = ["per_proposal", "per_cluster"], default = "per_proposal", title = "Issue granularity", description = "File one single-concern issue per proposal or one digest per story cluster.", "x-reload" = "hot" }
+labels = { type = "array", items = { type = "string", minLength = 1 }, default = ["source:media"], title = "Fixed issue labels", description = "Trusted labels applied to every filed media issue.", "x-reload" = "hot" }
+allowed_area_labels = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed area labels", description = "Optional pre-created area:* repository labels permitted on filed issues.", "x-reload" = "hot" }
+sync_reject_closes_issue = { type = "boolean", default = true, title = "Close rejected self-filed issues", description = "Close self-authored source:media GitHub issues as not_planned when rejected locally.", "x-reload" = "hot" }
+distill_model = { type = "string", minLength = 1, default = "default", title = "Distillation model", description = "Zero-tool Stage-2 synthesis model alias.", "x-reload" = "hot" }
+extract_model = { type = ["string", "null"], minLength = 1, title = "Transcript extract model", description = "Optional fast model alias for >32k-token transcript extraction.", "x-reload" = "hot", "x-advanced" = true }
+min_rubric_sum = { type = "integer", minimum = 1, maximum = 20, default = 16, title = "Minimum rubric score", description = "Minimum 4-axis rubric sum (out of 20) required to file a proposal (18 on protected roots).", "x-reload" = "hot" }
+max_proposals_per_cluster = { type = "integer", minimum = 1, maximum = 3, default = 2, title = "Max proposals per cluster", description = "Maximum number of independent proposals emitted from a single media cluster.", "x-reload" = "hot" }
+cluster_window_hours = { type = "integer", minimum = 1, maximum = 720, default = 72, title = "Cluster window (hours)", description = "Time window in hours for collapsing multi-source coverage of one story.", "x-reload" = "hot" }
+max_age_days = { type = "integer", minimum = 1, maximum = 365, default = 14, title = "Max item age (days)", description = "Drop entries older than this age on first poll to prevent historical archive floods.", "x-reload" = "hot" }
+prefilter_min_score = { type = "integer", minimum = 0, maximum = 100, default = 35, title = "Stage-1 prefilter threshold", description = "Minimum deterministic Stage-1 score (0..=100) before spending Stage-2 LLM tokens.", "x-reload" = "hot" }
+include_topics = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Included topics", description = "Curated engineering topics boosted during deterministic Stage-1 scoring.", "x-reload" = "hot" }
+exclude_keywords = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Excluded keywords", description = "Case-insensitive keywords dropped during Stage-1 prefiltering.", "x-reload" = "hot" }
+caption_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "YouTube caption command", description = "Optional explicit argv helper invoked with validated 11-char video ID when public captions fail.", "x-reload" = "hot", "x-advanced" = true }
+auto_pause_noisy_sources = { type = "boolean", default = false, title = "Auto-pause noisy sources", description = "Recommend-only by default; when true, pauses sources exceeding low-precision calibration thresholds.", "x-reload" = "hot" }
+feeds = { type = "array", items = { type = "object" }, default = [], title = "Configured media feeds", description = "Configured external media sources ([[flywheel.media.feeds]]).", "x-reload" = "hot", "x-advanced" = true }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.flywheel.media.brief"
+"x-category" = "plugins"
+"x-title" = "Flywheel Media Repo Brief"
+"x-description" = "Public-only allowlist and token ceilings for the prefix-cached Stage-2 RepoBrief."
+"x-order" = 52
+
+[config_schema."x-sections".properties]
+repo_root = { type = "string", minLength = 1, default = ".", title = "Repository root", description = "Repository root scanned for allowlisted OSS architecture and spec files.", "x-reload" = "hot" }
+allow_globs = { type = "array", items = { type = "string", minLength = 1 }, default = ["ARCHITECTURE.md", "README.md", "specs/**/*.md", "plugins/README.md", "plugins/*/plugin.toml", "plugins/*/README.md"], title = "Allowlist globs", description = "Tracked OSS paths included when building the public-only RepoBrief.", "x-reload" = "hot" }
+deny_globs = { type = "array", items = { type = "string", minLength = 1 }, default = [".*", "**/*.secret*", "**/target/**", "**/node_modules/**"], title = "Denylist globs", description = "Paths always excluded from RepoBrief.", "x-reload" = "hot" }
+max_brief_tokens = { type = "integer", minimum = 1, default = 12000, title = "Max brief tokens", description = "Approximate token ceiling for the static prefix-cached RepoBrief.", "x-reload" = "hot" }
+max_excerpt_tokens = { type = "integer", minimum = 1, default = 4000, title = "Max excerpt tokens", description = "Approximate token ceiling for per-cluster spec excerpts.", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.flywheel.media.audio"
+"x-category" = "plugins"
+"x-title" = "Flywheel Media Audio"
+"x-description" = "Transcript-only default and opt-in Stage-1-gated podcast audio transcription."
+"x-order" = 53
+
+[config_schema."x-sections".properties]
+policy = { type = "string", enum = ["transcript_only", "transcribe_shortlisted"], default = "transcript_only", title = "Audio transcription policy", description = "Default transcript_only downloads zero audio; transcribe_shortlisted transcribes Stage-1 winners.", "x-reload" = "hot" }
+provider = { type = "string", enum = ["openai_compatible", "gemini", "command"], default = "openai_compatible", title = "Audio provider", description = "Speech-to-text backend for shortlisted episodes without text transcripts.", "x-reload" = "hot" }
+endpoint = { type = ["string", "null"], minLength = 1, title = "Audio endpoint URL", description = "HTTPS transcription API URL or operator-configured local Whisper server.", "x-reload" = "hot" }
+model = { type = ["string", "null"], minLength = 1, title = "Audio model", description = "Transcription model name (e.g. whisper-1).", "x-reload" = "hot" }
+api_key_env = { type = ["string", "null"], minLength = 1, title = "Audio API key env var", description = "Environment variable holding the transcription API key.", "x-reload" = "hot" }
+command = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Audio transcription command", description = "Explicit argv command when provider = command.", "x-reload" = "hot", "x-advanced" = true }
+languages = { type = "array", items = { type = "string", minLength = 1 }, default = ["en"], title = "Preferred languages", description = "Preferred caption/transcription language codes.", "x-reload" = "hot" }
+max_episode_minutes = { type = "integer", minimum = 1, default = 180, title = "Max episode minutes", description = "Maximum podcast episode duration eligible for transcription.", "x-reload" = "hot" }
+max_enclosure_bytes = { type = "integer", minimum = 1, default = 157286400, title = "Max enclosure bytes", description = "Maximum streamed download size for podcast audio enclosures (bytes).", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.flywheel.media.budget"
+"x-category" = "plugins"
+"x-title" = "Flywheel Media Budget"
+"x-description" = "Daily CAS distillation caps, manual drop reserve, backlog ceiling, and quota headroom gate."
+"x-order" = 54
+
+[config_schema."x-sections".properties]
+max_issues_per_day = { type = "integer", minimum = 0, default = 3, title = "Max issues per day", description = "Hard daily cap on newly filed source:media GitHub issues.", "x-reload" = "hot" }
+max_open_unaccepted_issues = { type = "integer", minimum = 0, default = 10, title = "Max open unaccepted issues", description = "Backpressure ceiling pausing background filing while unaccepted source:media issues wait in triage.", "x-reload" = "hot" }
+max_distill_calls_per_day = { type = "integer", minimum = 0, default = 25, title = "Max distill calls per day", description = "Total daily Stage-2 distillation LLM calls (including manual reserve).", "x-reload" = "hot" }
+manual_reserve_calls_per_day = { type = "integer", minimum = 0, default = 5, title = "Manual drop reserve calls", description = "Daily distillation calls reserved exclusively for owner manual_drop (/media) requests.", "x-reload" = "hot" }
+max_total_input_tokens_per_day = { type = "integer", minimum = 0, default = 1000000, title = "Max input tokens per day", description = "Daily ceiling on total Stage-2 input tokens.", "x-reload" = "hot" }
+max_uncached_input_tokens_per_day = { type = "integer", minimum = 0, default = 400000, title = "Max uncached tokens per day", description = "Daily ceiling on uncached Stage-2 input tokens.", "x-reload" = "hot" }
+max_output_tokens_per_day = { type = "integer", minimum = 0, default = 100000, title = "Max output tokens per day", description = "Daily ceiling on Stage-2 output tokens.", "x-reload" = "hot" }
+max_input_tokens_per_call = { type = "integer", minimum = 1, default = 64000, title = "Max input tokens per call", description = "Hard per-call input token ceiling keeping requests below long-context tier cliffs.", "x-reload" = "hot" }
+max_cost_cents_per_day = { type = "integer", minimum = 0, default = 200, title = "Max cost per day (cents)", description = "Daily USD cost ceiling in integer cents.", "x-reload" = "hot" }
+max_audio_minutes_per_day = { type = "integer", minimum = 0, default = 60, title = "Max audio minutes per day", description = "Daily cap on transcribed podcast audio minutes.", "x-reload" = "hot" }
+max_http_requests_per_poll = { type = "integer", minimum = 1, default = 60, title = "Max HTTP requests per poll", description = "Per-poll outbound HTTP request budget.", "x-reload" = "hot" }
+min_quota_remaining_pct = { type = "integer", minimum = 0, maximum = 100, default = 15, title = "Min quota remaining (%)", description = "Pause background distillation when active model bucket remaining quota falls below this percent.", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.flywheel.health"
+"x-category" = "plugins"
+"x-title" = "Flywheel Health"
+"x-description" = "Repo-generic project health suites, monotonic ratchets, and fingerprinted human triage emission."
+"x-order" = 55
+
+[config_schema."x-sections".properties]
+enabled = { type = "boolean", default = true, title = "Enable health engine", description = "Enable configured [[flywheel.health.suites]] checks, ratchets, and triage emission.", "x-reload" = "hot" }
+ratchet_warn_pct = { type = "integer", minimum = 1, maximum = 100, default = 80, title = "Ratchet warning threshold (%)", description = "Percentage of ratchet ceiling at which metrics surface warning status.", "x-reload" = "hot" }
+history_limit = { type = "integer", minimum = 1, maximum = 500, default = 40, title = "Snapshot history limit", description = "Maximum number of historical HealthReport points retained per suite in Store.", "x-reload" = "hot" }
+suites = { type = "array", items = { type = "object" }, default = [], title = "Health suites", description = "Configured [[flywheel.health.suites]] definitions (id, kind, check_cmd, ratchet_file, gate, schedule_cron, trigger_paths).", "x-reload" = "hot", "x-advanced" = true }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.flywheel.shift_left"
+"x-category" = "plugins"
+"x-title" = "Flywheel Shift-Left Ratchet"
+"x-description" = "Convert recurring review defects and post-approval / LKG / P0 feedback escapes into deduped verifier guard proposals."
+"x-order" = 56
+
+[config_schema."x-sections".properties]
+enabled = { type = "boolean", default = true, title = "Enable shift-left ratchet", description = "Enable recurring defect and incident to verifier/eval proposal generation.", "x-reload" = "hot" }
+min_occurrences = { type = "integer", minimum = 2, maximum = 100, default = 2, title = "Minimum occurrences", description = "Distinct defect/incident occurrences within window_ms required before proposing a verifier guard.", "x-reload" = "hot" }
+window_ms = { type = "integer", minimum = 60000, default = 1209600000, title = "Rolling window (ms)", description = "Rolling time window (ms) over which occurrences accumulate per fingerprint (default 14 days).", "x-reload" = "hot" }
+cooldown_ms = { type = "integer", minimum = 0, default = 604800000, title = "Proposal cooldown (ms)", description = "Minimum interval (ms) between repeat proposals for the same fingerprint (default 7 days).", "x-reload" = "hot" }
+triage = { type = "string", enum = ["manual", "auto"], default = "manual", title = "Proposal triage mode", description = "Queue shift-left verifier proposals in manual triage or auto-dispatch onto imp::flywheel.", "x-reload" = "hot" }
+
 [[groups]]
 name = "flywheel"
 scope = "agent"
 kind = "capability"
 default_enabled = true
-description = "On-demand idempotent flywheel_cleanup tool and bundled flywheel skill."
-tools = ["flywheel_cleanup"]
+description = "On-demand idempotent flywheel_cleanup, health runner/status tools, and bundled flywheel skill."
+tools = ["flywheel_cleanup", "flywheel_health_run", "flywheel_health_status"]
+emits = ["trace.flywheel_health"]
 
 [[groups]]
 name = "landing_gate"
 scope = "store"
 kind = "policy"
 default_enabled = true
-description = "Fail-closed store.commit.before policy blocking status:done on unsubmitted pending_cl or missing dev_verified receipts."
+description = "Fail-closed store.commit.before policy blocking status:done on unsubmitted pending_cl, missing dev_verified receipts, or blocking health ratchet regressions."
 requires = ["store"]
 on = ["store.commit.before"]
 emits = ["trace.flywheel_landing_blocked"]
-state_reads = ["node:*"]
+state_reads = ["node:*", "edges?kind=subtask_of", "edges?kind=step_of"]
 
 [[groups.callbacks]]
 pattern = "store.commit.before"
 mode = "blocking"
 state = "full"
+timeout_ms = 15000
 
 [[groups]]
 name = "cleanup"
@@ -179,6 +356,36 @@ pattern = "store.commit.after"
 mode = "blocking"
 state = "full"
 
+[[groups]]
+name = "shift_left"
+scope = "store"
+kind = "policy"
+default_enabled = true
+description = "Idempotent subscriber turning repeated review defects, fast-track escapes, canary rollbacks, and resolved P0 human_feedback tasks into deduped verifier guard proposals."
+requires = ["store"]
+on = ["store.commit.after"]
+emits = ["trace.flywheel_shift_left_proposed"]
+state_reads = ["node:*", "nodes?*"]
+
+[[groups.callbacks]]
+pattern = "store.commit.after"
+mode = "blocking"
+state = "full"
+
+[[groups]]
+name = "media"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+description = "Opt-in external media distillation loop filing human-triaged source:media GitHub issues."
+tools = [
+    "flywheel_media_poll",
+    "flywheel_media_ingest",
+    "flywheel_media_status",
+    "flywheel_media_feedback",
+]
+emits = ["trace.flywheel_media_quarantined", "trace.flywheel_media_budget"]
+
 [[tools]]
 name = "flywheel_cleanup"
 description = "Idempotently reap finished ephemeral task workers, remove verified-clean completed workspaces inside workspace.root, and prune closed-task scratch directories."
@@ -196,3 +403,166 @@ description = "Optional specific completed task ID to clean up; omit to sweep al
 type = "boolean"
 default = false
 description = "Preview cleanup actions without mutating Store nodes or deleting filesystem directories."
+
+[[tools]]
+name = "flywheel_health_run"
+description = "Run configured [flywheel.health.suites] checks, enforce monotonic ratchets, persist Store snapshots, and emit new fingerprinted findings to human triage."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.suite_id]
+type = ["string", "null"]
+description = "Optional specific suite ID to run; omit to run all enabled suites."
+
+[tools.parameters.properties.only_due]
+type = "boolean"
+default = false
+description = "Run only suites whose cron schedule or changed_paths triggers match."
+
+[tools.parameters.properties.force]
+type = "boolean"
+default = false
+description = "Run disabled or non-due suites explicitly."
+
+[tools.parameters.properties.changed_paths]
+type = "array"
+items = { type = "string" }
+default = []
+description = "Optional changed file paths evaluated against suite trigger_paths globs."
+
+[[tools]]
+name = "flywheel_health_status"
+description = "Inspect configured [flywheel.health.suites], monotonic metric ratchets, historical trends, and open health triage findings."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[[tools]]
+name = "flywheel_media_poll"
+description = "Run one public-only media flywheel poll + distillation + GitHub issue filing pass across enabled feeds."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.feed_id]
+type = ["string", "null"]
+description = "Optional specific feed ID to poll."
+
+[tools.parameters.properties.dry_run]
+type = ["boolean", "null"]
+description = "Optional dry-run flag (stores proposals locally without filing GitHub issues)."
+
+[tools.parameters.properties.force]
+type = "boolean"
+default = false
+description = "Bypass per-feed cooldown/enabled gates (human/store privilege required when disabled)."
+
+[[tools]]
+name = "flywheel_media_ingest"
+description = "Fetch, sanitize, cluster, and distill an external engineering URL into a public-safe manual-triage GitHub issue or dry-run Store proposal."
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["url"]
+
+[tools.parameters.properties.url]
+type = "string"
+description = "Public https:// URL to ingest (article, YouTube video, podcast/VTT, GitHub repo/release, HN item, arXiv, or X post)."
+
+[tools.parameters.properties.focus_note]
+type = ["string", "null"]
+description = "Optional human-only guidance note (stripped on non-human callers; never copied verbatim to public issues)."
+
+[tools.parameters.properties.sink_override]
+type = ["string", "null"]
+enum = ["github_issues", "store_draft", "dry_run"]
+description = "Optional sink override for this ingest call (non-privileged callers cannot escalate to github_issues)."
+
+[tools.parameters.properties.dry_run]
+type = ["boolean", "null"]
+description = "Optional dry-run override."
+
+[[tools]]
+name = "flywheel_media_status"
+description = "Inspect Flywheel Media feed cursors, daily CAS budget usage, open triage backlog, and calibration metrics."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[[tools]]
+name = "flywheel_media_feedback"
+description = "Record human triage feedback (accepted|landed|rejected|deferred) for a media proposal and update calibration (privileged callers only)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["proposal_id", "outcome"]
+
+[tools.parameters.properties.proposal_id]
+type = "string"
+description = "Target media_proposal Store node ID."
+
+[tools.parameters.properties.outcome]
+type = "string"
+enum = ["accepted", "landed", "rejected", "deferred"]
+description = "Human triage outcome."
+
+[tools.parameters.properties.reason]
+type = ["string", "null"]
+enum = ["too_broad", "duplicate", "already_exists", "out_of_scope", "not_actionable", "low_signal_source"]
+description = "Optional structured rejection reason when outcome is rejected."
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/flywheel.css"]
+widgets = ["flywheel.dashboard"]
+route = "?view=flywheel"
+
+[ui.omnibox]
+enabled = true
+
+[ui.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:tasks",
+  "state.read:flywheel",
+]
+reads = ["tasks", "flywheel"]
+
+[[ui.chrome]]
+id = "flywheel"
+region = "bottom-nav"
+order = 35
+icon = "pinwheel"
+aria_label = "Flywheel"
+view = "flywheel"
+
+[[ui.commands]]
+id = "flywheel.open"
+title = "Flywheel"
+description = "Inspect queueing pressure, stage dwell times, and landing throughput."
+door = "read"
+target = "?view=flywheel"
+aliases = ["flywheel", "/flywheel"]
+
+[[ui.commands]]
+id = "flywheel.media.ingest"
+title = "Flywheel Media Ingest"
+description = "Ingest an external URL via Flywheel Media into manual human triage."
+door = "one_way"
+target = "flywheel/media_ingest"
+aliases = ["media", "/media"]
+

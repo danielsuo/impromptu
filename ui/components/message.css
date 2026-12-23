@@ -38,11 +38,29 @@
       border-inline-start: 2px solid var(--imp-warn);
     }
 
-    .imp-message-avatar {
+    .imp-message-avatar,
+    :scope > button[data-part='avatar-btn'] {
       grid-column: 1;
       grid-row: 1 / span 2;
       align-self: start;
       margin-block-start: var(--imp-space-0h);
+    }
+
+    :scope > button[data-part='avatar-btn'] {
+      display: inline-flex;
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding: 0;
+      border: 0;
+      border-radius: var(--imp-radius-full);
+      background-color: transparent;
+      line-height: 0;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+
+    :scope > button[data-part='avatar-btn'] > .imp-message-avatar {
+      margin-block-start: 0;
     }
 
     .imp-message-header {
@@ -62,6 +80,56 @@
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+
+    button.imp-message-author {
+      display: block;
+      min-inline-size: 0;
+      min-block-size: 0;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      border-radius: var(--imp-radius-xs);
+      background-color: transparent;
+      font-family: inherit;
+      line-height: inherit;
+      text-align: start;
+      text-decoration: none;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+
+    button.imp-message-author:active,
+    :scope > button[data-part='avatar-btn']:active {
+      transform: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      button.imp-message-author:hover {
+        background-color: transparent;
+        color: var(--imp-accent-text);
+      }
+
+      :scope > button[data-part='avatar-btn']:hover {
+        background-color: transparent;
+        opacity: 0.88;
+      }
+    }
+
+    button.imp-message-author:focus-visible,
+    :scope > button[data-part='avatar-btn']:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    imp-badge.imp-message-author-badge {
+      flex: 0 0 auto;
+      border-radius: var(--imp-radius-xs);
+      color: var(--imp-fg-muted);
+      font-family: var(--imp-font-mono);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-heading);
+      text-transform: uppercase;
     }
 
     .imp-message-time,
@@ -117,6 +185,10 @@
       text-wrap: pretty;
     }
 
+    .imp-message-body {
+      user-select: contain;
+    }
+
     :scope[pending] > .imp-message-body,
     :scope[data-status='sending'] > .imp-message-body {
       color: var(--imp-fg-muted);
@@ -151,6 +223,8 @@
       z-index: var(--imp-z-raised);
       opacity: 0;
       pointer-events: none;
+      -webkit-user-select: none;
+      user-select: none;
       transition-property: opacity;
       transition-duration: var(--imp-duration-fast);
       transition-timing-function: var(--imp-ease-standard);
@@ -208,6 +282,8 @@
       align-items: center;
       gap: var(--imp-space-2);
       margin-block-start: var(--imp-space-0h);
+      -webkit-user-select: none;
+      user-select: none;
     }
 
     .imp-message-retry,
@@ -265,6 +341,21 @@
       outline-offset: 2px;
     }
 
+    @media (width < 48rem) {
+      .imp-message-header {
+        column-gap: var(--imp-space-1);
+      }
+
+      imp-badge.imp-message-author-badge[size='sm'] {
+        padding-inline: var(--imp-space-0h);
+      }
+
+      .imp-message-time,
+      .imp-message-edited {
+        font-size: var(--imp-fs-2xs);
+      }
+    }
+
     @media (any-pointer: coarse) {
       :scope > [data-slot='actions'] {
         opacity: 1;
@@ -317,7 +408,22 @@
         border-inline-start-color: Mark;
       }
 
+      imp-badge.imp-message-author-badge {
+        background-color: Canvas;
+        color: CanvasText;
+        border-color: CanvasText;
+      }
+
+      button.imp-message-author,
+      :scope > button[data-part='avatar-btn'] {
+        background-color: transparent;
+        color: CanvasText;
+        border-color: transparent;
+      }
+
       :scope:focus-visible,
+      button.imp-message-author:focus-visible,
+      :scope > button[data-part='avatar-btn']:focus-visible,
       :scope > [data-slot='actions'] :where(button, [role='button']):focus-visible,
       .imp-message-retry:focus-visible,
       .imp-message-reply:focus-visible {

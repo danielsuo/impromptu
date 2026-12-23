@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stage 1: Fast workspace clippy lint + TypeScript frontend freshness check
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"

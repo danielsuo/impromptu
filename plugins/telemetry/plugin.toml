@@ -43,7 +43,7 @@ priority = 0
 allow = ["events.blocking", "events.observe", "events.emit", "tables"]
 emit_allow = ["io.stdout"]
 read_tables = ["models"]
-write_tables = ["usage"]
+write_tables = ["usage_events", "usage_rollup_1m", "usage_rollup_1h", "usage_rollup_1d", "quota_profiles", "quota_snapshots", "usage_source_cursors"]
 allow_in_subagent = true
 
 [[tables]]
@@ -51,22 +51,53 @@ name = "models"
 access = "read"
 
 [[tables]]
-name = "usage"
+name = "usage_events"
 file = "telemetry.db"
-primary_key = "id"
-versioned = false
+primary_key = "event_id"
+versioned = true
 
 [[tables.columns]]
-name = "id"
+name = "event_id"
 type = "text"
+
+[[tables.columns]]
+name = "dedup_key"
+type = "text"
+nullable = true
 
 [[tables.columns]]
 name = "ts_ms"
 type = "int"
 
 [[tables.columns]]
+name = "source_kind"
+type = "text"
+
+[[tables.columns]]
+name = "source_id"
+type = "text"
+
+[[tables.columns]]
+name = "precedence"
+type = "int"
+
+[[tables.columns]]
+name = "host"
+type = "text"
+
+[[tables.columns]]
 name = "agent_id"
 type = "text"
+
+[[tables.columns]]
+name = "session_id"
+type = "text"
+nullable = true
+
+[[tables.columns]]
+name = "task_id"
+type = "text"
+nullable = true
 
 [[tables.columns]]
 name = "provider"
@@ -81,36 +112,66 @@ name = "bucket_key"
 type = "text"
 
 [[tables.columns]]
+name = "rollup_group"
+type = "text"
+nullable = true
+
+[[tables.columns]]
 name = "model"
 type = "text"
 
 [[tables.columns]]
-name = "requests"
+name = "context_tier"
+type = "text"
+
+[[tables.columns]]
+name = "http_attempts"
 type = "int"
 
 [[tables.columns]]
-name = "tokens_in"
+name = "completed_turns"
 type = "int"
 
 [[tables.columns]]
-name = "tokens_cached"
+name = "errors_429"
 type = "int"
 
 [[tables.columns]]
-name = "tokens_cache_write"
+name = "errors_other"
 type = "int"
 
 [[tables.columns]]
-name = "tokens_out"
+name = "requests_429_tracked"
 type = "int"
 
 [[tables.columns]]
-name = "tokens_thought"
+name = "input_uncached"
 type = "int"
+nullable = true
 
 [[tables.columns]]
-name = "weighted_units"
-type = "real"
+name = "cache_read"
+type = "int"
+nullable = true
+
+[[tables.columns]]
+name = "cache_write_total"
+type = "int"
+nullable = true
+
+[[tables.columns]]
+name = "input_tool_use"
+type = "int"
+nullable = true
+
+[[tables.columns]]
+name = "output_visible"
+type = "int"
+nullable = true
+
+[[tables.columns]]
+name = "output_thought"
+type = "int"
 nullable = true
 
 [[tables.columns]]
@@ -129,8 +190,695 @@ type = "int"
 nullable = true
 
 [[tables.columns]]
-name = "http_status"
+name = "ttft_ms"
 type = "int"
+nullable = true
+
+[[tables.columns]]
+name = "token_job"
+type = "text"
+nullable = true
+
+[[tables.columns]]
+name = "payload"
+type = "json"
+
+[[tables.indexes]]
+name = "idx_usage_events_dedup"
+columns = ["dedup_key"]
+unique = true
+
+[[tables.indexes]]
+name = "idx_usage_events_ts"
+columns = ["ts_ms", "event_id"]
+
+[[tables.indexes]]
+name = "idx_usage_events_task"
+columns = ["task_id", "ts_ms", "event_id"]
+
+[[tables.indexes]]
+name = "idx_usage_events_endpoint_ts"
+columns = ["endpoint", "ts_ms", "event_id"]
+
+[[tables.indexes]]
+name = "idx_usage_events_bucket_ts"
+columns = ["bucket_key", "ts_ms", "event_id"]
+
+[[tables.indexes]]
+name = "idx_usage_events_agent_ts"
+columns = ["agent_id", "ts_ms", "event_id"]
+
+[[tables.indexes]]
+name = "idx_usage_events_provider_ts"
+columns = ["provider", "ts_ms", "event_id"]
+
+[[tables]]
+name = "usage_rollup_1m"
+file = "telemetry.db"
+primary_key = "row_key"
+versioned = true
+
+[[tables.columns]]
+name = "row_key"
+type = "text"
+[[tables.columns]]
+name = "bucket_ts_ms"
+type = "int"
+[[tables.columns]]
+name = "provider"
+type = "text"
+[[tables.columns]]
+name = "endpoint"
+type = "text"
+[[tables.columns]]
+name = "bucket_key"
+type = "text"
+[[tables.columns]]
+name = "rollup_group"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "model"
+type = "text"
+[[tables.columns]]
+name = "context_tier"
+type = "text"
+[[tables.columns]]
+name = "service_tier"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "source_id"
+type = "text"
+[[tables.columns]]
+name = "host"
+type = "text"
+[[tables.columns]]
+name = "agent_id"
+type = "text"
+[[tables.columns]]
+name = "role"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "token_job"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "http_attempts"
+type = "int"
+[[tables.columns]]
+name = "completed_turns"
+type = "int"
+[[tables.columns]]
+name = "errors_429"
+type = "int"
+[[tables.columns]]
+name = "errors_other"
+type = "int"
+[[tables.columns]]
+name = "requests_429_tracked"
+type = "int"
+[[tables.columns]]
+name = "latency_count"
+type = "int"
+[[tables.columns]]
+name = "latency_sum_ms"
+type = "int"
+[[tables.columns]]
+name = "latency_min_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "latency_max_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "ttft_count"
+type = "int"
+[[tables.columns]]
+name = "ttft_sum_ms"
+type = "int"
+[[tables.columns]]
+name = "ttft_min_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "ttft_max_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "input_uncached"
+type = "int"
+[[tables.columns]]
+name = "cache_read"
+type = "int"
+[[tables.columns]]
+name = "cache_write_5m"
+type = "int"
+[[tables.columns]]
+name = "cache_write_1h"
+type = "int"
+[[tables.columns]]
+name = "cache_write_other"
+type = "int"
+[[tables.columns]]
+name = "input_tool_use"
+type = "int"
+[[tables.columns]]
+name = "output_visible"
+type = "int"
+[[tables.columns]]
+name = "output_thought"
+type = "int"
+[[tables.columns]]
+name = "billed_usd"
+type = "real"
+[[tables.columns]]
+name = "shadow_usd"
+type = "real"
+[[tables.columns]]
+name = "weighted_units"
+type = "real"
+[[tables.columns]]
+name = "unpriced_requests"
+type = "int"
+[[tables.columns]]
+name = "calls_in_long_tier"
+type = "int"
+[[tables.columns]]
+name = "calls_above_80pct_ctx"
+type = "int"
+[[tables.columns]]
+name = "context_in_count"
+type = "int"
+[[tables.columns]]
+name = "context_in_sum"
+type = "int"
+[[tables.columns]]
+name = "context_in_min"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "context_in_max"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "last_ts_ms"
+type = "int"
+[[tables.columns]]
+name = "store_local_requests"
+type = "int"
+[[tables.columns]]
+name = "latency_hist"
+type = "json"
+[[tables.columns]]
+name = "ttft_hist"
+type = "json"
+[[tables.columns]]
+name = "context_in_hist"
+type = "json"
+
+[[tables.indexes]]
+name = "idx_usage_rollup_1m_ts"
+columns = ["bucket_ts_ms", "row_key"]
+[[tables.indexes]]
+name = "idx_usage_rollup_1m_bucket_ts"
+columns = ["bucket_key", "bucket_ts_ms", "row_key"]
+[[tables.indexes]]
+name = "idx_usage_rollup_1m_agent_ts"
+columns = ["agent_id", "bucket_ts_ms", "row_key"]
+[[tables.indexes]]
+name = "idx_usage_rollup_1m_provider_ts"
+columns = ["provider", "bucket_ts_ms", "row_key"]
+
+[[tables]]
+name = "usage_rollup_1h"
+file = "telemetry.db"
+primary_key = "row_key"
+versioned = true
+
+[[tables.columns]]
+name = "row_key"
+type = "text"
+[[tables.columns]]
+name = "bucket_ts_ms"
+type = "int"
+[[tables.columns]]
+name = "provider"
+type = "text"
+[[tables.columns]]
+name = "endpoint"
+type = "text"
+[[tables.columns]]
+name = "bucket_key"
+type = "text"
+[[tables.columns]]
+name = "rollup_group"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "model"
+type = "text"
+[[tables.columns]]
+name = "context_tier"
+type = "text"
+[[tables.columns]]
+name = "service_tier"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "source_id"
+type = "text"
+[[tables.columns]]
+name = "host"
+type = "text"
+[[tables.columns]]
+name = "agent_id"
+type = "text"
+[[tables.columns]]
+name = "role"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "token_job"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "http_attempts"
+type = "int"
+[[tables.columns]]
+name = "completed_turns"
+type = "int"
+[[tables.columns]]
+name = "errors_429"
+type = "int"
+[[tables.columns]]
+name = "errors_other"
+type = "int"
+[[tables.columns]]
+name = "requests_429_tracked"
+type = "int"
+[[tables.columns]]
+name = "latency_count"
+type = "int"
+[[tables.columns]]
+name = "latency_sum_ms"
+type = "int"
+[[tables.columns]]
+name = "latency_min_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "latency_max_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "ttft_count"
+type = "int"
+[[tables.columns]]
+name = "ttft_sum_ms"
+type = "int"
+[[tables.columns]]
+name = "ttft_min_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "ttft_max_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "input_uncached"
+type = "int"
+[[tables.columns]]
+name = "cache_read"
+type = "int"
+[[tables.columns]]
+name = "cache_write_5m"
+type = "int"
+[[tables.columns]]
+name = "cache_write_1h"
+type = "int"
+[[tables.columns]]
+name = "cache_write_other"
+type = "int"
+[[tables.columns]]
+name = "input_tool_use"
+type = "int"
+[[tables.columns]]
+name = "output_visible"
+type = "int"
+[[tables.columns]]
+name = "output_thought"
+type = "int"
+[[tables.columns]]
+name = "billed_usd"
+type = "real"
+[[tables.columns]]
+name = "shadow_usd"
+type = "real"
+[[tables.columns]]
+name = "weighted_units"
+type = "real"
+[[tables.columns]]
+name = "unpriced_requests"
+type = "int"
+[[tables.columns]]
+name = "calls_in_long_tier"
+type = "int"
+[[tables.columns]]
+name = "calls_above_80pct_ctx"
+type = "int"
+[[tables.columns]]
+name = "context_in_count"
+type = "int"
+[[tables.columns]]
+name = "context_in_sum"
+type = "int"
+[[tables.columns]]
+name = "context_in_min"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "context_in_max"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "last_ts_ms"
+type = "int"
+[[tables.columns]]
+name = "store_local_requests"
+type = "int"
+[[tables.columns]]
+name = "latency_hist"
+type = "json"
+[[tables.columns]]
+name = "ttft_hist"
+type = "json"
+[[tables.columns]]
+name = "context_in_hist"
+type = "json"
+
+[[tables.indexes]]
+name = "idx_usage_rollup_1h_ts"
+columns = ["bucket_ts_ms", "row_key"]
+[[tables.indexes]]
+name = "idx_usage_rollup_1h_bucket_ts"
+columns = ["bucket_key", "bucket_ts_ms", "row_key"]
+[[tables.indexes]]
+name = "idx_usage_rollup_1h_agent_ts"
+columns = ["agent_id", "bucket_ts_ms", "row_key"]
+[[tables.indexes]]
+name = "idx_usage_rollup_1h_provider_ts"
+columns = ["provider", "bucket_ts_ms", "row_key"]
+
+[[tables]]
+name = "usage_rollup_1d"
+file = "telemetry.db"
+primary_key = "row_key"
+versioned = true
+
+[[tables.columns]]
+name = "row_key"
+type = "text"
+[[tables.columns]]
+name = "bucket_ts_ms"
+type = "int"
+[[tables.columns]]
+name = "provider"
+type = "text"
+[[tables.columns]]
+name = "endpoint"
+type = "text"
+[[tables.columns]]
+name = "bucket_key"
+type = "text"
+[[tables.columns]]
+name = "rollup_group"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "model"
+type = "text"
+[[tables.columns]]
+name = "context_tier"
+type = "text"
+[[tables.columns]]
+name = "service_tier"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "source_id"
+type = "text"
+[[tables.columns]]
+name = "host"
+type = "text"
+[[tables.columns]]
+name = "agent_id"
+type = "text"
+[[tables.columns]]
+name = "role"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "token_job"
+type = "text"
+nullable = true
+[[tables.columns]]
+name = "http_attempts"
+type = "int"
+[[tables.columns]]
+name = "completed_turns"
+type = "int"
+[[tables.columns]]
+name = "errors_429"
+type = "int"
+[[tables.columns]]
+name = "errors_other"
+type = "int"
+[[tables.columns]]
+name = "requests_429_tracked"
+type = "int"
+[[tables.columns]]
+name = "latency_count"
+type = "int"
+[[tables.columns]]
+name = "latency_sum_ms"
+type = "int"
+[[tables.columns]]
+name = "latency_min_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "latency_max_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "ttft_count"
+type = "int"
+[[tables.columns]]
+name = "ttft_sum_ms"
+type = "int"
+[[tables.columns]]
+name = "ttft_min_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "ttft_max_ms"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "input_uncached"
+type = "int"
+[[tables.columns]]
+name = "cache_read"
+type = "int"
+[[tables.columns]]
+name = "cache_write_5m"
+type = "int"
+[[tables.columns]]
+name = "cache_write_1h"
+type = "int"
+[[tables.columns]]
+name = "cache_write_other"
+type = "int"
+[[tables.columns]]
+name = "input_tool_use"
+type = "int"
+[[tables.columns]]
+name = "output_visible"
+type = "int"
+[[tables.columns]]
+name = "output_thought"
+type = "int"
+[[tables.columns]]
+name = "billed_usd"
+type = "real"
+[[tables.columns]]
+name = "shadow_usd"
+type = "real"
+[[tables.columns]]
+name = "weighted_units"
+type = "real"
+[[tables.columns]]
+name = "unpriced_requests"
+type = "int"
+[[tables.columns]]
+name = "calls_in_long_tier"
+type = "int"
+[[tables.columns]]
+name = "calls_above_80pct_ctx"
+type = "int"
+[[tables.columns]]
+name = "context_in_count"
+type = "int"
+[[tables.columns]]
+name = "context_in_sum"
+type = "int"
+[[tables.columns]]
+name = "context_in_min"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "context_in_max"
+type = "int"
+nullable = true
+[[tables.columns]]
+name = "last_ts_ms"
+type = "int"
+[[tables.columns]]
+name = "store_local_requests"
+type = "int"
+[[tables.columns]]
+name = "latency_hist"
+type = "json"
+[[tables.columns]]
+name = "ttft_hist"
+type = "json"
+[[tables.columns]]
+name = "context_in_hist"
+type = "json"
+
+[[tables.indexes]]
+name = "idx_usage_rollup_1d_ts"
+columns = ["bucket_ts_ms", "row_key"]
+[[tables.indexes]]
+name = "idx_usage_rollup_1d_bucket_ts"
+columns = ["bucket_key", "bucket_ts_ms", "row_key"]
+[[tables.indexes]]
+name = "idx_usage_rollup_1d_agent_ts"
+columns = ["agent_id", "bucket_ts_ms", "row_key"]
+[[tables.indexes]]
+name = "idx_usage_rollup_1d_provider_ts"
+columns = ["provider", "bucket_ts_ms", "row_key"]
+
+[[tables]]
+name = "quota_profiles"
+file = "telemetry.db"
+primary_key = "bucket_key"
+versioned = true
+
+[[tables.columns]]
+name = "bucket_key"
+type = "text"
+
+[[tables.columns]]
+name = "rollup_group"
+type = "text"
+nullable = true
+
+[[tables.columns]]
+name = "display_name"
+type = "text"
+
+[[tables.columns]]
+name = "pool_kind"
+type = "text"
+
+[[tables.columns]]
+name = "sharing_scope"
+type = "text"
+
+[[tables.columns]]
+name = "stale_after_ms"
+type = "int"
+
+[[tables.columns]]
+name = "updated_ms"
+type = "int"
+
+[[tables.columns]]
+name = "errors_429_tracked"
+type = "bool"
+
+[[tables.columns]]
+name = "constraints"
+type = "json"
+
+[[tables.columns]]
+name = "health_signals"
+type = "json"
+nullable = true
+
+[[tables.indexes]]
+name = "idx_quota_profiles_pool"
+columns = ["pool_kind", "bucket_key"]
+
+[[tables]]
+name = "quota_snapshots"
+file = "telemetry.db"
+primary_key = "id"
+versioned = false
+
+[[tables.columns]]
+name = "id"
+type = "text"
+
+[[tables.columns]]
+name = "bucket_key"
+type = "text"
+
+[[tables.columns]]
+name = "constraint_id"
+type = "text"
+
+[[tables.columns]]
+name = "ts_ms"
+type = "int"
+
+[[tables.columns]]
+name = "remaining_fraction"
+type = "real"
+nullable = true
+
+[[tables.columns]]
+name = "remaining_units"
+type = "real"
+nullable = true
+
+[[tables.columns]]
+name = "limit_units"
+type = "real"
+nullable = true
+
+[[tables.columns]]
+name = "reset_at_ms"
+type = "int"
+nullable = true
+
+[[tables.columns]]
+name = "local_mine"
+type = "real"
+nullable = true
+
+[[tables.columns]]
+name = "account_mine"
+type = "real"
+nullable = true
+
+[[tables.columns]]
+name = "pool_total"
+type = "real"
 nullable = true
 
 [[tables.columns]]
@@ -138,21 +886,72 @@ name = "errors_429"
 type = "int"
 
 [[tables.columns]]
-name = "source"
-type = "text"
+name = "latency_p50_ms"
+type = "int"
+nullable = true
+
+[[tables.columns]]
+name = "payload"
+type = "json"
 
 [[tables.indexes]]
-name = "idx_usage_ts"
-columns = ["ts_ms", "id"]
-
-[[tables.indexes]]
-name = "idx_usage_endpoint_ts"
-columns = ["endpoint", "ts_ms", "id"]
-
-[[tables.indexes]]
-name = "idx_usage_bucket_ts"
+name = "idx_quota_snapshots_bucket_ts"
 columns = ["bucket_key", "ts_ms", "id"]
 
 [[tables.indexes]]
-name = "idx_usage_agent_ts"
-columns = ["agent_id", "ts_ms", "id"]
+name = "idx_quota_snapshots_ts"
+columns = ["ts_ms", "id"]
+
+[[tables]]
+name = "usage_source_cursors"
+file = "telemetry.db"
+primary_key = "key"
+versioned = false
+
+[[tables.columns]]
+name = "key"
+type = "text"
+
+[[tables.columns]]
+name = "source_id"
+type = "text"
+
+[[tables.columns]]
+name = "path"
+type = "text"
+
+[[tables.columns]]
+name = "mtime_ms"
+type = "int"
+
+[[tables.columns]]
+name = "size_bytes"
+type = "int"
+
+[[tables.columns]]
+name = "byte_offset"
+type = "int"
+
+[[tables.columns]]
+name = "processed_count"
+type = "int"
+
+[[tables.columns]]
+name = "min_ts_ms"
+type = "int"
+
+[[tables.columns]]
+name = "max_ts_ms"
+type = "int"
+
+[[tables.columns]]
+name = "updated_at_ms"
+type = "int"
+
+[[tables.columns]]
+name = "inode"
+type = "int"
+
+[[tables.indexes]]
+name = "idx_usage_cursors_source"
+columns = ["source_id", "key"]

@@ -1,7 +1,7 @@
 // <imp-chip> — Interactive filter/tag pill with attachPress, aria-pressed, removable action & focus handoff (ui/SPEC.md §7.3 #32).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { announce, isElementVisible } from '../core/focus';
-import { attachPress } from '../core/press';
+import { type InputModality, attachPress } from '../core/press';
 import { renderIconSvg } from './icon';
 
 export type ChipTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger' | 'info';
@@ -64,7 +64,7 @@ export class ImpChip extends HTMLElement {
       this._mo.observe(this, { childList: true });
     }
     const blocked = (): boolean => this.disabled || this.loading;
-    attachPress(this._btn, { signal: ac.signal, disabled: blocked, onPress: () => this.toggle() });
+    attachPress(this._btn, { signal: ac.signal, disabled: blocked, onPress: (ev) => this._toggle(undefined, ev.modality) });
     attachPress(this._rm!, { signal: ac.signal, disabled: () => blocked() || !this.removable, onPress: () => this.requestRemove() });
     this.addEventListener('keydown', (e) => {
       if ((e.key === 'Backspace' || e.key === 'Delete') && this.removable && !blocked() && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); this.requestRemove(); }
@@ -85,12 +85,14 @@ export class ImpChip extends HTMLElement {
   disconnectedCallback(): void { this._mo?.disconnect(); this._mo = null; this._ac?.abort(); this._ac = null; this._drv = null; }
   attributeChangedCallback(_n: string, o: string | null, v: string | null): void { if (o !== v && this._ac) { this._sync(); this._drv?.bumpEpoch(); } }
 
-  toggle(force?: boolean): boolean {
+  toggle(force?: boolean): boolean { return this._toggle(force); }
+  private _toggle(force?: boolean, modality?: InputModality): boolean {
     if (this.disabled || this.loading) return this.selected;
     const next = force ?? !this.selected;
     if (next !== this.selected) {
       this.selected = next;
-      this.dispatchEvent(new CustomEvent('imp-change', { detail: { selected: next, value: this.value }, bubbles: true, composed: true }));
+      const detail = { selected: next, value: this.value, ...(modality ? { modality } : {}) };
+      this.dispatchEvent(new CustomEvent('imp-change', { detail, bubbles: true, composed: true }));
     }
     return next;
   }

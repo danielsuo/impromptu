@@ -1106,6 +1106,13 @@ async fn reviewer_mid_turn_crash_replays_uncommitted_wake_and_reviews_tasks() {
         },
     )
     .unwrap();
+    for tf in impromptu_tasks::build_task_tools(&impromptu_tasks::TaskStoreSlot::with_store(
+        Arc::new(st.clone()),
+        Caller::new("agent:reviewer"),
+        impromptu_tasks::TasksConfig::default(),
+    )) {
+        ctx2.func(tf);
+    }
     let done_count = Arc::new(AtomicUsize::new(0));
     let both_done = Arc::new(tokio::sync::Notify::new());
     let (dc, bd) = (Arc::clone(&done_count), Arc::clone(&both_done));
@@ -1285,6 +1292,13 @@ async fn reviewer_restart_reconciles_orphaned_in_review_tasks_past_persisted_cur
         },
     )
     .unwrap();
+    for tf in impromptu_tasks::build_task_tools(&impromptu_tasks::TaskStoreSlot::with_store(
+        Arc::new(st.clone()),
+        Caller::new("agent:reviewer"),
+        impromptu_tasks::TasksConfig::default(),
+    )) {
+        ctx.func(tf);
+    }
 
     let seen_start = Arc::new(std::sync::Mutex::new(None::<(String, String)>));
     let ss = Arc::clone(&seen_start);
@@ -1818,6 +1832,201 @@ async fn deferred_cursor_covers_chat_graceful_shutdown_lead_steer_order_and_quie
     sh.shutdown_all().await;
 }
 
+#[tokio::test]
+async fn interrupted_wake_preserves_consumed_seq_and_bounds_crash_loop() {
+    use common::AsyncModel;
+    use impromptu_core::Output;
+    use impromptu_store::{RpcStoreOpener, StoreOpener, StoreTarget};
+    use impromptu_swarm::{
+        actor_get, watcher_cursor_get, watcher_cursor_set, EVENT_WAKE_RETRY_EXHAUSTED,
+        MAX_WAKE_CRASH_ATTEMPTS, META_CONSUMED_WAKE_SEQ,
+    };
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("wake_crash_bound.db");
+    let cfg = dir.path().join("c.toml");
+    std::fs::write(&cfg, format!("[store]\npath = \"{}\"\npoll_ms = 20\n", db.display())).unwrap();
+
+    let st = RpcStoreOpener::default().open(&StoreTarget::Sqlite(db)).unwrap();
+    let human = impromptu_store::human_caller();
+    let base = st.head_seq().unwrap();
+    watcher_cursor_set(&st, "lead", base).unwrap();
+    let poison = st
+        .emit_event(&human, "message", "role:lead", Some(json!({ "body": "POISON_WAKE" })))
+        .unwrap();
+    let wt = vec!["role:lead".to_string()];
+
+    // 1. Graceful mid-turn shutdown must NOT advance `consumed_wake_seq` and must refund the
+    //    crash-attempt counter so repeated clean restarts never drop a wake.
+    let graceful_model = Arc::new(MockModel::scripted(vec![
+        reply_calls(vec![tc("c1", "agent_list", json!({}))]),
+        reply_text("unreachable"),
+    ]));
+    let mut gctx = Context::with_model(graceful_model);
+    Turn::default().register(&mut gctx);
+    wire_store_agent_lifecycle(
+        &mut gctx,
+        StoreWiringOpts {
+            cfg_path: Some(&cfg),
+            principal: Some("lead"),
+            role: Some("lead"),
+            watch_targets: &wt,
+            register_spec: Some(StoreAgentSpec::default()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let in_tool = Arc::new(tokio::sync::Notify::new());
+    let in_tool_h = Arc::clone(&in_tool);
+    gctx.on("graceful-stop", ["tool.call"], move |_, _| {
+        in_tool_h.notify_one();
+        async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Ok(Output::default())
+        }
+    });
+    gctx.source(move |sink, stop| {
+        let in_tool = Arc::clone(&in_tool);
+        async move {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = in_tool.notified() => {}
+            }
+            sink.push(Event::new("shutdown", json!({ "force": false })).with_priority(1));
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), gctx.run()).await.unwrap().unwrap();
+    assert_eq!(watcher_cursor_get(&st, "lead").unwrap(), Some(base));
+    let consumed_after_graceful = actor_get(&st, "lead")
+        .unwrap()
+        .unwrap()
+        .meta
+        .get(META_CONSUMED_WAKE_SEQ)
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    assert!(
+        consumed_after_graceful < poison.seq,
+        "graceful shutdown must not mark interrupted wake consumed ({consumed_after_graceful} vs {})",
+        poison.seq
+    );
+
+    // 2. Hard crashes (aborting `ctx.run()` mid-model-call with no `turn.done`/`app.shutdown`)
+    //    replay up to `MAX_WAKE_CRASH_ATTEMPTS` times and preserve `consumed_wake_seq < poison.seq`
+    //    across `register_agent_spec`.
+    for attempt in 1..=MAX_WAKE_CRASH_ATTEMPTS {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_m = Arc::clone(&entered);
+        let mut cctx = Context::with_model(Arc::new(AsyncModel(move |_| {
+            entered_m.notify_one();
+            async {
+                std::future::pending::<()>().await;
+                reply_text("never")
+            }
+        })));
+        Turn::default().register(&mut cctx);
+        wire_store_agent_lifecycle(
+            &mut cctx,
+            StoreWiringOpts {
+                cfg_path: Some(&cfg),
+                principal: Some("lead"),
+                role: Some("lead"),
+                watch_targets: &wt,
+                register_spec: Some(StoreAgentSpec::default()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let consumed_on_boot = actor_get(&st, "lead")
+            .unwrap()
+            .unwrap()
+            .meta
+            .get(META_CONSUMED_WAKE_SEQ)
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        assert!(
+            consumed_on_boot < poison.seq,
+            "attempt {attempt}: register_agent_spec must keep uncommitted wake unconsumed"
+        );
+        let handle = tokio::spawn(async move { cctx.run().await });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap_or_else(|_| panic!("attempt {attempt}: poison wake should replay"));
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(watcher_cursor_get(&st, "lead").unwrap(), Some(base));
+    }
+
+    // 3. Attempt `MAX_WAKE_CRASH_ATTEMPTS + 1` skips `poison`, emits `wake.retry_exhausted`,
+    //    advances `watcher_cursor`, and delivers a subsequent healthy wake normally.
+    let healthy = st
+        .emit_event(&human, "message", "role:lead", Some(json!({ "body": "HEALTHY_WAKE" })))
+        .unwrap();
+    let seen_poison = Arc::new(AtomicUsize::new(0));
+    let seen_healthy = Arc::new(AtomicUsize::new(0));
+    let sp = Arc::clone(&seen_poison);
+    let sh_cnt = Arc::clone(&seen_healthy);
+    let done = Arc::new(tokio::sync::Notify::new());
+    let done_m = Arc::clone(&done);
+    let mut rctx = Context::with_model(Arc::new(AsyncModel(move |msgs| {
+        let blob = serde_json::to_string(&msgs).unwrap_or_default();
+        if blob.contains("POISON_WAKE") {
+            sp.fetch_add(1, Ordering::SeqCst);
+        }
+        if blob.contains("HEALTHY_WAKE") {
+            sh_cnt.fetch_add(1, Ordering::SeqCst);
+            done_m.notify_one();
+        }
+        async { reply_text("ok") }
+    })));
+    Turn::default().register(&mut rctx);
+    wire_store_agent_lifecycle(
+        &mut rctx,
+        StoreWiringOpts {
+            cfg_path: Some(&cfg),
+            principal: Some("lead"),
+            role: Some("lead"),
+            watch_targets: &wt,
+            register_spec: Some(StoreAgentSpec::default()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let stop_r = Arc::new(tokio::sync::Notify::new());
+    let stop_rs = Arc::clone(&stop_r);
+    rctx.source(move |sink, stop| {
+        let stop_rs = Arc::clone(&stop_rs);
+        async move {
+            tokio::select! {
+                _ = stop.cancelled() => {}
+                _ = stop_rs.notified() => sink.push(Event::new("shutdown", Value::Null)),
+            }
+        }
+    });
+    let runner = tokio::spawn(async move { rctx.run().await });
+    tokio::time::timeout(Duration::from_secs(5), done.notified())
+        .await
+        .expect("healthy wake delivered after skipping poison wake");
+    let dl = std::time::Instant::now() + Duration::from_secs(5);
+    while watcher_cursor_get(&st, "lead").unwrap().unwrap_or(0) < healthy.seq {
+        assert!(std::time::Instant::now() < dl, "cursor did not advance past healthy wake");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop_r.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), runner).await.unwrap().unwrap().unwrap();
+
+    assert_eq!(seen_poison.load(Ordering::SeqCst), 0, "exhausted poison wake must be skipped");
+    assert_eq!(seen_healthy.load(Ordering::SeqCst), 1);
+    let exhausted = st
+        .events_since(base, Some(200))
+        .unwrap()
+        .into_iter()
+        .any(|e| e.kind == EVENT_WAKE_RETRY_EXHAUSTED && e.payload["seq"] == json!(poison.seq));
+    assert!(exhausted, "expected {EVENT_WAKE_RETRY_EXHAUSTED} for seq={}", poison.seq);
+}
+
 // --- Relocated from plugins/store/tests/ (task-5120 Store domain-freedom) ---
 mod relocated_store_domain {
     use super::*;
@@ -1853,11 +2062,7 @@ mod relocated_store_domain {
     }
     fn with_swarm_rules(store: Store) -> Store {
         configure_swarm_store(&store);
-        store
-            .mutate_hook_context(|ctx| {
-                ctx.install(&impromptu_swarm::TaskDag::default()).map(|_| ())
-            })
-            .unwrap();
+        store.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
         store
     }
 
@@ -2147,24 +2352,62 @@ fn assert_typed_dep_and_readiness(store: &Store) {
         store
             .node_put(
                 &lead,
-                node_req(Some(id), json!({"status": "todo"}), Some(0)),
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["task".into(), "status:todo".into()],
+                    body: json!({"title": id, "status": "todo"}),
+                    expected_version: Some(0),
+                },
             )
             .unwrap();
     }
 
-    // Multiple edge kinds between the same (src, dst) coexist cleanly.
-    let e_untyped = store.edge_put(&lead, "n1", &Handle::Node("n2".into())).unwrap();
-    assert_eq!(e_untyped.kind, "");
-    let e_dep =
-        store.edge_put_kind(&lead, "n1", &Handle::Node("n2".into()), "depends_on").unwrap();
+    // Multiple typed edge kinds between the same (src, dst) coexist cleanly.
+    let e_about = store.edge_put_kind(&lead, "n1", &Handle::Node("n2".into()), "about").unwrap();
+    assert_eq!(e_about.kind, "about");
+    let link_dep = |src: &str, dst: &str| {
+        impromptu_tasks::link_task_in_store(
+            store,
+            &lead,
+            impromptu_tasks::TaskLinkReq {
+                task_id: src.into(),
+                add_depends_on: vec![dst.into()],
+                ..Default::default()
+            },
+        )
+    };
+    let e_dep = store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(impromptu_tasks::TASKS_DAG_EPOCH_NODE_ID.into()),
+                    tags: vec!["state".into(), "task_dag_epoch".into()],
+                    owner: lead.principal.clone(),
+                    body: json!({"epoch": 1, "updated_at_ms": 1}),
+                },
+                CommitOp::PutEdge {
+                    actor: lead.principal.clone(),
+                    src: "n1".into(),
+                    dst: Handle::Node("n2".into()),
+                    kind: Some("depends_on".into()),
+                },
+            ],
+        )
+        .unwrap()
+        .edges
+        .into_iter()
+        .next()
+        .unwrap();
     assert_eq!(e_dep.kind, "depends_on");
     assert_eq!(store.edge_list(Some("n1"), Some("node:n2")).unwrap().len(), 2);
     assert_eq!(store.edge_list_kind(Some("n1"), None, Some("depends_on")).unwrap().len(), 1);
-    assert_eq!(store.edge_list_kind(Some("n1"), None, Some("")).unwrap().len(), 1);
+    assert_eq!(store.edge_list_kind(Some("n1"), None, Some("about")).unwrap().len(), 1);
 
     // n3 blocks n2 (i.e. n2 depends on n3); n2 depends_on n4.
     store.edge_put_kind(&lead, "n3", &Handle::Node("n2".into()), "blocks").unwrap();
-    store.edge_put_kind(&lead, "n2", &Handle::Node("n4".into()), "depends_on").unwrap();
+    link_dep("n2", "n4").unwrap();
 
     // Precondition::EdgeExists respects kind.
     let err = store.commit(
@@ -2192,23 +2435,33 @@ fn assert_typed_dep_and_readiness(store: &Store) {
     // Validation & cycle guards: invalid kind, non-node target, self-loop, 2-hop, 3-hop, mixed.
     assert!(store.edge_put_kind(&lead, "n1", &Handle::Node("n4".into()), "Bad Kind").is_err());
     assert!(store.edge_put_kind(&lead, "n1", &Handle::Agent("w1".into()), "depends_on").is_err());
+    let mut next_ep = 100u64;
     for (src, dst, k) in [
         ("n1", "n1", "depends_on"),
         ("n2", "n1", "depends_on"),
         ("n4", "n1", "depends_on"),
         ("n1", "n4", "blocks"),
     ] {
+        next_ep += 1;
         let cyc = store.commit(
             &[],
-            &[CommitOp::PutEdge {
-                actor: "lead".into(),
-                src: src.into(),
-                dst: Handle::Node(dst.into()),
-                kind: Some(k.into()),
-            }],
+            &[
+                CommitOp::PutNode {
+                    id: Some(impromptu_tasks::TASKS_DAG_EPOCH_NODE_ID.into()),
+                    tags: vec!["state".into(), "task_dag_epoch".into()],
+                    owner: "lead".into(),
+                    body: json!({"epoch": next_ep, "updated_at_ms": 1}),
+                },
+                CommitOp::PutEdge {
+                    actor: "lead".into(),
+                    src: src.into(),
+                    dst: Handle::Node(dst.into()),
+                    kind: Some(k.into()),
+                },
+            ],
         );
         assert!(
-            matches!(cyc, Err(CommitError::Vetoed { ref func, ref reason }) if func == "task_dag" && reason.contains("cycle")),
+            matches!(cyc, Err(CommitError::Vetoed { ref func, ref reason }) if func == "task_dag" && (reason.contains("cycle") || reason.contains("self-loop"))),
             "expected cycle error for {src} -[{k}]-> {dst}, got {cyc:?}"
         );
     }
@@ -2218,6 +2471,12 @@ fn assert_typed_dep_and_readiness(store: &Store) {
         .commit(
             &[],
             &[
+                CommitOp::PutNode {
+                    id: Some(impromptu_tasks::TASKS_DAG_EPOCH_NODE_ID.into()),
+                    tags: vec!["state".into(), "task_dag_epoch".into()],
+                    owner: "lead".into(),
+                    body: json!({"epoch": 200, "updated_at_ms": 1}),
+                },
                 CommitOp::DeleteEdge {
                     actor: "lead".into(),
                     src: "n2".into(),
@@ -2238,6 +2497,12 @@ fn assert_typed_dep_and_readiness(store: &Store) {
         .commit(
             &[],
             &[
+                CommitOp::PutNode {
+                    id: Some(impromptu_tasks::TASKS_DAG_EPOCH_NODE_ID.into()),
+                    tags: vec!["state".into(), "task_dag_epoch".into()],
+                    owner: "lead".into(),
+                    body: json!({"epoch": 201, "updated_at_ms": 1}),
+                },
                 CommitOp::DeleteEdge {
                     actor: "lead".into(),
                     src: "n4".into(),
@@ -2254,12 +2519,35 @@ fn assert_typed_dep_and_readiness(store: &Store) {
         )
         .unwrap();
 
-    // Missing blocker also blocks readiness.
-    store.edge_put_kind(&lead, "n4", &Handle::Node("missing_node".into()), "depends_on").unwrap();
+    // Missing/deleted blocker also blocks readiness (`TaskDag` rejects dangling `depends_on`
+    // targets at write time, and reports soft-deleted prerequisites as `Missing`).
+    assert!(link_dep("n4", "missing_node").is_err());
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("missing_node".into()),
+                tags: vec!["task".into(), "status:todo".into()],
+                body: json!({"title": "temp", "status": "todo"}),
+                expected_version: Some(0),
+            },
+        )
+        .unwrap();
+    link_dep("n4", "missing_node").unwrap();
+    store.node_delete(&lead, "missing_node", None).unwrap();
     let r4 = impromptu_swarm::node_readiness(store, "n4").unwrap();
     assert!(!r4.ready && r4.blocking.len() == 1);
     assert_eq!(r4.blocking[0].state, impromptu_swarm::BlockingDepState::Missing);
-    assert!(store.edge_delete_kind(&lead, "n4", &Handle::Node("missing_node".into()), "depends_on").unwrap());
+    impromptu_tasks::link_task_in_store(
+        store,
+        &lead,
+        impromptu_tasks::TaskLinkReq {
+            task_id: "n4".into(),
+            remove_depends_on: vec!["missing_node".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(impromptu_swarm::is_node_ready(store, "n4").unwrap());
 
     // n2 is blocked by n3 (via blocks) and n4 (via depends_on).
@@ -2307,7 +2595,16 @@ fn assert_typed_dep_and_readiness(store: &Store) {
         ],
     );
     store.edge_delete_kind(&lead, "n4", &Handle::Node("n2".into()), EDGE_KIND_BLOCKS).unwrap();
-    store.edge_delete_kind(&lead, "n2", &Handle::Node("n4".into()), EDGE_KIND_DEPENDS_ON).unwrap();
+    impromptu_tasks::link_task_in_store(
+        store,
+        &lead,
+        impromptu_tasks::TaskLinkReq {
+            task_id: "n2".into(),
+            remove_depends_on: vec!["n4".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(impromptu_swarm::dependent_edges_for(store, "n4").unwrap().is_empty());
 
     // `node.put` events carry trimmed non-empty `status` (and `title`) metadata without leaking `body`,
@@ -3338,6 +3635,7 @@ fn actor_handle_does_not_wake_unrelated_subscribers_and_plugin_status_is_not_wil
 fn swarm_enforces_relocated_write_rules_and_task_dag_same_batch_cycle_and_edge_delete() {
     let st = impromptu_store::in_memory_store();
     st.install_hook_plugin(&impromptu_swarm::Swarm::default()).unwrap();
+    st.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
     let w1 = Caller::new("w1");
     let w2 = Caller::new("w2");
 
@@ -3355,7 +3653,7 @@ fn swarm_enforces_relocated_write_rules_and_task_dag_same_batch_cycle_and_edge_d
             NodePutReq {
                 id: Some(id.into()),
                 tags: tags.into_iter().map(str::to_string).collect(),
-                body: json!({}),
+                body: json!({"title": id}),
                 expected_version: None,
             },
         )
@@ -3365,6 +3663,12 @@ fn swarm_enforces_relocated_write_rules_and_task_dag_same_batch_cycle_and_edge_d
         &w2,
         &[],
         &[
+            CommitOp::PutNode {
+                id: Some(impromptu_tasks::TASKS_DAG_EPOCH_NODE_ID.into()),
+                tags: vec!["state".into(), "task_dag_epoch".into()],
+                owner: "agent:w2".into(),
+                body: json!({"epoch": 9999, "updated_at_ms": 1}),
+            },
             CommitOp::PutEdge {
                 actor: "agent:w2".into(),
                 src: "t1".into(),
@@ -3385,8 +3689,26 @@ fn swarm_enforces_relocated_write_rules_and_task_dag_same_batch_cycle_and_edge_d
     );
 
     // 3. Deleting the sole blocking `depends_on` edge auto-unblocks the dependent (`t2`).
-    st.edge_put_kind(&w1, "t2", &Handle::Node("t1".into()), "depends_on").unwrap();
-    st.edge_delete_kind(&w1, "t2", &Handle::Node("t1".into()), "depends_on").unwrap();
+    impromptu_tasks::link_task_in_store(
+        &st,
+        &w1,
+        impromptu_tasks::TaskLinkReq {
+            task_id: "t2".into(),
+            add_depends_on: vec!["t1".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    impromptu_tasks::link_task_in_store(
+        &st,
+        &w1,
+        impromptu_tasks::TaskLinkReq {
+            task_id: "t2".into(),
+            remove_depends_on: vec!["t1".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let t2 = st.node_get("t2").unwrap().unwrap();
     assert!(
         t2.tags.iter().any(|t| t == "status:todo") && !t2.tags.iter().any(|t| t == "status:blocked"),
@@ -3581,6 +3903,471 @@ fn watcher_cursor_persists_silently_without_emitting_events() {
     // `actor_delete` deletes the `watcher_cursors` row atomically so respawns do not inherit stale cursors.
     assert!(impromptu_swarm::actor_delete(&st, &impromptu_store::human_caller(), "w1").unwrap());
     assert_eq!(watcher_cursor_get(&st, "w1").unwrap(), None);
+}
+
+async fn emit_synthetic_turn_error(
+    st: &impromptu_store::Store,
+    principal: &str,
+    role: Option<&str>,
+    trigger_payload: serde_json::Value,
+    err_msg: &str,
+) {
+    let mut ctx = Context::default();
+    let _relay = attach_error_escalation(&mut ctx, Some(st), Some(principal), role, None);
+    let done = Arc::new(tokio::sync::Notify::new());
+    let done_hook = Arc::clone(&done);
+    ctx.on("test-turn-done", ["turn.done"], move |_, _| {
+        done_hook.notify_one();
+        async { Ok(impromptu_core::Output::default()) }
+    });
+    let err_owned = err_msg.to_string();
+    ctx.source(move |sink, _| {
+        let trig_c = trigger_payload.clone();
+        let err_c = err_owned.clone();
+        async move {
+            sink.push(Event::new("turn.start", trig_c));
+            sink.push(Event::new("turn.error", json!({ "turn": 1, "error": err_c })));
+            sink.push(Event::new(
+                "turn.done",
+                json!({ "turn": 1, "status": "error", "final_text": err_c }),
+            ));
+        }
+    });
+    let cancel = ctx.cancel.clone();
+    let handle = tokio::spawn(async move { ctx.run().await });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), done.notified()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    cancel.cancel();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conversational_turn_error_threads_on_root_for_nested_reply_and_wake_deliver_items() {
+    use impromptu_store::{in_memory_store, Handle, NodePutReq};
+    use impromptu_swarm::{channel_create, reply_in_store, ChannelCreateReq, ReplyReq};
+
+    let st = in_memory_store();
+    st.install_hook_plugin(&impromptu_swarm::Swarm::default()).unwrap();
+    let human = impromptu_store::human_caller();
+    let _ = channel_create(&st, &human, ChannelCreateReq { name: "jax-native".into(), description: None });
+
+    let root_id = "msg-01a29a13-9c20-7019-b8fb-d1eb19c5a1ff";
+    let root = st
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some(root_id.into()),
+                tags: vec!["message".into(), "channel:jax-native".into()],
+                body: json!({
+                    "body": "Root question for @lead",
+                    "channel": "jax-native",
+                    "author": "human"
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let r1 = reply_in_store(
+        &st,
+        &human,
+        ReplyReq {
+            body: "First reply".into(),
+            node_id: Some(root.id.clone()),
+            thread_id: Some(root.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Seed an unflattened legacy reply-to-reply (`reply_to: r1.message.id`, no `thread_id`)
+    // so `walk_to_thread_root` exercises multi-hop parent walking.
+    let r2 = st
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("msg-legacy-nested-r2".into()),
+                tags: vec!["message".into(), "channel:jax-native".into()],
+                body: json!({
+                    "body": "Nested reply @lead",
+                    "channel": "jax-native",
+                    "reply_to": r1.message.id,
+                    "author": "human"
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    st.edge_put_kind(&human, &r2.id, &Handle::Node(r1.message.id.clone()), impromptu_swarm::EDGE_KIND_REPLIES_TO).unwrap();
+    let goal_ignored = st
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("goal-ignored".into()),
+                tags: vec!["goal".into(), "channel:jax-native".into()],
+                body: json!({ "title": "Non-conversational goal", "channel": "jax-native" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let _ = register_agent_spec(&st, "lead", Some("lead"), &StoreAgentSpec::default(), None);
+    let _ = register_agent_spec(&st, "lead2", Some("lead"), &StoreAgentSpec::default(), None);
+
+    // 1. Triggered by a `[store ...]` turn referencing nested reply `r2`:
+    //    error must land on `root.id` (`thread_id == root.id`, `node_id == root.id`), not as a
+    //    new top-level card and not attached under `r2`.
+    emit_synthetic_turn_error(
+        &st,
+        "lead",
+        Some("lead"),
+        json!({
+            "turn": 1,
+            "user_input": format!("[store seq=42 kind=node.put] {}", json!({ "node_id": r2.id }))
+        }),
+        "429 RESOURCE_EXHAUSTED",
+    )
+    .await;
+
+    let root_handle = Handle::Node(root.id.clone()).as_str();
+    let r2_handle = Handle::Node(r2.id.clone()).as_str();
+    let r2_edges = st.edge_list(None, Some(&r2_handle)).unwrap();
+    assert!(r2_edges.is_empty(), "error reply must not attach directly to nested reply r2: {r2_edges:?}");
+
+    let root_edges = st.edge_list(None, Some(&root_handle)).unwrap();
+    let err_nodes: Vec<_> = root_edges
+        .iter()
+        .filter_map(|e| st.node_get(&e.src).ok().flatten())
+        .filter(|n| n.owner == "agent:lead")
+        .collect();
+    assert_eq!(err_nodes.len(), 1, "expected 1 error reply on root, got: {err_nodes:?}");
+    let err1 = &err_nodes[0];
+    assert!(err1.has_tag("message"));
+    assert!(err1.has_tag("channel:jax-native"));
+    assert_eq!(err1.body["thread_id"], json!(root.id));
+    assert_eq!(err1.body["node_id"], json!(root.id));
+    assert_eq!(err1.body["channel"], json!("jax-native"));
+
+    // 2. Triggered by a coalesced `wake.deliver` envelope carrying `[goal-ignored, r2]`:
+    //    must skip the threadless goal item, extract `r2.id`, and resolve to `root.id`.
+    emit_synthetic_turn_error(
+        &st,
+        "lead2",
+        Some("lead"),
+        json!({
+            "turn": 1,
+            "kind": "wake.deliver",
+            "source": "store:wake.deliver",
+            "items": [
+                { "kind": "goal", "node_id": goal_ignored.id },
+                { "kind": "reply", "node_id": r2.id, "thread_id": root.id }
+            ],
+            "user_input": "2 new items arrived while busy"
+        }),
+        "503 UNAVAILABLE",
+    )
+    .await;
+
+    let lead2_errs: Vec<_> = st
+        .edge_list(None, Some(&root_handle))
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| st.node_get(&e.src).ok().flatten())
+        .filter(|n| n.owner == "agent:lead2")
+        .collect();
+    assert_eq!(lead2_errs.len(), 1, "expected lead2 error on root via coalesced wake.deliver items");
+    assert_eq!(lead2_errs[0].body["thread_id"], json!(root.id));
+    assert_eq!(lead2_errs[0].body["channel"], json!("jax-native"));
+}
+
+#[tokio::test]
+async fn reply_in_store_auto_derives_root_thread_and_preserves_isolated_branch_containment() {
+    use impromptu_store::{in_memory_store, Handle, NodePutReq};
+    use impromptu_swarm::{
+        channel_create, fork_conversation, reply_in_store, BranchSummary, ChannelCreateReq,
+        ConversationMessage, ForkReq, ReplyReq,
+    };
+
+    let st = in_memory_store();
+    st.install_hook_plugin(&impromptu_swarm::Swarm::default()).unwrap();
+    let human = impromptu_store::human_caller();
+    let _ = channel_create(&st, &human, ChannelCreateReq { name: "jax-native".into(), description: None });
+
+    let root = st
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("msg-root-branch-test".into()),
+                tags: vec!["message".into(), "channel:jax-native".into()],
+                body: json!({ "body": "Root post", "channel": "jax-native" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let r1 = reply_in_store(
+        &st,
+        &human,
+        ReplyReq {
+            body: "Parent reply".into(),
+            node_id: Some(root.id.clone()),
+            thread_id: Some(root.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. `reply_in_store(node_id: Some(r1.id), thread_id: None)` on a user channel thread
+    //    auto-derives `thread_id == root.id`, preserves channel, and edges onto `root.id`.
+    let r2 = reply_in_store(
+        &st,
+        &Caller::new("lead"),
+        ReplyReq {
+            body: "Reply targeting r1 without explicit thread_id".into(),
+            node_id: Some(r1.message.id.clone()),
+            thread_id: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r2.message.body["thread_id"], json!(root.id));
+    assert_eq!(r2.message.body["node_id"], json!(r1.message.id));
+    assert_eq!(r2.message.body["channel"], json!("jax-native"));
+    assert_eq!(
+        ConversationMessage::from_node(&r2.message).unwrap().thread_id.as_deref(),
+        Some(root.id.as_str())
+    );
+    let r2_edges = st.edge_list(Some(&r2.message.id), None).unwrap();
+    assert!(
+        r2_edges.iter().any(|e| e.dst == Handle::Node(root.id.clone()).as_str()),
+        "expected reply edge onto root.id, got: {r2_edges:?}"
+    );
+
+    // 2. Isolated branch: replying to a branch message with `thread_id: None` stays anchored to
+    //    the branch (`isolated_branch = true`), with no `channel:main` leak and `ev_target = node:<branch>`.
+    let branch_out = fork_conversation(
+        &st,
+        &human,
+        ForkReq {
+            parent_id: root.id.clone(),
+            branch_anchor: Some(r1.message.id.clone()),
+            branch_id: Some("branch-isolated-1".into()),
+            title: Some("Private branch".into()),
+            summary: Some(BranchSummary {
+                summary: "Private investigation".into(),
+                lessons: vec!["Keep isolated".into()],
+                abandoned_attempts: Vec::new(),
+                open_questions: Vec::new(),
+            }),
+            wake_targets: vec!["agent:branch-worker".into()],
+            store: None,
+        },
+    )
+    .unwrap();
+    let br_m1 = reply_in_store(
+        &st,
+        &human,
+        ReplyReq {
+            body: "First branch message".into(),
+            thread_id: Some(branch_out.branch.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let br_m2 = reply_in_store(
+        &st,
+        &human,
+        ReplyReq {
+            body: "Follow-up inside branch without thread_id".into(),
+            node_id: Some(br_m1.message.id.clone()),
+            thread_id: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(br_m2.message.body["thread_id"], json!(branch_out.branch.id));
+    assert!(br_m2.message.body.get("channel").is_none());
+    assert!(!br_m2.message.has_tag("channel:main"));
+    assert_eq!(br_m2.event.target, Handle::Node(branch_out.branch.id.clone()).as_str());
+
+    // 3. Turn failure on `br_m2` stays inside `branch-isolated-1` (no `human:owner`, no `main`).
+    let _ = register_agent_spec(&st, "branch-worker", Some("worker"), &StoreAgentSpec::default(), None);
+    emit_synthetic_turn_error(
+        &st,
+        "branch-worker",
+        Some("worker"),
+        json!({ "turn": 1, "kind": "wake.deliver", "items": [{ "node_id": br_m2.message.id }] }),
+        "branch model error",
+    )
+    .await;
+
+    let branch_errs: Vec<_> = st
+        .edge_list(None, Some(&Handle::Node(branch_out.branch.id.clone()).as_str()))
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| st.node_get(&e.src).ok().flatten())
+        .filter(|n| n.owner == "agent:branch-worker")
+        .collect();
+    assert_eq!(branch_errs.len(), 1, "expected 1 error notice inside isolated branch");
+    assert_eq!(branch_errs[0].body["thread_id"], json!(branch_out.branch.id));
+    assert!(branch_errs[0].body.get("channel").is_none());
+    assert!(branch_errs[0].body.get("to").is_none());
+    assert!(!branch_errs[0].has_tag("channel:main"));
+    assert!(
+        !st.edge_list(None, Some(&Handle::Node(root.id).as_str()))
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| st.node_get(&e.src).ok().flatten())
+            .any(|n| n.owner == "agent:branch-worker"),
+        "isolated branch error must never leak onto parent root thread"
+    );
+}
+
+#[tokio::test]
+async fn conversational_turn_error_routes_task_wake_to_flywheel_thread_and_skips_threadless_wakes() {
+    use impromptu_store::{in_memory_store, Handle, NodePutReq, NodeQuery};
+    use impromptu_swarm::{channel_create, ChannelCreateReq};
+
+    let st = in_memory_store();
+    st.install_hook_plugin(&impromptu_swarm::Swarm::default()).unwrap();
+    let human = impromptu_store::human_caller();
+    let _ = channel_create(&st, &human, ChannelCreateReq { name: "jax-native".into(), description: None });
+    let store_caller = Caller::raw("store");
+    let _ = st
+        .node_put(
+            &store_caller,
+            NodePutReq {
+                id: Some("channel:imp::flywheel".into()),
+                tags: vec!["channel".into(), "plugin_channel".into()],
+                body: json!({
+                    "source": "plugin",
+                    "plugin": "flywheel",
+                    "enabled": true,
+                    "show_in_chat": true
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let user_root = st
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("user-root-1".into()),
+                tags: vec!["message".into(), "channel:jax-native".into()],
+                body: json!({ "body": "User thread", "channel": "jax-native" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let fw_root = st
+        .node_put(
+            &store_caller,
+            NodePutReq {
+                id: Some("fw-root-1".into()),
+                tags: vec!["message".into(), "channel:imp::flywheel".into()],
+                body: json!({ "body": "[task] task-49 created", "channel": "imp::flywheel" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let task_with_fw = st
+        .node_put(
+            &store_caller,
+            NodePutReq {
+                id: Some("task-49".into()),
+                tags: vec!["task".into(), "channel:imp::flywheel".into()],
+                body: json!({
+                    "title": "Internal flywheel task",
+                    "channel": "imp::flywheel",
+                    "thread_id": user_root.id,
+                    "flywheel_thread_id": fw_root.id
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let task_cross_leak = st
+        .node_put(
+            &store_caller,
+            NodePutReq {
+                id: Some("task-50".into()),
+                tags: vec!["task".into(), "channel:imp::flywheel".into()],
+                body: json!({
+                    "title": "Task pointing only to user thread",
+                    "channel": "imp::flywheel",
+                    "thread_id": user_root.id
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let threadless_goal = st
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("goal-1".into()),
+                tags: vec!["goal".into(), "channel:jax-native".into()],
+                body: json!({ "title": "Goal without thread", "channel": "jax-native" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let _ = register_agent_spec(&st, "worker-fw", Some("worker"), &StoreAgentSpec::default(), None);
+
+    // 1. Task with detached `flywheel_thread_id` posts error into `imp::flywheel`, never `jax-native`.
+    emit_synthetic_turn_error(
+        &st,
+        "worker-fw",
+        Some("worker"),
+        json!({ "turn": 1, "kind": "wake.deliver", "items": [{ "node_id": task_with_fw.id }] }),
+        "model timeout",
+    )
+    .await;
+
+    let fw_edges = st.edge_list(None, Some(&Handle::Node(fw_root.id.clone()).as_str())).unwrap();
+    assert_eq!(fw_edges.len(), 1, "expected error reply inside imp::flywheel thread");
+    let fw_err = st.node_get(&fw_edges[0].src).unwrap().unwrap();
+    assert_eq!(fw_err.body["channel"], json!("imp::flywheel"));
+    assert_eq!(fw_err.body["thread_id"], json!(fw_root.id));
+
+    // 2. Task on `imp::flywheel` without `flywheel_thread_id` must NOT cross-post onto `user-root-1`,
+    //    even when the coalesced wake envelope also carries a top-level `thread_id` hint.
+    emit_synthetic_turn_error(
+        &st,
+        "worker-fw",
+        Some("worker"),
+        json!({
+            "turn": 2,
+            "kind": "wake.deliver",
+            "thread_id": user_root.id,
+            "items": [{ "node_id": task_cross_leak.id, "thread_id": user_root.id }]
+        }),
+        "model timeout",
+    )
+    .await;
+
+    // 3. Threadless `goal` wake must not emit any orphan `message` node anywhere.
+    let msgs_before = st.node_query(NodeQuery {
+        tags: vec!["message".into()],
+        ..Default::default()
+    }).unwrap().len();
+    emit_synthetic_turn_error(
+        &st,
+        "worker-fw",
+        Some("worker"),
+        json!({ "turn": 3, "kind": "wake.deliver", "items": [{ "node_id": threadless_goal.id }] }),
+        "model timeout",
+    )
+    .await;
+    let msgs_after = st.node_query(NodeQuery {
+        tags: vec!["message".into()],
+        ..Default::default()
+    }).unwrap().len();
+    assert_eq!(msgs_before, msgs_after);
+    assert!(
+        st.edge_list(None, Some(&Handle::Node(user_root.id).as_str())).unwrap().is_empty(),
+        "internal task wakes must never leak error replies into user-root-1"
+    );
 }
 
 }

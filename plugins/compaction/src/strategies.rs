@@ -90,22 +90,167 @@ pub fn tool_pairing_is_valid(msgs: &[Message]) -> bool {
     true
 }
 
-pub(crate) fn elide_range(w: &mut [Message], start: usize, end: usize) -> bool {
+const DEFAULT_ELIDE_MIN_BYTES: usize = 2048;
+const ELIDED_STUB_EST_BYTES: usize = 320;
+
+/// Proactive compaction low-water mark (40% of `thresh`), leaving a 60% hysteresis gap so
+/// long-lived sessions stay strictly append-only across many turns between rare compactions.
+pub(crate) fn proactive_target_tokens(thresh: u32) -> u32 {
+    ((u64::from(thresh) * 2) / 5).max(1) as u32
+}
+
+/// Proactive headroom ceiling (80% of `thresh`); results above this are treated as
+/// headroom-starved (triggering tail elision, prefix shrink/fallback, or cooldown damping).
+pub(crate) fn proactive_ceiling_tokens(thresh: u32) -> u32 {
+    ((u64::from(thresh) * 4) / 5).max(1) as u32
+}
+
+/// Cap on post-summary uncompacted tail tokens (`10%` of `thresh`, capped at `48k` tokens)
+/// so a bloated tail never forces `choose_cache_preserving_prefix` to collapse the frozen prefix.
+pub(crate) fn proactive_tail_cap_tokens(thresh: u32) -> u32 {
+    ((u64::from(thresh)) / 10).clamp(1, 48_000) as u32
+}
+
+fn elide_range_above(
+    w: &mut [Message],
+    start: usize,
+    end: usize,
+    min_bytes: usize,
+    include_err: bool,
+) -> bool {
+    let end = end.min(w.len());
+    if start >= end {
+        return false;
+    }
     let mut elided = false;
     for r in w[start..end].iter_mut().flat_map(|m| &mut m.results) {
-        let Ok(s) = &r.output else { continue };
+        let (s, label, is_err) = match &r.output {
+            Ok(s) => (s.as_str(), "output", false),
+            Err(s) if include_err => (s.as_str(), "error", true),
+            Err(_) => continue,
+        };
         let orig = serde_json::to_vec(r).map_or(s.len(), |v| v.len());
-        if orig > 2048 {
+        if orig > min_bytes {
             let red = redact_secrets(s);
             let (n, p) = (&r.name, clip(&red, 200));
-            r.output = Ok(format!(
-                "[elided {orig} bytes of `{n}` output during context compaction; preview:\n{p}\n...]"
-            ));
+            let stub = format!(
+                "[elided {orig} bytes of `{n}` {label} during context compaction; preview:\n{p}\n...]"
+            );
+            r.output = if is_err { Err(stub) } else { Ok(stub) };
             r.parts.clear();
             elided = true;
         }
     }
     elided
+}
+
+pub(crate) fn elide_range(w: &mut [Message], start: usize, end: usize) -> bool {
+    elide_range_above(w, start, end, DEFAULT_ELIDE_MIN_BYTES, false)
+}
+
+fn thresh_to_bytes(thresh: u32, ratio: f64) -> usize {
+    (f64::from(thresh) / ratio.max(0.25)).min(usize::MAX as f64) as usize
+}
+
+/// Estimates `tail` bytes while discounting seen tool outputs (`> DEFAULT_ELIDE_MIN_BYTES`) and
+/// single giant unseen tool outputs (`> oversized_unseen`) that `elide_tail_for_budget` can shed,
+/// preventing oversized tool responses from collapsing the cached prefix.
+fn estimated_tail_bytes(tail: &[Message], oversized_unseen: usize) -> usize {
+    let raw = msgs_bytes(tail);
+    let mut unseen_start = tail.len();
+    while unseen_start > 0 && !tail[unseen_start - 1].results.is_empty() {
+        unseen_start -= 1;
+    }
+    let mut discount = 0usize;
+    for r in tail[..unseen_start].iter().flat_map(|m| &m.results) {
+        let orig = serde_json::to_vec(r).map_or(0, |v| v.len());
+        if orig > DEFAULT_ELIDE_MIN_BYTES {
+            discount = discount.saturating_add(orig.saturating_sub(ELIDED_STUB_EST_BYTES));
+        }
+    }
+    for r in tail[unseen_start..].iter().flat_map(|m| &m.results) {
+        let orig = serde_json::to_vec(r).map_or(0, |v| v.len());
+        if orig > oversized_unseen {
+            discount = discount.saturating_add(orig.saturating_sub(ELIDED_STUB_EST_BYTES));
+        }
+    }
+    raw.saturating_sub(discount)
+}
+
+struct TailElideBudget<'a> {
+    sys_len: usize,
+    thresh: u32,
+    ratio: f64,
+    target: u32,
+    ceiling: u32,
+    allow_full_unseen: bool,
+    scale: &'a dyn Fn(usize) -> u32,
+}
+
+/// Elides tool outputs inside the normally-protected tail `w[tail_start..]` only when compaction
+/// could not otherwise meet `target` / `ceiling`, keeping tool-call/tool-response pairs intact.
+///
+/// Already-seen tail tool results (everything before trailing tool-result message(s)) are shed
+/// first; the trailing unseen tool-result message is only elided when a single output exceeds
+/// `thresh / 4` above `ceiling`, or when `allow_full_unseen` is set (no pinned prefix left to
+/// shrink) and the prompt still exceeds `ceiling`.
+fn elide_tail_for_budget(
+    w: &mut [Message],
+    tail_start: usize,
+    after: &mut u32,
+    b: &TailElideBudget<'_>,
+) -> bool {
+    if tail_start >= w.len() || *after <= b.target {
+        return false;
+    }
+    let mut unseen_start = w.len();
+    while unseen_start > tail_start && !w[unseen_start - 1].results.is_empty() {
+        unseen_start -= 1;
+    }
+    let thresh_bytes = thresh_to_bytes(b.thresh, b.ratio);
+    let seen_oversized = (thresh_bytes / 8).max(DEFAULT_ELIDE_MIN_BYTES);
+    let unseen_oversized = (thresh_bytes / 4).max(DEFAULT_ELIDE_MIN_BYTES);
+    let tail_cap_bytes = thresh_to_bytes(proactive_tail_cap_tokens(b.thresh), b.ratio);
+    let mut changed = false;
+
+    if *after > b.target
+        && elide_range_above(w, tail_start, unseen_start, seen_oversized, true)
+    {
+        changed = true;
+        *after = (b.scale)(b.sys_len + msgs_bytes(w));
+    }
+    if *after > b.target
+        && seen_oversized > DEFAULT_ELIDE_MIN_BYTES
+        && msgs_bytes(&w[tail_start..unseen_start]) > tail_cap_bytes
+        && elide_range_above(w, tail_start, unseen_start, DEFAULT_ELIDE_MIN_BYTES, true)
+    {
+        changed = true;
+        *after = (b.scale)(b.sys_len + msgs_bytes(w));
+    }
+    if *after > b.ceiling
+        && seen_oversized > DEFAULT_ELIDE_MIN_BYTES
+        && elide_range_above(w, tail_start, unseen_start, DEFAULT_ELIDE_MIN_BYTES, true)
+    {
+        changed = true;
+        *after = (b.scale)(b.sys_len + msgs_bytes(w));
+    }
+    if *after > b.ceiling
+        && elide_range_above(w, unseen_start, w.len(), unseen_oversized, true)
+    {
+        changed = true;
+        *after = (b.scale)(b.sys_len + msgs_bytes(w));
+    }
+    let unseen_alone_overflows = unseen_start < w.len()
+        && (b.scale)(b.sys_len + msgs_bytes(&w[unseen_start..])) > b.ceiling;
+    if *after > b.ceiling
+        && (b.allow_full_unseen || unseen_alone_overflows)
+        && unseen_oversized > DEFAULT_ELIDE_MIN_BYTES
+        && elide_range_above(w, unseen_start, w.len(), DEFAULT_ELIDE_MIN_BYTES, true)
+    {
+        changed = true;
+        *after = (b.scale)(b.sys_len + msgs_bytes(w));
+    }
+    changed
 }
 
 const CHECKPOINT_OPEN: &str = "<checkpoint_summary>\n";
@@ -593,15 +738,27 @@ fn compact_prefix_window_with_focus(
     let scale = |b: usize| ((b as f64 * ratio).min(u32::MAX as f64) as u32).max(1);
     let mut w = msgs.to_vec();
     let elide_end = w.len().saturating_sub(if emerg { 2 } else { 4 });
+    let tail_len = w.len() - elide_end;
     let max_cut = align_cut_backward(&w, elide_end);
-    let elided = elide_range(&mut w, 0, elide_end);
+    let mut elided = elide_range(&mut w, 0, elide_end);
+    let target = if emerg { thresh } else { proactive_target_tokens(thresh) };
+    let ceiling = if emerg { thresh } else { proactive_ceiling_tokens(thresh) };
+    let tail_budget = TailElideBudget {
+        sys_len,
+        thresh,
+        ratio,
+        target,
+        ceiling,
+        allow_full_unseen: true,
+        scale: &scale,
+    };
 
     let mut suf = vec![0usize; w.len() + 1];
     for i in (0..w.len()).rev() {
         suf[i] = suf[i + 1] + msgs_bytes(&w[i..=i]);
     }
-    let t1 = scale(sys_len + suf[0]);
-    if !emerg && t1 <= thresh {
+    let mut t1 = scale(sys_len + suf[0]);
+    if !emerg && t1 <= target {
         ensure_leading_user_turn(&mut w);
         return (w, Vec::new(), eff_tok.saturating_sub(t1), t1);
     }
@@ -611,9 +768,16 @@ fn compact_prefix_window_with_focus(
         _ => 512,
     };
     let raw_cut = (1..=max_cut)
-        .find(|&c| scale(sys_len + suf[c]) + summary_headroom <= thresh)
+        .find(|&c| scale(sys_len + suf[c]).saturating_add(summary_headroom) <= target)
         .unwrap_or(max_cut);
-    let cut = align_cut_backward(&w, raw_cut);
+    let mut cut = align_cut_forward(&w, raw_cut, max_cut);
+    if cut > 0 && w[..cut].iter().all(is_trusted_compaction_marker) {
+        if let Some(rel) = w[cut..max_cut].iter().position(|m| !is_trusted_compaction_marker(m)) {
+            cut = align_cut_forward(&w, cut + rel + 1, max_cut);
+        } else {
+            cut = 0;
+        }
+    }
     let df = tok(suf[0] - suf[cut]);
     if cut > 0 && (df > 0 || elided || emerg) {
         let mut candidate = w.clone();
@@ -622,13 +786,18 @@ fn compact_prefix_window_with_focus(
             format_dropped_message(strategy, &msgs[..cut], candidate.len(), cfg, focus);
         candidate.insert(0, summary_msg);
         ensure_leading_user_turn(&mut candidate);
-        let after = scale(sys_len + msgs_bytes(&candidate));
+        let mut after = scale(sys_len + msgs_bytes(&candidate));
+        let tail_start = candidate.len().saturating_sub(tail_len).max(1);
+        elide_tail_for_budget(&mut candidate, tail_start, &mut after, &tail_budget);
         if after < eff_tok {
             return (candidate, dropped, eff_tok - after, after);
         }
         if focus.is_some() {
             return (candidate, dropped, 0, after);
         }
+    }
+    if elide_tail_for_budget(&mut w, elide_end, &mut t1, &tail_budget) {
+        elided = true;
     }
     if elided && t1 < eff_tok {
         ensure_leading_user_turn(&mut w);
@@ -639,61 +808,60 @@ fn compact_prefix_window_with_focus(
     (untouched, Vec::new(), 0, eff_tok)
 }
 
-/// Chooses the largest aligned prefix `[0..p]` (`min_pinned <= p < max_cut`) whose bytes plus
+/// Chooses the largest aligned prefix `[0..p]` (`0 < p < max_cut`) whose bytes plus
 /// folded-middle summary headroom and uncompacted tail `[max_cut..]` fit inside target headroom.
 pub(crate) fn choose_cache_preserving_prefix(
-    sys_len: usize,
-    w: &[Message],
+    ctx: &PrefixTryCtx<'_>,
     scale: &dyn Fn(usize) -> u32,
-    thresh: u32,
-    emerg: bool,
     max_cut: usize,
-    min_pinned: usize,
+    ratio: f64,
 ) -> usize {
+    let PrefixTryCtx { sys_len, msgs: w, thresh, emerg, .. } = *ctx;
     if max_cut < 2 {
-        return 0;
-    }
-    let first_marker =
-        w[..max_cut].iter().position(is_trusted_compaction_marker).unwrap_or(max_cut);
-    if first_marker == 0 {
         return 0;
     }
     let mut pref = vec![0usize; w.len() + 1];
     for i in 0..w.len() {
         pref[i + 1] = pref[i] + msgs_bytes(&w[i..=i]);
     }
-    let tail_bytes = msgs_bytes(&w[max_cut..]);
-    let upper = max_cut.saturating_sub(2).max(1).min(first_marker);
-    let floor = align_cut_backward(w, min_pinned.min(upper));
-    // Scale proportionally across all thresholds (4k .. 256k+) so proactive compaction leaves
-    // ~40% headroom for future turns and middle folds without pinning most of a 256k budget.
+    let oversized_tail = (thresh_to_bytes(thresh, ratio) / 4).max(DEFAULT_ELIDE_MIN_BYTES);
+    let tail_cap_bytes = thresh_to_bytes(proactive_tail_cap_tokens(thresh), ratio);
+    let tail_bytes = estimated_tail_bytes(&w[max_cut..], oversized_tail).min(tail_cap_bytes);
+    // Allow advancing past any earlier `[Compacted history]` marker in `w[..max_cut]` so
+    // repeated compactions keep already-cached turns pinned instead of locking at index 0/1.
+    let upper = max_cut.saturating_sub(2).max(1);
+    // Scale proportionally across all thresholds (4k .. 512k+) so proactive compaction leaves
+    // ~60% headroom for future append-only turns without pinning most of the context budget.
     let target_budget = if emerg {
-        (thresh * 3 / 4).max(1)
+        ((u64::from(thresh) * 3) / 4).max(1) as u32
     } else {
-        (thresh * 3 / 5).max(1)
+        proactive_target_tokens(thresh)
     };
-    let shrink_budget = if emerg { thresh } else { (thresh.saturating_mul(4) / 5).max(1) };
+    let shrink_budget = if emerg { thresh } else { proactive_ceiling_tokens(thresh) };
     const SUMMARY_EST_BYTES: usize = 2048;
 
     for budget in [target_budget, shrink_budget, thresh] {
         let mut last = usize::MAX;
-        for raw_p in (floor.max(1)..=upper).rev() {
+        for raw_p in (1..=upper).rev() {
             let p = align_cut_backward(w, raw_p);
-            if p == 0 || p == last || p < floor {
+            if p == 0 || p == last {
                 continue;
             }
             last = p;
+            // Never place a new marker directly after an existing marker with 0 non-marker turns
+            // between them (avoids back-to-back duplicate checkpoints with zero KV-cache gain).
+            if let Some(last_m) = w[..p].iter().rposition(is_trusted_compaction_marker) {
+                if w[last_m + 1..p].iter().all(is_trusted_compaction_marker) {
+                    continue;
+                }
+            }
             let est = scale(sys_len + pref[p] + SUMMARY_EST_BYTES + tail_bytes);
             if est <= budget {
                 return p;
             }
         }
     }
-    if floor > 0 {
-        floor
-    } else {
-        align_cut_backward(w, 3.min(max_cut / 2))
-    }
+    align_cut_backward(w, 3.min(max_cut / 2))
 }
 
 pub(crate) struct PrefixTryCtx<'a> {
@@ -711,6 +879,7 @@ fn try_compact_preserving_prefix(
     pinned: usize,
     max_cut: usize,
     elide_end: usize,
+    ratio: f64,
     scale: &dyn Fn(usize) -> u32,
 ) -> Option<(Vec<Message>, Vec<Message>, u32, u32)> {
     let PrefixTryCtx {
@@ -726,26 +895,38 @@ fn try_compact_preserving_prefix(
         return None;
     }
     let mut w = msgs.to_vec();
+    let tail_len = w.len() - elide_end;
     // Tier 1: elide large tool outputs ONLY in `[pinned..elide_end]` so `w[..pinned]` stays
     // byte-for-byte identical for KV/prompt-cache prefix hit rate.
-    // Leave ~40% headroom below `thresh` in proactive mode so neither Tier-1 elision (which
-    // previously stopped at 99% of `thresh`) nor Tier-2 folding immediately re-triggers on
-    // read-heavy turns.
-    let proactive_target = (thresh * 3 / 5).max(1);
-    let elided = elide_range(&mut w, pinned, elide_end.max(pinned));
-    let t1 = scale(sys_len + msgs_bytes(&w));
-    if !emerg && t1 <= proactive_target {
+    // Leave ~60% headroom below `thresh` in proactive mode, and when `pinned` is small cap the
+    // uncached post-prefix span to `thresh / 8` so inserting a middle marker cannot leave a huge
+    // uncached suffix right behind a tiny prefix.
+    let proactive_target = proactive_target_tokens(thresh);
+    let prefix_bytes = msgs_bytes(&w[..pinned]);
+    let post_prefix_cap = scale(sys_len + prefix_bytes).saturating_add((thresh / 8).max(1));
+    let tier2_target = if emerg { thresh } else { proactive_target.min(post_prefix_cap) };
+    let ceiling = if emerg { thresh } else { proactive_ceiling_tokens(thresh) };
+    let tail_budget = TailElideBudget {
+        sys_len,
+        thresh,
+        ratio,
+        target: tier2_target,
+        ceiling,
+        allow_full_unseen: false,
+        scale,
+    };
+    let mut elided = elide_range(&mut w, pinned, elide_end.max(pinned));
+    let mut t1 = scale(sys_len + msgs_bytes(&w));
+    if !emerg && t1 <= tier2_target {
         return Some((w, Vec::new(), eff_tok.saturating_sub(t1), t1));
     }
 
     // Tier 2: fold `[pinned..cut]` inside the middle window while keeping `[0..pinned]` and
     // `[cut..]` intact.
-    let prefix_bytes = msgs_bytes(&w[..pinned]);
     let mut suf = vec![0usize; w.len() + 1];
     for i in (0..w.len()).rev() {
         suf[i] = suf[i + 1] + msgs_bytes(&w[i..=i]);
     }
-    let tier2_target = if emerg { thresh } else { proactive_target };
     // When `tier2_target` is unreachable inside `[pinned + 1..=max_cut]`, fold all the way to
     // `max_cut` instead of stopping at the first cut barely `<= thresh` (which leaves near-zero
     // headroom and immediately re-triggers compaction on the next step).
@@ -776,15 +957,30 @@ fn try_compact_preserving_prefix(
             Some(CHECKPOINT_CLOSE),
         );
         candidate.insert(pinned, middle_msg);
-        let after = scale(sys_len + msgs_bytes(&candidate));
+        let mut after = scale(sys_len + msgs_bytes(&candidate));
+        let tail_start = candidate.len().saturating_sub(tail_len).max(pinned + 1);
+        elide_tail_for_budget(&mut candidate, tail_start, &mut after, &tail_budget);
         if after < eff_tok && (!emerg || after <= thresh) {
             return Some((candidate, dropped, eff_tok.saturating_sub(after).max(1), after));
         }
     }
-    if elided && !emerg && t1 < eff_tok {
+    if elide_tail_for_budget(&mut w, elide_end.max(pinned), &mut t1, &tail_budget) {
+        elided = true;
+    }
+    if elided && t1 < eff_tok && (!emerg || t1 <= thresh) {
         return Some((w, Vec::new(), eff_tok.saturating_sub(t1).max(1), t1));
     }
     None
+}
+
+fn finalize_pinned(
+    (mut out, dropped, freed, after): (Vec<Message>, Vec<Message>, u32, u32),
+    pinned: usize,
+) -> (Vec<Message>, Vec<Message>, u32, u32, usize) {
+    let pre_len = out.len();
+    ensure_leading_user_turn(&mut out);
+    let used_pinned = if out.len() != pre_len { 0 } else { pinned };
+    (out, dropped, freed, after, used_pinned)
 }
 
 pub(crate) fn compact_prefix_preserving_with_focus(
@@ -808,58 +1004,68 @@ pub(crate) fn compact_prefix_preserving_with_focus(
     let pre_b = sys_len + msgs_bytes(msgs);
     let ratio = if pre_b > 0 { (eff_tok as f64 / pre_b as f64).max(0.25) } else { 0.25 };
     let scale = |b: usize| ((b as f64 * ratio).min(u32::MAX as f64) as u32).max(1);
-    let elide_end = msgs.len().saturating_sub(if emerg { 2 } else { 4 });
-    let max_cut = align_cut_backward(msgs, elide_end);
+    let mut elide_end = msgs.len().saturating_sub(if emerg { 2 } else { 4 });
+    let mut max_cut = align_cut_backward(msgs, elide_end);
+    if !emerg && msgs.len() > 4 {
+        let oversized_tail = (thresh_to_bytes(thresh, ratio) / 4).max(DEFAULT_ELIDE_MIN_BYTES);
+        let tail_cap = proactive_tail_cap_tokens(thresh);
+        let max_unelidable_tail = thresh_to_bytes(
+            tail_cap.saturating_mul(2).min(proactive_target_tokens(thresh)),
+            ratio,
+        );
+        if estimated_tail_bytes(&msgs[max_cut..], oversized_tail) > max_unelidable_tail {
+            elide_end = msgs.len().saturating_sub(2);
+            max_cut = align_cut_backward(msgs, elide_end);
+        }
+    }
 
     let chosen_pinned = if pinned_prefix > 0 {
         align_cut_backward(msgs, pinned_prefix.min(max_cut))
     } else {
-        choose_cache_preserving_prefix(sys_len, msgs, &scale, thresh, emerg, max_cut, 0)
+        choose_cache_preserving_prefix(pctx, &scale, max_cut, ratio)
     };
-    let proactive_ceiling = (thresh.saturating_mul(4) / 5).max(1);
-    let primary = try_compact_preserving_prefix(pctx, chosen_pinned, max_cut, elide_end, &scale);
-    let primary_starved = !emerg
-        && pinned_prefix > 0
-        && primary.as_ref().is_some_and(|(_, _, _, after)| *after > proactive_ceiling);
-    if !primary_starved {
-        if let Some((mut out, dropped, freed, after)) = primary {
-            let pre_len = out.len();
-            ensure_leading_user_turn(&mut out);
-            let used_pinned = if out.len() != pre_len { 0 } else { chosen_pinned };
-            return (out, dropped, freed, after, used_pinned);
+    let proactive_ceiling = proactive_ceiling_tokens(thresh);
+    let mut best =
+        try_compact_preserving_prefix(pctx, chosen_pinned, max_cut, elide_end, ratio, &scale)
+            .map(|res| (res, chosen_pinned));
+    if let Some((ref res, _)) = best {
+        if emerg || res.3 <= proactive_ceiling {
+            let (res, used) = best.unwrap();
+            return finalize_pinned(res, used);
         }
     }
 
-    // If an explicit/locked prefix was too large to fit an emergency threshold (or left <20%
-    // proactive headroom even after folding the middle window), try shrinking the pinned prefix
-    // to a smaller valid boundary before dropping index 0 completely.
-    if pinned_prefix > 0 {
-        let shrunk = choose_cache_preserving_prefix(sys_len, msgs, &scale, thresh, emerg, max_cut, 0);
+    // If a pinned prefix was too large to fit an emergency threshold (or left <20% proactive
+    // headroom even after folding the middle window and shedding oversized tail tool outputs),
+    // try shrinking the pinned prefix to a smaller valid boundary before dropping index 0.
+    if chosen_pinned > 1 {
+        let shrunk = choose_cache_preserving_prefix(pctx, &scale, max_cut, ratio);
         if shrunk > 0 && shrunk < chosen_pinned {
-            if let Some((mut out, dropped, freed, after)) =
-                try_compact_preserving_prefix(pctx, shrunk, max_cut, elide_end, &scale)
+            if let Some(res) =
+                try_compact_preserving_prefix(pctx, shrunk, max_cut, elide_end, ratio, &scale)
             {
-                if primary.as_ref().is_none_or(|(_, _, _, prev)| after < *prev) {
-                    let pre_len = out.len();
-                    ensure_leading_user_turn(&mut out);
-                    let used_pinned = if out.len() != pre_len { 0 } else { shrunk };
-                    return (out, dropped, freed, after, used_pinned);
+                if best.as_ref().is_none_or(|(prev, _)| res.3 < prev.3) {
+                    let fits = emerg || res.3 <= proactive_ceiling;
+                    best = Some((res, shrunk));
+                    if fits {
+                        let (res, used) = best.unwrap();
+                        return finalize_pinned(res, used);
+                    }
                 }
             }
         }
     }
 
-    if let Some((mut out, dropped, freed, after)) = primary {
-        let pre_len = out.len();
-        ensure_leading_user_turn(&mut out);
-        let used_pinned = if out.len() != pre_len { 0 } else { chosen_pinned };
-        return (out, dropped, freed, after, used_pinned);
-    }
-
-    // Fallback when pinned prefix alone cannot satisfy an emergency budget or conversation is tiny.
-    let (out, dropped, freed, after) =
+    // Fallback when even the smallest pinned prefix cannot satisfy an emergency budget or remains
+    // headroom-starved (e.g. a single huge message at index 0 or tiny conversation).
+    let (fb_out, fb_dropped, fb_freed, fb_after) =
         compact_prefix_window_with_focus(pctx, CompactionStrategy::StructuredCheckpoint);
-    (out, dropped, freed, after, 0)
+    if let Some((res, used)) = best {
+        if fb_freed == 0 || fb_after >= res.3 {
+            return finalize_pinned(res, used);
+        }
+    }
+    (fb_out, fb_dropped, fb_freed, fb_after, 0)
 }
 
 /// Compacts `msgs` according to `cfg.strategy`, returning

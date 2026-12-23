@@ -283,6 +283,7 @@ pub fn read_normalized_store_buckets(
             }
         }
         let mut primary: Option<QuotaBucket> = None;
+        let mut tightest: Option<(f64, QuotaBucket)> = None;
         let mut blocking: Option<QuotaBucket> = None;
         for key in candidate_keys {
             let Some(bucket) = ts.table_get::<QuotaBucket>(key.as_str()).ok().flatten() else {
@@ -290,6 +291,11 @@ pub fn read_normalized_store_buckets(
             };
             if primary.is_none() {
                 primary = Some(bucket.clone());
+            }
+            if let Some(headroom) = bucket.effective_headroom_fraction(now_i64) {
+                if tightest.as_ref().is_none_or(|(prev, _)| headroom < *prev) {
+                    tightest = Some((headroom, bucket.clone()));
+                }
             }
             if let Some(until) = bucket.active_block_until_ms(now_i64, def_cd_i64) {
                 let replace = blocking
@@ -301,7 +307,7 @@ pub fn read_normalized_store_buckets(
                 }
             }
         }
-        if let Some(chosen) = blocking.or(primary) {
+        if let Some(chosen) = blocking.or_else(|| tightest.map(|(_, b)| b)).or(primary) {
             out.insert(m.to_string(), chosen);
         }
     }
@@ -312,6 +318,7 @@ fn enrich_cooldown_payload_from_bucket(
     payload: &mut Value,
     bucket: &QuotaBucket,
     is_rate_limit: bool,
+    now_ms: u64,
 ) {
     let Some(obj) = payload.as_object_mut() else {
         return;
@@ -323,6 +330,10 @@ fn enrich_cooldown_payload_from_bucket(
     }
     obj.insert("regime".into(), json!(bucket.effective_regime()));
     obj.insert("pool_kind".into(), json!(bucket.effective_pool_kind()));
+    let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+    if let Some(headroom) = bucket.effective_headroom_fraction(now_i64) {
+        obj.insert("headroom_fraction".into(), json!(headroom));
+    }
     if let Some(rt) = bucket.reset_time_ms {
         obj.insert("reset_time_ms".into(), json!(rt));
     }
@@ -1734,7 +1745,12 @@ impl QuotaGuard {
                                 "parked": dec.is_park(),
                                 "pre_dispatch": true,
                             });
-                            enrich_cooldown_payload_from_bucket(&mut ev_payload, bucket, false);
+                            enrich_cooldown_payload_from_bucket(
+                                &mut ev_payload,
+                                bucket,
+                                false,
+                                now_ms,
+                            );
                             dec.emit.push(Event::new(EVENT_TRACE_QUOTA_COOLDOWN, ev_payload));
                         }
                         return Ok(dec);
@@ -1837,7 +1853,12 @@ impl QuotaGuard {
                     "parked": dec.is_park(),
                 });
                 if let Some(bucket) = buckets.get(&model) {
-                    enrich_cooldown_payload_from_bucket(&mut cooldown_payload, bucket, is_rate_limit);
+                    enrich_cooldown_payload_from_bucket(
+                        &mut cooldown_payload,
+                        bucket,
+                        is_rate_limit,
+                        now_ms,
+                    );
                 }
                 dec.emit.push(Event::new(EVENT_TRACE_QUOTA_COOLDOWN, cooldown_payload));
                 Ok(dec)
@@ -2094,6 +2115,59 @@ pub(crate) fn classify_quota_error_str(err: &str) -> Option<(u16, String, Option
     } else {
         None
     }
+}
+
+/// Returns `true` when `reason` is a response-side safety or content-filter termination code
+/// (`SAFETY`, `PROHIBITED_CONTENT`, `BLOCKLIST`, `RECITATION`, `SPII`, `IMAGE_SAFETY`).
+pub fn is_safety_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_uppercase().as_str(),
+        "SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "RECITATION" | "SPII" | "IMAGE_SAFETY"
+    )
+}
+
+/// Returns `true` when an error string represents a response-side content-safety-filter refusal
+/// (such as HTTP/SSE 400 `"The response was blocked by content safety filters."` or an empty
+/// `finishReason: SAFETY` / `PROHIBITED_CONTENT` / `promptFeedback.blockReason` block) rather than
+/// a genuinely malformed client request.
+pub fn is_content_safety_block_str(err: &str) -> bool {
+    let lc = err.to_ascii_lowercase();
+    if lc.contains("blocked by content safety filters")
+        || lc.contains("blocked by safety")
+        || lc.contains("blocked by content filter")
+        || lc.contains("response blocked by content safety")
+        || lc.contains("prohibited_content")
+        || lc.contains("image_safety")
+        || lc.contains("prompt blocked (")
+    {
+        return true;
+    }
+    const REASONS: [&str; 6] = [
+        "safety",
+        "prohibited_content",
+        "blocklist",
+        "recitation",
+        "spii",
+        "image_safety",
+    ];
+    for r in REASONS {
+        if lc.contains(&format!("finishreason={r}"))
+            || lc.contains(&format!("finish_reason={r}"))
+            || lc.contains(&format!("finishreason: {r}"))
+            || lc.contains(&format!("finish_reason: {r}"))
+            || lc.contains(&format!("\"finishreason\":\"{r}\""))
+            || lc.contains(&format!("\"finishreason\": \"{r}\""))
+            || lc.contains(&format!("\"finish_reason\":\"{r}\""))
+            || lc.contains(&format!("\"finish_reason\": \"{r}\""))
+        {
+            return true;
+        }
+    }
+    lc.contains("promptfeedback.blockreason=")
+        || lc.contains("\"blockreason\":\"safety\"")
+        || lc.contains("\"blockreason\": \"safety\"")
+        || lc.contains("\"blockreason\":\"blocklist\"")
+        || lc.contains("\"blockreason\": \"blocklist\"")
 }
 
 fn parse_retry_after_ms_from_error(err: &str) -> Option<u64> {

@@ -8,22 +8,33 @@ pub use policy_resources::{
     ResourceScopeRule, ResourceTarget, ToolResourceAccess,
 };
 
+pub mod auto_mode;
 mod config;
 mod plugin;
 #[cfg(test)]
 mod tests;
 
+pub use auto_mode::{
+    build_auto_mode_envelope, canonicalize_tool_args, classify_auto_mode_ineligible,
+    ensure_policy_audit_table, evaluate_auto_mode, load_auto_mode_config_from_path,
+    load_auto_mode_config_opt_from_path, model_to_auto_mode_judge, parse_auto_mode_verdict,
+    usage_from_reply, AutoModeConfig, AutoModeEnvelope, AutoModeJudgeFn, AutoModeJudgeInput,
+    AutoModeJudgeOutput, AutoModeJudgeUsage, AutoModeTaintFlags, AutoModeTelemetryEvent,
+    AutoModeTelemetryFn, AutoModeVerdict, PolicyAuditRecord, AUTO_MODE_AUDIT_EVENT,
+    AUTO_MODE_AUDIT_TABLE,
+};
 pub use config::{
     allows_tool_patterns, anti_circumvention_denial, env_string_list, glob_match,
     parse_door_class_strict, DoorConfirmFn, RoleToolPolicyConfig, RuntimeAllowFn,
-    RuntimeGrantQuery, ToolPolicyConfig, STATE_ELEV_NODES_GLOB, STATE_POLICY_TAINT,
-    TOOL_POLICY_EVENTS, TOOL_POLICY_NAME,
+    RuntimeGrantQuery, ToolPolicyConfig, DEFAULT_DEFERRED_TOOL_PATTERNS, STATE_ELEV_NODES_GLOB,
+    STATE_POLICY_TAINT, TOOL_POLICY_EVENTS, TOOL_POLICY_NAME,
 };
 
 use config::CheckFn;
 use impromptu_core::config::{match_role_iter, opt_trimmed, resolve_config_path, try_load_config};
 use impromptu_turn::{
     DoorClass,
+    Model,
     RolePolicyHook,
     RoleToolFilter,
     ToolAuthorizer,
@@ -31,7 +42,7 @@ use impromptu_turn::{
     TurnState as State,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Enforces `allow`/`deny`/`exempt`/custom checks, `DoorClass`, and active skill `allowed_patterns`.
@@ -58,6 +69,19 @@ pub struct ToolPolicy {
     pub check: Option<CheckFn>,
     /// Optional runtime dynamic-grant checker (`ToolGrant` lookup outside `core/`).
     pub runtime_allow: Option<RuntimeAllowFn>,
+    /// Opt-in taint-isolated model-as-authorizer behind `confirm_one_way` (disabled by default).
+    pub auto_mode: AutoModeConfig,
+    /// Tracks whether `auto_mode` was explicitly set by a role/operator/programmatic layer.
+    #[doc(hidden)]
+    pub auto_mode_configured: bool,
+    /// Single-shot tool-less judge callback invoked only when `auto_mode.enabled == true`.
+    pub auto_mode_judge: Option<AutoModeJudgeFn>,
+    /// Optional telemetry attribution sink invoked after every `auto_mode` judge evaluation.
+    pub auto_mode_telemetry: Option<AutoModeTelemetryFn>,
+    /// Optional explicit override for tools deferred from top-level model `tool_specs` when
+    /// `codemode` (`tool_search` + `tool_execute`) is authorized. `None` defers
+    /// [`DEFAULT_DEFERRED_TOOL_PATTERNS`] when `codemode` is authorized; `Some(vec![])` exposes all.
+    pub defer_tools: Option<Vec<String>>,
 }
 
 impl Default for ToolPolicy {
@@ -79,6 +103,11 @@ impl Default for ToolPolicy {
             confirm_one_way: None,
             check: None,
             runtime_allow: None,
+            auto_mode: AutoModeConfig::default(),
+            auto_mode_configured: false,
+            auto_mode_judge: None,
+            auto_mode_telemetry: None,
+            defer_tools: None,
         }
     }
 }
@@ -109,6 +138,7 @@ impl ToolPolicy {
             p,
             "plugins.tool_policy",
         )?;
+        let auto_mode = load_auto_mode_config_opt_from_path(Some(p))?;
         if !cfg.enabled {
             self.enabled = false;
             return Ok(self);
@@ -116,6 +146,14 @@ impl ToolPolicy {
         let ov = cfg.into_role_override();
         if ov != RoleToolPolicyConfig::default() {
             self = self.clamp_with(&Self::from_role_config(&ov));
+        }
+        if let Some(op_am) = auto_mode {
+            if self.auto_mode_configured {
+                self.auto_mode = op_am.clamp_with(&self.auto_mode);
+            } else {
+                self.auto_mode = op_am;
+                self.auto_mode_configured = true;
+            }
         }
         Ok(self)
     }
@@ -154,6 +192,23 @@ impl ToolPolicy {
     }
     pub fn with_runtime_allow(mut self, f: RuntimeAllowFn) -> Self {
         self.runtime_allow = Some(f);
+        self
+    }
+    pub fn with_auto_mode(mut self, cfg: AutoModeConfig) -> Self {
+        self.auto_mode = cfg;
+        self.auto_mode_configured = true;
+        self
+    }
+    pub fn with_auto_mode_judge(mut self, judge: AutoModeJudgeFn) -> Self {
+        self.auto_mode_judge = Some(judge);
+        self
+    }
+    pub fn with_auto_mode_model(mut self, model: Arc<dyn Model>) -> Self {
+        self.auto_mode_judge = Some(model_to_auto_mode_judge(model));
+        self
+    }
+    pub fn with_auto_mode_telemetry(mut self, telemetry: AutoModeTelemetryFn) -> Self {
+        self.auto_mode_telemetry = Some(telemetry);
         self
     }
     pub fn effective_max_door(&self, app: &State) -> Option<DoorClass> {
@@ -206,6 +261,9 @@ impl ToolPolicy {
             require_one_way_confirmation: cfg
                 .require_one_way_confirmation
                 .unwrap_or(defaults.require_one_way_confirmation),
+            auto_mode: cfg.auto_mode.clone().unwrap_or_default(),
+            auto_mode_configured: cfg.auto_mode.is_some(),
+            defer_tools: cfg.defer_tools.clone(),
             ..defaults
         }
     }
@@ -295,18 +353,56 @@ impl ToolPolicy {
         if out.runtime_allow.is_none() {
             out.runtime_allow = clamp.runtime_allow.clone();
         }
+        if clamp.auto_mode_configured || clamp.auto_mode != AutoModeConfig::default() {
+            out.auto_mode = self.auto_mode.clamp_with(&clamp.auto_mode);
+            out.auto_mode_configured = self.auto_mode_configured || clamp.auto_mode_configured;
+        }
+        if out.auto_mode_judge.is_none() {
+            out.auto_mode_judge = clamp.auto_mode_judge.clone();
+        }
+        if out.auto_mode_telemetry.is_none() {
+            out.auto_mode_telemetry = clamp.auto_mode_telemetry.clone();
+        }
+        out.defer_tools = match (&self.defer_tools, &clamp.defer_tools) {
+            (Some(a), Some(b)) => {
+                let mut merged = a.clone();
+                for pat in b {
+                    if !merged.iter().any(|x| x == pat) {
+                        merged.push(pat.clone());
+                    }
+                }
+                Some(merged)
+            }
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
         out
     }
 
-    /// Resolves a role policy from optional `[roles.<name>.tool_policy]` config and built-in role
-    /// defaults (`chat`, `reviewer`, `worker`, `lead`).
+    /// Resolves a role policy from optional `[roles.<name>.tool_policy]` / `[tool_policy]` config
+    /// and built-in role defaults (`chat`, `reviewer`, `worker`, `lead`).
+    ///
+    /// Custom/unknown agent types without an explicit `[tool_policy]` always fail closed to
+    /// [`RoleToolPolicyConfig::fail_closed_default`] (`max_door = "read"`,
+    /// `deny = ["run_shell_command"]`), even when `apply_role_defaults` is `false`, so a newly
+    /// added agent type never silently inherits an unrestricted ceiling. When a custom agent type
+    /// declares an explicit `[tool_policy]`, that table is applied directly.
     pub fn resolve_for_role(
         role: Option<&str>,
         configured: Option<&RoleToolPolicyConfig>,
         apply_role_defaults: bool,
     ) -> Self {
+        let clean_role = role.map(str::trim).filter(|r| !r.is_empty());
+        let is_custom = clean_role.is_some_and(|r| !RoleToolPolicyConfig::is_standard_role(r));
+        if is_custom {
+            return match configured {
+                Some(ov) => Self::from_role_config(ov),
+                None => Self::from_role_config(&RoleToolPolicyConfig::fail_closed_default()),
+            };
+        }
         let baseline = if apply_role_defaults {
-            role.and_then(RoleToolPolicyConfig::default_for_role)
+            clean_role.map(RoleToolPolicyConfig::default_for_role)
         } else {
             None
         };
@@ -324,9 +420,13 @@ impl ToolPolicy {
         configured: Option<&RoleToolPolicyConfig>,
         apply_role_defaults: bool,
     ) -> Self {
+        let is_custom = role
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .is_some_and(|r| !RoleToolPolicyConfig::is_standard_role(r));
         let role_policy = Self::resolve_for_role(role, configured, apply_role_defaults);
         let env_policy = Self::from_env();
-        if configured.is_none() && !apply_role_defaults {
+        if configured.is_none() && !apply_role_defaults && !is_custom {
             return env_policy;
         }
         role_policy.clamp_with(&env_policy)
@@ -358,6 +458,11 @@ impl ToolPolicy {
         policy
     }
 
+    pub fn with_defer_tools<I: IntoIterator<Item = S>, S: Into<String>>(mut self, p: I) -> Self {
+        self.defer_tools = Some(p.into_iter().map(Into::into).collect());
+        self
+    }
+
     pub fn filter_tool_names(&self, app: &State) -> Option<Vec<String>> {
         self.filter_tool_names_with_doors(app, &BTreeMap::new())
     }
@@ -380,18 +485,61 @@ impl ToolPolicy {
         {
             return None;
         }
-        Some(
+        let candidates: BTreeSet<String> = if doors.is_empty() {
             app.tool_specs
                 .iter()
                 .filter_map(|t| t["name"].as_str())
+                .map(str::to_string)
+                .collect()
+        } else {
+            doors.keys().cloned().collect()
+        };
+        Some(
+            candidates
+                .into_iter()
                 .filter(|n| {
-                    let door = doors.get(*n).copied().unwrap_or_default();
+                    let door = doors.get(n).copied().unwrap_or_default();
                     check_allowed(self, sk.as_ref(), n).is_ok()
                         && check_max_door(self, app, n, door).is_ok()
                 })
-                .map(str::to_string)
                 .collect(),
         )
+    }
+
+    /// Returns the prefix-stable subset of authorized tools exposed directly in top-level model
+    /// `tool_specs`, deferring secondary tools when `defer_tools` is configured or when
+    /// `codemode` (`tool_search` + `tool_execute`) is authorized.
+    pub fn filter_visible_tool_names_with_doors(
+        &self,
+        app: &State,
+        doors: &BTreeMap<String, DoorClass>,
+    ) -> Option<Vec<String>> {
+        let authorized = self.filter_tool_names_with_doors(app, doors);
+        let candidates: BTreeSet<String> = match &authorized {
+            Some(list) => list.iter().cloned().collect(),
+            None if !doors.is_empty() => doors.keys().cloned().collect(),
+            None => app
+                .tool_specs
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .map(str::to_string)
+                .collect(),
+        };
+        let has_codemode =
+            candidates.contains("tool_search") && candidates.contains("tool_execute");
+        let defer_patterns: Vec<&str> = match &self.defer_tools {
+            Some(explicit) if explicit.is_empty() || !has_codemode => return authorized,
+            Some(explicit) => explicit.iter().map(String::as_str).collect(),
+            None if has_codemode => DEFAULT_DEFERRED_TOOL_PATTERNS.to_vec(),
+            None => return authorized,
+        };
+        let should_keep = |name: &str| -> bool {
+            if matches!(name, "return_output" | "tool_search" | "tool_execute") {
+                return true;
+            }
+            !defer_patterns.iter().any(|pat| glob_match(pat, name))
+        };
+        Some(candidates.into_iter().filter(|n| should_keep(n)).collect())
     }
 
     pub fn check_call(&self, app: &State, tc: &ToolCall) -> Result<(), String> {
@@ -408,6 +556,16 @@ impl ToolPolicy {
         app: &State,
         tc: &ToolCall,
         door: DoorClass,
+    ) -> Result<(), String> {
+        self.check_call_with_door_and_runtime(app, tc, door, None).await
+    }
+
+    pub async fn check_call_with_door_and_runtime(
+        &self,
+        app: &State,
+        tc: &ToolCall,
+        door: DoorClass,
+        runtime: Option<&crate::tool_access::ToolAccessRuntime>,
     ) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
@@ -465,6 +623,9 @@ impl ToolPolicy {
             && !is_one_way_allowed(self, &tc.name)
             && !granted_by_runtime
         {
+            if self.auto_mode.enabled {
+                return evaluate_auto_mode(self, app, tc, door, runtime).await;
+            }
             if let Some(confirm) = &self.confirm_one_way {
                 confirm(tc, door).await.map_err(|e| {
                     anti_circumvention_denial(&format!(
@@ -598,6 +759,14 @@ impl ToolAuthorizer for ToolPolicy {
         self.filter_tool_names_with_doors(state, doors)
     }
 
+    fn filter_visible_tool_names(
+        &self,
+        state: &State,
+        doors: &BTreeMap<String, DoorClass>,
+    ) -> Option<Vec<String>> {
+        self.filter_visible_tool_names_with_doors(state, doors)
+    }
+
     fn check_call<'a>(
         &'a self,
         state: &'a State,
@@ -652,40 +821,659 @@ impl ContextPolicyExt for impromptu_core::Context {
     }
 }
 
-/// Loads `[roles.<name>.tool_policy]` for `role` (case-insensitive via shared role lookup).
+const MAX_AGENT_POLICY_EXTENDS_DEPTH: usize = 8;
+
+/// Strictly parses a declarative `[tool_policy]` JSON table into [`RoleToolPolicyConfig`].
+pub fn parse_role_tool_policy_value(
+    val: &serde_json::Value,
+    label: &str,
+) -> Result<RoleToolPolicyConfig, String> {
+    if !val.is_object() {
+        return Err(format!("invalid {label}: expected a table"));
+    }
+    serde_json::from_value::<RoleToolPolicyConfig>(val.clone())
+        .map_err(|e| format!("invalid {label}: {e}"))
+}
+
+/// Parses and monotonically narrows an ordered bottom-to-top list of `(label, tool_policy_value)`
+/// layers into a single [`RoleToolPolicyConfig`], failing closed on malformed tables or widening.
+pub fn narrow_role_tool_policy_layers(
+    layers: &[(String, serde_json::Value)],
+) -> Result<Option<RoleToolPolicyConfig>, String> {
+    let mut acc: Option<(String, RoleToolPolicyConfig)> = None;
+    for (label, val) in layers {
+        let parsed = parse_role_tool_policy_value(val, label)?;
+        acc = Some(match acc {
+            None => (label.clone(), parsed),
+            Some((prev_label, prev_cfg)) => {
+                let narrowed = prev_cfg.narrow_with(&parsed, &prev_label, label)?;
+                let next_label = if narrowed != prev_cfg { label.clone() } else { prev_label };
+                (next_label, narrowed)
+            }
+        });
+    }
+    Ok(acc.map(|(_, cfg)| cfg))
+}
+
+fn validate_agent_type_id_slug(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.len() > 123 {
+        return Err(format!("invalid agent type id '{raw}'"));
+    }
+    let mut depth = 0usize;
+    for seg in raw.split('/') {
+        depth += 1;
+        if depth > 8 || seg.is_empty() || seg.len() > 64 {
+            return Err(format!("invalid agent type id '{raw}': invalid segment '{seg}'"));
+        }
+        let b = seg.as_bytes();
+        if !b[0].is_ascii_lowercase()
+            || !b[1..]
+                .iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+        {
+            return Err(format!("invalid agent type id '{raw}': invalid segment '{seg}'"));
+        }
+    }
+    if matches!(raw, "owner" | "admin" | "editor" | "revoked") {
+        return Err(format!("agent type id '{raw}' is reserved"));
+    }
+    Ok(())
+}
+
+fn resolve_policy_dir(
+    raw: &str,
+    base_dir: Option<&std::path::Path>,
+    confine_root: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(format!("invalid path '{trimmed}'"));
+    }
+    if let Some(root) = confine_root {
+        let p = std::path::Path::new(trimmed);
+        if p.is_absolute()
+            || trimmed.starts_with('~')
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(format!(
+                "path '{trimmed}' escapes confined bundle root '{}'",
+                root.display()
+            ));
+        }
+        let full = base_dir.unwrap_or(root).join(p);
+        if std::fs::symlink_metadata(&full).is_ok() {
+            impromptu_core::stack::canonical_root_check(&full, root)?;
+        }
+        return Ok(full);
+    }
+    let expanded = impromptu_core::config::resolve_path(trimmed)
+        .ok_or_else(|| format!("invalid path '{trimmed}'"))?;
+    Ok(if expanded.is_relative() {
+        base_dir.map_or_else(|| expanded.clone(), |b| b.join(&expanded))
+    } else {
+        expanded
+    })
+}
+
+struct LocatedAgentEntry {
+    table: Option<serde_json::Map<String, serde_json::Value>>,
+    base_dir: Option<std::path::PathBuf>,
+    confine_root: Option<std::path::PathBuf>,
+    discovered_bundle: Option<std::path::PathBuf>,
+    is_legacy_role: bool,
+}
+
+fn locate_agent_entry(
+    agents: &serde_json::Map<String, serde_json::Value>,
+    roles: Option<&serde_json::Map<String, serde_json::Value>>,
+    root_dir: Option<&std::path::Path>,
+    path: &std::path::Path,
+    id: &str,
+) -> Result<Option<LocatedAgentEntry>, String> {
+    validate_agent_type_id_slug(id)?;
+    let root_table = match agents.get(id) {
+        Some(v) => Some(
+            v.as_object()
+                .cloned()
+                .ok_or_else(|| format!("invalid [agents.{id}] in {}: expected table", path.display()))?,
+        ),
+        None => None,
+    };
+    let mut discovered_bundle = None;
+    let mut local_table = None;
+    let mut local_base = None;
+    let mut local_confine = None;
+    if let Some((parent_id, leaf)) = id.rsplit_once('/') {
+        if let Some(parent) = locate_agent_entry(agents, roles, root_dir, path, parent_id)? {
+            let parent_bundle = match parent
+                .table
+                .as_ref()
+                .and_then(|t| t.get("bundle"))
+                .and_then(serde_json::Value::as_str)
+            {
+                Some(b) => Some(resolve_policy_dir(
+                    b,
+                    parent.base_dir.as_deref(),
+                    parent.confine_root.as_deref(),
+                )?),
+                None => parent.discovered_bundle.clone(),
+            };
+            if let Some(pdir) = parent_bundle.filter(|d| d.is_dir()) {
+                let nested_root = pdir.join("agents");
+                let child_dir = nested_root.join(leaf);
+                if std::fs::symlink_metadata(&child_dir).is_ok() {
+                    impromptu_core::stack::canonical_root_check(&nested_root, &pdir)?;
+                    let canon =
+                        impromptu_core::stack::canonical_root_check(&child_dir, &nested_root)?;
+                    if canon.is_dir() {
+                        discovered_bundle = Some(child_dir);
+                        local_confine = Some(pdir.clone());
+                    }
+                }
+                let pcfg_path = pdir.join("config.toml");
+                if pcfg_path.is_file() {
+                    let pcfg = impromptu_core::config::load_config_json(&pcfg_path)?;
+                    if let Some(raw_child) = pcfg.get("agents").and_then(|a| a.get(leaf)) {
+                        let obj = raw_child.as_object().cloned().ok_or_else(|| {
+                            format!(
+                                "invalid [agents.{leaf}] in {}: expected table",
+                                pcfg_path.display()
+                            )
+                        })?;
+                        local_table = Some(obj);
+                        local_base = Some(pdir.clone());
+                        local_confine = Some(pdir);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tbl) = root_table {
+        return Ok(Some(LocatedAgentEntry {
+            table: Some(tbl),
+            base_dir: root_dir.map(std::path::Path::to_path_buf),
+            confine_root: None,
+            discovered_bundle,
+            is_legacy_role: false,
+        }));
+    }
+    if local_table.is_some() || discovered_bundle.is_some() {
+        return Ok(Some(LocatedAgentEntry {
+            table: local_table,
+            base_dir: local_base.or_else(|| discovered_bundle.clone()),
+            confine_root: local_confine,
+            discovered_bundle,
+            is_legacy_role: false,
+        }));
+    }
+    if let Some(rmap) = roles {
+        if let Some(rv) = match_role_iter(rmap.iter(), Some(id)) {
+            let obj = rv.as_object().cloned().ok_or_else(|| {
+                format!("invalid [roles.{id}] in {}: expected table", path.display())
+            })?;
+            return Ok(Some(LocatedAgentEntry {
+                table: Some(obj),
+                base_dir: root_dir.map(std::path::Path::to_path_buf),
+                confine_root: None,
+                discovered_bundle: None,
+                is_legacy_role: true,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+struct AgentLookupCtx<'a> {
+    agents: &'a serde_json::Map<String, serde_json::Value>,
+    roles: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    root_dir: Option<&'a std::path::Path>,
+    path: &'a std::path::Path,
+}
+
+fn collect_agent_extends_order(
+    ctx: AgentLookupCtx<'_>,
+    cur: &str,
+    visiting: &mut Vec<String>,
+    visited: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<(String, LocatedAgentEntry)>,
+) -> Result<(), String> {
+    let AgentLookupCtx { agents, roles, root_dir, path } = ctx;
+    if let Some(pos) = visiting.iter().position(|x| x == cur) {
+        let cycle = visiting[pos..]
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(cur))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        return Err(format!("agent type extends cycle detected: {cycle}"));
+    }
+    if visited.contains(cur) {
+        return Ok(());
+    }
+    if visiting.len() > MAX_AGENT_POLICY_EXTENDS_DEPTH {
+        return Err(format!(
+            "agent type extends depth exceeds maximum of {MAX_AGENT_POLICY_EXTENDS_DEPTH}"
+        ));
+    }
+    let Some(entry) = locate_agent_entry(agents, roles, root_dir, path, cur)? else {
+        return Err(format!("unknown agent type '{cur}' in {}", path.display()));
+    };
+    visiting.push(cur.to_string());
+    if !entry.is_legacy_role {
+        if let Some(ext) = entry
+            .table
+            .as_ref()
+            .and_then(|t| t.get("extends"))
+            .filter(|v| !v.is_null())
+        {
+            let parents: Vec<&str> = match ext {
+                serde_json::Value::String(s) => vec![s.as_str()],
+                serde_json::Value::Array(arr) => arr
+                    .iter()
+                    .map(|v| {
+                        v.as_str().ok_or_else(|| {
+                            format!("invalid [agents.{cur}].extends in {}: expected string", path.display())
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => {
+                    return Err(format!(
+                        "invalid [agents.{cur}].extends in {}: expected string or array",
+                        path.display()
+                    ));
+                }
+            };
+            for raw_p in parents {
+                validate_agent_type_id_slug(raw_p).map_err(|e| {
+                    format!("agent type '{cur}' has invalid extends target '{raw_p}': {e}")
+                })?;
+                let mut target = raw_p.to_string();
+                if !raw_p.contains('/') {
+                    if let Some((scope, _)) = cur.rsplit_once('/') {
+                        let scoped = format!("{scope}/{raw_p}");
+                        if locate_agent_entry(agents, roles, root_dir, path, &scoped)?.is_some() {
+                            target = scoped;
+                        }
+                    }
+                }
+                if locate_agent_entry(agents, roles, root_dir, path, &target)?.is_none() {
+                    let chain = visiting
+                        .iter()
+                        .map(String::as_str)
+                        .chain(std::iter::once(raw_p))
+                        .collect::<Vec<_>>()
+                        .join(" -> ");
+                    return Err(format!(
+                        "agent type '{cur}' extends unknown base type '{raw_p}' (path: {chain})"
+                    ));
+                }
+                collect_agent_extends_order(ctx, &target, visiting, visited, out)?;
+            }
+        }
+    }
+    visiting.pop();
+    visited.insert(cur.to_string());
+    out.push((cur.to_string(), entry));
+    Ok(())
+}
+
+fn check_agent_role_conflicts(
+    agents: &serde_json::Map<String, serde_json::Value>,
+    roles: Option<&serde_json::Map<String, serde_json::Value>>,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    if let Some(rmap) = roles {
+        for raw_key in rmap.keys() {
+            let folded = raw_key.trim().to_ascii_lowercase();
+            if agents.contains_key(&folded) {
+                return Err(format!(
+                    "conflicting agent definition in {}: both [roles.{raw_key}] and [agents.{folded}] are defined; remove legacy [roles.{raw_key}]",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_bundle_dir_tool_policy(
+    dir: &std::path::Path,
+    layers: &mut Vec<(String, serde_json::Value)>,
+) -> Result<(), String> {
+    let cfg_file = dir.join("config.toml");
+    if !cfg_file.is_file() {
+        return Ok(());
+    }
+    let cfg = impromptu_core::config::load_config_json(&cfg_file)?;
+    if let Some(tp) = cfg.get("tool_policy").filter(|v| !v.is_null()) {
+        layers.push((format!("{} [tool_policy]", cfg_file.display()), tp.clone()));
+    }
+    Ok(())
+}
+
+fn resolve_agent_tool_policy_inner(
+    root: &serde_json::Value,
+    agents: &serde_json::Map<String, serde_json::Value>,
+    roles: Option<&serde_json::Map<String, serde_json::Value>>,
+    path: &std::path::Path,
+    id: &str,
+) -> Result<Option<RoleToolPolicyConfig>, String> {
+    let root_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut visiting = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut order = Vec::new();
+    let lookup = AgentLookupCtx { agents, roles, root_dir, path };
+    collect_agent_extends_order(lookup, id, &mut visiting, &mut visited, &mut order)?;
+
+    let mut layers: Vec<(String, serde_json::Value)> = Vec::new();
+    let base_entries = impromptu_core::stack::parse_stack_entries(root, root_dir)?;
+    if !base_entries.is_empty() {
+        let rs = impromptu_core::stack::resolve_stack(&base_entries, &[])?;
+        if let Some(tp) = rs.config.get("tool_policy").filter(|v| !v.is_null()) {
+            layers.push(("base.[tool_policy]".into(), tp.clone()));
+        }
+    }
+
+    let mut implicit_parent_ceiling: Option<(String, RoleToolPolicyConfig)> = None;
+    let is_legacy_target = order.last().is_some_and(|(_, e)| e.is_legacy_role);
+    if !is_legacy_target {
+        if let Some((parent_id, _)) = id.rsplit_once('/') {
+            if !order.iter().any(|(aid, _)| aid == parent_id)
+                && locate_agent_entry(agents, roles, root_dir, path, parent_id)?.is_some()
+            {
+                let mut pv = Vec::new();
+                let mut ps = std::collections::BTreeSet::new();
+                let mut po = Vec::new();
+                collect_agent_extends_order(lookup, parent_id, &mut pv, &mut ps, &mut po)?;
+                if !po.iter().any(|(aid, _)| aid == id) {
+                    if let Some(ptp) =
+                        resolve_agent_tool_policy_inner(root, agents, roles, path, parent_id)?
+                    {
+                        let val = serde_json::to_value(&ptp).map_err(|e| {
+                            format!("serialize [agents.{parent_id}].tool_policy: {e}")
+                        })?;
+                        layers.push((format!("[agents.{parent_id}].tool_policy"), val));
+                    } else if !RoleToolPolicyConfig::is_standard_role(parent_id) {
+                        implicit_parent_ceiling = Some((
+                            format!("[agents.{parent_id}] fail-closed default"),
+                            RoleToolPolicyConfig::fail_closed_default(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    for (aid, entry) in &order {
+        if entry.is_legacy_role {
+            if let Some(tp) = entry
+                .table
+                .as_ref()
+                .and_then(|t| t.get("tool_policy"))
+                .filter(|v| !v.is_null())
+            {
+                layers.push((
+                    format!("[roles.{aid}.tool_policy] in {}", path.display()),
+                    tp.clone(),
+                ));
+            }
+            continue;
+        }
+        let explicit_bundle = match entry
+            .table
+            .as_ref()
+            .and_then(|t| t.get("bundle"))
+            .filter(|v| !v.is_null())
+        {
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| {
+                    format!("invalid [agents.{aid}].bundle in {}: expected string", path.display())
+                })?;
+                let d =
+                    resolve_policy_dir(s, entry.base_dir.as_deref(), entry.confine_root.as_deref())?;
+                if !d.is_dir() {
+                    return Err(format!(
+                        "agent type '{aid}' bundle directory '{}' does not exist",
+                        d.display()
+                    ));
+                }
+                Some(d)
+            }
+            None => None,
+        };
+        if let Some(ref disc) = entry.discovered_bundle {
+            if explicit_bundle.as_ref() != Some(disc) && disc.is_dir() {
+                push_bundle_dir_tool_policy(disc, &mut layers)?;
+            }
+        }
+        if let Some(ref bdir) = explicit_bundle {
+            push_bundle_dir_tool_policy(bdir, &mut layers)?;
+        }
+        if let Some(raw_layers) = entry
+            .table
+            .as_ref()
+            .and_then(|t| t.get("layers"))
+            .filter(|v| !v.is_null())
+        {
+            let arr = raw_layers.as_array().ok_or_else(|| {
+                format!("invalid [agents.{aid}].layers in {}: expected array", path.display())
+            })?;
+            for (i, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    format!(
+                        "invalid [agents.{aid}].layers[{i}] in {}: expected string",
+                        path.display()
+                    )
+                })?;
+                let d =
+                    resolve_policy_dir(s, entry.base_dir.as_deref(), entry.confine_root.as_deref())?;
+                if !d.is_dir() {
+                    return Err(format!(
+                        "agent type '{aid}' layer directory '{}' does not exist",
+                        d.display()
+                    ));
+                }
+                push_bundle_dir_tool_policy(&d, &mut layers)?;
+            }
+        }
+        if let Some(ref tbl) = entry.table {
+            let cfg_tp = tbl
+                .get("config")
+                .and_then(|c| c.get("tool_policy"))
+                .filter(|v| !v.is_null());
+            let short_tp = tbl.get("tool_policy").filter(|v| !v.is_null());
+            if cfg_tp.is_some() && short_tp.is_some() {
+                return Err(format!(
+                    "invalid [agents.{aid}] in {}: cannot specify both tool_policy and config.tool_policy",
+                    path.display()
+                ));
+            }
+            if let Some(tp) = cfg_tp {
+                layers.push((
+                    format!("[agents.{aid}.config.tool_policy] in {}", path.display()),
+                    tp.clone(),
+                ));
+            }
+            if let Some(tp) = short_tp {
+                layers.push((
+                    format!("[agents.{aid}.tool_policy] in {}", path.display()),
+                    tp.clone(),
+                ));
+            }
+        }
+    }
+
+    let resolved = narrow_role_tool_policy_layers(&layers)?;
+    match (implicit_parent_ceiling, resolved) {
+        (Some((ceil_lbl, ceil_cfg)), Some(child_cfg)) => ceil_cfg
+            .narrow_with(&child_cfg, &ceil_lbl, &format!("[agents.{id}].tool_policy"))
+            .map(Some),
+        (_, other) => Ok(other),
+    }
+}
+
+/// Resolves an agent type's configured `model` from `[agents.<id>]` (including `extends` and
+/// bundle `config.toml`) when `[agents]` is present, returning `Ok(None)` if unconfigured.
+pub(crate) fn resolve_agent_model_from_root(
+    root: &serde_json::Value,
+    path: &std::path::Path,
+    role: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(raw_agents) = root.get("agents").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let agents = raw_agents
+        .as_object()
+        .ok_or_else(|| format!("invalid [agents] in {}: expected table", path.display()))?;
+    let roles = match root.get("roles").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_object()
+                .ok_or_else(|| format!("invalid [roles] in {}: expected table", path.display()))?,
+        ),
+    };
+    check_agent_role_conflicts(agents, roles, path)?;
+    let Some(r) = role.and_then(|s| opt_trimmed(Some(s))) else {
+        return Ok(None);
+    };
+    if validate_agent_type_id_slug(&r).is_err() {
+        return Ok(None);
+    }
+    let root_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let Some(found) = locate_agent_entry(agents, roles, root_dir, path, &r)? else {
+        return Ok(None);
+    };
+    if found.is_legacy_role {
+        return Ok(None);
+    }
+    let mut visiting = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut order = Vec::new();
+    let lookup = AgentLookupCtx { agents, roles, root_dir, path };
+    collect_agent_extends_order(lookup, &r, &mut visiting, &mut visited, &mut order)?;
+    let mut model = None;
+    let read_model = |val: Option<&serde_json::Value>, label: &str| -> Result<Option<String>, String> {
+        let Some(v) = val.filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let s = v.as_str().ok_or_else(|| format!("invalid {label}: expected string"))?;
+        let clean = s.trim();
+        if clean.is_empty() {
+            return Err(format!("invalid {label}: must not be empty"));
+        }
+        Ok(Some(clean.to_string()))
+    };
+    for (aid, entry) in &order {
+        if entry.is_legacy_role {
+            if let Some(m) = read_model(
+                entry.table.as_ref().and_then(|t| t.get("model")),
+                &format!("[roles.{aid}].model in {}", path.display()),
+            )? {
+                model = Some(m);
+            }
+            continue;
+        }
+        let bdir = match entry
+            .table
+            .as_ref()
+            .and_then(|t| t.get("bundle"))
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(s) => Some(resolve_policy_dir(
+                s,
+                entry.base_dir.as_deref(),
+                entry.confine_root.as_deref(),
+            )?),
+            None => entry.discovered_bundle.clone(),
+        };
+        if let Some(d) = bdir {
+            let cf = d.join("config.toml");
+            if cf.is_file() {
+                let c = impromptu_core::config::load_config_json(&cf)?;
+                if let Some(m) = read_model(c.get("model"), &format!("{} model", cf.display()))? {
+                    model = Some(m);
+                }
+            }
+        }
+        if let Some(m) = read_model(
+            entry
+                .table
+                .as_ref()
+                .and_then(|t| t.get("config"))
+                .and_then(|c| c.get("model")),
+            &format!("[agents.{aid}.config].model in {}", path.display()),
+        )? {
+            model = Some(m);
+        }
+    }
+    Ok(model)
+}
+
+/// Loads the effective declarative `tool_policy` for `role` (resolved `AgentTypeId`), checking
+/// `[agents.<id>]` (including `extends`, bundle/layer top-level `[tool_policy]`, nested
+/// `agents/<parent>/agents/<child>/`, `[agents.<id>.config.tool_policy]`, and
+/// `[agents.<id>.tool_policy]`) with monotonic narrowing, and falling back to legacy
+/// `[roles.<name>.tool_policy]` (case-insensitive via shared role lookup).
 ///
-/// Fails closed with a descriptive error if `[roles.<name>.tool_policy]` is malformed or contains
-/// unknown keys / invalid `max_door` values.
+/// Rejects conflicting same-ID `[roles.<id>]` + `[agents.<id>]` definitions, `extends` cycles,
+/// policy widening, and malformed tables / unknown keys / invalid `max_door` values.
+/// Returns `Ok(None)` when omitted so callers preserve fail-closed defaults for custom types via
+/// [`ToolPolicy::resolve_for_role`].
 pub fn load_role_tool_policy(
     root: &serde_json::Value,
     path: &std::path::Path,
     role: Option<&str>,
 ) -> Result<Option<RoleToolPolicyConfig>, String> {
+    let roles_obj = match root.get("roles").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_object()
+                .ok_or_else(|| format!("invalid [roles] in {}: expected table", path.display()))?,
+        ),
+    };
+    let agents_obj = match root.get("agents").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_object()
+                .ok_or_else(|| format!("invalid [agents] in {}: expected table", path.display()))?,
+        ),
+    };
+    if let Some(agents) = agents_obj {
+        check_agent_role_conflicts(agents, roles_obj, path)?;
+    }
     let Some(r) = role.and_then(|s| opt_trimmed(Some(s))) else {
         return Ok(None);
     };
-    let Some(entry) = root
-        .get("roles")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|roles| match_role_iter(roles.iter(), Some(&r)))
-    else {
+    if let Some(agents) = agents_obj {
+        if validate_agent_type_id_slug(&r).is_ok() {
+            let root_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+            if let Some(found) = locate_agent_entry(agents, roles_obj, root_dir, path, &r)? {
+                if !found.is_legacy_role {
+                    return resolve_agent_tool_policy_inner(root, agents, roles_obj, path, &r);
+                }
+            }
+        }
+    }
+    let Some(entry) = roles_obj.and_then(|roles| match_role_iter(roles.iter(), Some(&r))) else {
         return Ok(None);
     };
     let Some(tp_val) = entry.get("tool_policy") else {
         return Ok(None);
     };
-    if !tp_val.is_object() {
-        return Err(format!(
-            "invalid [roles.{r}.tool_policy] in {}: expected a table",
-            path.display()
-        ));
-    }
-    serde_json::from_value::<RoleToolPolicyConfig>(tp_val.clone())
+    parse_role_tool_policy_value(tp_val, &format!("[roles.{r}.tool_policy] in {}", path.display()))
         .map(Some)
-        .map_err(|e| format!("invalid [roles.{r}.tool_policy] in {}: {e}", path.display()))
 }
 
-/// Resolves `config.toml` and loads `[roles.<name>.tool_policy]` if present.
+/// Resolves `config.toml` and loads the effective `tool_policy` for `role` (`[agents.<id>]` /
+/// bundle `[tool_policy]`, falling back to legacy `[roles.<name>.tool_policy]`) if present.
 pub fn load_role_tool_policy_from_path(
     cfg_path: Option<&std::path::Path>,
     role: Option<&str>,
@@ -709,8 +1497,18 @@ impl RolePolicyHook for ServicesRolePolicyHook {
         config_path: Option<&std::path::Path>,
         role: Option<&str>,
     ) -> Result<Option<RoleToolFilter>, String> {
-        let Some(rp) = load_role_tool_policy_from_path(config_path, role)? else {
-            return Ok(None);
+        let is_custom = role
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .is_some_and(|r| !RoleToolPolicyConfig::is_standard_role(r));
+        let configured = match config_path {
+            Some(cp) => load_role_tool_policy_from_path(Some(cp), role)?,
+            None => None,
+        };
+        let rp = match configured {
+            Some(rp) => rp,
+            None if is_custom => RoleToolPolicyConfig::fail_closed_default(),
+            None => return Ok(None),
         };
         let filter = RoleToolFilter { allow: rp.allow.clone(), deny: rp.deny.clone() };
         child_ctx.funcs.retain(|f| f.name != TOOL_POLICY_NAME);

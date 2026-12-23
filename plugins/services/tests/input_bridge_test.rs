@@ -345,8 +345,9 @@ fn parse_inbox_input_response_validates_blob_sha256_and_null_value_precedence() 
 async fn unified_inbox_review_digest_and_ui_prompt_blocked_kind_round_trip() {
     use impromptu_services::rpc::UiPromptRequest;
     use impromptu_services::inbox::{
-        acknowledge_digest_inbox_node, create_digest_inbox_node, create_review_request_inbox_node,
-        resolve_review_inbox_node, INBOX_KIND_DIGEST, INBOX_KIND_REVIEW_REQUEST,
+        acknowledge_digest_inbox_node, create_inbox_node_and_emit, resolve_review_inbox_node,
+        InboxCreateSpec, DIGEST_ACKNOWLEDGED_EVENT, INBOX_KIND_DIGEST, INBOX_KIND_REVIEW_REQUEST,
+        INBOX_NODE_KIND, REVIEW_RESPONDED_EVENT,
     };
     use impromptu_services::input_bridge::request_ui_prompt_via_inbox;
     use impromptu_store::{human_caller, Caller, CommitOp};
@@ -356,22 +357,44 @@ async fn unified_inbox_review_digest_and_ui_prompt_blocked_kind_round_trip() {
     let agent = Caller::new("worker1");
 
     // 1. Review request inbox node + CAS human resolution (reject non-human & double-resolve).
-    let (rev_id, _) = create_review_request_inbox_node(
+    let (rev_id, _) = create_inbox_node_and_emit(
         &store,
-        "worker1",
-        "Review CL 1040",
-        "Verify method specs",
-        Some("task-10"),
-        None,
+        InboxCreateSpec {
+            id_prefix: "inbox_rev",
+            node_owner: "worker1".into(),
+            event_kind: "review.requested".into(),
+            event_actor: "worker1".into(),
+            handles: vec!["role:human".into(), "agent:worker1".into()],
+        },
+        |id| {
+            json!({
+                "kind": INBOX_KIND_REVIEW_REQUEST,
+                "inbox_kind": INBOX_KIND_REVIEW_REQUEST,
+                "blocked_kind": INBOX_KIND_REVIEW_REQUEST,
+                "request_id": id,
+                "agent": "worker1",
+                "principal": "worker1",
+                "title": "Review CL 1040",
+                "prompt": "Verify method specs",
+                "target_ref": "task-10",
+                "status": "pending",
+            })
+        },
     )
     .unwrap();
     let rev_node = store.node_get(&rev_id).unwrap().unwrap();
     assert_eq!(rev_node.body["inbox_kind"], INBOX_KIND_REVIEW_REQUEST);
     assert_eq!(rev_node.body["blocked_kind"], INBOX_KIND_REVIEW_REQUEST);
+    assert_eq!(rev_node.tags, vec!["attention:review", INBOX_NODE_KIND, "status:pending"]);
 
     assert!(resolve_review_inbox_node(&store, &agent, &rev_id, "approve", None).is_err());
     let resolved_rev =
         resolve_review_inbox_node(&store, &human, &rev_id, "approve", Some("lgtm")).unwrap();
+    assert_eq!(
+        resolved_rev.owner, "agent:worker1",
+        "inbox review resolution must preserve node.owner"
+    );
+    assert_eq!(resolved_rev.tags, vec![INBOX_NODE_KIND, "status:resolved"]);
     assert_eq!(resolved_rev.body["status"], "resolved");
     assert_eq!(resolved_rev.body["verdict"], "approve");
     assert!(resolve_review_inbox_node(&store, &human, &rev_id, "changes", None).is_err());
@@ -407,39 +430,87 @@ async fn unified_inbox_review_digest_and_ui_prompt_blocked_kind_round_trip() {
     assert!(resolve_review_inbox_node(&store, &human, "not-a-review", "approve", None).is_err());
     assert!(acknowledge_digest_inbox_node(&store, &human, "not-a-review", "acknowledge").is_err());
 
-    let rev_dup1 =
-        resolve_review_inbox_node(&store, &human, "task-in-rev", "approve", Some("round 1"))
-            .unwrap();
-    assert_eq!(rev_dup1.body["status"], "in_review");
-    let rev_dup2 =
-        resolve_review_inbox_node(&store, &human, "task-in-rev", "approve", Some("dup vote"))
-            .unwrap();
-    assert_eq!(
-        rev_dup2.body["status"], "in_review",
-        "same reviewer approving twice must not reach required_approvals=2"
-    );
-    let rev_task =
-        resolve_review_inbox_node(&store, &human, "task-in-rev", "changes", Some("fix nit"))
-            .unwrap();
-    assert_eq!(rev_task.body["status"], "in_progress");
-    assert_eq!(rev_task.body["reviews"].as_array().unwrap().len(), 3);
+    // Task reviews are rejected by `resolve_review_inbox_node` (must go through canonical
+    // `task_review`; zero duplicate quorum math or body-only status/owner mutation in services).
+    let before_task = store.node_get("task-in-rev").unwrap().unwrap();
+    for verdict in ["approve", "changes"] {
+        let err = resolve_review_inbox_node(&store, &human, "task-in-rev", verdict, Some("note"))
+            .unwrap_err();
+        assert!(err.contains("canonical task_review"), "unexpected err for {verdict}: {err}");
+    }
+    let after_task = store.node_get("task-in-rev").unwrap().unwrap();
+    assert_eq!(after_task.version, before_task.version);
+    assert_eq!(after_task.owner, before_task.owner);
+    assert_eq!(after_task.tags, before_task.tags);
+    assert_eq!(after_task.body["status"], "in_review");
 
-    // 3. Proactive digest node + human acknowledge.
-    let (dig_id, _) = create_digest_inbox_node(
+    // Self-approval on a standalone human-owned inbox review_request is also rejected.
+    let (self_rev_id, _) = create_inbox_node_and_emit(
         &store,
-        "cron",
-        "Daily Friction Digest",
-        "2 repeated tool failures observed",
-        Some("cron.tick"),
-        None,
+        InboxCreateSpec {
+            id_prefix: "inbox_rev_self",
+            node_owner: human.principal.clone(),
+            event_kind: "review.requested".into(),
+            event_actor: human.principal.clone(),
+            handles: vec!["role:human".into()],
+        },
+        |id| {
+            json!({
+                "kind": INBOX_KIND_REVIEW_REQUEST,
+                "inbox_kind": INBOX_KIND_REVIEW_REQUEST,
+                "request_id": id,
+                "status": "pending",
+            })
+        },
+    )
+    .unwrap();
+    let self_err =
+        resolve_review_inbox_node(&store, &human, &self_rev_id, "approve", None).unwrap_err();
+    assert!(self_err.contains("self-approval forbidden"), "{self_err}");
+
+    // 3. Proactive digest node + human acknowledge (with explicit human handle).
+    let (dig_id, _) = create_inbox_node_and_emit(
+        &store,
+        InboxCreateSpec {
+            id_prefix: "inbox_dig",
+            node_owner: "cron".into(),
+            event_kind: "digest.created".into(),
+            event_actor: "cron".into(),
+            handles: vec!["human:alice".into(), "agent:cron".into()],
+        },
+        |id| {
+            json!({
+                "kind": INBOX_KIND_DIGEST,
+                "inbox_kind": INBOX_KIND_DIGEST,
+                "blocked_kind": INBOX_KIND_DIGEST,
+                "request_id": id,
+                "agent": "cron",
+                "principal": "cron",
+                "title": "Daily Friction Digest",
+                "prompt": "2 repeated tool failures observed",
+                "summary": "2 repeated tool failures observed",
+                "source": "cron.tick",
+                "status": "pending",
+            })
+        },
     )
     .unwrap();
     let dig_node = store.node_get(&dig_id).unwrap().unwrap();
     assert_eq!(dig_node.body["inbox_kind"], INBOX_KIND_DIGEST);
+    assert_eq!(dig_node.tags, vec!["attention:triage", INBOX_NODE_KIND, "status:pending"]);
     assert!(acknowledge_digest_inbox_node(&store, &agent, &dig_id, "acknowledge").is_err());
     let acked = acknowledge_digest_inbox_node(&store, &human, &dig_id, "acknowledge").unwrap();
     assert_eq!(acked.body["status"], "resolved");
     assert_eq!(acked.body["action"], "acknowledge");
+    assert_eq!(acked.tags, vec![INBOX_NODE_KIND, "status:resolved"]);
+    let evs = store.events_since(0, None).unwrap();
+    assert!(evs.iter().any(|e| e.kind == REVIEW_RESPONDED_EVENT && e.target == rev_id));
+    assert!(evs.iter().any(|e| e.kind == "digest.created"
+        && e.target == dig_id
+        && e.payload["handles"]
+            .as_array()
+            .is_some_and(|hs| hs.contains(&json!("human:alice")))));
+    assert!(evs.iter().any(|e| e.kind == DIGEST_ACKNOWLEDGED_EVENT && e.target == dig_id));
     assert!(acknowledge_digest_inbox_node(&store, &human, &dig_id, "dismiss").is_err());
 
     // 4. `request_ui_prompt_via_inbox` carries `blocked_kind` through Inbox node & response.
@@ -601,5 +672,455 @@ fn ui_prompt_method_spec_and_blocked_kind_contract() {
     .unwrap();
     assert_eq!(resp.value, json!(true));
     assert_eq!(resp.blocked_kind.as_deref(), Some("one_way_gate"));
+}
+
+#[tokio::test]
+async fn standalone_services_inbox_lifecycle_events_and_sqlite_restart_durability() {
+    use impromptu_services::inbox::{INBOX_KIND_TOOL_ACCESS_REQUEST, INBOX_NODE_KIND};
+    use impromptu_services::tool_access::{resolve_tool_access_inbox_node, AoDDecision};
+    use impromptu_services::{
+        approve_elevation, drop_elevation, elevation_inbox_node_id, request_elevation,
+        sweep_expired_elevations, ElevationRequest, PowerGroup, PrincipalRole, TenancyMode,
+        TrustedContext, ELEVATION_APPROVED_EVENT, ELEVATION_DROPPED_EVENT,
+        ELEVATION_EXPIRED_EVENT, ELEVATION_REQUESTED_EVENT,
+    };
+    use impromptu_store::open_store_path;
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("services.db");
+    let store = open_store_path(&db).unwrap();
+
+    // 1. Standalone `get_input` respond, expire, and cancel carry only the `inbox` tag and emit
+    //    `services`-owned lifecycle events without requiring `plugins/swarm`.
+    let mut ctx = Context::default();
+    store_get_input_handler(store.clone(), "worker1", Some(ctx.cancel.clone())).register(&mut ctx);
+    let tool = ctx.funcs.iter().find(|f| f.name == "get_input").unwrap().clone();
+
+    let store_bg = store.clone();
+    let responder = tokio::spawn(async move {
+        let node = wait_for_pending_input_node(&store_bg, "Confirm deploy?").await;
+        assert_eq!(node.tags, vec!["attention:decision", INBOX_NODE_KIND, "status:pending"]);
+        let mut next_body = node.body.clone();
+        next_body["status"] = json!("responded");
+        next_body["response"] = json!({ "data": "yes" });
+        store_bg
+            .commit_as(
+                &human_caller(),
+                &[Precondition::NodeVersion { id: node.id.clone(), expected: node.version }],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(node.id.clone()),
+                        tags: vec![INBOX_NODE_KIND.into(), "status:responded".into()],
+                        owner: node.owner.clone(),
+                        body: next_body.clone(),
+                    },
+                    CommitOp::EmitEvent {
+                        kind: INPUT_RESPONDED_EVENT.into(),
+                        actor: human_caller().principal,
+                        target: node.id.clone(),
+                        payload: next_body,
+                    },
+                ],
+            )
+            .unwrap();
+        node.id
+    });
+    tool.invoke(mk_get_input_call(json!({ "prompt": "Confirm deploy?", "timeout_ms": 5000 }), None), None)
+        .await
+        .unwrap();
+    let resp_id = responder.await.unwrap();
+    assert_eq!(
+        store.node_get(&resp_id).unwrap().unwrap().tags,
+        vec![INBOX_NODE_KIND, "status:responded"]
+    );
+
+    let exp_err = tool
+        .invoke(mk_get_input_call(json!({ "prompt": "Will expire?", "timeout_ms": 50 }), None), None)
+        .await
+        .unwrap_err();
+    assert!(exp_err.contains("deadline") || exp_err.contains("timed out"), "{exp_err}");
+    let mut exp_node = None;
+    for _ in 0..50 {
+        if let Some(n) = store
+            .node_query(NodeQuery { tags: vec![INBOX_NODE_KIND.into()], ..Default::default() })
+            .unwrap()
+            .into_iter()
+            .find(|n| n.body["prompt"] == "Will expire?" && n.body["status"] == "expired")
+        {
+            exp_node = Some(n);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let exp_node = exp_node.expect("expired inbox node");
+    assert_eq!(exp_node.tags, vec![INBOX_NODE_KIND, "status:expired"]);
+
+    let cancel = CancellationToken::new();
+    let mut cctx = Context::default();
+    store_get_input_handler(store.clone(), "worker1", Some(cancel.clone())).register(&mut cctx);
+    let ctool = cctx.funcs.iter().find(|f| f.name == "get_input").unwrap().clone();
+    let store_c = store.clone();
+    let canceller = tokio::spawn(async move {
+        let node = wait_for_pending_input_node(&store_c, "Will cancel?").await;
+        assert_eq!(node.tags, vec!["attention:decision", INBOX_NODE_KIND, "status:pending"]);
+        cancel.cancel();
+        node.id
+    });
+    assert!(ctool
+        .invoke(mk_get_input_call(json!({ "prompt": "Will cancel?", "timeout_ms": 5000 }), None), None)
+        .await
+        .is_err());
+    let cancel_id = canceller.await.unwrap();
+    let cancelled = store.node_get(&cancel_id).unwrap().unwrap();
+    assert_eq!(cancelled.body["status"], "cancelled");
+    assert_eq!(cancelled.tags, vec![INBOX_NODE_KIND, "status:cancelled"]);
+
+    // 2. Pending tool-access & elevation inbox nodes persist across SQLite reopen with only the
+    //    `inbox` tag, and emit `inbox_node_id` + owner `handles` on elevation lifecycle events.
+    let (aod_id, _) = create_inbox_node_and_emit(
+        &store,
+        InboxCreateSpec {
+            id_prefix: "inbox_aod",
+            node_owner: "worker1".into(),
+            event_kind: "tool_access.requested".into(),
+            event_actor: "worker1".into(),
+            handles: vec!["role:human".into(), "agent:worker1".into()],
+        },
+        |_| {
+            json!({
+                "kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "inbox_kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "status": "pending",
+                "principal": "worker1",
+                "tool": "run_shell_command",
+                "scope": "tool:run_shell_command",
+                "reason": "run check",
+            })
+        },
+    )
+    .unwrap();
+
+    let now_ms = store.now_ms();
+    let mut members = BTreeMap::new();
+    members.insert("human:bob".into(), PrincipalRole::Member);
+    let tenancy = TenancyMode::multi_user(["human:owner"], members);
+    let owner_ctx = TrustedContext::for_turn("human:owner", "human:owner", None, false, tenancy.clone());
+    let worker_ctx = TrustedContext::for_turn("agent:worker1", "human:owner", None, false, tenancy);
+
+    let el_approve = request_elevation(
+        &store,
+        &worker_ctx,
+        ElevationRequest {
+            power_group: PowerGroup::ShellAndFiles,
+            scopes: vec![],
+            reason: "build".into(),
+            ttl_ms: 60_000,
+        },
+        now_ms,
+    )
+    .unwrap();
+    let el_drop = request_elevation(
+        &store,
+        &worker_ctx,
+        ElevationRequest {
+            power_group: PowerGroup::ShellAndFiles,
+            scopes: vec![],
+            reason: "scratch".into(),
+            ttl_ms: 60_000,
+        },
+        now_ms,
+    )
+    .unwrap();
+    drop(store);
+
+    let reopened = open_store_path(&db).unwrap();
+    let el_approve_inbox = elevation_inbox_node_id(&el_approve.id);
+    let el_drop_inbox = elevation_inbox_node_id(&el_drop.id);
+    for id in [&aod_id, &el_approve_inbox, &el_drop_inbox] {
+        let n = reopened.node_get(id).unwrap().unwrap();
+        assert_eq!(n.body["status"], "pending");
+        assert_eq!(n.tags, vec!["attention:decision", INBOX_NODE_KIND, "status:pending"]);
+    }
+
+    resolve_tool_access_inbox_node(
+        &reopened,
+        &human_caller(),
+        &aod_id,
+        AoDDecision::Deny,
+        None,
+        None,
+    )
+    .unwrap();
+    approve_elevation(&reopened, &owner_ctx, &el_approve.id, now_ms).unwrap();
+    drop_elevation(&reopened, &worker_ctx, &el_drop.id, "no longer needed", now_ms).unwrap();
+
+    for (id, want_status) in [
+        (&aod_id, "denied"),
+        (&el_approve_inbox, "approved"),
+        (&el_drop_inbox, "dropped"),
+    ] {
+        let n = reopened.node_get(id).unwrap().unwrap();
+        assert_eq!(n.body["status"], want_status);
+        assert_eq!(n.tags, vec![INBOX_NODE_KIND, &format!("status:{want_status}")]);
+    }
+
+    let evs = reopened.events_since(0, None).unwrap();
+    assert!(evs.iter().any(|e| e.kind == "tool_access.resolved"
+        && e.target == aod_id
+        && e.payload["status"] == json!("denied")));
+    assert!(evs.iter().any(|e| e.kind == ELEVATION_REQUESTED_EVENT
+        && e.target == el_approve.id
+        && e.payload["inbox_node_id"] == json!(el_approve_inbox)
+        && e.payload["handles"]
+            .as_array()
+            .is_some_and(|hs| hs.contains(&json!("human:owner")))));
+    assert!(evs.iter().any(|e| e.kind == ELEVATION_APPROVED_EVENT
+        && e.target == el_approve.id
+        && e.payload["inbox_node_id"] == json!(el_approve_inbox)));
+    assert!(evs.iter().any(|e| e.kind == ELEVATION_DROPPED_EVENT
+        && e.target == el_drop.id
+        && e.payload["inbox_node_id"] == json!(el_drop_inbox)));
+
+    // 3. Configured non-default human owner handles and `inbox_node_id` propagate on
+    //    `elevation.requested` and `elevation.expired` with zero extra tags.
+    let local = impromptu_store::in_memory_store();
+    let alice_tenancy = TenancyMode::single_user("human:alice");
+    let alice_ctx =
+        TrustedContext::for_turn("human:alice", "human:alice", None, false, alice_tenancy.clone());
+    let alice_worker =
+        TrustedContext::for_turn("agent:worker1", "human:alice", None, false, alice_tenancy);
+    let el_exp = request_elevation(
+        &local,
+        &alice_worker,
+        ElevationRequest {
+            power_group: PowerGroup::ShellAndFiles,
+            scopes: vec![],
+            reason: "expire-check".into(),
+            ttl_ms: 60_000,
+        },
+        now_ms,
+    )
+    .unwrap();
+    let el_exp_inbox = elevation_inbox_node_id(&el_exp.id);
+    let el_node = local.node_get(&el_exp_inbox).unwrap().unwrap();
+    assert_eq!(el_node.tags, vec!["attention:decision", INBOX_NODE_KIND, "status:pending"]);
+    assert_eq!(el_node.body["handles"], json!(["human:alice"]));
+    approve_elevation(&local, &alice_ctx, &el_exp.id, now_ms).unwrap();
+    let expired = sweep_expired_elevations(&local, now_ms + 60_000).unwrap();
+    assert_eq!(expired, vec![el_exp.id.clone()]);
+    let local_evs = local.events_since(0, None).unwrap();
+    assert!(local_evs.iter().any(|e| e.kind == ELEVATION_REQUESTED_EVENT
+        && e.target == el_exp.id
+        && e.payload["inbox_node_id"] == json!(el_exp_inbox)
+        && e.payload["handles"] == json!(["human:alice", format!("node:{el_exp_inbox}")])));
+    assert!(local_evs.iter().any(|e| e.kind == ELEVATION_EXPIRED_EVENT
+        && e.target == el_exp.id
+        && e.payload["inbox_node_id"] == json!(el_exp_inbox)));
+}
+
+#[test]
+fn typed_inbox_node_and_inbox_for_edge_round_trip_under_strict_schema_registry() {
+    use impromptu_services::inbox::{
+        create_decision_inbox_node, inbox_subject_handle, resolve_decision_inbox_node,
+        AttentionReason, DecisionInboxReq, DecisionPromptKind, InboxGraphSchemas, InboxItemKind,
+        InboxItemStatus, InboxNode, InboxSubjectEdge, DECISION_REQUESTED_EVENT,
+        DECISION_RESOLVED_EVENT, EDGE_KIND_INBOX_FOR, INBOX_NODE_KIND,
+    };
+    use impromptu_store::{
+        in_memory_store, Caller, CommitOp, NodeKind, NodePutReq, NodeSchema, TypedNode,
+    };
+
+    let store = in_memory_store();
+    store.register_schema_provider(&InboxGraphSchemas).unwrap();
+    // Idempotent re-registration must succeed cleanly.
+    store.register_schema_provider(&InboxGraphSchemas).unwrap();
+    store.register_node_schema(NodeSchema::new(NodeKind::new("task").unwrap())).unwrap();
+    store.set_enforce_registered_schemas(true).unwrap();
+    let worker1 = Caller::agent("worker1").unwrap();
+
+    // Canonical default AttentionReason mapping across all 6 InboxItemKinds.
+    for (kind, expected) in [
+        (InboxItemKind::InputRequest, AttentionReason::Decision),
+        (InboxItemKind::DecisionRequest, AttentionReason::Decision),
+        (InboxItemKind::ToolAccessRequest, AttentionReason::Decision),
+        (InboxItemKind::ElevationRequest, AttentionReason::Decision),
+        (InboxItemKind::ReviewRequest, AttentionReason::Review),
+        (InboxItemKind::Digest, AttentionReason::Triage),
+    ] {
+        assert_eq!(kind.default_attention_reason(), expected);
+    }
+
+    // Strict schema enforcement rejects malformed `inbox` body and invalid `inbox_for` endpoints.
+    assert!(store
+        .node_put(
+            &worker1,
+            NodePutReq {
+                id: Some("bad-inbox-missing".into()),
+                tags: vec![INBOX_NODE_KIND.into(), "status:pending".into()],
+                body: json!({ "prompt": "missing typed header fields" }),
+                ..Default::default()
+            },
+        )
+        .is_err());
+    assert!(store
+        .node_put(
+            &worker1,
+            NodePutReq {
+                id: Some("bad-inbox-reason".into()),
+                tags: vec![INBOX_NODE_KIND.into(), "status:pending".into()],
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "pending",
+                    "attention_reason": "urgent",
+                }),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+    store
+        .node_put(
+            &worker1,
+            NodePutReq {
+                id: Some("task-subj-1".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                body: json!({ "title": "Choose schema migration path" }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(store
+        .edge_put_kind(
+            &worker1,
+            "node:task-subj-1",
+            &Handle::Node("task-subj-1".into()),
+            EDGE_KIND_INBOX_FOR,
+        )
+        .is_err());
+
+    // Choice decision requires >= 2 distinct non-empty options.
+    assert!(create_decision_inbox_node(
+        &store,
+        DecisionInboxReq {
+            decision_kind: DecisionPromptKind::Choice,
+            question: "Pick one".into(),
+            title: None,
+            context: None,
+            options: vec!["OnlyOne".into()],
+            requested_by: "agent:worker1".into(),
+            target_handles: vec!["human:alice".into()],
+            subject: Some(Handle::Node("task-subj-1".into())),
+            metadata: None,
+        },
+    )
+    .is_err());
+
+    // Valid choice decision creates typed InboxNode + InboxSubjectEdge + decision.requested event.
+    let (dec_id, _) = create_decision_inbox_node(
+        &store,
+        DecisionInboxReq {
+            decision_kind: DecisionPromptKind::Choice,
+            question: "Which transport?".into(),
+            title: Some("Transport choice".into()),
+            context: Some("Need ruling before Wave 3".into()),
+            options: vec!["unix_socket".into(), "stdio".into()],
+            requested_by: "agent:worker1".into(),
+            target_handles: vec!["human:alice".into()],
+            subject: Some(Handle::Node("task-subj-1".into())),
+            metadata: Some(json!({ "wave": 2 })),
+        },
+    )
+    .unwrap();
+
+    // `inbox_for` cannot link an inbox node to another inbox node.
+    assert!(store
+        .commit(
+            &[],
+            &[CommitOp::put_typed_edge::<InboxSubjectEdge>(
+                "agent:worker1",
+                format!("node:{dec_id}"),
+                Handle::Node(dec_id.clone()),
+            )
+            .unwrap()],
+        )
+        .is_err());
+
+    let raw = store.node_get(&dec_id).unwrap().unwrap();
+    assert_eq!(raw.owner, "agent:worker1");
+    assert_eq!(raw.tags, vec!["attention:decision", INBOX_NODE_KIND, "status:pending"]);
+    let typed = InboxNode::from_node(&raw).unwrap();
+    assert_eq!(typed.inbox_kind, InboxItemKind::DecisionRequest);
+    assert_eq!(typed.status, InboxItemStatus::Pending);
+    assert_eq!(typed.attention_reason, AttentionReason::Decision);
+    assert_eq!(
+        inbox_subject_handle(&store, &dec_id).unwrap(),
+        Some(Handle::Node("task-subj-1".into()))
+    );
+
+    let agent = Caller::agent("worker2").unwrap();
+    let alice = Caller::human("alice").unwrap();
+    // Agents and out-of-set options are rejected; valid human choice resolves atomically.
+    assert!(resolve_decision_inbox_node(&store, &agent, &dec_id, Some("stdio"), false).is_err());
+    assert!(resolve_decision_inbox_node(&store, &alice, &dec_id, Some("http"), false).is_err());
+    assert!(resolve_decision_inbox_node(&store, &alice, &dec_id, Some("  "), false).is_err());
+
+    let resolved =
+        resolve_decision_inbox_node(&store, &alice, &dec_id, Some("unix_socket"), false).unwrap();
+    assert_eq!(resolved.owner, "agent:worker1");
+    assert_eq!(resolved.tags, vec![INBOX_NODE_KIND, "status:responded"]);
+    let resolved_typed = InboxNode::from_node(&resolved).unwrap();
+    assert_eq!(resolved_typed.status, InboxItemStatus::Responded);
+    assert_eq!(resolved_typed.payload.get("answer"), Some(&json!("unix_socket")));
+    assert_eq!(resolved_typed.payload.get("resolved_by"), Some(&json!("human:alice")));
+    // Terminal inbox item rejects double-resolve.
+    assert!(resolve_decision_inbox_node(&store, &alice, &dec_id, Some("stdio"), false).is_err());
+
+    let evs = store.events_since(0, None).unwrap();
+    assert!(evs.iter().any(|e| e.kind == DECISION_REQUESTED_EVENT && e.target == dec_id));
+    assert!(evs.iter().any(|e| e.kind == DECISION_RESOLVED_EVENT
+        && e.target == dec_id
+        && e.payload["answer"] == json!("unix_socket")));
+
+    // Edge case 1: legacy pre-typed `store.db` inbox rows lacking `attention_reason`,
+    // `blocked_kind`, or `attention:*` tags deserialize cleanly and infer the exact bucket.
+    let legacy_store = in_memory_store();
+    for (id, raw_kind, expected_kind, expected_reason) in [
+        ("leg-in", "input_request", InboxItemKind::InputRequest, AttentionReason::Decision),
+        ("leg-dec", "decision_request", InboxItemKind::DecisionRequest, AttentionReason::Decision),
+        ("leg-aod", "tool_access_request", InboxItemKind::ToolAccessRequest, AttentionReason::Decision),
+        ("leg-el", "elevation_request", InboxItemKind::ElevationRequest, AttentionReason::Decision),
+        ("leg-rev", "review_request", InboxItemKind::ReviewRequest, AttentionReason::Review),
+        ("leg-dig", "digest", InboxItemKind::Digest, AttentionReason::Triage),
+    ] {
+        let leg = legacy_store
+            .node_put(
+                &worker1,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec![INBOX_NODE_KIND.into()],
+                    body: json!({ "inbox_kind": raw_kind, "status": "pending", "prompt": "hi" }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let compat = InboxNode::from_node_compat(&leg).unwrap();
+        assert_eq!(compat.inbox_kind, expected_kind);
+        assert_eq!(compat.status, InboxItemStatus::Pending);
+        assert_eq!(compat.attention_reason, expected_reason);
+    }
+    // Malformed legacy kind/status still fails closed (never masked by silent defaults).
+    let bad_leg = legacy_store
+        .node_put(
+            &worker1,
+            NodePutReq {
+                id: Some("leg-bad".into()),
+                tags: vec![INBOX_NODE_KIND.into()],
+                body: json!({ "inbox_kind": "mystery_kind", "status": "pending" }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(InboxNode::from_node_compat(&bad_leg).is_err());
 }
 

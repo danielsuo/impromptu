@@ -1,8 +1,8 @@
 //! Turn configuration, error summarization, and `turn` plugin-state event reducer.
 
 use crate::contract;
-use impromptu_core::{state_get, StateFn};
 use crate::TurnState;
+use impromptu_core::{state_get, StateFn};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -79,6 +79,10 @@ pub struct TurnConfig {
     pub max_identical_tool_steps: u32,
     #[serde(default = "default_timezone")]
     pub timezone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<crate::ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_job: Option<crate::TokenJob>,
 }
 
 impl Default for TurnConfig {
@@ -89,6 +93,8 @@ impl Default for TurnConfig {
             max_compactions_per_turn: DEFAULT_MAX_COMPACTIONS_PER_TURN,
             max_identical_tool_steps: DEFAULT_MAX_IDENTICAL_TOOL_STEPS,
             timezone: default_timezone(),
+            effort: None,
+            token_job: None,
         }
     }
 }
@@ -101,6 +107,8 @@ struct TurnConfigOverlay {
     max_compactions_per_turn: Option<u32>,
     max_identical_tool_steps: Option<u32>,
     timezone: Option<String>,
+    effort: Option<crate::ReasoningEffort>,
+    token_job: Option<crate::TokenJob>,
 }
 
 impl TurnConfig {
@@ -116,9 +124,9 @@ impl TurnConfig {
                     .map_err(|e| format!("invalid turn plugin config: {e}"))?;
                 Ok(cfg)
             }
-            other => Err(format!(
-                "invalid turn plugin config: expected object or null, got {other}"
-            )),
+            other => {
+                Err(format!("invalid turn plugin config: expected object or null, got {other}"))
+            }
         }
     }
 
@@ -144,9 +152,40 @@ impl TurnConfig {
                 out.timezone = validate_timezone(&tz)
                     .map_err(|e| format!("invalid plugin_state[\"{TURN_CONFIG_KEY}\"]: {e}"))?;
             }
+            if let Some(ef) = ov.effort {
+                out.effort = Some(ef);
+            }
+            if let Some(tj) = ov.token_job {
+                out.token_job = Some(tj);
+            }
         }
         out.timezone = validate_timezone(&out.timezone)?;
         Ok(out)
+    }
+
+    /// Applies host-trusted monotonic ceilings (`trusted["effort"]` ceiling and
+    /// `trusted["token_job"]` fallback) onto an already-merged [`TurnConfig`].
+    pub fn with_trusted_bounds(
+        mut self,
+        trusted: &std::collections::BTreeMap<String, Value>,
+    ) -> Result<Self, String> {
+        if let Some(val) = trusted.get("effort").filter(|v| !v.is_null()) {
+            let raw = val
+                .as_str()
+                .ok_or_else(|| "invalid trusted['effort']: expected string".to_string())?;
+            let ceil = crate::ReasoningEffort::parse(raw)?;
+            self.effort = Some(self.effort.map_or(ceil, |cur| cur.min(ceil)));
+        }
+        if let Some(val) = trusted.get("token_job").filter(|v| !v.is_null()) {
+            let raw = val
+                .as_str()
+                .ok_or_else(|| "invalid trusted['token_job']: expected string".to_string())?;
+            let tj = crate::TokenJob::parse(raw)?;
+            if self.token_job.is_none() {
+                self.token_job = Some(tj);
+            }
+        }
+        Ok(self)
     }
 
     /// Precedence: defaults < `[turn]` TOML < `plugin_state["turn.config"]`.
@@ -302,9 +341,12 @@ pub(crate) fn apply_turn_event_obj(
                     let prev_errs =
                         turn_obj.get("consecutive_errors").and_then(|v| v.as_u64()).unwrap_or(0);
                     turn_obj.insert("status".into(), json!("error"));
-                    turn_obj.insert("consecutive_errors".into(), json!(prev_errs.saturating_add(1)));
-                    let summary =
-                        summarize_turn_error(extract_turn_error_text(payload), DEFAULT_ERROR_MAX_CHARS);
+                    turn_obj
+                        .insert("consecutive_errors".into(), json!(prev_errs.saturating_add(1)));
+                    let summary = summarize_turn_error(
+                        extract_turn_error_text(payload),
+                        DEFAULT_ERROR_MAX_CHARS,
+                    );
                     turn_obj.insert("last_error".into(), json!(summary));
                     if let Some(sup) = payload.get("suppressed").and_then(|v| v.as_bool()) {
                         turn_obj.insert("last_error_suppressed".into(), json!(sup));
@@ -312,8 +354,10 @@ pub(crate) fn apply_turn_event_obj(
                 }
                 "denied" => {
                     turn_obj.insert("status".into(), json!("denied"));
-                    let summary =
-                        summarize_turn_error(extract_turn_error_text(payload), DEFAULT_ERROR_MAX_CHARS);
+                    let summary = summarize_turn_error(
+                        extract_turn_error_text(payload),
+                        DEFAULT_ERROR_MAX_CHARS,
+                    );
                     turn_obj.insert("last_error".into(), json!(summary));
                 }
                 "preempted" => {

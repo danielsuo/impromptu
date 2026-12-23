@@ -143,10 +143,13 @@ async fn healthz_readyz_probes_and_sw_versioning() {
     let sw_body = sw.body();
     assert!(
         !sw_body.contains("__IMP_ASSET_MANIFEST_HASH__")
-            && !sw_body.contains("__IMP_UI_VERSION__"),
+            && !sw_body.contains("__IMP_UI_VERSION__")
+            && !sw_body.contains("__IMP_INSTANCE_ID__")
+            && !sw_body.contains("__IMP_BASE_PATH__"),
         "/sw.js must not leave raw placeholders"
     );
     for needle in [
+        "imp-sw-v2:",
         "imp-sw-v1:",
         "createSwController",
         "IMM_RE",
@@ -642,6 +645,10 @@ async fn live_hot_reload_watcher_css_only_debounce_and_symlink_plugins() {
             .body()
             .contains(&format!(r#"<meta name="imp-ui-build-id" content="{id1}">"#)),
         "GET / missing matching imp-ui-build-id meta tag for {id1}"
+    );
+    assert!(
+        root1.body().contains(r#"<meta name="imp-hot-reload" content="1">"#),
+        "GET / must emit imp-hot-reload=1 when cfg.hot_reload is true"
     );
     let manifest_res = raw_http(addr, "GET", "/manifest.webmanifest", &[], None).await;
     assert_eq!(manifest_res.status, 200);
@@ -1368,4 +1375,627 @@ async fn ui_assets_overlay_absent_isolates_embedded_plugins_from_disk_paths_and_
     assert_ne!(v3, v2, "custom-elements.json must affect ui_version");
 
     srv_iso.shutdown().await;
+}
+
+fn assert_no_store(raw_headers: &str, label: &str) {
+    assert!(
+        header_val(raw_headers, "cache-control")
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("no-store"),
+        "{label} must set Cache-Control: no-store: {raw_headers}"
+    );
+}
+
+/// Compares two sequential discovery responses for exact equality while allowing
+/// `schema_version` to advance monotonically if background startup workers register
+/// an ORM table on a fresh store between the two requests.
+fn assert_handshake_eq_monotonic_schema(earlier: &Value, later: &Value) {
+    let sv1 = earlier["schema_version"].as_u64().expect("earlier schema_version u64");
+    let sv2 = later["schema_version"].as_u64().expect("later schema_version u64");
+    assert!(sv1 >= 1 && sv2 >= sv1, "schema_version must be >= 1 and monotonic: {sv1} -> {sv2}");
+    let mut a = earlier.clone();
+    let mut b = later.clone();
+    a.as_object_mut().unwrap().remove("schema_version");
+    b.as_object_mut().unwrap().remove("schema_version");
+    assert_eq!(a, b);
+}
+
+#[tokio::test]
+async fn discovery_handshake_root_persistence_and_zero_leak() {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("store");
+    let auth_dir = tmp.path().join("auth");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let db = store_dir.join("main.db");
+    let seed = impromptu_store::open_store_path(&db).unwrap();
+    let sync_meta = seed.sync_meta().unwrap();
+
+    let secret = "top-secret-m1-1-token-value";
+    let mut cfg = ServerConfig::new(&db).with_human_user("secretviewer");
+    cfg.port = 0;
+    cfg.auth_token = Some(secret.into());
+    cfg.auth_dir = Some(auth_dir.clone());
+    cfg.poll_ms = 25;
+    let srv = start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    // Protected routes stay gated while both discovery endpoints are auth-exempt.
+    assert_eq!(raw_http(addr, "GET", "/api/version", &[], None).await.status, 401);
+    assert_eq!(raw_http(addr, "GET", "/api/state", &[], None).await.status, 401);
+
+    let sv_before = seed.sync_meta().unwrap().schema_version;
+    let wk = raw_http(addr, "GET", "/.well-known/impromptu", &[], None).await;
+    let hello = raw_http(addr, "GET", "/api/hello", &[], None).await;
+    let sv_after = seed.sync_meta().unwrap().schema_version;
+    assert_eq!(wk.status, 200, "{}", wk.body());
+    assert_eq!(hello.status, 200, "{}", hello.body());
+    assert_no_store(&wk.headers, "GET /.well-known/impromptu");
+    assert_no_store(&hello.headers, "GET /api/hello");
+
+    let wk_json: Value = serde_json::from_str(wk.body()).unwrap();
+    let hello_json: Value = serde_json::from_str(hello.body()).unwrap();
+    assert_handshake_eq_monotonic_schema(&wk_json, &hello_json);
+
+    let obj = wk_json.as_object().expect("handshake JSON object");
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut expected_keys = vec![
+        "service",
+        "instance_id",
+        "display_name",
+        "protocol_version",
+        "min_protocol_version",
+        "ui_version",
+        "asset_manifest_hash",
+        "schema_version",
+        "min_client_schema",
+        "base_path",
+        "auth_modes",
+        "capabilities",
+        "limits",
+        "push",
+        "oidc",
+    ];
+    expected_keys.sort_unstable();
+    assert_eq!(keys, expected_keys);
+
+    assert_eq!(wk_json["service"], "impromptu");
+    let instance_id = wk_json["instance_id"].as_str().unwrap().to_string();
+    assert!(
+        instance_id.starts_with("inst_")
+            && instance_id.len() == 37
+            && instance_id[5..]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "unexpected instance_id: {instance_id}"
+    );
+    assert!(wk_json["display_name"].is_null(), "unset instance_name must be null");
+    assert_eq!(wk_json["protocol_version"], 1);
+    assert_eq!(wk_json["min_protocol_version"], 1);
+    assert!(!wk_json["ui_version"].as_str().unwrap().is_empty());
+    assert_eq!(wk_json["asset_manifest_hash"].as_str().unwrap().len(), 16);
+    let wk_sv = wk_json["schema_version"].as_u64().unwrap();
+    let hello_sv = hello_json["schema_version"].as_u64().unwrap();
+    assert!(
+        sv_before <= wk_sv && wk_sv <= hello_sv && hello_sv <= sv_after,
+        "schema_version out of live sync_meta bounds: {sv_before} <= {wk_sv} <= {hello_sv} <= {sv_after}"
+    );
+    assert_eq!(wk_json["min_client_schema"], 1);
+    assert_eq!(wk_json["base_path"], "");
+    assert_eq!(wk_json["auth_modes"], serde_json::json!(["bearer_token", "cookie"]));
+    assert_eq!(
+        wk_json["capabilities"],
+        serde_json::json!(["ops.dedupe_v1", "frame.cap_v1", "blobs.v1", "feedback.v1"])
+    );
+    assert_eq!(
+        wk_json["limits"],
+        serde_json::json!({ "max_blob_bytes": 2 * 1024 * 1024, "sse_max_gap": 2000 })
+    );
+    assert_eq!(
+        wk_json["push"],
+        serde_json::json!({ "enabled": false, "modes": [], "webpush_vapid_pubkey": null })
+    );
+    assert!(wk_json["oidc"].is_null());
+
+    // Zero secret, path, store_uid, or username leakage.
+    let raw_body = wk.body();
+    for forbidden in [
+        secret,
+        "secretviewer",
+        sync_meta.store_uid.as_str(),
+        &tmp.path().to_string_lossy(),
+        &auth_dir.to_string_lossy(),
+        "main.db",
+    ] {
+        assert!(
+            !raw_body.contains(forbidden),
+            "discovery payload leaked {forbidden:?}: {raw_body}"
+        );
+    }
+
+    // Verify 0700 auth_dir and 0600 instance_id file on disk.
+    let id_path = auth_dir.join("instance_id");
+    assert_eq!(std::fs::read_to_string(&id_path).unwrap().trim(), instance_id);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&auth_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&id_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    srv.shutdown().await;
+
+    // Restarting against the same auth_dir preserves instance_id; unauthenticated mode reports [].
+    let mut cfg2 = ServerConfig::new(&db);
+    cfg2.port = 0;
+    cfg2.auth_dir = Some(auth_dir);
+    cfg2.poll_ms = 25;
+    let srv2 = start_server(cfg2).await.unwrap();
+    let h2 = raw_http(srv2.addr(), "GET", "/api/hello", &[], None).await;
+    assert_eq!(h2.status, 200);
+    let h2_json: Value = serde_json::from_str(h2.body()).unwrap();
+    assert_eq!(h2_json["instance_id"], instance_id);
+    assert_eq!(h2_json["auth_modes"], serde_json::json!([]));
+    srv2.shutdown().await;
+}
+
+#[tokio::test]
+async fn discovery_and_routes_honor_base_path_subpath() {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("store");
+    let auth_dir = tmp.path().join("auth");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let db = store_dir.join("sub.db");
+    let _seed = impromptu_store::open_store_path(&db).unwrap();
+
+    let token = "subpath-secret-tok";
+    let mut cfg = ServerConfig::new(&db);
+    cfg.port = 0;
+    cfg.auth_token = Some(token.into());
+    cfg.auth_dir = Some(auth_dir);
+    cfg.base_path = "/imp/".into();
+    cfg.instance_name = Some("Home Lab".into());
+    cfg.public_url = Some("https://lab.example.com:443/imp/".into());
+    cfg.hot_reload = false;
+    cfg.poll_ms = 25;
+    let srv = start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    let root_wk = raw_http(addr, "GET", "/.well-known/impromptu", &[], None).await;
+    let sub_wk = raw_http(addr, "GET", "/imp/.well-known/impromptu", &[], None).await;
+    let sub_hello = raw_http(addr, "GET", "/imp/api/hello", &[], None).await;
+    for (label, resp) in [
+        ("root well-known", &root_wk),
+        ("sub well-known", &sub_wk),
+        ("sub hello", &sub_hello),
+    ] {
+        assert_eq!(resp.status, 200, "{label}: {}", resp.body());
+        assert_no_store(&resp.headers, label);
+    }
+    let j_root: Value = serde_json::from_str(root_wk.body()).unwrap();
+    let j_sub: Value = serde_json::from_str(sub_wk.body()).unwrap();
+    let j_hello: Value = serde_json::from_str(sub_hello.body()).unwrap();
+    assert_handshake_eq_monotonic_schema(&j_root, &j_sub);
+    assert_handshake_eq_monotonic_schema(&j_sub, &j_hello);
+    assert_eq!(j_root["base_path"], "/imp");
+    assert_eq!(j_root["display_name"], "Home Lab");
+    let manifest_hash = j_root["asset_manifest_hash"].as_str().unwrap().to_string();
+
+    // Unprefixed /api/hello and non-boundary /imp2/... do not match.
+    assert_eq!(raw_http(addr, "GET", "/api/hello", &[], None).await.status, 404);
+    assert_eq!(raw_http(addr, "GET", "/imp2/api/hello", &[], None).await.status, 404);
+    assert_eq!(raw_http(addr, "GET", "/imp/api/state", &[], None).await.status, 401);
+
+    // Unauthenticated /imp and /imp/ return login page targeting /imp/api/auth/login.
+    for p in ["/imp", "/imp/"] {
+        let login_page = raw_http(addr, "GET", p, &[], None).await;
+        assert_eq!(login_page.status, 401, "{p}");
+        assert!(login_page.body().contains("fetch('/imp/api/auth/login'"), "{p}");
+        assert!(login_page.body().contains("location.replace('/imp/')"), "{p}");
+        assert!(login_page.body().contains("href=\"/imp/favicon.svg?v="), "{p}");
+    }
+
+    // Query-token login redirects to /imp/ with Path=/imp cookie.
+    let qlogin = raw_http(addr, "GET", &format!("/imp/?token={token}"), &[], None).await;
+    assert_eq!(qlogin.status, 303);
+    assert_eq!(header_val(&qlogin.headers, "location"), Some("/imp/"));
+    assert!(
+        header_val(&qlogin.headers, "set-cookie")
+            .unwrap_or("")
+            .contains("Path=/imp"),
+        "{}",
+        qlogin.headers
+    );
+
+    // POST /imp/api/auth/login and logout scope cookie Path=/imp.
+    let login_payload = format!(r#"{{"token":"{token}"}}"#);
+    let login = raw_http(
+        addr,
+        "POST",
+        "/imp/api/auth/login",
+        &[("content-type", "application/json")],
+        Some(&login_payload),
+    )
+    .await;
+    assert_eq!(login.status, 200);
+    assert!(header_val(&login.headers, "set-cookie").unwrap_or("").contains("Path=/imp"));
+    let logout = raw_http(addr, "POST", "/imp/api/auth/logout", &[], None).await;
+    assert_eq!(logout.status, 200);
+    assert!(
+        header_val(&logout.headers, "set-cookie")
+            .unwrap_or("")
+            .contains("Path=/imp; Max-Age=0")
+    );
+
+    // Public immutable asset, manifest, and sw.js under /imp.
+    let css = raw_http(
+        addr,
+        "GET",
+        &format!("/imp/assets/{manifest_hash}/ui/theme.css"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(css.status, 200);
+    let sw = raw_http(addr, "GET", "/imp/sw.js", &[], None).await;
+    assert_eq!(sw.status, 200);
+    assert_eq!(header_val(&sw.headers, "service-worker-allowed"), Some("/imp/"));
+    let inst_id = j_root["instance_id"].as_str().unwrap();
+    let ui_ver = j_root["ui_version"].as_str().unwrap();
+    assert!(sw.body().contains(inst_id), "/imp/sw.js missing instance_id");
+    assert!(sw.body().contains(ui_ver), "/imp/sw.js missing ui_version");
+    assert!(sw.body().contains("'/imp'"), "/imp/sw.js missing base_path");
+    for ph in ["__IMP_UI_VERSION__", "__IMP_ASSET_MANIFEST_HASH__", "__IMP_INSTANCE_ID__", "__IMP_BASE_PATH__"] {
+        assert!(!sw.body().contains(ph), "/imp/sw.js left raw placeholder {ph}");
+    }
+
+    // Auth-exempt, cacheable, non-personalized GET /imp/shell.html with SHA-256-hashed CSP.
+    let static_shell = raw_http(addr, "GET", "/imp/shell.html", &[], None).await;
+    assert_eq!(static_shell.status, 200, "{}", static_shell.body());
+    assert_eq!(
+        header_val(&static_shell.headers, "cache-control"),
+        Some("public, max-age=0, must-revalidate")
+    );
+    assert!(header_val(&static_shell.headers, "set-cookie").is_none());
+    let static_csp = header_val(&static_shell.headers, "content-security-policy").unwrap_or("");
+    assert!(static_csp.contains("'sha256-"), "expected hashed CSP, got: {static_csp}");
+    assert!(!static_csp.contains("'nonce-"), "static shell CSP must be nonce-free: {static_csp}");
+    let ss_body = static_shell.body();
+    assert!(ss_body.contains(&format!("name=\"imp-instance-id\" content=\"{inst_id}\"")));
+    assert!(ss_body.contains("name=\"imp-base-path\" content=\"/imp\""));
+    assert!(ss_body.contains(&format!("name=\"imp-ui-build-id\" content=\"{ui_ver}\"")));
+    assert!(ss_body.contains("name=\"imp-static-shell\" content=\"1\""));
+    assert!(ss_body.contains(&format!("/imp/assets/{manifest_hash}/ui/shell_boot.js")));
+    assert!(!ss_body.contains("imp-user-name"), "static shell must omit user PII");
+    assert!(!ss_body.contains("imp-mvp-plugins"), "static shell must omit plugin inventory");
+    assert!(!ss_body.contains(token), "static shell must omit secrets");
+    if let Some(etag) = header_val(&static_shell.headers, "etag") {
+        let ss_304 = raw_http(addr, "GET", "/imp/shell.html", &[("if-none-match", etag)], None).await;
+        assert_eq!(ss_304.status, 304);
+    }
+    let mf = raw_http(addr, "GET", "/imp/manifest.webmanifest", &[], None).await;
+    assert_eq!(mf.status, 200);
+    let mf_json: Value = serde_json::from_str(mf.body()).unwrap();
+    assert_eq!(mf_json["id"], "/imp/");
+    assert_eq!(mf_json["start_url"], "/imp/");
+    assert_eq!(mf_json["scope"], "/imp/");
+    assert!(mf_json["icons"][0]["src"].as_str().unwrap().starts_with("/imp/icon-"));
+
+    // Authenticated shell, guardrails redirect, blob upload/fetch, and frame mint/fetch.
+    let auth_hdr = format!("Bearer {token}");
+    let shell = raw_http(addr, "GET", "/imp/", &[("authorization", &auth_hdr)], None).await;
+    assert_eq!(shell.status, 200);
+    assert!(shell.body().contains(&format!("/imp/assets/{manifest_hash}/ui/theme/index.js")));
+    assert!(shell.body().contains("href=\"/imp/manifest.webmanifest"));
+    assert!(shell.body().contains("href=\"/imp/favicon.svg?v="));
+    assert!(shell.body().contains(&format!("name=\"imp-instance-id\" content=\"{inst_id}\"")));
+    assert!(shell.body().contains("name=\"imp-base-path\" content=\"/imp\""));
+    assert!(shell.body().contains("name=\"imp-schema-version\" content=\""));
+    assert!(!shell.body().contains("name=\"imp-hot-reload\""));
+
+    let plugins_resp =
+        raw_http(addr, "GET", "/imp/api/mvp/plugins", &[("authorization", &auth_hdr)], None).await;
+    assert_eq!(plugins_resp.status, 200, "{}", plugins_resp.body());
+    let plugins_json: Value = serde_json::from_str(plugins_resp.body()).unwrap();
+    assert_eq!(plugins_json["ui_version"], ui_ver);
+    assert_eq!(plugins_json["asset_manifest_hash"], manifest_hash);
+    assert_eq!(plugins_json["shell_url"], "/imp/shell.html");
+    assert_eq!(plugins_json["auth_required"], true);
+    let ui_assets = plugins_json["ui_assets"].as_array().expect("ui_assets array");
+    assert!(!ui_assets.is_empty());
+    assert!(ui_assets.iter().all(|u| u.as_str().unwrap_or("").starts_with("/imp/")));
+    assert!(
+        ui_assets.iter().any(|u| u.as_str().unwrap_or("").ends_with("/ui/shell_boot.js")),
+        "ui_assets must include shell_boot.js"
+    );
+
+    let gr = raw_http(addr, "GET", "/imp/guardrails", &[("authorization", &auth_hdr)], None).await;
+    assert_eq!(gr.status, 303);
+    assert_eq!(header_val(&gr.headers, "location"), Some("/imp/?view=guardrails"));
+
+    let blob_up = raw_http(
+        addr,
+        "POST",
+        "/imp/api/blobs?filename=note.txt",
+        &[("authorization", &auth_hdr), ("content-type", "text/plain")],
+        Some("hello subpath"),
+    )
+    .await;
+    assert_eq!(blob_up.status, 201, "{}", blob_up.body());
+    let blob_json: Value = serde_json::from_str(blob_up.body()).unwrap();
+    let blob_url = blob_json["url"].as_str().unwrap();
+    assert!(blob_url.starts_with("/imp/api/blobs/"), "got: {blob_url}");
+    let blob_get = raw_http(addr, "GET", blob_url, &[("authorization", &auth_hdr)], None).await;
+    assert_eq!(blob_get.status, 200);
+    assert_eq!(
+        header_val(&blob_get.headers, "cache-control"),
+        Some("private, max-age=31536000, immutable")
+    );
+    assert_eq!(blob_get.body(), "hello subpath");
+
+    let origin = format!("http://{addr}");
+    let frame_mint = raw_http(
+        addr,
+        "POST",
+        "/imp/api/frame",
+        &[
+            ("authorization", &auth_hdr),
+            ("content-type", "application/json"),
+            ("origin", &origin),
+        ],
+        Some(r#"{"title":"T","srcHtml":"<p>ok</p>"}"#),
+    )
+    .await;
+    assert_eq!(frame_mint.status, 201, "{}", frame_mint.body());
+    let frame_json: Value = serde_json::from_str(frame_mint.body()).unwrap();
+    let frame_url = frame_json["url"].as_str().unwrap();
+    assert!(frame_url.starts_with("/imp/api/frame/"), "got: {frame_url}");
+    let frame_get = raw_http(addr, "GET", frame_url, &[], None).await;
+    assert_eq!(frame_get.status, 200, "{}", frame_get.body());
+    let frame_csp = header_val(&frame_get.headers, "content-security-policy").unwrap_or("");
+    assert!(
+        frame_csp.contains(&format!("{origin}/imp/assets/{manifest_hash}/ui/")),
+        "got CSP: {frame_csp}"
+    );
+    assert!(frame_get.body().contains(&format!("{origin}/imp/assets/{manifest_hash}/ui/theme.css")));
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_dir_inside_store_tree_and_invalid_base_path_fail_closed() {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let tmp = TempDir::new().unwrap();
+    let primary_dir = tmp.path().join("primary");
+    let secondary_dir = tmp.path().join("secondary");
+    let safe_auth = tmp.path().join("auth");
+    std::fs::create_dir_all(&primary_dir).unwrap();
+    std::fs::create_dir_all(&secondary_dir).unwrap();
+    let primary_db = primary_dir.join("store.db");
+    let secondary_db = secondary_dir.join("extra.db");
+    let _p = impromptu_store::open_store_path(&primary_db).unwrap();
+    let _s = impromptu_store::open_store_path(&secondary_db).unwrap();
+
+    // Equal to primary store parent, nested under primary, and nested under secondary all fail.
+    let mut bad_dirs = vec![
+        primary_dir.clone(),
+        primary_dir.join("auth"),
+        secondary_dir.join("nested/auth"),
+    ];
+    #[cfg(unix)]
+    {
+        let sym = tmp.path().join("sym_to_primary_auth");
+        std::os::unix::fs::symlink(primary_dir.join("auth"), &sym).unwrap();
+        bad_dirs.push(sym);
+    }
+    for bad in bad_dirs {
+        let mut cfg = ServerConfig::new(&primary_db).with_store("extra", &secondary_db);
+        cfg.port = 0;
+        cfg.auth_dir = Some(bad.clone());
+        let err = start_server(cfg)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection for auth_dir {}", bad.display()));
+        assert!(err.contains("ui.auth_dir"), "unexpected error: {err}");
+        assert!(!primary_dir.join("auth").exists());
+        assert!(!secondary_dir.join("nested").exists());
+    }
+
+    // Invalid base_path fails closed at startup.
+    for bad_bp in ["imp", "/imp//x", "/imp/../x", "/imp?a=1", "/imp#h", "/.well-known"] {
+        let mut cfg = ServerConfig::new(&primary_db);
+        cfg.port = 0;
+        cfg.auth_dir = Some(safe_auth.clone());
+        cfg.base_path = bad_bp.into();
+        assert!(start_server(cfg).await.is_err(), "must reject base_path {bad_bp:?}");
+    }
+
+    // Runtime POST /api/store rejects switching to a store whose parent contains active auth_dir.
+    let parent_db = tmp.path().join("enclosing.db");
+    let _e = impromptu_store::open_store_path(&parent_db).unwrap();
+    let mut cfg = ServerConfig::new(&primary_db);
+    cfg.port = 0;
+    cfg.auth_dir = Some(safe_auth);
+    cfg.poll_ms = 25;
+    let srv = start_server(cfg).await.unwrap();
+    let switch_body = serde_json::json!({ "path": parent_db.to_string_lossy() }).to_string();
+    let switch_resp = raw_http(
+        srv.addr(),
+        "POST",
+        "/api/store",
+        &[("content-type", "application/json")],
+        Some(&switch_body),
+    )
+    .await;
+    assert_eq!(switch_resp.status, 400, "{}", switch_resp.body());
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn trusted_proxies_gate_forwarded_headers_and_reject_spoofing() {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("store");
+    let auth_dir = tmp.path().join("auth");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let db = store_dir.join("proxy.db");
+    let _seed = impromptu_store::open_store_path(&db).unwrap();
+    let token = "proxy-test-secret";
+    let login_body = format!(r#"{{"token":"{token}"}}"#);
+    let auth_hdr = format!("Bearer {token}");
+
+    // 1. Untrusted peer (127.0.0.1 is NOT in 10.0.0.0/8), even with allow_remote = true.
+    let mut untrusted_cfg = ServerConfig::new(&db).with_human_user("cfguser");
+    untrusted_cfg.port = 0;
+    untrusted_cfg.allow_remote = true;
+    untrusted_cfg.auth_token = Some(token.into());
+    untrusted_cfg.auth_dir = Some(auth_dir.clone());
+    untrusted_cfg.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
+    untrusted_cfg.poll_ms = 25;
+    let usrv = start_server(untrusted_cfg).await.unwrap();
+    let uaddr = usrv.addr();
+
+    let spoof_proto = raw_http(
+        uaddr,
+        "POST",
+        "/api/auth/login",
+        &[
+            ("content-type", "application/json"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-for", "not-an-ip, 203.0.113.1"),
+            ("x-forwarded-prefix", "/../evil"),
+        ],
+        Some(&login_body),
+    )
+    .await;
+    assert_eq!(spoof_proto.status, 200);
+    assert!(
+        !header_val(&spoof_proto.headers, "set-cookie")
+            .unwrap_or("")
+            .contains("; Secure"),
+        "untrusted X-Forwarded-Proto must not set Secure: {}",
+        spoof_proto.headers
+    );
+
+    let spoof_csrf = raw_http(
+        uaddr,
+        "POST",
+        "/api/auth/login",
+        &[
+            ("content-type", "application/json"),
+            ("origin", "https://evil.example"),
+            ("x-forwarded-host", "evil.example"),
+            ("x-forwarded-proto", "https"),
+        ],
+        Some(&login_body),
+    )
+    .await;
+    assert_eq!(spoof_csrf.status, 403, "spoofed X-Forwarded-Host must be rejected");
+
+    let spoof_user = raw_http(
+        uaddr,
+        "GET",
+        "/",
+        &[
+            ("authorization", &auth_hdr),
+            ("x-forwarded-user", "spoofed@example.com"),
+            ("x-auth-request-user", "spoofed2@example.com"),
+            ("remote-user", "spoofed3"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(spoof_user.status, 200);
+    assert!(spoof_user.body().contains("content=\"cfguser\""));
+    assert!(!spoof_user.body().contains("spoofed"));
+    usrv.shutdown().await;
+
+    // 2. Trusted loopback proxy (127.0.0.1/32) with allow_remote = false (loopback-behind-proxy).
+    let mut trusted_cfg = ServerConfig::new(&db).with_human_user("cfguser");
+    trusted_cfg.port = 0;
+    trusted_cfg.allow_remote = false;
+    trusted_cfg.auth_token = Some(token.into());
+    trusted_cfg.auth_dir = Some(auth_dir);
+    trusted_cfg.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    trusted_cfg.poll_ms = 25;
+    let tsrv = start_server(trusted_cfg).await.unwrap();
+    let taddr = tsrv.addr();
+
+    let ok_proxy = raw_http(
+        taddr,
+        "POST",
+        "/api/auth/login",
+        &[
+            ("content-type", "application/json"),
+            ("origin", "https://lab.example.com"),
+            ("x-forwarded-host", "lab.example.com"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-for", "203.0.113.7"),
+            ("x-forwarded-prefix", "/imp/"),
+        ],
+        Some(&login_body),
+    )
+    .await;
+    assert_eq!(ok_proxy.status, 200, "{}", ok_proxy.body());
+    assert!(
+        header_val(&ok_proxy.headers, "set-cookie")
+            .unwrap_or("")
+            .contains("; Secure"),
+        "trusted X-Forwarded-Proto: https must set Secure: {}",
+        ok_proxy.headers
+    );
+
+    let mismatch_proxy = raw_http(
+        taddr,
+        "POST",
+        "/api/auth/login",
+        &[
+            ("content-type", "application/json"),
+            ("origin", "https://evil.example"),
+            ("x-forwarded-host", "lab.example.com"),
+            ("x-forwarded-proto", "https"),
+        ],
+        Some(&login_body),
+    )
+    .await;
+    assert_eq!(mismatch_proxy.status, 403);
+
+    // Malformed forwarded headers from a trusted peer are dropped safely (no panic, no Secure).
+    let malformed = raw_http(
+        taddr,
+        "POST",
+        "/api/auth/login",
+        &[
+            ("content-type", "application/json"),
+            ("x-forwarded-proto", "ftp"),
+            ("x-forwarded-host", "bad/host"),
+            ("x-forwarded-for", "not-an-ip"),
+            ("x-forwarded-prefix", "/../evil"),
+        ],
+        Some(&login_body),
+    )
+    .await;
+    assert_eq!(malformed.status, 200);
+    assert!(
+        !header_val(&malformed.headers, "set-cookie")
+            .unwrap_or("")
+            .contains("; Secure")
+    );
+
+    let trusted_user = raw_http(
+        taddr,
+        "GET",
+        "/",
+        &[
+            ("authorization", &auth_hdr),
+            ("x-forwarded-user", "alice@example.com"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(trusted_user.status, 200);
+    assert!(trusted_user.body().contains("content=\"alice\""));
+    tsrv.shutdown().await;
 }

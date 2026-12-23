@@ -4,7 +4,9 @@
     :scope {
       position: fixed;
       inset: auto;
+      z-index: calc(var(--imp-z-sheet) + 1);
       margin: 0;
+      pointer-events: auto;
       display: flex;
       flex-direction: column;
       gap: var(--imp-space-0h);
@@ -44,6 +46,7 @@
     :scope[data-state='open'] {
       opacity: 1;
       transform: scale(1);
+      pointer-events: auto;
     }
 
     .imp-menu-item {
@@ -106,7 +109,6 @@
     .imp-menu-item:disabled {
       opacity: 0.46;
       cursor: not-allowed;
-      pointer-events: none;
     }
 
     .imp-menu-mark {

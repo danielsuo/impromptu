@@ -1836,3 +1836,47 @@ async fn default_rbac_owner_checks_issuer_drop_principal_forms_and_config_parity
     assert!(dis_rbac.config.elevation_lead_roles.is_empty());
     assert!(dis_rbac.config.elevation_self_serve_groups.is_empty());
 }
+
+#[test]
+fn elevations_explicit_self_serve_overrides_lead_roles_and_supports_nested_types() {
+    let def = ElevationsConfig::default();
+    assert_eq!(def.self_serve, None);
+    assert!(def.can_self_serve(Some("lead")));
+    assert!(!def.can_self_serve(Some("cos")));
+    assert!(!def.can_self_serve(Some("cos/workflow-auditor")));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let opt_in = tmp.path().join("cos_elev.toml");
+    std::fs::write(
+        &opt_in,
+        "[plugins.elevations]\nself_serve = true\nself_serve_groups = [\"kanban_writes\"]\n",
+    )
+    .unwrap();
+    let cos_cfg = ElevationsConfig::from_config_path(Some(&opt_in)).unwrap();
+    assert_eq!(cos_cfg.self_serve, Some(true));
+    assert!(cos_cfg.can_self_serve(Some("cos")));
+    assert!(cos_cfg.can_self_serve(Some("cos/workflow-auditor")));
+
+    let opt_out = tmp.path().join("no_self_serve.toml");
+    std::fs::write(
+        &opt_out,
+        "[plugins.elevations]\nself_serve = false\nself_serve_groups = [\"kanban_writes\"]\n",
+    )
+    .unwrap();
+    let off_cfg = ElevationsConfig::from_config_path(Some(&opt_out)).unwrap();
+    assert!(!off_cfg.can_self_serve(Some("lead")));
+    let off_rbac = Rbac::from_config_path(Some(&opt_out)).unwrap();
+    assert!(off_rbac.config.elevation_lead_roles.is_empty());
+    assert!(off_rbac.config.elevation_self_serve_groups.is_empty());
+
+    let nested_path = tmp.path().join("nested_lead_roles.toml");
+    std::fs::write(
+        &nested_path,
+        "[plugins.elevations]\nlead_roles = [\"cos\", \"cos/workflow-auditor\"]\n",
+    )
+    .unwrap();
+    let nested_cfg = ElevationsConfig::from_config_path(Some(&nested_path)).unwrap();
+    assert!(nested_cfg.can_self_serve(Some("cos")));
+    assert!(nested_cfg.can_self_serve(Some("cos/workflow-auditor")));
+    assert!(!nested_cfg.can_self_serve(Some("lead")));
+}

@@ -147,7 +147,7 @@ fn classify_repl_line_preserves_slash_commands_and_handles_repl_builtins() {
     assert_eq!(classify_repl_line("/compose draft prompt"), ReplLineAction::Edit("draft prompt".into()));
     assert_eq!(classify_repl_line("/term"), ReplLineAction::Term(None));
     assert_eq!(classify_repl_line("/term ls -la"), ReplLineAction::Term(Some("ls -la".into())));
-    for pass in ["/undo", "/context", "/compact focus auth", "/btw why?"] {
+    for pass in ["/undo", "/context", "/compact focus auth"] {
         assert_eq!(classify_repl_line(pass), ReplLineAction::Submit(pass.to_string()));
     }
 }

@@ -2,12 +2,18 @@
 // @generated
 // workbench.omnibox — Deterministic Omni/Thread targeting, per-target drafts, @ & / providers, and durable FIFO outbox.
 import { mintClientOpId } from '@imp/core/dispatch.js';
-import { attachFloating } from '@imp/core/floating.js';
+import { attachFloating, resolveSafeWorkRect } from '@imp/core/floating.js';
+import { announce, isEditableElement } from '@imp/core/focus.js';
+import { tierDurationMs } from '@imp/core/motion.js';
 import { batch, computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import { defineBadge } from '@imp/components/badge.js';
 import { defineIcon, hasIcon } from '@imp/components/icon.js';
-import { bindOmniboxHost, defineOmnibox, hidePopoverSafe, isImeComposing, prefersEnterNewline, resolveEnterKeyAction, showPopoverSafe, } from '@imp/components/omnibox.js';
+import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers.js';
+import { bindOmniboxHost, defineOmnibox, findPageSearch, hidePopoverSafe, isImeComposing, prefersEnterNewline, resolveEnterKeyAction, shouldSuppressAutoFocus, showPopoverSafe, } from '@imp/components/omnibox.js';
+import { buildPageSearchTagItems, normalizeApplicableSearchQuery, parsePageSearchQuery, scoreOmniboxCandidate, scorePageSearchCandidate, } from '@imp/components/omnibox_helpers.js';
 import { toast } from '@imp/components/toast.js';
+import { SECRET_REGION_SELECTOR } from './feedback.js';
+import { ACTION_BLOB_UPLOAD, ACTION_REPLY_SEND, BLOB_ID_RE, FEEDBACK_DRAFT_KEY, draftsChannelName, } from './offline_cache.js';
 /** Typed error surfaced when listing, attaching, or uploading from an attachment source fails. */
 export class AttachmentSourceError extends Error {
     status;
@@ -148,7 +154,7 @@ export function stripCodeSpans(text) {
     return out.join('');
 }
 const MENTION_BOUNDARY_RE = /^[\s([{:;,>"'!?]$/;
-const MENTION_BODY_RE = /^([a-zA-Z0-9][a-zA-Z0-9_:-]{0,63})/;
+const MENTION_BODY_RE = /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,95})/;
 /** Extracts deduplicated `@id` / `@role:<name>` mentions outside fenced and inline code. */
 export function extractMentions(text) {
     const clean = stripCodeSpans(text);
@@ -162,7 +168,11 @@ export function extractMentions(text) {
         const m = MENTION_BODY_RE.exec(clean.slice(i + 1));
         if (!m?.[1])
             continue;
-        const raw = m[1].replace(/[:-]+$/, '');
+        if (clean[i + 1 + m[1].length] === '@') {
+            i += m[1].length;
+            continue;
+        }
+        const raw = m[1].replace(/[.:-]+$/, '');
         if (!raw || (raw.includes(':') && !raw.toLowerCase().startsWith('role:')))
             continue;
         if (raw.toLowerCase() === 'role:' || raw.toLowerCase() === 'role')
@@ -196,6 +206,13 @@ export function normalizeMentionPrincipal(rawId, kindHint) {
         return role ? { kind: 'role', id: role, token: `role:${role}` } : null;
     }
     return { kind: 'agent', id: s, token: s };
+}
+/** Returns the canonical `@<handle> ` omnibox prefill for a routable agent detail param, or `''`. */
+export function resolveAgentMentionPrefill(rawAgent) {
+    const norm = normalizeMentionPrincipal(rawAgent);
+    if (!norm || norm.kind !== 'agent' || norm.token.includes(':') || /^(?:system|store)$/i.test(norm.token))
+        return '';
+    return extractMentions(`@${norm.token}`)[0] === norm.token ? `@${norm.token} ` : '';
 }
 function hasSpecificMentionStatus(c) {
     const st = c.status?.trim().toLowerCase() ?? '';
@@ -397,92 +414,10 @@ export function mergeRestoredDraft(existing, body, attachments, nowMs = Date.now
         updatedMs: nowMs,
     });
 }
-const IDB_NAME = 'impromptu-workbench-v1';
-const IDB_STORE = 'kv';
-const IDB_DRAFTS_KEY = 'workbench.drafts';
-const IDB_OUTBOX_KEY = 'workbench.outbox';
-const DRAFT_CHANNEL = 'impromptu.workbench.drafts';
-let sharedWorkbenchDb = null;
-let idbWriteTail = Promise.resolve();
-function openWorkbenchDb() {
-    if (typeof indexedDB === 'undefined')
-        return Promise.resolve(null);
-    if (sharedWorkbenchDb)
-        return sharedWorkbenchDb;
-    sharedWorkbenchDb = new Promise((resolve) => {
-        try {
-            const req = indexedDB.open(IDB_NAME, 1);
-            req.onupgradeneeded = () => {
-                const db = req.result;
-                if (!db.objectStoreNames.contains(IDB_STORE))
-                    db.createObjectStore(IDB_STORE);
-            };
-            req.onsuccess = () => {
-                const db = req.result;
-                db.onversionchange = () => {
-                    db.close();
-                    sharedWorkbenchDb = null;
-                };
-                db.onclose = () => {
-                    sharedWorkbenchDb = null;
-                };
-                resolve(db);
-            };
-            req.onerror = () => { sharedWorkbenchDb = null; resolve(null); };
-            req.onblocked = () => { sharedWorkbenchDb = null; resolve(null); };
-        }
-        catch {
-            sharedWorkbenchDb = null;
-            resolve(null);
-        }
-    });
-    return sharedWorkbenchDb;
-}
-async function idbGet(key) {
-    await idbWriteTail;
-    const db = await openWorkbenchDb();
-    if (!db)
-        return null;
-    return new Promise((resolve) => {
-        try {
-            const tx = db.transaction(IDB_STORE, 'readonly');
-            const req = tx.objectStore(IDB_STORE).get(key);
-            req.onsuccess = () => resolve(req.result ?? null);
-            req.onerror = () => resolve(null);
-        }
-        catch {
-            sharedWorkbenchDb = null;
-            resolve(null);
-        }
-    });
-}
-function idbPut(key, value) {
-    const writeOne = async () => {
-        const db = await openWorkbenchDb();
-        if (!db)
-            return;
-        await new Promise((resolve) => {
-            try {
-                const tx = db.transaction(IDB_STORE, 'readwrite');
-                tx.objectStore(IDB_STORE).put(value, key);
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => resolve();
-                tx.onabort = () => resolve();
-            }
-            catch {
-                sharedWorkbenchDb = null;
-                resolve();
-            }
-        });
-    };
-    idbWriteTail = idbWriteTail.then(writeOne, writeOne);
-}
-function normalizeOutboxRecord(raw) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+function normalizeReplyPayload(clientOpId, raw, createdMs, status, error) {
+    if (!clientOpId || !raw || typeof raw !== 'object' || Array.isArray(raw))
         return null;
     const r = raw;
-    if (typeof r['clientOpId'] !== 'string' || r['clientOpId'].length === 0)
-        return null;
     if (typeof r['body'] !== 'string')
         return null;
     const rawTarget = r['target'];
@@ -501,60 +436,107 @@ function normalizeOutboxRecord(raw) {
     else {
         return null;
     }
-    if (!Array.isArray(r['mentions']) || !r['mentions'].every((m) => typeof m === 'string')) {
-        return null;
-    }
-    if (!Array.isArray(r['attachments']))
-        return null;
+    const mentions = Array.isArray(r['mentions']) ? r['mentions'].filter((m) => typeof m === 'string') : [];
     const attachments = [];
-    for (const a of r['attachments']) {
-        if (!a || typeof a !== 'object' || Array.isArray(a))
-            return null;
-        const ar = a;
-        if (typeof ar['blobId'] !== 'string' ||
-            typeof ar['name'] !== 'string' ||
-            typeof ar['mime'] !== 'string' ||
-            typeof ar['size'] !== 'number' ||
-            !Number.isFinite(ar['size'])) {
-            return null;
+    if (Array.isArray(r['attachments'])) {
+        for (const a of r['attachments']) {
+            if (!a || typeof a !== 'object' || Array.isArray(a))
+                continue;
+            const ar = a;
+            if (typeof ar['blobId'] !== 'string' || !ar['blobId'] || typeof ar['name'] !== 'string')
+                continue;
+            attachments.push(Object.freeze({
+                blobId: ar['blobId'],
+                name: ar['name'],
+                mime: typeof ar['mime'] === 'string' ? ar['mime'] : 'application/octet-stream',
+                size: typeof ar['size'] === 'number' && Number.isFinite(ar['size']) ? Math.max(0, ar['size']) : 0,
+            }));
         }
-        attachments.push(Object.freeze({
-            blobId: ar['blobId'],
-            name: ar['name'],
-            mime: ar['mime'],
-            size: ar['size'],
-        }));
     }
-    const createdMs = typeof r['createdMs'] === 'number' && Number.isFinite(r['createdMs']) ? r['createdMs'] : 0;
-    const status = r['status'] === 'failed' ? 'failed' : 'queued';
-    const error = typeof r['error'] === 'string' ? r['error'] : undefined;
     return Object.freeze({
-        clientOpId: r['clientOpId'],
+        clientOpId,
         target,
         body: r['body'],
-        mentions: Object.freeze([...r['mentions']]),
+        mentions: Object.freeze(mentions),
         attachments: Object.freeze(attachments),
         createdMs,
         status,
         ...(error !== undefined ? { error } : {}),
     });
 }
-/** Browser IndexedDB + BroadcastChannel draft persistence (zero `localStorage`, survives `F5` reload). */
-export function createBrowserDraftPersistence() {
+/** Projects a unified `reply.send` `OutboxEntry` into a fallback-feed `OutboxRecord` (null once `acked`). */
+export function outboxEntryToReplyRecord(entry) {
+    if (entry.action?.kind !== ACTION_REPLY_SEND || entry.status === 'acked')
+        return null;
+    const status = entry.status === 'inflight'
+        ? 'sending'
+        : (entry.status === 'failed' || entry.status === 'conflict' || entry.status === 'unknown' ? 'failed' : 'queued');
+    return normalizeReplyPayload(entry.clientOpId, entry.action.payload, entry.createdAt, status, entry.error?.message);
+}
+export function projectReplyOutbox(entries) {
+    const out = [];
+    for (const entry of entries) {
+        const rec = outboxEntryToReplyRecord(entry);
+        if (rec)
+            out.push(rec);
+    }
+    return Object.freeze(out);
+}
+/** Partitioned `imp-ui-v2` `drafts` store + scoped `BroadcastChannel` persistence (specs/offline.md §3, §5.2). */
+export function createBrowserDraftPersistence(opts = {}) {
     let cache = Object.freeze({});
-    const chan = typeof BroadcastChannel === 'function' ? new BroadcastChannel(DRAFT_CHANNEL) : null;
+    let hydrated = false;
+    let writeTail = Promise.resolve();
+    const store = opts.cache ?? null;
+    const ready = opts.ready ? opts.ready.catch(() => undefined) : Promise.resolve();
+    const chanName = draftsChannelName(opts.instanceId, opts.principalHash, opts.storeId);
+    const chan = opts.channelFactory !== undefined
+        ? (opts.channelFactory ? opts.channelFactory(chanName) : null)
+        : (typeof BroadcastChannel === 'function' ? new BroadcastChannel(chanName) : null);
     return {
         loadSync: () => cache,
         save(map) {
+            const prevKeys = Object.keys(cache);
             cache = map;
-            idbPut(IDB_DRAFTS_KEY, map);
+            if (!store)
+                return;
+            const snap = Object.create(null);
+            for (const [k, v] of Object.entries(map)) {
+                if (k === FEEDBACK_DRAFT_KEY)
+                    continue;
+                snap[k] = v;
+            }
+            const removed = prevKeys.filter((k) => k !== FEEDBACK_DRAFT_KEY && !Object.hasOwn(snap, k));
+            const writeOne = async () => {
+                await ready;
+                let payload = snap;
+                if (!hydrated) {
+                    const existing = await store.listDrafts().catch(() => null);
+                    if (existing) {
+                        payload = Object.create(null);
+                        for (const [k, v] of Object.entries(existing)) {
+                            if (k !== FEEDBACK_DRAFT_KEY && !removed.includes(k))
+                                payload[k] = v;
+                        }
+                        for (const [k, v] of Object.entries(snap))
+                            payload[k] = v;
+                    }
+                }
+                await store.replaceDrafts(payload, { preserveKeys: [FEEDBACK_DRAFT_KEY] }).catch(() => undefined);
+            };
+            writeTail = writeTail.then(writeOne, writeOne);
         },
         async loadAsync() {
-            const raw = await idbGet(IDB_DRAFTS_KEY);
-            if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+            await ready;
+            await writeTail;
+            if (!store)
                 return null;
-            const out = {};
+            const raw = await store.listDrafts();
+            hydrated = true;
+            const out = Object.create(null);
             for (const [k, v] of Object.entries(raw)) {
+                if (k === FEEDBACK_DRAFT_KEY)
+                    continue;
                 const d = normalizeDraft(v);
                 if (d)
                     out[k] = d;
@@ -576,7 +558,7 @@ export function createBrowserDraftPersistence() {
                 if (!data || typeof data !== 'object' || Array.isArray(data))
                     return;
                 const rec = data;
-                if (typeof rec['key'] !== 'string')
+                if (typeof rec['key'] !== 'string' || rec['key'] === FEEDBACK_DRAFT_KEY)
                     return;
                 const draft = rec['draft'] === null ? null : normalizeDraft(rec['draft']);
                 fn(rec['key'], draft);
@@ -589,30 +571,6 @@ export function createBrowserDraftPersistence() {
                 }
                 catch { /* ignore */ }
             };
-        },
-    };
-}
-/** Browser IndexedDB outbox persistence (zero `localStorage`, FIFO-durable across offline & `F5`). */
-export function createBrowserOutboxPersistence() {
-    let cache = Object.freeze([]);
-    return {
-        loadSync: () => cache,
-        save(records) {
-            cache = records;
-            idbPut(IDB_OUTBOX_KEY, [...records]);
-        },
-        async loadAsync() {
-            const raw = await idbGet(IDB_OUTBOX_KEY);
-            if (!Array.isArray(raw))
-                return null;
-            const valid = [];
-            for (const item of raw) {
-                const rec = normalizeOutboxRecord(item);
-                if (rec)
-                    valid.push(rec);
-            }
-            cache = Object.freeze(valid);
-            return cache;
         },
     };
 }
@@ -740,169 +698,276 @@ export function createDraftStore(persistence, opts = {}) {
         },
     };
 }
-export function createMessageOutbox(opts) {
-    const now = opts.now ?? Date.now;
-    const retryMs = Math.max(150, opts.retryMs ?? 1500);
-    const initial = opts.persistence.loadSync().map((r) => r.status === 'sending' ? Object.freeze({ ...r, status: 'queued' }) : Object.freeze({ ...r }));
-    const items = signal(Object.freeze(initial));
-    const offline = signal(false);
-    const queuedCount = computed(() => items.value.filter((r) => r.status !== 'failed').length);
-    let drainTail = Promise.resolve();
-    let retryTimer;
-    let disposed = false;
-    let flushing = false;
-    let explicitOffline = false;
-    let retryAttempt = 0;
-    const maxRetryMs = Math.max(retryMs, 30_000);
-    const persist = (next) => {
-        const frozen = Object.freeze([...next]);
-        items.value = frozen;
-        opts.persistence.save(frozen);
-    };
-    const armRetry = () => {
-        if (disposed || explicitOffline || retryTimer !== undefined)
-            return;
-        if (!items.peek().some((r) => r.status === 'queued'))
-            return;
-        const delay = Math.min(maxRetryMs, retryMs * (2 ** Math.min(retryAttempt, 8)));
-        retryAttempt = Math.min(retryAttempt + 1, 8);
-        retryTimer = setTimeout(() => {
-            retryTimer = undefined;
-            if (!explicitOffline)
-                void drain();
-        }, delay);
-    };
-    const drain = () => {
-        const run = async () => {
-            if (disposed || flushing || explicitOffline)
-                return;
-            flushing = true;
-            try {
-                while (!disposed && !explicitOffline) {
-                    const cur = items.peek();
-                    const head = cur.find((r) => r.status === 'queued');
-                    if (!head)
-                        break;
-                    persist(cur.map((r) => (r.clientOpId === head.clientOpId ? Object.freeze({ ...r, status: 'sending' }) : r)));
-                    let res;
-                    try {
-                        res = await opts.commit(head);
-                    }
-                    catch (err) {
-                        res = {
-                            ok: false,
-                            retryable: true,
-                            status: 0,
-                            message: err instanceof Error ? err.message : 'Network error',
-                        };
-                    }
-                    if (disposed)
-                        break;
-                    if (res.ok) {
-                        retryAttempt = 0;
-                        if (!explicitOffline)
-                            offline.value = false;
-                        persist(items.peek().filter((r) => r.clientOpId !== head.clientOpId));
-                        opts.onCommitted?.(head, res.messageId);
-                        continue;
-                    }
-                    if (res.retryable) {
-                        offline.value = true;
-                        persist(items.peek().map((r) => r.clientOpId === head.clientOpId ? Object.freeze({ ...r, status: 'queued', error: res.message }) : r));
-                        armRetry();
-                        break;
-                    }
-                    retryAttempt = 0;
-                    const failed = Object.freeze({ ...head, status: 'failed', error: res.message });
-                    persist(items.peek().map((r) => (r.clientOpId === head.clientOpId ? failed : r)));
-                    opts.onFailed?.(failed);
-                }
+export const draftBlobPinRef = (draftKey) => `draft:${draftKey}`;
+function isUnackedBlobUploadFor(entry, blobId) {
+    if (entry.action?.kind !== ACTION_BLOB_UPLOAD || entry.status === 'acked')
+        return false;
+    return entry.action.payload['blobId'] === blobId || (entry.blobRefs?.includes(blobId) ?? false);
+}
+/** Finds unacked `blob.upload` op IDs and matching pinned blob IDs for `blobIds`. */
+export function findPendingBlobUploads(outbox, blobIds) {
+    const want = new Set(blobIds.filter((id) => BLOB_ID_RE.test(id)));
+    if (want.size === 0)
+        return { opIds: [], blobRefs: [] };
+    const opIds = new Set();
+    const blobRefs = new Set();
+    for (const entry of outbox) {
+        if (entry.action?.kind !== ACTION_BLOB_UPLOAD || entry.status === 'acked')
+            continue;
+        for (const id of want) {
+            if (isUnackedBlobUploadFor(entry, id)) {
+                opIds.add(entry.clientOpId);
+                blobRefs.add(id);
             }
-            finally {
-                flushing = false;
-            }
-        };
-        const next = drainTail.then(run, run);
-        drainTail = next;
-        return next;
-    };
-    if (opts.persistence.loadAsync) {
-        void opts.persistence.loadAsync().then((loaded) => {
-            if (disposed || !loaded?.length)
-                return;
-            const cur = items.peek();
-            const have = new Set(cur.map((r) => r.clientOpId));
-            const extra = loaded
-                .filter((r) => !have.has(r.clientOpId))
-                .map((r) => Object.freeze({ ...r, status: r.status === 'failed' ? 'failed' : 'queued' }));
-            if (extra.length) {
-                persist([...extra, ...cur].sort((a, b) => a.createdMs - b.createdMs));
-                if (!explicitOffline)
-                    void drain();
-            }
-        }, () => { });
+        }
     }
-    if (initial.some((r) => r.status === 'queued')) {
-        queueMicrotask(() => { if (!explicitOffline)
-            void drain(); });
+    return { opIds: [...opIds], blobRefs: [...blobRefs] };
+}
+/** Ensures a single active `blob.upload` outbox entry exists for a staged attachment. */
+export async function ensureBlobUploadOp(state, att) {
+    const existing = state.outbox.peek().find((e) => (e.status === 'queued' || e.status === 'inflight') && isUnackedBlobUploadFor(e, att.blobId));
+    if (existing)
+        return existing;
+    return state.enqueue({
+        clientOpId: mintClientOpId(),
+        door: 'two-way',
+        ops: [],
+        action: {
+            kind: ACTION_BLOB_UPLOAD,
+            payload: {
+                blobId: att.blobId,
+                filename: att.name,
+                mime: att.mime,
+                size: att.size,
+            },
+        },
+        blobRefs: [att.blobId],
+        mergePolicy: 'additive',
+        quiet: true,
+        label: `Upload ${att.name}`.slice(0, 60),
+    });
+}
+/** Stages a device file in `blobs[sha256]` pinned to `draft:<draftKey>` and enqueues `blob.upload`. */
+export async function stageDraftAttachment(opts) {
+    const pinRef = draftBlobPinRef(opts.draftKey);
+    const filename = opts.file.name || 'attachment';
+    const rec = await opts.cache.stageBlob(opts.file, {
+        pinRef,
+        filename,
+        mime: opts.file.type || 'application/octet-stream',
+        maxBytes: opts.maxBytes ?? MAX_ATTACHMENT_BYTES,
+    });
+    const att = Object.freeze({
+        blobId: rec.id,
+        name: rec.filename,
+        mime: rec.mime,
+        size: rec.size,
+    });
+    try {
+        await ensureBlobUploadOp(opts.state, att);
     }
-    return {
-        items,
-        queuedCount,
-        offline,
-        async enqueue(input) {
-            const rec = Object.freeze({
-                clientOpId: input.clientOpId ?? mintClientOpId(now()),
-                target: input.target,
+    catch (err) {
+        await opts.cache.releaseBlobPin(rec.id, pinRef).catch(() => undefined);
+        throw err;
+    }
+    return att;
+}
+/** Re-enqueues `blob.upload` for any still-staged draft attachment lacking an active upload op before send. */
+export async function prepareStagedAttachmentsForSend(state, cache, attachments) {
+    for (const att of attachments) {
+        if (!BLOB_ID_RE.test(att.blobId))
+            continue;
+        const rec = await cache.getBlob(att.blobId);
+        if (rec?.state === 'staged') {
+            await ensureBlobUploadOp(state, att);
+        }
+    }
+}
+/** Drops `draft:<draftKey>` pins after a message send has transferred pins to `op:<clientOpId>`. */
+export async function releaseDraftAttachmentPins(cache, drafts, draftKey, attachments) {
+    const pinRef = draftBlobPinRef(draftKey);
+    const stillHeld = new Set(drafts.get(draftKey).attachments.map((a) => a.blobId));
+    for (const att of attachments) {
+        if (!BLOB_ID_RE.test(att.blobId) || stillHeld.has(att.blobId))
+            continue;
+        await cache.releaseBlobPin(att.blobId, pinRef).catch(() => undefined);
+    }
+}
+/** Drops `draft:<draftKey>` on chip removal and cancels an orphaned unsent `blob.upload` (deleting staged bytes). */
+export async function removeStagedDraftAttachment(state, cache, drafts, draftKey, blobId) {
+    if (!BLOB_ID_RE.test(blobId))
+        return;
+    await cache.releaseBlobPin(blobId, draftBlobPinRef(draftKey)).catch(() => undefined);
+    const snap = drafts.snapshot();
+    for (const d of Object.values(snap)) {
+        if (d.attachments.some((a) => a.blobId === blobId))
+            return;
+    }
+    const rec = await cache.getBlob(blobId).catch(() => null);
+    if (rec && rec.pinRefs.some((p) => p.startsWith('draft:')))
+        return;
+    for (const entry of state.outbox.peek()) {
+        if (entry.status === 'queued' && entry.attempts === 0 && isUnackedBlobUploadFor(entry, blobId)) {
+            await state.cancelQueued(entry.clientOpId).catch(() => undefined);
+        }
+    }
+}
+export function isRetryableUploadError(err) {
+    if (!err || typeof err !== 'object')
+        return false;
+    const rec = err;
+    if (rec.name === 'AbortError')
+        return false;
+    if (typeof rec.status === 'number') {
+        return rec.status === 0 || rec.status === 408 || rec.status === 429 || rec.status >= 500;
+    }
+    if (err instanceof TypeError)
+        return true;
+    const msg = typeof rec.message === 'string' ? rec.message : '';
+    return /network|failed to fetch|offline|load failed/i.test(msg);
+}
+/** Outbox executor for content-addressed `blob.upload` actions (verifies `res.id === sha256`). */
+export function createBlobUploadExecutor(opts) {
+    return async (entry, ctx) => {
+        const p = entry.action?.payload;
+        const blobId = typeof p?.['blobId'] === 'string' ? p['blobId'] : (entry.blobRefs?.[0] ?? '');
+        if (!BLOB_ID_RE.test(blobId)) {
+            return { ok: false, kind: 'validation', message: 'Invalid staged blob id.' };
+        }
+        const rec = await ctx.getBlob(blobId);
+        if (!rec) {
+            return { ok: false, kind: 'validation', message: 'Staged attachment missing from local storage.' };
+        }
+        const filename = typeof p?.['filename'] === 'string' && p['filename'] ? p['filename'] : (rec.filename || 'attachment');
+        const mime = typeof p?.['mime'] === 'string' && p['mime'] ? p['mime'] : (rec.mime || 'application/octet-stream');
+        const file = new File([rec.data], filename, { type: mime });
+        try {
+            const uploaded = await opts.uploadBlob(file);
+            if (uploaded.blobId !== blobId) {
+                return { ok: false, kind: 'validation', message: `Uploaded blob digest mismatch (expected ${blobId}).` };
+            }
+            return { ok: true, headSeq: opts.getLastSeq(), clientOpId: entry.clientOpId };
+        }
+        catch (err) {
+            const meta = (err && typeof err === 'object' ? err : {});
+            const status = typeof meta.status === 'number' ? meta.status : undefined;
+            const retryAfterMs = typeof meta.retryAfterMs === 'number' ? meta.retryAfterMs : undefined;
+            const message = err instanceof Error ? err.message : String(err);
+            if (status === 401)
+                return { ok: false, kind: 'auth_required', message, sent: true };
+            if (status === 403)
+                return { ok: false, kind: 'permission', message };
+            if (ctx.signal.aborted || isRetryableUploadError(err)) {
+                return {
+                    ok: false,
+                    kind: status && status >= 500 ? 'backend' : 'network',
+                    message,
+                    sent: true,
+                    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+                };
+            }
+            return { ok: false, kind: 'validation', message };
+        }
+    };
+}
+/** Enqueues a fallback `reply.send` action onto the unified `ui/core` outbox (when `swarm` is disabled). */
+export async function enqueueReplySend(state, input) {
+    const clientOpId = input.clientOpId?.trim() || mintClientOpId();
+    const outbox = state.outbox.peek();
+    const { opIds, blobRefs } = findPendingBlobUploads(outbox, input.attachments.map((a) => a.blobId));
+    const deps = new Set(opIds);
+    const replyTo = input.target.kind === 'thread' ? input.target.threadId.trim() : '';
+    const normCh = (input.channel ?? '').trim().toLowerCase().replace(/^channel:/, '').replace(/^#/, '');
+    for (const e of outbox) {
+        if (e.clientOpId === clientOpId || e.status === 'acked')
+            continue;
+        if (replyTo) {
+            if (e.clientOpId === replyTo || `msg-${e.clientOpId}` === replyTo)
+                deps.add(e.clientOpId);
+            else if (e.ops.some((op) => 'PutNode' in op && op.PutNode.id === replyTo))
+                deps.add(e.clientOpId);
+        }
+        if (normCh && normCh !== 'main' && e.action?.kind === 'channel.create') {
+            const name = typeof e.action.payload['name'] === 'string' ? e.action.payload['name'].trim().toLowerCase() : '';
+            if (name === normCh)
+                deps.add(e.clientOpId);
+        }
+    }
+    const targetJson = input.target.kind === 'thread'
+        ? { kind: 'thread', threadId: input.target.threadId, shortId: input.target.shortId }
+        : { kind: 'omni' };
+    const attJson = input.attachments.map((a) => ({
+        blobId: a.blobId,
+        name: a.name,
+        mime: a.mime,
+        size: a.size,
+    }));
+    return state.enqueue({
+        clientOpId,
+        door: 'two-way',
+        ops: [],
+        ...(deps.size > 0 ? { dependsOn: [...deps] } : {}),
+        ...(blobRefs.length > 0 ? { blobRefs } : {}),
+        mergePolicy: 'additive',
+        action: {
+            kind: ACTION_REPLY_SEND,
+            payload: {
+                target: targetJson,
                 body: input.body,
-                mentions: Object.freeze([...input.mentions]),
-                attachments: Object.freeze([...input.attachments]),
-                createdMs: now(),
-                status: 'queued',
-            });
-            persist([...items.peek(), rec]);
-            if (!explicitOffline && !offline.peek())
-                void drain();
-            else if (!explicitOffline)
-                armRetry();
-            return rec;
+                mentions: [...input.mentions],
+                attachments: attJson,
+                ...(normCh && normCh !== 'main' ? { channel: normCh } : {}),
+            },
         },
-        async flush() {
-            if (retryTimer !== undefined) {
-                clearTimeout(retryTimer);
-                retryTimer = undefined;
-            }
-            if (explicitOffline)
-                return;
-            retryAttempt = 0;
-            await drain();
-        },
-        setOffline(next) {
-            explicitOffline = next;
-            offline.value = next;
-            if (next) {
-                if (retryTimer !== undefined) {
-                    clearTimeout(retryTimer);
-                    retryTimer = undefined;
-                }
-            }
-            else {
-                retryAttempt = 0;
-                void this.flush();
-            }
-        },
-        dismissFailed(clientOpId) {
-            const hit = items.peek().find((r) => r.clientOpId === clientOpId) ?? null;
-            if (hit)
-                persist(items.peek().filter((r) => r.clientOpId !== clientOpId));
-            return hit;
-        },
-        dispose() {
-            disposed = true;
-            if (retryTimer !== undefined)
-                clearTimeout(retryTimer);
-            retryTimer = undefined;
-        },
+        label: input.body.trim().slice(0, 60) || 'Message',
+    });
+}
+/** Outbox executor for fallback `reply.send` actions (`POST /api/reply`). */
+export function createReplySendExecutor(opts) {
+    return async (entry) => {
+        const rec = normalizeReplyPayload(entry.clientOpId, entry.action?.payload, entry.createdAt, 'sending');
+        if (!rec)
+            return { ok: false, kind: 'validation', message: 'Invalid reply.send payload.' };
+        let res;
+        try {
+            res = await opts.commit(rec);
+        }
+        catch (err) {
+            return {
+                ok: false,
+                kind: 'network',
+                message: err instanceof Error ? err.message : 'Network error',
+                sent: true,
+            };
+        }
+        if (res.ok) {
+            opts.onCommitted?.(rec, res.messageId);
+            return {
+                ok: true,
+                headSeq: typeof res.seq === 'number' && Number.isSafeInteger(res.seq) ? res.seq : opts.getLastSeq(),
+                clientOpId: entry.clientOpId,
+                ...(res.deduped !== undefined ? { deduped: res.deduped } : {}),
+            };
+        }
+        if (res.status === 401)
+            return { ok: false, kind: 'auth_required', message: res.message, sent: true };
+        if (res.code === 'E_OP_UNKNOWN')
+            return { ok: false, kind: 'unknown', code: res.code, message: res.message, sent: true };
+        if (res.retryable) {
+            return {
+                ok: false,
+                kind: res.status === 0 ? 'network' : 'backend',
+                message: res.message,
+                sent: true,
+                ...(res.code ? { code: res.code } : {}),
+                ...(res.retryAfterMs !== undefined ? { retryAfterMs: res.retryAfterMs } : {}),
+            };
+        }
+        const kind = res.status === 403
+            ? 'permission'
+            : (res.code === 'E_IDEMPOTENCY_MISMATCH' ? 'idempotency' : 'validation');
+        opts.onFailed?.(Object.freeze({ ...rec, status: 'failed', error: res.message }));
+        return { ok: false, kind, message: res.message, ...(res.code ? { code: res.code } : {}) };
     };
 }
 export function mountWorkbenchOmnibox(hostEl, opts) {
@@ -950,6 +1015,8 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
     let attachments = [];
     let savedSel = [0, 0];
     let preSlashText = null;
+    let activePrefill = '';
+    let lastContextPrefill = '';
     let syncingTarget = false;
     const aliasMap = new Map();
     for (const a of opts.slashAliases)
@@ -1002,9 +1069,11 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             rm.setAttribute('aria-label', `Remove ${att.name}`);
             rm.textContent = '\u00d7';
             rm.addEventListener('click', () => {
+                const key = activeKey;
                 attachments = attachments.filter((x) => x.blobId !== att.blobId);
                 renderAttachments();
                 saveCurrentDraft();
+                opts.onRemoveAttachment?.(att, key);
             });
             chip.append(rm);
             filesEl.append(chip);
@@ -1038,6 +1107,30 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             return preSlashText ?? '';
         return val;
     };
+    const desiredPrefill = () => opts.contextPrefill?.peek() ?? '';
+    const isUntouchedPrefill = (text = box.value) => activePrefill.length > 0 && text === activePrefill && attachments.length === 0;
+    const setPrefillValue = (prefill) => {
+        activePrefill = prefill;
+        preSlashText = null;
+        savedSel = [prefill.length, prefill.length];
+        if (box.value !== prefill)
+            box.value = prefill;
+        wrap.dataset['commandMode'] = 'false';
+        setHint('');
+    };
+    const syncContextPrefill = (nextPrefill, force = false) => {
+        if (!force && nextPrefill === lastContextPrefill)
+            return;
+        lastContextPrefill = nextPrefill;
+        if (attachments.length === 0 && (box.value.length === 0 || isUntouchedPrefill())) {
+            setPrefillValue(nextPrefill);
+        }
+        else {
+            if (activePrefill && preSlashText === activePrefill)
+                preSlashText = '';
+            activePrefill = '';
+        }
+    };
     const saveCurrentDraft = () => {
         const inp = box.inputElement;
         const text = currentProseText();
@@ -1045,7 +1138,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         const selStart = transient ? savedSel[0] : (inp?.selectionStart ?? text.length);
         const selEnd = transient ? savedSel[1] : (inp?.selectionEnd ?? selStart);
         savedSel = [selStart, selEnd];
-        if (text.length === 0 && attachments.length === 0) {
+        if ((text.length === 0 && attachments.length === 0) || isUntouchedPrefill(text)) {
             opts.drafts.clear(activeKey);
             return;
         }
@@ -1061,6 +1154,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         const d = opts.drafts.get(key);
         syncingTarget = true;
         try {
+            activePrefill = '';
             preSlashText = null;
             attachments = [...d.attachments];
             savedSel = [d.selectionStart, d.selectionEnd];
@@ -1317,7 +1411,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                 : [slashProvider, ...wrappedExtra, mentionProvider];
         });
     };
-    const applyTargetUi = (t) => {
+    const applyTargetUi = (t, nextPrefill) => {
         const key = targetKey(t);
         const changed = key !== activeKey;
         if (changed) {
@@ -1336,18 +1430,23 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         }
         if (changed)
             loadDraftForKey(key);
+        syncContextPrefill(nextPrefill, changed);
     };
-    // Initial synchronous 0-RTT draft restore.
-    applyTargetUi(target.peek());
+    // Initial synchronous 0-RTT draft restore + contextual prefill.
     loadDraftForKey(activeKey);
+    applyTargetUi(target.peek(), desiredPrefill());
     const stopTarget = effect(() => {
         const t = target.value;
-        untrack(() => applyTargetUi(t));
+        const prefill = opts.contextPrefill?.value ?? '';
+        untrack(() => applyTargetUi(t, prefill));
     });
     const stopProviders = effect(syncProviders);
     const stopQueue = effect(() => {
-        const n = opts.outbox.queuedCount.value;
-        const isOff = opts.outbox.offline.value;
+        const sync = opts.state.sync.value;
+        const n = typeof sync.visiblePendingCount === 'number'
+            ? sync.visiblePendingCount
+            : opts.state.outbox.value.filter((e) => (e.status === 'queued' || e.status === 'inflight') && !e.quiet).length;
+        const isOff = (opts.offline?.value ?? false) || sync.phase === 'offline';
         if (n > 0 && isOff) {
             queueBadge.textContent = `Offline \u00b7 ${n} queued`;
             queueBadge.hidden = false;
@@ -1369,11 +1468,13 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         const val = box.value;
         if (isTransientCommand(val)) {
             if (preSlashText === null)
-                preSlashText = opts.drafts.get(activeKey).text;
+                preSlashText = opts.drafts.get(activeKey).text || activePrefill;
             wrap.dataset['commandMode'] = 'true';
             setHint('');
             return;
         }
+        if (val !== activePrefill)
+            activePrefill = '';
         preSlashText = null;
         wrap.dataset['commandMode'] = 'false';
         setHint('');
@@ -1428,6 +1529,16 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                 savedSel = [inp.selectionStart ?? 0, inp.selectionEnd ?? 0];
             }
         }, { signal: opts.signal });
+        let focusFromPointer = false;
+        inp.addEventListener('pointerdown', () => { focusFromPointer = true; }, { passive: true, signal: opts.signal });
+        inp.addEventListener('pointercancel', () => { focusFromPointer = false; }, { signal: opts.signal });
+        inp.addEventListener('blur', () => { focusFromPointer = false; }, { signal: opts.signal });
+        inp.addEventListener('focus', () => {
+            const byPointer = focusFromPointer;
+            focusFromPointer = false;
+            if (!byPointer && isUntouchedPrefill())
+                inp.setSelectionRange(box.value.length, box.value.length);
+        }, { signal: opts.signal });
         let inpComposing = false;
         inp.addEventListener('compositionstart', () => { inpComposing = true; }, { signal: opts.signal });
         inp.addEventListener('compositionend', () => { inpComposing = false; }, { signal: opts.signal });
@@ -1466,7 +1577,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                     continue;
                 }
                 try {
-                    const uploaded = await opts.uploadAttachment(file);
+                    const uploaded = await opts.uploadAttachment(file, originKey);
                     if (opts.signal.aborted)
                         return;
                     appendAttachment(uploaded, originKey);
@@ -1505,6 +1616,8 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         const key = targetKey(restoreTarget);
         const merged = mergeRestoredDraft(opts.drafts.get(key), body, atts);
         opts.drafts.set(key, merged);
+        if (atts.length > 0)
+            opts.onRestoreAttachments?.(atts, key);
         if (key === activeKey)
             loadDraftForKey(key);
     };
@@ -1515,7 +1628,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         sendBtn,
         sources: opts.attachmentSources,
         client: opts.attachmentClient,
-        uploadFallback: opts.uploadAttachment,
+        uploadFallback: (file) => opts.uploadAttachment(file, activeKey),
         getOriginKey: () => activeKey,
         onAttach: (att, originKey) => appendAttachment(att, originKey),
         onAfterAttach: () => {
@@ -1564,6 +1677,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             attachments = [];
             savedSel = [0, 0];
             preSlashText = null;
+            activePrefill = '';
             opts.drafts.clear(curKey);
         });
         renderAttachments();
@@ -1580,13 +1694,16 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                 document: doc,
             });
         };
-        void opts.dispatcher
-            .dispatch('swarm.message.send', {
+        const sendDispatch = () => opts.dispatcher.dispatch('swarm.message.send', {
             body,
             mentions: [...mentions],
             attachments: sentAttachments,
             ...(curTarget.kind === 'thread' ? { replyTo: curTarget.threadId } : {}),
-        }, { source: 'omnibox', target: box })
+        }, { source: 'omnibox', target: box });
+        const dispatched = sentAttachments.length > 0 && opts.onPrepareSendAttachments
+            ? opts.onPrepareSendAttachments(sentAttachments, curKey).then(sendDispatch)
+            : sendDispatch();
+        void dispatched
             .then((res) => {
             if (!res.ok) {
                 onDispatchFailure(res.message);
@@ -1595,13 +1712,19 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             const val = res.value;
             if (typeof val === 'object' && val !== null && val['status'] === 'failed') {
                 onDispatchFailure('message rejected');
+                return;
             }
+            if (sentAttachments.length > 0)
+                opts.onSentAttachments?.(sentAttachments, curKey);
         })
             .catch((err) => {
             onDispatchFailure(err instanceof Error ? err.message : String(err));
         });
         if (opts.view.peek() !== 'chat') {
-            const label = curTarget.kind === 'thread' ? 'Sent to Thread' : 'Sent to Chat';
+            const queuedNow = opts.offline?.peek() === true;
+            const label = queuedNow
+                ? (curTarget.kind === 'thread' ? 'Queued for Thread' : 'Queued for Chat')
+                : (curTarget.kind === 'thread' ? 'Sent to Thread' : 'Sent to Chat');
             toast({
                 title: label,
                 tone: 'neutral',
@@ -1615,6 +1738,14 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         }
         // Dismiss soft keyboard cleanly after send (no deferred refocus).
         box.inputElement?.blur();
+        if (desiredPrefill()) {
+            // Re-apply after <imp-omnibox>'s synchronous post-submit clear without refocusing.
+            queueMicrotask(() => {
+                if (!opts.signal.aborted && activeKey === curKey && !box.value && isDraftEmpty(opts.drafts.get(curKey))) {
+                    syncContextPrefill(desiredPrefill(), true);
+                }
+            });
+        }
         return true;
     };
     box.addEventListener('imp-action', (ev) => {
@@ -1630,10 +1761,11 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
     void opts.drafts
         .hydrateAsync(() => {
         const inp = box.inputElement;
-        return inp && doc.activeElement === inp && box.value.length > 0 ? activeKey : null;
+        return inp && doc.activeElement === inp && box.value.length > 0 && !isUntouchedPrefill() ? activeKey : null;
     })
         .then(() => {
-        if (!opts.signal.aborted && box.value.length === 0 && attachments.length === 0) {
+        if (!opts.signal.aborted && (box.value.length === 0 || isUntouchedPrefill())
+            && attachments.length === 0 && !isDraftEmpty(opts.drafts.get(activeKey))) {
             loadDraftForKey(activeKey);
         }
     });
@@ -1659,9 +1791,17 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             const clean = handle.trim().replace(/^@+/, '');
             if (!clean)
                 return;
+            const token = `@${clean} `;
+            if (isUntouchedPrefill() && activePrefill.toLowerCase() === token.toLowerCase()) {
+                savedSel = [box.value.length, box.value.length];
+                box.openAndFocus();
+                box.inputElement?.setSelectionRange(savedSel[0], savedSel[1]);
+                return;
+            }
             const cur = currentProseText();
             const prefix = cur.length > 0 && !/\s$/.test(cur) ? `${cur} ` : cur;
-            const next = `${prefix}@${clean} `;
+            const next = `${prefix}${token}`;
+            activePrefill = '';
             preSlashText = null;
             box.value = next;
             savedSel = [next.length, next.length];
@@ -1681,6 +1821,8 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         syncRemoteDraft(key) {
             const inp = box.inputElement;
             if (key === activeKey && !(inp && doc.activeElement === inp)) {
+                if (isUntouchedPrefill() && isDraftEmpty(opts.drafts.get(activeKey)))
+                    return;
                 loadDraftForKey(activeKey);
             }
         },
@@ -1906,6 +2048,7 @@ function mountAttachmentPicker(opts) {
     listEl.className = 'imp-wb-attach-list';
     listEl.dataset['part'] = 'attach-list';
     listEl.setAttribute('role', 'listbox');
+    attachKeyboardScrollAnchor(listEl, { signal: rootSignal });
     const footerEl = doc.createElement('div');
     footerEl.className = 'imp-wb-attach-footer';
     footerEl.hidden = true;
@@ -2551,6 +2694,8 @@ function mountAttachmentPicker(opts) {
         const t = ev.target;
         if (t && (pickerEl.contains(t) || attachBtn.contains(t)))
             return;
+        if (t instanceof Element && t.closest('[data-imp-preserve-overlays]'))
+            return;
         close(false);
     }, { capture: true, signal: rootSignal });
     const stopEffect = effect(() => {
@@ -2600,4 +2745,1558 @@ function mountAttachmentPicker(opts) {
         pickerEl.remove();
     }, { once: true });
     return { close };
+}
+/** DOM id of the lazily mounted page-scoped `<imp-omnibox mode="search">` overlay. */
+export const PAGE_SEARCH_OMNIBOX_ID = 'imp-wb-page-search';
+/** Attribute applied briefly to the on-page element revealed by a page-search jump. */
+export const PAGE_SEARCH_HIGHLIGHT_ATTR = 'data-imp-search-highlight';
+const PAGE_SEARCH_HIGHLIGHT_MS = 2200;
+const PAGE_SEARCH_MAX_INDEX_ITEMS = 500;
+const PAGE_SEARCH_EXCLUDED_TAGS = new Set([
+    'DIALOG', 'IMP-DIALOG', 'IMP-DRAWER', 'IMP-SHEET', 'IMP-POPOVER', 'IMP-MENU', 'IMP-TOOLTIP',
+    'IMP-FILTER-BOX', 'IMP-OMNIBOX', 'IMP-COMPOSER', 'IMP-STATE-CARD', 'IMP-SKELETON',
+    'TEMPLATE', 'SCRIPT', 'STYLE', 'NOSCRIPT',
+]);
+const PAGE_SEARCH_SKIP_TEXT_TAGS = new Set([
+    ...PAGE_SEARCH_EXCLUDED_TAGS, 'IMP-ICON', 'SVG', 'FORM', 'INPUT', 'TEXTAREA', 'SELECT', 'IMP-INPUT', 'IMP-TEXTAREA',
+]);
+const PAGE_SEARCH_BLOCK_TAGS = new Set([
+    'DIV', 'P', 'LI', 'UL', 'OL', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+    'TD', 'TH', 'TR', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'BLOCKQUOTE', 'PRE', 'BR',
+    'DT', 'DD', 'SUMMARY', 'BUTTON', 'IMP-BUTTON',
+]);
+const PAGE_SEARCH_DATA_ID_RE = /^data-(?:id|key|state|.*-id)$/;
+const PAGE_SEARCH_MAX_WIDTH_PX = 576;
+const PAGE_SEARCH_SCROLL_PAD_PX = 12;
+const PAGE_SEARCH_MAX_SCROLL_SETTLES = 4;
+const PAGE_SEARCH_SCROLL_IDLE_MS = 160;
+const PAGE_SEARCH_SCROLLEND_FALLBACK_MS = 400;
+const PAGE_SEARCH_USER_SCROLL_KEYS = new Set([
+    'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ',
+]);
+const activeHighlights = new WeakMap();
+const activeReveals = new WeakMap();
+const cssEsc = (raw) => typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(raw)
+    : raw.replace(/["\\]/g, '\\$&');
+const collapseWs = (raw) => raw.replace(/\s+/g, ' ').trim();
+const truncateText = (raw, max) => raw.length <= max ? raw : `${raw.slice(0, Math.max(1, max - 1)).trimEnd()}\u2026`;
+const isObjRecord = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+const readStr = (rec, key) => {
+    const v = rec[key];
+    return typeof v === 'string' ? v.trim() : '';
+};
+const isElementNode = (n) => Boolean(n && n.nodeType === 1);
+const isDisabledEl = (el) => Boolean(el.disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true');
+const matchesSecret = (el) => typeof el.matches === 'function' ? el.matches(SECRET_REGION_SELECTOR) : false;
+function findCollapsedDisclosureToggle(panel, scope) {
+    const id = panel.id?.trim();
+    if (!id || !scope || typeof scope.querySelector !== 'function')
+        return null;
+    const btn = scope.querySelector(`[aria-controls="${cssEsc(id)}"][aria-expanded="false"]`);
+    return btn && !isDisabledEl(btn) ? btn : null;
+}
+function isCollapsedDisclosurePanel(el, scope) {
+    const parent = el.parentElement;
+    if (parent && parent.tagName === 'IMP-SECTION' && el.getAttribute('data-part') === 'panel' && !isDisabledEl(parent)) {
+        return true;
+    }
+    return findCollapsedDisclosureToggle(el, scope) !== null;
+}
+function isExcludedFromPageSearch(el, root) {
+    for (let cur = el; cur && cur !== root; cur = cur.parentElement) {
+        if (PAGE_SEARCH_EXCLUDED_TAGS.has(cur.tagName))
+            return true;
+        if (cur.hasAttribute('popover') || cur.getAttribute('aria-hidden') === 'true')
+            return true;
+        if (matchesSecret(cur))
+            return true;
+        if (cur.hidden || cur.hasAttribute('hidden')) {
+            if (!isCollapsedDisclosurePanel(cur, root))
+                return true;
+        }
+    }
+    return false;
+}
+function isClosedDisclosureEl(el) {
+    if (el.tagName === 'DETAILS')
+        return !el.open && !el.hasAttribute('open');
+    if (el.tagName === 'IMP-SECTION') {
+        return !isDisabledEl(el) && !el.open && !el.hasAttribute('open');
+    }
+    return Boolean(el.hidden || el.hasAttribute('hidden'));
+}
+function openDisclosureEl(el, scope) {
+    if (!isClosedDisclosureEl(el))
+        return false;
+    if (el.tagName === 'DETAILS') {
+        el.open = true;
+        if (!el.hasAttribute('open'))
+            el.setAttribute('open', '');
+        return true;
+    }
+    if (el.tagName === 'IMP-SECTION') {
+        const sec = el;
+        if (typeof sec.toggle === 'function')
+            sec.toggle(true);
+        else {
+            sec.open = true;
+            if (!sec.hasAttribute('open'))
+                sec.setAttribute('open', '');
+        }
+        return true;
+    }
+    const toggle = findCollapsedDisclosureToggle(el, scope);
+    if (!toggle)
+        return false;
+    toggle.click();
+    return true;
+}
+/** Expands collapsed `<details>`, `<imp-section>`, and `aria-controls` disclosures enclosing `target` (outer-to-inner). */
+export function expandAncestorDisclosures(target, boundary) {
+    const chain = [];
+    for (let cur = target.parentElement; cur && cur !== boundary; cur = cur.parentElement) {
+        chain.push(cur);
+    }
+    const scope = boundary ?? target.ownerDocument;
+    let expanded = false;
+    for (let i = chain.length - 1; i >= 0; i--) {
+        if (openDisclosureEl(chain[i], scope))
+            expanded = true;
+    }
+    return expanded;
+}
+function expandMatchingChildDisclosures(target, query) {
+    const tokens = query?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+    if (tokens.length === 0 || typeof target.querySelectorAll !== 'function')
+        return false;
+    let expanded = false;
+    for (const el of Array.from(target.querySelectorAll('details, imp-section, [hidden][id]'))) {
+        if (!isClosedDisclosureEl(el))
+            continue;
+        if (matchesSecret(el) || el.closest?.(SECRET_REGION_SELECTOR) || el.querySelector?.(SECRET_REGION_SELECTOR))
+            continue;
+        const text = (el.textContent ?? '').toLowerCase();
+        if (!tokens.some((tok) => text.includes(tok)))
+            continue;
+        if (openDisclosureEl(el, target))
+            expanded = true;
+    }
+    return expanded;
+}
+function findScrollAncestor(target, boundary) {
+    const win = target.ownerDocument?.defaultView;
+    for (let cur = target.parentElement; cur; cur = cur.parentElement) {
+        if (cur.scrollHeight > cur.clientHeight + 1 && cur.clientHeight > 0) {
+            const oy = win?.getComputedStyle?.(cur)?.overflowY ?? '';
+            if (oy === 'auto' || oy === 'scroll' || oy === 'overlay')
+                return cur;
+        }
+        if (boundary && cur === boundary)
+            break;
+    }
+    return null;
+}
+function scrollTargetWithClearance(target, boundary, behavior, onlyIfClipped = false, skipIfTargetTop = null) {
+    const doc = target.ownerDocument;
+    const win = doc?.defaultView;
+    const sc = findScrollAncestor(target, boundary);
+    if (!sc || typeof sc.getBoundingClientRect !== 'function' || typeof target.getBoundingClientRect !== 'function') {
+        if (!onlyIfClipped)
+            target.scrollIntoView?.({ block: 'center', behavior });
+        return { sc: null, moved: false, nextTop: null };
+    }
+    const safe = resolveSafeWorkRect(target);
+    const scRect = sc.getBoundingClientRect();
+    let topEdge = Math.max(scRect.top, safe.height > 0 ? safe.top : 0);
+    const botEdge = Math.min(scRect.bottom, safe.height > 0 ? safe.bottom : (win?.innerHeight ?? scRect.bottom));
+    for (const child of Array.from(sc.children)) {
+        const ch = child;
+        if (ch.hidden || ch.contains(target))
+            continue;
+        const cs = win?.getComputedStyle?.(ch);
+        if (cs?.position !== 'sticky')
+            continue;
+        const topPx = Number.parseFloat(cs.top);
+        if (Number.isFinite(topPx) && topPx <= 16) {
+            const hr = ch.getBoundingClientRect();
+            if (hr.height > 0)
+                topEdge = Math.max(topEdge, scRect.top + Math.max(0, topPx) + hr.height);
+        }
+    }
+    const visTop = topEdge + PAGE_SEARCH_SCROLL_PAD_PX;
+    const visBot = botEdge - PAGE_SEARCH_SCROLL_PAD_PX;
+    const tr = target.getBoundingClientRect();
+    if (onlyIfClipped && tr.top >= visTop - 1 && (tr.bottom <= visBot + 1 || tr.height >= visBot - visTop)) {
+        return { sc, moved: false, nextTop: null };
+    }
+    const avail = Math.max(0, visBot - visTop);
+    const desiredTop = tr.height >= avail ? visTop : visTop + Math.min(48, (avail - tr.height) * 0.35);
+    const maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
+    const nextTop = Math.max(0, Math.min(maxScroll, sc.scrollTop + (tr.top - desiredTop)));
+    if (skipIfTargetTop !== null && Math.abs(nextTop - skipIfTargetTop) <= 1) {
+        return { sc, moved: false, nextTop: skipIfTargetTop };
+    }
+    if (Math.abs(nextTop - sc.scrollTop) > 1) {
+        if (typeof sc.scrollTo === 'function')
+            sc.scrollTo({ top: nextTop, behavior });
+        else
+            sc.scrollTop = nextTop;
+        return { sc, moved: true, nextTop };
+    }
+    return { sc, moved: false, nextTop: null };
+}
+function clearDocumentHighlight(doc, onlyEl) {
+    const prev = activeHighlights.get(doc);
+    if (!prev || (onlyEl && prev.el !== onlyEl))
+        return;
+    if (prev.timer !== null)
+        clearTimeout(prev.timer);
+    prev.el.removeAttribute(PAGE_SEARCH_HIGHLIGHT_ATTR);
+    activeHighlights.delete(doc);
+}
+/** Auto-expands enclosing disclosures, scrolls with chrome/sticky clearance, focuses, and highlights `target`. */
+export function revealPageSearchTarget(target, opts = {}) {
+    if (!target || !target.isConnected) {
+        if (opts.fallbackFocus?.isConnected)
+            opts.fallbackFocus.focus({ preventScroll: true });
+        return false;
+    }
+    const doc = target.ownerDocument;
+    const win = doc?.defaultView;
+    if (doc)
+        activeReveals.get(doc)?.abort();
+    const expandedAnc = expandAncestorDisclosures(target, opts.boundary);
+    const expandedChild = expandMatchingChildDisclosures(target, opts.query);
+    const expanded = expandedAnc || expandedChild;
+    const highlightMs = opts.highlightMs ?? PAGE_SEARCH_HIGHLIGHT_MS;
+    const armHighlight = () => {
+        if (!doc || opts.signal?.aborted)
+            return;
+        const prev = activeHighlights.get(doc);
+        if (prev && prev.el === target) {
+            if (prev.timer !== null)
+                clearTimeout(prev.timer);
+            if (!target.hasAttribute(PAGE_SEARCH_HIGHLIGHT_ATTR))
+                target.setAttribute(PAGE_SEARCH_HIGHLIGHT_ATTR, '');
+            prev.timer = highlightMs > 0 ? setTimeout(() => clearDocumentHighlight(doc, target), highlightMs) : null;
+            return;
+        }
+        clearDocumentHighlight(doc);
+        target.setAttribute(PAGE_SEARCH_HIGHLIGHT_ATTR, '');
+        activeHighlights.set(doc, {
+            el: target,
+            timer: highlightMs > 0 ? setTimeout(() => clearDocumentHighlight(doc, target), highlightMs) : null,
+        });
+    };
+    if (doc) {
+        armHighlight();
+        opts.signal?.addEventListener('abort', () => clearDocumentHighlight(doc, target), { once: true });
+    }
+    // Focus before measuring so any `content-visibility: auto` ancestor becomes relevant immediately.
+    const pref = opts.focusTarget;
+    const skipEdit = shouldSuppressAutoFocus(win);
+    let focusEl = target;
+    if (pref && pref.isConnected && !isDisabledEl(pref) && !(skipEdit && isEditableElement(pref))) {
+        focusEl = pref;
+    }
+    else if (!target.hasAttribute('tabindex') && target.tabIndex < 0) {
+        target.setAttribute('tabindex', '-1');
+        target.addEventListener('blur', () => {
+            if (target.getAttribute('tabindex') === '-1')
+                target.removeAttribute('tabindex');
+        }, { once: true });
+    }
+    focusEl.focus({ preventScroll: true });
+    const reduced = tierDurationMs('fast', doc?.documentElement) === 0;
+    const behavior = reduced ? 'auto' : 'smooth';
+    const initial = scrollTargetWithClearance(target, opts.boundary, behavior);
+    const hasRaf = Boolean(win && typeof win.requestAnimationFrame === 'function');
+    const sectionSettleMs = expanded && target.closest?.('imp-section')
+        ? tierDurationMs('normal', doc?.documentElement)
+        : 0;
+    const needsSmoothWatch = behavior === 'smooth' && initial.moved && initial.sc !== null;
+    const needsAutoSettle = behavior === 'auto' && initial.moved && initial.sc !== null && hasRaf;
+    const needsExpandRaf = expanded && hasRaf;
+    const needsSectionTimer = sectionSettleMs > 0;
+    if (!opts.signal?.aborted && (needsSmoothWatch || needsAutoSettle || needsExpandRaf || needsSectionTimer)) {
+        const revealAc = new AbortController();
+        const scrollAc = new AbortController();
+        if (doc)
+            activeReveals.set(doc, revealAc);
+        const onOuterAbort = () => revealAc.abort();
+        opts.signal?.addEventListener('abort', onOuterAbort, { once: true });
+        let idleTimer = null;
+        let sectionTimer = null;
+        let rafId = 0;
+        let expandRafId = 0;
+        let pendingScroll = false;
+        let pendingExpand = false;
+        let pendingSection = false;
+        let settles = 0;
+        let watchingSc = null;
+        let watchedScrollHeight = initial.sc?.scrollHeight ?? 0;
+        const clearIdle = () => {
+            if (idleTimer !== null) {
+                clearTimeout(idleTimer);
+                idleTimer = null;
+            }
+        };
+        const cancelSettleRaf = () => {
+            if (rafId && typeof win?.cancelAnimationFrame === 'function')
+                win.cancelAnimationFrame(rafId);
+            rafId = 0;
+        };
+        revealAc.signal.addEventListener('abort', () => {
+            clearIdle();
+            cancelSettleRaf();
+            if (expandRafId && typeof win?.cancelAnimationFrame === 'function')
+                win.cancelAnimationFrame(expandRafId);
+            expandRafId = 0;
+            if (sectionTimer !== null) {
+                clearTimeout(sectionTimer);
+                sectionTimer = null;
+            }
+            scrollAc.abort();
+            opts.signal?.removeEventListener('abort', onOuterAbort);
+            if (doc && activeReveals.get(doc) === revealAc)
+                activeReveals.delete(doc);
+        }, { once: true });
+        const maybeFinish = () => {
+            if (!pendingScroll && !pendingExpand && !pendingSection)
+                revealAc.abort();
+        };
+        const finishScroll = () => {
+            pendingScroll = false;
+            clearIdle();
+            cancelSettleRaf();
+            scrollAc.abort();
+            maybeFinish();
+        };
+        const bindUserCancel = (sc) => {
+            if (watchingSc === sc || typeof sc.addEventListener !== 'function')
+                return;
+            watchingSc = sc;
+            const cancel = () => revealAc.abort();
+            const passive = { passive: true, signal: revealAc.signal };
+            sc.addEventListener('wheel', cancel, passive);
+            sc.addEventListener('touchstart', cancel, passive);
+            sc.addEventListener('pointerdown', cancel, passive);
+            sc.addEventListener('keydown', (ev) => {
+                if (PAGE_SEARCH_USER_SCROLL_KEYS.has(ev.key))
+                    cancel();
+            }, passive);
+        };
+        const scheduleAfterPaint = (fn) => {
+            cancelSettleRaf();
+            if (!win || typeof win.requestAnimationFrame !== 'function')
+                return;
+            // Wait two frames so `content-visibility: auto` post-lifecycle proximity updates commit layout.
+            rafId = win.requestAnimationFrame(() => {
+                rafId = 0;
+                if (revealAc.signal.aborted)
+                    return;
+                rafId = win.requestAnimationFrame(() => {
+                    rafId = 0;
+                    if (!revealAc.signal.aborted)
+                        fn();
+                });
+            });
+        };
+        // Re-align once scrolling settles when `content-visibility: auto` siblings shift `scrollHeight` mid-scroll.
+        const settleScroll = () => {
+            clearIdle();
+            cancelSettleRaf();
+            if (revealAc.signal.aborted || !target.isConnected) {
+                revealAc.abort();
+                return;
+            }
+            if (settles >= PAGE_SEARCH_MAX_SCROLL_SETTLES) {
+                finishScroll();
+                return;
+            }
+            settles++;
+            const res = scrollTargetWithClearance(target, opts.boundary, 'auto', true);
+            const nextSh = res.sc?.scrollHeight ?? watchedScrollHeight;
+            const heightShifted = Math.abs(nextSh - watchedScrollHeight) > 1;
+            watchedScrollHeight = nextSh;
+            if (res.moved || heightShifted) {
+                if (res.moved)
+                    armHighlight();
+                if (settles < PAGE_SEARCH_MAX_SCROLL_SETTLES && hasRaf) {
+                    scrollAc.abort();
+                    scheduleAfterPaint(settleScroll);
+                    return;
+                }
+            }
+            armHighlight();
+            finishScroll();
+        };
+        const watchSmoothScroll = (sc) => {
+            if (pendingScroll || scrollAc.signal.aborted || typeof sc.addEventListener !== 'function')
+                return;
+            pendingScroll = true;
+            watchedScrollHeight = sc.scrollHeight;
+            bindUserCancel(sc);
+            const idleMs = 'onscrollend' in sc ? PAGE_SEARCH_SCROLLEND_FALLBACK_MS : PAGE_SEARCH_SCROLL_IDLE_MS;
+            const armIdle = () => {
+                clearIdle();
+                idleTimer = setTimeout(settleScroll, idleMs);
+            };
+            const opt = { passive: true, signal: scrollAc.signal };
+            sc.addEventListener('scrollend', settleScroll, opt);
+            sc.addEventListener('scroll', armIdle, opt);
+            if (hasRaf)
+                armIdle();
+        };
+        if (initial.sc)
+            bindUserCancel(initial.sc);
+        if (needsSmoothWatch && initial.sc) {
+            watchSmoothScroll(initial.sc);
+        }
+        else if (needsAutoSettle) {
+            pendingScroll = true;
+            scheduleAfterPaint(settleScroll);
+        }
+        if (needsExpandRaf && win) {
+            pendingExpand = true;
+            expandRafId = win.requestAnimationFrame(() => {
+                expandRafId = 0;
+                pendingExpand = false;
+                if (revealAc.signal.aborted || !target.isConnected) {
+                    revealAc.abort();
+                    return;
+                }
+                const res = scrollTargetWithClearance(target, opts.boundary, behavior, true, behavior === 'smooth' ? initial.nextTop : null);
+                if (res.moved && res.sc) {
+                    if (behavior === 'smooth')
+                        watchSmoothScroll(res.sc);
+                    else if (!pendingScroll) {
+                        pendingScroll = true;
+                        watchedScrollHeight = res.sc.scrollHeight;
+                        bindUserCancel(res.sc);
+                        scheduleAfterPaint(settleScroll);
+                    }
+                }
+                maybeFinish();
+            });
+        }
+        if (needsSectionTimer) {
+            pendingSection = true;
+            sectionTimer = setTimeout(() => {
+                sectionTimer = null;
+                pendingSection = false;
+                if (revealAc.signal.aborted || !target.isConnected) {
+                    revealAc.abort();
+                    return;
+                }
+                if (!pendingScroll) {
+                    const res = scrollTargetWithClearance(target, opts.boundary, 'auto', true);
+                    if (res.moved)
+                        armHighlight();
+                }
+                maybeFinish();
+            }, sectionSettleMs + 40);
+        }
+        maybeFinish();
+    }
+    if (opts.label && doc)
+        announce(`Jumped to ${opts.label}`, 'polite', doc);
+    return true;
+}
+function extractItemText(root, opts = {}) {
+    const segments = [];
+    const badges = [];
+    const selectValues = [];
+    let buf = '';
+    const flush = () => {
+        const clean = collapseWs(buf);
+        if (clean)
+            segments.push(clean);
+        buf = '';
+    };
+    const visit = (node) => {
+        if (node.nodeType === 3) {
+            buf += node.textContent ?? '';
+            return;
+        }
+        if (!isElementNode(node) || node === opts.skipEl)
+            return;
+        if (node !== root) {
+            const tag = node.tagName;
+            if (PAGE_SEARCH_SKIP_TEXT_TAGS.has(tag)) {
+                flush();
+                return;
+            }
+            if (node.hidden || node.hasAttribute('hidden') || node.hasAttribute('popover'))
+                return;
+            if (node.getAttribute('aria-hidden') === 'true' || matchesSecret(node))
+                return;
+            if (opts.skipSlots) {
+                const slot = node.getAttribute('data-slot');
+                if (slot === 'leading' || slot === 'trailing')
+                    return;
+            }
+            if (opts.skipButtons && (tag === 'BUTTON' || tag === 'IMP-BUTTON')) {
+                flush();
+                return;
+            }
+            if (tag === 'IMP-BADGE') {
+                flush();
+                const txt = collapseWs(node.textContent ?? '');
+                if (txt)
+                    badges.push(txt);
+                return;
+            }
+            if (tag === 'IMP-SELECT') {
+                flush();
+                const rawVal = node.value;
+                const val = typeof rawVal === 'string' ? rawVal.trim() : (node.getAttribute('value')?.trim() ?? '');
+                if (val) {
+                    selectValues.push(val);
+                    segments.push(val);
+                }
+                return;
+            }
+            const block = PAGE_SEARCH_BLOCK_TAGS.has(tag);
+            if (block)
+                flush();
+            for (const ch of Array.from(node.childNodes))
+                visit(ch);
+            if (block)
+                flush();
+            return;
+        }
+        for (const ch of Array.from(node.childNodes))
+            visit(ch);
+    };
+    visit(root);
+    flush();
+    return { segments, badges, selectValues };
+}
+function collectDataIdKeywords(el) {
+    const keywords = [];
+    let primaryId = el.id?.trim() ?? '';
+    if (primaryId)
+        keywords.push(primaryId);
+    for (const attr of Array.from(el.attributes ?? [])) {
+        if (!PAGE_SEARCH_DATA_ID_RE.test(attr.name))
+            continue;
+        const val = attr.value.trim();
+        if (!val)
+            continue;
+        keywords.push(val);
+        if (!primaryId && attr.name !== 'data-state')
+            primaryId = val;
+    }
+    return { primaryId, keywords };
+}
+function enclosingSectionLabel(el, root) {
+    for (let cur = el.parentElement; cur && cur !== root; cur = cur.parentElement) {
+        if (cur.tagName === 'DETAILS') {
+            const sum = cur.querySelector(':scope > summary');
+            const txt = collapseWs(sum?.textContent ?? '');
+            if (txt)
+                return txt;
+        }
+        else if (cur.tagName === 'IMP-SECTION') {
+            const txt = cur.getAttribute('title')?.trim() || collapseWs(cur.querySelector('[data-part="title"]')?.textContent ?? '');
+            if (txt)
+                return txt;
+        }
+        else if (cur.tagName === 'SECTION') {
+            const h = cur.querySelector(':scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > header :is(h1,h2,h3,h4), :scope > div > :is(h1,h2,h3,h4)');
+            const txt = collapseWs(h?.textContent ?? '') || cur.getAttribute('aria-label')?.trim() || '';
+            if (txt)
+                return txt;
+        }
+    }
+    return '';
+}
+function resolveVirtualKey(item, index, spec) {
+    if (typeof spec === 'function')
+        return String(spec(item, index));
+    if (isObjRecord(item)) {
+        const k = (typeof spec === 'string' ? item[spec] : undefined) ?? item['id'] ?? item['key'];
+        if (typeof k === 'string' && k)
+            return k;
+        if (typeof k === 'number' && Number.isFinite(k))
+            return String(k);
+    }
+    return String(index);
+}
+function uniqueStrings(list) {
+    const out = [];
+    const seen = new Set();
+    for (const raw of list) {
+        const s = raw.trim();
+        if (!s || seen.has(s))
+            continue;
+        seen.add(s);
+        out.push(s);
+    }
+    return out;
+}
+function buildRowSearchItem(rowEl, opts) {
+    const rowProps = rowEl;
+    const propTitle = rowEl.tagName === 'IMP-ROW' && typeof rowProps.title === 'string' ? collapseWs(rowProps.title) : '';
+    const propSub = rowEl.tagName === 'IMP-ROW' && typeof rowProps.subtitle === 'string' ? collapseWs(rowProps.subtitle) : '';
+    const text = extractItemText(rowEl, { skipSlots: true, skipButtons: true });
+    const label = truncateText(propTitle || text.segments[0] || '', 120);
+    if (!label)
+        return null;
+    const rest = propTitle
+        ? [propSub, ...text.segments.filter((s) => s !== propTitle && s !== propSub)].filter(Boolean)
+        : text.segments.slice(1);
+    const state = rowEl.getAttribute('data-state')?.trim() ?? '';
+    const badge = text.badges[0] || state || undefined;
+    const stateLow = state.toLowerCase();
+    const showState = Boolean(state)
+        && badge?.toLowerCase() !== stateLow
+        && !text.badges.some((b) => b.toLowerCase() === stateLow)
+        && !rest.some((s) => s.toLowerCase() === stateLow);
+    const descParts = [...text.badges.slice(1), ...(showState ? [state] : []), ...rest];
+    const description = descParts.length > 0 ? truncateText(descParts.join(' \u00b7 '), 200) : undefined;
+    const leadAria = rowEl.querySelector('[data-slot="leading"]')?.getAttribute('aria-label')?.trim() ?? '';
+    const { keywords: idKws } = collectDataIdKeywords(rowEl);
+    const keywords = uniqueStrings([
+        ...idKws,
+        ...text.badges,
+        ...text.selectValues,
+        ...(leadAria ? [leadAria] : []),
+        ...rest,
+        ...(opts.extraKeywords ?? []),
+    ]);
+    return {
+        id: opts.id,
+        label,
+        ...(description ? { description } : {}),
+        category: opts.category,
+        ...(badge ? { badge: truncateText(badge, 24) } : {}),
+        ...(opts.icon ? { icon: opts.icon } : {}),
+        ...(keywords.length > 0 ? { keywords } : {}),
+        onSelect: () => opts.onSelect(label),
+    };
+}
+/**
+ * Indexes strictly on-page entries inside an active view `root` (virtualized `<imp-list>`/`<imp-feed>`,
+ * semantic `<article>`/`<imp-row>`/`<imp-message>`/`tbody > tr` items including inside collapsed
+ * `<details>`/`<imp-section>`/`aria-controls` disclosures, and fallback section headings).
+ */
+export function collectPageSearchItems(root, opts = {}) {
+    const out = [];
+    const usedIds = new Set();
+    const allocId = (base) => {
+        let id = base;
+        let n = 2;
+        while (usedIds.has(id))
+            id = `${base}#${n++}`;
+        usedIds.add(id);
+        return id;
+    };
+    const fallbackCat = opts.defaultCategory?.trim() || 'On this page';
+    const icon = opts.defaultIcon && hasIcon(opts.defaultIcon) ? opts.defaultIcon : undefined;
+    const reveal = (el, label, focusTarget) => {
+        const query = opts.getQuery?.();
+        revealPageSearchTarget(el, {
+            boundary: root,
+            ...(focusTarget ? { focusTarget } : {}),
+            fallbackFocus: opts.getFallbackFocus?.() ?? null,
+            label,
+            ...(query ? { query } : {}),
+            ...(opts.signal ? { signal: opts.signal } : {}),
+        });
+    };
+    const virtualHosts = [];
+    // 1. Virtualized <imp-list> (covers mounted and off-screen items via renderItem + scrollToKey).
+    const lists = Array.from(root.querySelectorAll('imp-list'));
+    for (let li = 0; li < lists.length && out.length < PAGE_SEARCH_MAX_INDEX_ITEMS; li++) {
+        const list = lists[li];
+        if (isExcludedFromPageSearch(list, root))
+            continue;
+        virtualHosts.push(list);
+        const items = Array.isArray(list.items) ? list.items : [];
+        const category = list.getAttribute('aria-label')?.trim() || enclosingSectionLabel(list, root) || fallbackCat;
+        const mounted = new Map();
+        for (const row of Array.from(list.querySelectorAll(':scope > [data-key]'))) {
+            const k = row.getAttribute('data-key');
+            if (k)
+                mounted.set(k, row);
+        }
+        const jumpToKey = (key, label) => {
+            expandAncestorDisclosures(list, root);
+            list.scrollToKey?.(key, 'center');
+            const find = () => list.querySelector(`:scope > [data-key="${cssEsc(key)}"]`);
+            const hit = find();
+            if (hit)
+                reveal(hit, label);
+            else
+                queueMicrotask(() => reveal(find(), label));
+        };
+        for (let i = 0; i < items.length && out.length < PAGE_SEARCH_MAX_INDEX_ITEMS; i++) {
+            const raw = items[i];
+            const key = resolveVirtualKey(raw, i, list.itemKey);
+            const id = allocId(`list:${li}:${key}`);
+            let rowEl = mounted.get(key) ?? null;
+            if (!rowEl && isObjRecord(raw)) {
+                const directLabel = readStr(raw, 'title') || readStr(raw, 'label');
+                if (directLabel) {
+                    const desc = readStr(raw, 'subtitle') || readStr(raw, 'description');
+                    const badge = readStr(raw, 'trailing') || readStr(raw, 'meta') || readStr(raw, 'badge');
+                    out.push({
+                        id,
+                        label: truncateText(directLabel, 120),
+                        ...(desc ? { description: truncateText(desc, 200) } : {}),
+                        category,
+                        ...(badge ? { badge: truncateText(badge, 24) } : {}),
+                        ...(icon ? { icon } : {}),
+                        keywords: [key],
+                        onSelect: () => jumpToKey(key, directLabel),
+                    });
+                    continue;
+                }
+            }
+            if (!rowEl && typeof list.renderItem === 'function') {
+                try {
+                    rowEl = list.renderItem(raw, i, { key, selected: false, active: false, disabled: false });
+                }
+                catch {
+                    rowEl = null;
+                }
+            }
+            if (!rowEl)
+                continue;
+            const entry = buildRowSearchItem(rowEl, {
+                id,
+                category,
+                ...(icon ? { icon } : {}),
+                extraKeywords: [key],
+                onSelect: (label) => jumpToKey(key, label),
+            });
+            if (entry)
+                out.push(entry);
+        }
+    }
+    // 2. Virtualized <imp-feed> (covers mounted and off-screen entries; newest-first when pinned to bottom).
+    const feeds = Array.from(root.querySelectorAll('imp-feed'));
+    for (let fi = 0; fi < feeds.length && out.length < PAGE_SEARCH_MAX_INDEX_ITEMS; fi++) {
+        const feed = feeds[fi];
+        if (isExcludedFromPageSearch(feed, root))
+            continue;
+        virtualHosts.push(feed);
+        const items = Array.isArray(feed.items) ? feed.items : [];
+        const category = feed.getAttribute('aria-label')?.trim() || enclosingSectionLabel(feed, root) || fallbackCat;
+        const reverse = feed.pin !== 'none';
+        const jumpToFeedKey = (key, label) => {
+            expandAncestorDisclosures(feed, root);
+            feed.scrollToItem?.(key, { align: 'center', focus: false });
+            const find = () => {
+                const wrap = feed.querySelector(`[data-key="${cssEsc(key)}"]`);
+                return wrap?.querySelector('article, imp-message') ?? wrap;
+            };
+            const hit = find();
+            if (hit)
+                reveal(hit, label);
+            else
+                queueMicrotask(() => reveal(find(), label));
+        };
+        for (let step = 0; step < items.length && out.length < PAGE_SEARCH_MAX_INDEX_ITEMS; step++) {
+            const i = reverse ? items.length - 1 - step : step;
+            const raw = items[i];
+            const key = resolveVirtualKey(raw, i, feed.itemKey);
+            const rec = isObjRecord(raw) ? (isObjRecord(raw['message']) ? raw['message'] : raw) : null;
+            if (!rec)
+                continue;
+            let body = collapseWs(readStr(rec, 'body') || readStr(rec, 'text') || readStr(rec, 'title') || readStr(rec, 'label'));
+            let author = readStr(rec, 'author');
+            const kws = [key];
+            if (!body && Array.isArray(rec['messages']) && rec['messages'].length > 0) {
+                const parts = [];
+                for (const m of rec['messages'].slice(0, 6)) {
+                    if (!isObjRecord(m))
+                        continue;
+                    const mb = collapseWs(readStr(m, 'body') || readStr(m, 'text'));
+                    if (mb)
+                        parts.push(mb);
+                    if (!author)
+                        author = readStr(m, 'author');
+                }
+                if (parts.length > 0) {
+                    body = `${rec['messages'].length} updates: ${parts[0]}`;
+                    kws.push(parts.join(' ').slice(0, 1000));
+                }
+            }
+            const attNames = [];
+            if (Array.isArray(rec['attachments'])) {
+                for (const att of rec['attachments']) {
+                    if (!isObjRecord(att))
+                        continue;
+                    const name = collapseWs(readStr(att, 'name'));
+                    if (name) {
+                        attNames.push(name);
+                        kws.push(name);
+                    }
+                    const mime = readStr(att, 'mime');
+                    if (mime)
+                        kws.push(mime);
+                    const blobId = readStr(att, 'blobId');
+                    if (blobId)
+                        kws.push(blobId);
+                }
+            }
+            if (!body && attNames.length > 0)
+                body = attNames.join(', ');
+            if (!body)
+                continue;
+            const label = truncateText(body, 120);
+            const rc = typeof rec['replyCount'] === 'number' && rec['replyCount'] > 0
+                ? `${rec['replyCount']} ${rec['replyCount'] === 1 ? 'reply' : 'replies'}`
+                : '';
+            const desc = [author, rc, body.length > 120 ? truncateText(body, 280) : ''].filter(Boolean).join(' \u00b7 ');
+            for (const field of ['id', 'shortId', 'author']) {
+                const v = readStr(rec, field);
+                if (v)
+                    kws.push(v);
+            }
+            for (const arrField of ['tags', 'mentions', 'about', 'cites']) {
+                const arr = rec[arrField];
+                if (Array.isArray(arr)) {
+                    for (const v of arr)
+                        if (typeof v === 'string' && v.trim())
+                            kws.push(v.trim());
+                }
+            }
+            if (body.length > 120)
+                kws.push(body.slice(0, 1000));
+            out.push({
+                id: allocId(`feed:${fi}:${key}`),
+                label,
+                ...(desc ? { description: desc } : {}),
+                category,
+                ...(author ? { badge: truncateText(author, 24) } : {}),
+                ...(icon ? { icon } : {}),
+                keywords: uniqueStrings(kws),
+                onSelect: () => jumpToFeedKey(key, label),
+            });
+        }
+    }
+    // 3. Semantic DOM items (including inside collapsed <details>, <imp-section>, and aria-controls panels).
+    const itemSel = 'article, imp-row, imp-message, tbody > tr, [data-search-item]';
+    const candidates = Array.from(root.querySelectorAll(itemSel));
+    const accepted = [];
+    for (let ci = 0; ci < candidates.length && out.length < PAGE_SEARCH_MAX_INDEX_ITEMS; ci++) {
+        const el = candidates[ci];
+        if (virtualHosts.some((h) => h.contains(el)))
+            continue;
+        if (accepted.some((a) => a.contains(el)))
+            continue;
+        if (isExcludedFromPageSearch(el, root))
+            continue;
+        const category = enclosingSectionLabel(el, root) || fallbackCat;
+        const { primaryId, keywords: idKws } = collectDataIdKeywords(el);
+        const id = allocId(`item:${primaryId || ci}`);
+        if (el.tagName === 'IMP-ROW') {
+            const entry = buildRowSearchItem(el, {
+                id,
+                category,
+                ...(icon ? { icon } : {}),
+                onSelect: (label) => reveal(el, label),
+            });
+            if (entry) {
+                accepted.push(el);
+                out.push(entry);
+            }
+            continue;
+        }
+        let titleEl = null;
+        for (const t of Array.from(el.querySelectorAll('h1, h2, h3, h4, h5, h6, [data-part="title"], button, [role="button"], a[href]'))) {
+            if (t.hidden || t.hasAttribute('hidden') || t.getAttribute('aria-hidden') === 'true')
+                continue;
+            if (t.closest('form, imp-badge, imp-button, [popover]') || t.closest(SECRET_REGION_SELECTOR))
+                continue;
+            const hiddenAnc = t.closest('[hidden]');
+            if (hiddenAnc && el.contains(hiddenAnc))
+                continue;
+            if (collapseWs(t.textContent ?? '')) {
+                titleEl = t;
+                break;
+            }
+        }
+        const text = extractItemText(el, { skipEl: titleEl, skipButtons: true });
+        const rawTitle = titleEl ? collapseWs(titleEl.textContent ?? '') : (text.segments[0] ?? '');
+        const label = truncateText(rawTitle, 120);
+        if (!label)
+            continue;
+        const rest = titleEl ? text.segments : text.segments.slice(1);
+        const badge = text.badges[0];
+        const descParts = [...text.badges.slice(1), ...rest];
+        const description = descParts.length > 0 ? truncateText(descParts.join(' \u00b7 '), 200) : undefined;
+        const keywords = uniqueStrings([...idKws, ...text.badges, ...text.selectValues, ...rest]);
+        const focusEl = titleEl && (titleEl.tagName === 'BUTTON' || titleEl.tagName === 'A' || titleEl.tabIndex >= 0) ? titleEl : null;
+        accepted.push(el);
+        out.push({
+            id,
+            label,
+            ...(description ? { description } : {}),
+            category,
+            ...(badge ? { badge: truncateText(badge, 24) } : {}),
+            ...(icon ? { icon } : {}),
+            ...(keywords.length > 0 ? { keywords } : {}),
+            onSelect: () => reveal(el, label, focusEl),
+        });
+    }
+    // 4. Section-heading fallback for pages without structured row/card/feed items.
+    if (out.length === 0) {
+        const heads = Array.from(root.querySelectorAll('h1, h2, h3, h4, details > summary, imp-section'));
+        for (let hi = 0; hi < heads.length && out.length < PAGE_SEARCH_MAX_INDEX_ITEMS; hi++) {
+            const h = heads[hi];
+            if (virtualHosts.some((vh) => vh.contains(h)) || isExcludedFromPageSearch(h, root))
+                continue;
+            const label = truncateText(h.tagName === 'IMP-SECTION' ? (h.getAttribute('title')?.trim() ?? '') : collapseWs(h.textContent ?? ''), 120);
+            if (!label)
+                continue;
+            out.push({
+                id: allocId(`sec:${h.id || hi}`),
+                label,
+                category: enclosingSectionLabel(h, root) || fallbackCat,
+                ...(icon ? { icon } : {}),
+                onSelect: () => reveal(h, label),
+            });
+        }
+    }
+    return out;
+}
+/** Creates a single lazily mounted page-scoped search overlay reusing `<imp-omnibox mode="search">`. */
+export function createWorkbenchPageSearch(opts) {
+    const doc = opts.host.ownerDocument;
+    const win = doc.defaultView;
+    const openSig = signal(false);
+    const activeActionIdSig = signal(null);
+    let activeBox = null;
+    let activeRefresh = null;
+    let activeTeardown = null;
+    let activeTrigger = null;
+    let suppressedTrigger = null;
+    let suppressTimer = null;
+    const clearSuppress = () => {
+        if (suppressTimer !== null) {
+            clearTimeout(suppressTimer);
+            suppressTimer = null;
+        }
+        suppressedTrigger = null;
+    };
+    const close = (restoreFocus = true) => {
+        const box = activeBox;
+        if (!box)
+            return;
+        box.closeModal(restoreFocus);
+        activeTeardown?.(false);
+    };
+    const openFor = (req = {}) => {
+        if (opts.signal.aborted)
+            return;
+        if (activeBox)
+            close(false);
+        defineOmnibox();
+        defineIcon();
+        const sessionAc = new AbortController();
+        const trigger = req.trigger ?? null;
+        const actionId = req.actionId ?? 'search';
+        const filterBox = req.filterBox ?? null;
+        const scopeRoot = req.scopeRoot ?? null;
+        const anchor = req.anchor ?? null;
+        const syncTriggerAria = Boolean(req.syncTriggerAria && trigger);
+        const syncTriggerPressed = syncTriggerAria && trigger.hasAttribute('aria-pressed');
+        const prevTriggerControls = syncTriggerAria ? trigger.getAttribute('aria-controls') : null;
+        const getRoot = () => scopeRoot ?? opts.getViewRoot();
+        const meta = req.meta ?? opts.getViewMeta();
+        const viewRoot = getRoot();
+        const sourceSig = signal(findPageSearch(viewRoot));
+        let curSource = sourceSig.peek();
+        let lastQuery = '';
+        let frame = null;
+        let inp = null;
+        const scrim = doc.createElement('div');
+        scrim.className = 'imp-wb-page-search-scrim';
+        scrim.setAttribute('data-imp-scrim', '');
+        scrim.setAttribute('data-focus-live', 'scrim');
+        scrim.setAttribute('aria-hidden', 'true');
+        const box = doc.createElement('imp-omnibox');
+        box.id = PAGE_SEARCH_OMNIBOX_ID;
+        box.className = 'imp-wb-page-search';
+        box.mode = 'search';
+        box.dataset['widget'] = 'workbench.page-search';
+        box.dataset['searchView'] = meta.view;
+        const applySourceChrome = () => {
+            const label = curSource?.label ?? `Search ${meta.label}`;
+            box.setAttribute('aria-label', label);
+            frame?.setAttribute('aria-label', label);
+            inp?.setAttribute('aria-label', label);
+            box.placeholder = curSource?.placeholder ?? meta.placeholder;
+            if (curSource?.emptyText)
+                box.dataset['emptyText'] = curSource.emptyText;
+            else
+                delete box.dataset['emptyText'];
+        };
+        applySourceChrome();
+        let curItems = [];
+        let syncApplyBar = () => { };
+        const matchesItemText = (it, text) => scoreOmniboxCandidate(text, it, 0, 0, true) !== null;
+        const bindSourceItem = (it, boundary) => {
+            if (it.onSelect || !it.resolveTarget)
+                return it;
+            const resolve = it.resolveTarget;
+            return {
+                ...it,
+                onSelect: () => {
+                    const query = lastQuery;
+                    const finish = (el) => {
+                        if (opts.signal.aborted)
+                            return;
+                        revealPageSearchTarget(el, {
+                            boundary,
+                            fallbackFocus: trigger,
+                            label: it.label,
+                            ...(query ? { query } : {}),
+                            signal: opts.signal,
+                        });
+                    };
+                    const res = resolve();
+                    if (res && typeof res.then === 'function') {
+                        return res.then(finish);
+                    }
+                    finish(res);
+                    return undefined;
+                },
+            };
+        };
+        const buildProvider = () => {
+            const rootNow = getRoot();
+            curSource = findPageSearch(rootNow);
+            if (sourceSig.peek() !== curSource)
+                sourceSig.value = curSource;
+            const items = curSource
+                ? curSource.getItems().map((it) => bindSourceItem(it, rootNow))
+                : rootNow
+                    ? collectPageSearchItems(rootNow, {
+                        defaultCategory: meta.label,
+                        ...(meta.icon ? { defaultIcon: meta.icon } : {}),
+                        getFallbackFocus: () => trigger,
+                        getQuery: () => lastQuery,
+                        signal: opts.signal,
+                    })
+                    : [];
+            const declared = curSource?.getTags?.();
+            curItems = items;
+            return {
+                id: `workbench.page-search.${meta.view}`,
+                triggers: ['?'],
+                query: (ctx) => {
+                    const raw = ctx?.rawQuery ?? ctx?.query ?? '';
+                    lastQuery = ctx?.query ?? '';
+                    if (ctx)
+                        syncApplyBar(raw);
+                    if (!raw)
+                        return items;
+                    const caret = ctx?.caret ?? raw.length;
+                    const parsed = parsePageSearchQuery(raw, caret);
+                    if (parsed.tags.length > 0 || parsed.activeTag)
+                        lastQuery = parsed.text;
+                    const tagOpts = buildPageSearchTagItems(items, parsed, {
+                        ...(declared ? { declared } : {}),
+                        matchesText: matchesItemText,
+                    });
+                    return tagOpts.length > 0 ? [...tagOpts, ...items] : items;
+                },
+            };
+        };
+        box.providers = [buildProvider()];
+        opts.host.append(scrim, box);
+        frame = box.querySelector('[data-part="frame"]');
+        const bar = box.querySelector('[data-part="bar"]');
+        inp = box.querySelector('[data-part="input"]');
+        const popup = box.querySelector('[data-part="popup"]');
+        const list = box.querySelector('[data-part="list"]');
+        if (bar && inp) {
+            const lead = createIconEl(doc, 'search', 'sm');
+            lead.className = 'imp-wb-page-search-icon';
+            bar.insertBefore(lead, inp);
+        }
+        // Preserve page-local <imp-filter-box> active query, shortcut toggles, and Clear (hidden when absent/inactive).
+        let shortcutsEl = null;
+        let queryChip = null;
+        const chipMap = new Map();
+        let clearChip = null;
+        const readActiveQuery = () => {
+            const fromSrc = curSource?.getFilter?.();
+            if (typeof fromSrc === 'string')
+                return fromSrc.trim();
+            return typeof filterBox?.value === 'string' ? filterBox.value.trim() : '';
+        };
+        const clearPageFilters = (restoreFocus) => {
+            batch(() => {
+                if (curSource?.clearFilter) {
+                    curSource.clearFilter();
+                }
+                else if (filterBox) {
+                    filterBox.clear('button');
+                }
+                else if (curSource?.applyFilter) {
+                    curSource.applyFilter('');
+                }
+                close(restoreFocus);
+            });
+        };
+        const syncShortcuts = () => {
+            if (!popup || !list)
+                return;
+            const shortcuts = filterBox && Array.isArray(filterBox.shortcuts) ? filterBox.shortcuts : [];
+            const activeQuery = readActiveQuery();
+            const srcActive = Boolean(curSource?.filterActive?.peek() || activeQuery);
+            const isActive = Boolean(filterBox?.active) || srcActive;
+            if (shortcuts.length === 0 && !isActive) {
+                if (shortcutsEl)
+                    shortcutsEl.hidden = true;
+                return;
+            }
+            if (!shortcutsEl) {
+                shortcutsEl = doc.createElement('div');
+                shortcutsEl.className = 'imp-wb-page-search-shortcuts';
+                shortcutsEl.dataset['part'] = 'page-filters';
+                shortcutsEl.setAttribute('role', 'group');
+                shortcutsEl.setAttribute('aria-label', `${meta.label} filters`);
+                popup.insertBefore(shortcutsEl, list);
+            }
+            shortcutsEl.hidden = false;
+            const keep = new Set();
+            const ordered = [];
+            if (activeQuery && (curSource?.applyFilter || filterBox)) {
+                if (!queryChip) {
+                    const btn = doc.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'imp-wb-page-search-chip imp-wb-page-search-query';
+                    btn.dataset['part'] = 'page-filter-query';
+                    btn.dataset['action'] = 'clear-page-query';
+                    btn.setAttribute('data-active', '');
+                    const lbl = doc.createElement('span');
+                    lbl.className = 'imp-wb-page-search-query-label';
+                    btn.append(lbl, createIconEl(doc, 'x', 'sm'));
+                    btn.addEventListener('click', (ev) => {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        if (btn.disabled)
+                            return;
+                        if (curSource?.applyFilter)
+                            curSource.applyFilter('');
+                        else
+                            filterBox?.setQuery('');
+                        scheduleRefresh();
+                        box.inputElement?.focus({ preventScroll: true });
+                    }, { signal: sessionAc.signal });
+                    queryChip = { btn, label: lbl };
+                }
+                if (queryChip.label.textContent !== activeQuery)
+                    queryChip.label.textContent = activeQuery;
+                if (queryChip.btn.title !== activeQuery)
+                    queryChip.btn.title = activeQuery;
+                const aria = `Remove filter "${activeQuery}"`;
+                if (queryChip.btn.getAttribute('aria-label') !== aria)
+                    queryChip.btn.setAttribute('aria-label', aria);
+                queryChip.btn.disabled = Boolean(filterBox?.disabled);
+                ordered.push(queryChip.btn);
+            }
+            else if (queryChip?.btn.parentNode) {
+                queryChip.btn.remove();
+            }
+            for (const s of shortcuts) {
+                keep.add(s.id);
+                let entry = chipMap.get(s.id);
+                if (!entry) {
+                    const btn = doc.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'imp-wb-page-search-chip';
+                    btn.dataset['shortcutId'] = s.id;
+                    const lbl = doc.createElement('span');
+                    const cnt = doc.createElement('span');
+                    cnt.className = 'imp-wb-page-search-chip-count';
+                    btn.append(lbl, cnt);
+                    btn.addEventListener('click', (ev) => {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        if (btn.disabled || !filterBox)
+                            return;
+                        const restore = ev.detail === 0;
+                        filterBox.toggleShortcut(s.id);
+                        close(restore);
+                    }, { signal: sessionAc.signal });
+                    entry = { btn, label: lbl, count: cnt };
+                    chipMap.set(s.id, entry);
+                }
+                if (entry.label.textContent !== s.label)
+                    entry.label.textContent = s.label;
+                const hasCount = typeof s.count === 'number' && s.count > 0;
+                entry.count.hidden = !hasCount;
+                const wantCount = hasCount ? String(s.count) : '';
+                if (entry.count.textContent !== wantCount)
+                    entry.count.textContent = wantCount;
+                entry.btn.setAttribute('aria-pressed', String(s.active));
+                entry.btn.toggleAttribute('data-active', s.active);
+                entry.btn.disabled = Boolean(s.disabled);
+                ordered.push(entry.btn);
+            }
+            for (const [id, entry] of chipMap) {
+                if (!keep.has(id)) {
+                    entry.btn.remove();
+                    chipMap.delete(id);
+                }
+            }
+            if (isActive && (filterBox || curSource?.clearFilter || curSource?.applyFilter)) {
+                if (!clearChip) {
+                    clearChip = doc.createElement('button');
+                    clearChip.type = 'button';
+                    clearChip.className = 'imp-wb-page-search-chip imp-wb-page-search-clear';
+                    clearChip.dataset['action'] = 'clear-page-filters';
+                    clearChip.textContent = 'Clear';
+                    clearChip.addEventListener('click', (ev) => {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        if (clearChip?.disabled)
+                            return;
+                        clearPageFilters(ev.detail === 0);
+                    }, { signal: sessionAc.signal });
+                }
+                clearChip.disabled = Boolean(filterBox?.disabled);
+                ordered.push(clearChip);
+            }
+            else if (clearChip?.parentNode) {
+                clearChip.remove();
+            }
+            const changed = ordered.length !== shortcutsEl.children.length
+                || ordered.some((b, i) => shortcutsEl.children[i] !== b);
+            if (changed)
+                shortcutsEl.replaceChildren(...ordered);
+        };
+        // One-tap / Mod+Enter footer action to persist the current `#` tag/text query onto the active page.
+        let applyBtn = null;
+        let applyLabel = null;
+        let applyCount = null;
+        const readBoxValue = () => (typeof box.value === 'string' ? box.value : '');
+        const applyCurrentFilter = (restoreFocus) => {
+            const fn = curSource?.applyFilter;
+            if (!fn)
+                return false;
+            const norm = normalizeApplicableSearchQuery(readBoxValue());
+            if (!norm)
+                return false;
+            batch(() => {
+                fn(norm);
+                close(restoreFocus);
+            });
+            return true;
+        };
+        syncApplyBar = (rawOverride) => {
+            if (!popup)
+                return;
+            const fn = curSource?.applyFilter;
+            const norm = fn ? normalizeApplicableSearchQuery(rawOverride ?? readBoxValue()) : '';
+            const curFilter = fn ? normalizeApplicableSearchQuery(readActiveQuery()) : '';
+            if (!fn || !norm || norm === curFilter) {
+                if (applyBtn)
+                    applyBtn.hidden = true;
+                return;
+            }
+            if (!applyBtn || !applyLabel || !applyCount) {
+                applyBtn = doc.createElement('button');
+                applyBtn.type = 'button';
+                applyBtn.className = 'imp-wb-page-search-apply';
+                applyBtn.dataset['part'] = 'apply-filter';
+                applyBtn.dataset['action'] = 'apply-page-filter';
+                const ic = createIconEl(doc, 'filter', 'sm');
+                applyLabel = doc.createElement('span');
+                applyLabel.className = 'imp-wb-page-search-apply-label';
+                applyCount = doc.createElement('span');
+                applyCount.className = 'imp-wb-page-search-apply-count';
+                const kbd = Object.assign(doc.createElement('imp-kbd'), { chord: 'Mod+Enter' });
+                kbd.className = 'imp-wb-page-search-apply-kbd';
+                applyBtn.append(ic, applyLabel, applyCount, kbd);
+                applyBtn.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    applyCurrentFilter(ev.detail === 0);
+                }, { signal: sessionAc.signal });
+                popup.appendChild(applyBtn);
+            }
+            const parsed = parsePageSearchQuery(norm, -1);
+            let hits = 0;
+            for (const it of curItems) {
+                if (scorePageSearchCandidate(parsed, it) !== null)
+                    hits++;
+            }
+            const scopeName = curSource?.label?.replace(/^Search\s+/i, '').trim() || meta.label;
+            const text = `Filter ${scopeName} by \u201c${norm}\u201d`;
+            if (applyLabel.textContent !== text)
+                applyLabel.textContent = text;
+            const cntTxt = String(hits);
+            if (applyCount.textContent !== cntTxt)
+                applyCount.textContent = cntTxt;
+            applyBtn.dataset['query'] = norm;
+            applyBtn.hidden = false;
+        };
+        let rafId = null;
+        let microQueued = false;
+        const refreshNow = () => {
+            if (sessionAc.signal.aborted || activeBox !== box)
+                return;
+            const prov = buildProvider();
+            applySourceChrome();
+            syncShortcuts();
+            box.providers = [prov];
+            syncApplyBar();
+        };
+        const scheduleRefresh = () => {
+            if (sessionAc.signal.aborted)
+                return;
+            if (win && typeof win.requestAnimationFrame === 'function') {
+                if (rafId !== null)
+                    return;
+                rafId = win.requestAnimationFrame(() => { rafId = null; refreshNow(); });
+            }
+            else if (!microQueued) {
+                microQueued = true;
+                queueMicrotask(() => { microQueued = false; refreshNow(); });
+            }
+        };
+        const positionOverlay = () => {
+            if (sessionAc.signal.aborted || !frame)
+                return;
+            const safe = resolveSafeWorkRect(opts.shell);
+            const tbRect = opts.topbar.getBoundingClientRect();
+            const vv = win?.visualViewport;
+            const vpTop = vv?.offsetTop ?? 0;
+            const vpLeft = vv?.offsetLeft ?? 0;
+            const vpW = vv?.width ?? win?.innerWidth ?? 0;
+            const vpH = vv?.height ?? win?.innerHeight ?? 0;
+            const safeTop = Math.max(vpTop, tbRect.bottom, safe.height > 0 ? safe.top : 0);
+            const safeLeft = safe.width > 0 ? safe.left : vpLeft;
+            const safeRight = safe.width > 0 ? safe.right : vpLeft + vpW;
+            let top = safeTop;
+            let left = safeLeft;
+            let right = safeRight;
+            let scopedScrim = false;
+            let scrimBottom = 0;
+            if (scopeRoot && anchor && !anchor.hidden && anchor.isConnected && scopeRoot.isConnected) {
+                const ar = anchor.getBoundingClientRect();
+                const sr = scopeRoot.getBoundingClientRect();
+                const sLeft = Math.max(safeLeft, sr.left);
+                const sRight = Math.min(safeRight, sr.right);
+                if (ar.width > 0 && ar.height > 0 && sRight - sLeft >= 240) {
+                    top = Math.max(safeTop, ar.bottom);
+                    left = sLeft;
+                    right = sRight;
+                    scopedScrim = true;
+                    const layoutH = win?.innerHeight ?? vpH;
+                    scrimBottom = sr.bottom > top && layoutH > 0 ? Math.max(0, Math.round(layoutH - sr.bottom)) : 0;
+                }
+            }
+            const span = Math.max(0, right - left);
+            const pad = span < 360 ? 12 : 16;
+            const width = Math.min(PAGE_SEARCH_MAX_WIDTH_PX, Math.max(0, span - pad * 2));
+            const frameLeft = Math.round(left + (span - width) / 2);
+            scrim.style.insetBlockStart = `${Math.round(top)}px`;
+            if (scopedScrim) {
+                scrim.style.insetBlockEnd = `${scrimBottom}px`;
+                scrim.style.left = `${Math.round(left)}px`;
+                scrim.style.right = 'auto';
+                scrim.style.inlineSize = `${Math.round(span)}px`;
+            }
+            else {
+                scrim.style.insetBlockEnd = '';
+                scrim.style.left = '';
+                scrim.style.right = '';
+                scrim.style.inlineSize = '';
+            }
+            frame.style.insetBlockStart = `${Math.round(top + 8)}px`;
+            frame.style.left = `${frameLeft}px`;
+            frame.style.right = 'auto';
+            frame.style.marginInline = '0';
+            if (width > 0)
+                frame.style.inlineSize = `${Math.round(width)}px`;
+        };
+        let tornDown = false;
+        let observer = null;
+        const teardown = (absorbScrimClick = false) => {
+            if (tornDown)
+                return;
+            tornDown = true;
+            if (rafId !== null) {
+                win?.cancelAnimationFrame?.(rafId);
+                rafId = null;
+            }
+            observer?.disconnect();
+            observer = null;
+            sessionAc.abort();
+            if (activeBox === box) {
+                activeBox = null;
+                activeRefresh = null;
+                activeTeardown = null;
+                activeTrigger = null;
+            }
+            box.remove();
+            if (absorbScrimClick && scrim.isConnected) {
+                scrim.dataset['closing'] = 'true';
+                let dropTimer = null;
+                const drop = () => {
+                    if (dropTimer !== null) {
+                        clearTimeout(dropTimer);
+                        dropTimer = null;
+                    }
+                    scrim.remove();
+                };
+                scrim.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); drop(); }, { once: true });
+                scrim.addEventListener('pointercancel', drop, { once: true });
+                dropTimer = setTimeout(drop, 200);
+                opts.signal.addEventListener('abort', drop, { once: true });
+            }
+            else {
+                scrim.remove();
+            }
+            if (syncTriggerAria && trigger) {
+                trigger.setAttribute('aria-expanded', 'false');
+                if (syncTriggerPressed)
+                    trigger.setAttribute('aria-pressed', 'false');
+                if (prevTriggerControls !== null)
+                    trigger.setAttribute('aria-controls', prevTriggerControls);
+                else
+                    trigger.removeAttribute('aria-controls');
+            }
+            batch(() => {
+                openSig.value = false;
+                activeActionIdSig.value = null;
+            });
+        };
+        activeBox = box;
+        activeRefresh = refreshNow;
+        activeTeardown = teardown;
+        activeTrigger = trigger;
+        if (syncTriggerAria && trigger) {
+            trigger.setAttribute('aria-expanded', 'true');
+            if (syncTriggerPressed)
+                trigger.setAttribute('aria-pressed', 'true');
+            trigger.setAttribute('aria-controls', PAGE_SEARCH_OMNIBOX_ID);
+        }
+        batch(() => {
+            openSig.value = true;
+            activeActionIdSig.value = actionId;
+        });
+        opts.shell.measure?.();
+        filterBox?.observe(sessionAc.signal);
+        syncShortcuts();
+        positionOverlay();
+        // Register in capture phase before openAndFocus() so attachFloating reads the updated frame rect.
+        doc.addEventListener('imp-safe-rect-change', positionOverlay, { capture: true, signal: sessionAc.signal });
+        win?.addEventListener('resize', positionOverlay, { capture: true, passive: true, signal: sessionAc.signal });
+        win?.visualViewport?.addEventListener('resize', positionOverlay, { capture: true, passive: true, signal: sessionAc.signal });
+        win?.visualViewport?.addEventListener('scroll', positionOverlay, { capture: true, passive: true, signal: sessionAc.signal });
+        let absorbNext = false;
+        scrim.addEventListener('pointerdown', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            absorbNext = true;
+            box.closeModal(false);
+            teardown(true);
+        }, { signal: sessionAc.signal });
+        doc.addEventListener('pointerdown', (ev) => {
+            const t = ev.target;
+            if (!t || box.contains(t) || t === scrim)
+                return;
+            const tEl = isElementNode(t) ? t : t.parentElement;
+            if (tEl?.closest('[data-imp-preserve-overlays]'))
+                return;
+            if (trigger && trigger.contains(t)) {
+                clearSuppress();
+                suppressedTrigger = trigger;
+                suppressTimer = setTimeout(clearSuppress, 400);
+                doc.addEventListener('pointercancel', clearSuppress, { once: true, signal: opts.signal });
+                close(true);
+                return;
+            }
+            close(false);
+        }, { capture: true, signal: sessionAc.signal });
+        box.addEventListener('imp-input', () => syncApplyBar(), { signal: sessionAc.signal });
+        box.addEventListener('imp-action', (ev) => {
+            const d = ev.detail;
+            if (d?.id === 'apply-filter')
+                applyCurrentFilter(true);
+        }, { signal: sessionAc.signal });
+        box.addEventListener('imp-close', () => teardown(absorbNext), { signal: sessionAc.signal });
+        if (viewRoot && typeof MutationObserver === 'function' && !curSource?.version) {
+            observer = new MutationObserver(() => scheduleRefresh());
+            observer.observe(viewRoot, {
+                childList: true,
+                subtree: true,
+                characterData: true,
+                attributes: true,
+                attributeFilter: ['hidden', 'open', 'aria-expanded', 'aria-label', 'data-state', 'data-modified', 'value', 'title', 'subtitle', 'data-imp-page-search'],
+            });
+        }
+        let firstReactive = true;
+        const stopReactive = effect(() => {
+            const src = sourceSig.value;
+            if (src?.version)
+                void src.version.value;
+            if (src?.filterActive)
+                void src.filterActive.value;
+            if (opts.syncVersion)
+                void opts.syncVersion.value;
+            if (filterBox) {
+                void filterBox.value;
+                void filterBox.shortcuts;
+                void filterBox.active;
+            }
+            if (firstReactive) {
+                firstReactive = false;
+                return;
+            }
+            untrack(() => scheduleRefresh());
+        });
+        sessionAc.signal.addEventListener('abort', stopReactive, { once: true });
+        if (trigger && trigger.isConnected && doc.activeElement !== trigger) {
+            trigger.focus({ preventScroll: true });
+        }
+        box.openAndFocus();
+    };
+    const toggle = (req = {}) => {
+        const trigger = req.trigger ?? null;
+        if (trigger && suppressedTrigger === trigger) {
+            clearSuppress();
+            return;
+        }
+        if (activeBox && (!trigger || activeTrigger === trigger || activeActionIdSig.peek() === (req.actionId ?? 'search'))) {
+            close(true);
+            return;
+        }
+        openFor(req);
+    };
+    let lastRoute = opts.routeKey.peek();
+    const stopRoute = effect(() => {
+        const next = opts.routeKey.value;
+        if (next === lastRoute)
+            return;
+        lastRoute = next;
+        if (activeBox)
+            untrack(() => close(false));
+    });
+    opts.signal.addEventListener('abort', () => {
+        stopRoute();
+        clearSuppress();
+        close(false);
+    }, { once: true });
+    return {
+        open: openSig,
+        activeActionId: activeActionIdSig,
+        openFor,
+        toggle,
+        close,
+        refresh: () => activeRefresh?.(),
+    };
 }

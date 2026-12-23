@@ -86,11 +86,11 @@ describe('M3b structural, DAG, LOC, and forbidden-API invariants', () => {
       const src = readFileSync(resolve(COMP_DIR, `${name}.ts`), 'utf8');
       totalLoc += src.replace(/\n$/, '').split('\n').length;
 
-      // DAG: may import only `../core/*` (and `popover` inside `menu` is disallowed — zero sibling imports needed).
+      // DAG: may import only `../core/*` and the pure leaf `./scroll_helpers` (zero sibling component imports).
       const imports = [...src.matchAll(/^\s*import\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/gm)].map((m) => m[1] ?? '');
       assert.ok(imports.length > 0, `${name}.ts imports headless @imp/core primitives`);
       for (const spec of imports) {
-        assert.match(spec, /^\.\.\/core\/[a-z0-9_-]+(?:\.js)?$/, `${name}.ts forbidden import: ${spec}`);
+        assert.match(spec, /^(?:\.\.\/core\/[a-z0-9_-]+|\.\/scroll_helpers)(?:\.js)?$/, `${name}.ts forbidden import: ${spec}`);
       }
 
       // Zero Shadow DOM, raw HTML injection, eval, `any`, `@ts-*`, `--sd-*`, legacy globals, network I/O, or domain terms.
@@ -124,6 +124,11 @@ describe('M3b structural, DAG, LOC, and forbidden-API invariants', () => {
     for (const name of INTERACTIVE) {
       const src = readFileSync(resolve(COMP_DIR, `${name}.ts`), 'utf8');
       assert.match(src, /\battachDrivable\s*\(/, `${name}.ts wires attachDrivable()`);
+    }
+    for (const name of ['menu', 'popover', 'tooltip'] as const) {
+      const src = readFileSync(resolve(COMP_DIR, `${name}.ts`), 'utf8');
+      assert.match(src, /\bsetAnchorOwner\s*\(/, `${name}.ts uses shared setAnchorOwner()`);
+      assert.doesNotMatch(src, /\buid\([^)]*['"]anc['"]\)/, `${name}.ts must not mint colliding imp-anc-* IDs`);
     }
   });
 
@@ -209,6 +214,7 @@ describe('M3b SSR-safe module evaluation, pure contracts, and gallery fixtures',
       ]);
 
       assert.equal(typeof selectMod.ImpSelect, 'function');
+      assert.equal(typeof selectMod.defineSelect, 'function');
       assert.equal(typeof menuMod.ImpMenu, 'function');
       assert.equal(typeof popoverMod.ImpPopover, 'function');
       assert.equal(popoverMod.WHICH_KEY_DELAY_MS, 220);
@@ -263,6 +269,63 @@ describe('M3b SSR-safe module evaluation, pure contracts, and gallery fixtures',
       }
     } finally {
       if (!hadHtml) delete g['HTMLElement'];
+    }
+  });
+
+  it('keeps <imp-select> free of native <select> fallback and clamps popups within mobile safeWorkRect', async () => {
+    const selTs = readFileSync(resolve(COMP_DIR, 'select.ts'), 'utf8');
+    const selCss = readFileSync(resolve(COMP_DIR, 'select.css'), 'utf8');
+    assert.doesNotMatch(selTs, /\bcreateElement\s*\(\s*['"`](?:select|option|optgroup)['"`]/i);
+    assert.match(selTs, /popover['"],\s*['"]manual['"]/);
+    assert.match(selCss, /:where\(:scope\[size='sm'\]\)\s*\.imp-select-trigger/);
+    assert.match(selCss, /overscroll-behavior:\s*contain/);
+    assert.match(selCss, /inline-size:\s*max-content/);
+    assert.match(selCss, /var\(--imp-surface-overlay\)/);
+    assert.match(selCss, /var\(--imp-state-selected\)/);
+    assert.match(selCss, /var\(--imp-state-hover\)/);
+
+    // Zero raw native <select> creation across ui/components/ and plugins/*/ui/.
+    const rawSelectRe = /\bcreateElement\s*\(\s*['"`](?:select|option|optgroup)['"`]|\bnew\s+Option\s*\(/i;
+    const scanTs = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        if (ent.name === 'dist' || ent.name === 'tests') continue;
+        const p = resolve(dir, ent.name);
+        if (ent.isDirectory()) out.push(...scanTs(p));
+        else if (ent.name.endsWith('.ts')) out.push(p);
+      }
+      return out;
+    };
+    const pluginsDir = resolve(UI_DIR, '..', 'plugins');
+    const files = [
+      ...scanTs(COMP_DIR),
+      ...readdirSync(pluginsDir, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && existsSync(resolve(pluginsDir, e.name, 'ui')))
+        .flatMap((e) => scanTs(resolve(pluginsDir, e.name, 'ui'))),
+    ];
+    for (const f of files) {
+      assert.doesNotMatch(readFileSync(f, 'utf8'), rawSelectRe, `raw native <select> in ${f}`);
+    }
+
+    // Mobile 375x812 & 443x862 right/bottom-edge placement with safe-area insets flips and clamps cleanly.
+    const { computeFloatingPosition } = await import('../core/dist/floating.js');
+    for (const [vw, vh] of [[375, 812], [443, 862]] as const) {
+      const safe = { x: 0, y: 48, left: 0, top: 48, right: vw, bottom: vh - 96, width: vw, height: vh - 144 };
+      const anchor = { x: vw - 72, y: safe.bottom - 52, left: vw - 72, top: safe.bottom - 52, right: vw - 12, bottom: safe.bottom - 8, width: 60, height: 44 };
+      const pos = computeFloatingPosition({
+        anchorRect: anchor,
+        floatingSize: { width: 520, height: 900 },
+        safeRect: safe,
+        placement: 'bottom-start',
+        offset: 4,
+        flip: true,
+        shift: true,
+      });
+      assert.equal(pos.side, 'top', `${vw}x${vh} flips above bottom-edge anchor`);
+      assert.ok(pos.x >= safe.left + 8, `${vw}x${vh} left clamped`);
+      assert.ok(pos.x + pos.maxWidth <= safe.right - 8, `${vw}x${vh} right clamped`);
+      assert.ok(pos.y >= safe.top + 8, `${vw}x${vh} top clamped`);
+      assert.ok(pos.y + pos.maxHeight <= anchor.top - 4 + 0.5, `${vw}x${vh} height bounded above anchor`);
     }
   });
 });

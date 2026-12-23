@@ -19,16 +19,21 @@ use crate::process::opt_trimmed;
 use crate::spawn::{
     parse_emit_scheme, AgentReloadArgs, AgentSpawnArgs, AgentStartArgs, AgentStopArgs, ChildSpec,
     InprocOptions, SpawnWorkspace, AGENT_SCHEME, INPROC_SCHEME, PROC_SCHEME, STDIO_SCHEME,
+    STOP_REASON_SUPERVISOR_CONTROL,
+};
+use crate::task_dispatch::{
+    advance_cursor_past_shutdown, resume_dispatched_worker, stop_dispatched_worker,
+    WorkerLifecycleCtx, DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS,
 };
 use impromptu_core::{Context, Event};
-use impromptu_turn::ContextTurnExt;
 use impromptu_store::{
     build_store_registry_with_auth, epoch_now_ms, generate_store_secret,
     mint_principal_token_for_socket, mint_store_auth_token,
     watcher::{build_mid_turn_preview_event, has_matching_event_between},
-    AttachedStore, Caller, RpcStoreBackend, Store, StoreEvent, StoreOpenParams,
-    StoreServerAuth, StoreServerOpener, StoreWatchFilter, DEFAULT_AUTH_SCOPE,
+    AttachedStore, Caller, RpcStoreBackend, Store, StoreEvent, StoreOpenParams, StoreServerAuth,
+    StoreServerOpener, StoreWatchFilter, DEFAULT_AUTH_SCOPE,
 };
+use impromptu_turn::ContextTurnExt;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -88,14 +93,15 @@ fn can_advance_watcher_cursor(
             }
             // If the actor declares kind/mention/tag watch filters, its watcher may match events
             // outside its explicit targets; decline to fast-forward across a gap.
-            let has_extra_filter = ["watch_kinds", "watch_mentions", "watch_tags"].iter().any(|k| {
-                obj.get(*k).is_some_and(|v| {
-                    !v.is_null()
-                        && v.as_array().is_none_or(|a| !a.is_empty())
-                        && v.as_object().is_none_or(|o| !o.is_empty())
-                        && v.as_str().is_none_or(|s| !s.trim().is_empty())
-                })
-            });
+            let has_extra_filter =
+                ["watch_kinds", "watch_mentions", "watch_tags"].iter().any(|k| {
+                    obj.get(*k).is_some_and(|v| {
+                        !v.is_null()
+                            && v.as_array().is_none_or(|a| !a.is_empty())
+                            && v.as_object().is_none_or(|o| !o.is_empty())
+                            && v.as_str().is_none_or(|s| !s.trim().is_empty())
+                    })
+                });
             if has_extra_filter {
                 return Ok(false);
             }
@@ -332,7 +338,8 @@ impl ActorBridge {
                                 wake_ev.payload.clone(),
                             )
                         };
-                        if let Err(err) = self.cfg.spawn.deliver_uri_event(&endpoint, outbound).await
+                        if let Err(err) =
+                            self.cfg.spawn.deliver_uri_event(&endpoint, outbound).await
                         {
                             self.release_relay_seq(&canonical, ev.seq, last_ok_seq);
                             return Err(err);
@@ -409,31 +416,51 @@ impl ActorBridge {
     }
 
     pub(super) async fn deliver_fork_exit_plan(&self, plan: crate::role_fork::ForkExitPlan) {
+        let mut all_durable = true;
         if let (Some(orig), Some(receipt)) = (plan.recovery_wake.as_ref(), plan.receipt.as_ref()) {
             let (dispatch_id, payload, local_ev) =
                 crate::role_fork::build_recovery_wake(&plan.trunk_canonical, orig, receipt);
-            self.dispatch_trunk_fork_wake(
-                &plan.trunk_canonical,
-                &plan.trunk_bare,
-                &plan.fork_principal,
-                dispatch_id,
-                payload,
-                local_ev,
-            )
-            .await;
+            if !self
+                .dispatch_trunk_fork_wake(
+                    &plan.trunk_canonical,
+                    &plan.trunk_bare,
+                    &plan.fork_principal,
+                    dispatch_id,
+                    payload,
+                    local_ev,
+                )
+                .await
+            {
+                all_durable = false;
+            }
         }
         let prior_id = plan.receipt.as_ref().map(|r| r.id.as_str());
         for (idx, fu) in plan.queued_followups.iter().enumerate() {
             let (dispatch_id, payload, local_ev) =
                 crate::role_fork::build_followup_wake(&plan.trunk_canonical, fu, prior_id, idx);
-            self.dispatch_trunk_fork_wake(
-                &plan.trunk_canonical,
-                &plan.trunk_bare,
-                &plan.fork_principal,
-                dispatch_id,
-                payload,
-                local_ev,
-            )
+            if !self
+                .dispatch_trunk_fork_wake(
+                    &plan.trunk_canonical,
+                    &plan.trunk_bare,
+                    &plan.fork_principal,
+                    dispatch_id,
+                    payload,
+                    local_ev,
+                )
+                .await
+            {
+                all_durable = false;
+            }
+        }
+        if all_durable {
+            let st_clr = self.cfg.store.clone();
+            let tb_clr = plan.trunk_bare.clone();
+            let fp_clr = plan.fork_principal.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::role_fork::RoleForkCoordinator::clear_inflight_sync(
+                    &st_clr, &tb_clr, &fp_clr,
+                );
+            })
             .await;
         }
     }
@@ -446,7 +473,7 @@ impl ActorBridge {
         dispatch_id: String,
         payload: Value,
         local_ev: Event,
-    ) {
+    ) -> bool {
         let cfg = self.cfg.spawn.config();
         let self_bare = strip_agent_prefix(&cfg.self_principal).to_string();
         // Record `dispatch_id` before emitting the durable Store mirror so the trunk's
@@ -465,18 +492,23 @@ impl ActorBridge {
         let st = self.cfg.store.clone();
         let tc = trunk_canonical.to_string();
         let fp = fork_principal.to_string();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(err) = crate::role_fork::emit_durable_trunk_wake(
+        tokio::task::spawn_blocking(move || {
+            match crate::role_fork::emit_durable_trunk_wake(
                 &st,
                 Some(fp.as_str()),
                 &self_bare,
                 &tc,
                 payload,
             ) {
-                eprintln!("[role_fork] failed to emit durable wake for '{tc}': {err}");
+                Ok(_) => true,
+                Err(err) => {
+                    eprintln!("[role_fork] failed to emit durable wake for '{tc}': {err}");
+                    false
+                }
             }
         })
-        .await;
+        .await
+        .unwrap_or(false)
     }
 
     fn direct_push_endpoint(&self, agent_id: &str) -> Option<String> {
@@ -529,7 +561,9 @@ impl ActorBridge {
                 eprintln!("[actor_bridge] cursor advance failed for {canonical_actor_id}: {err}");
             }
             Err(err) => {
-                eprintln!("[actor_bridge] cursor advance join failed for {canonical_actor_id}: {err}");
+                eprintln!(
+                    "[actor_bridge] cursor advance join failed for {canonical_actor_id}: {err}"
+                );
             }
         }
     }
@@ -551,21 +585,20 @@ impl ActorBridge {
     ) -> Result<bool, String> {
         let st = self.cfg.store.clone();
         let aid = actor_id.to_string();
-        let endpoints: Vec<String> = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
-            let Some(actor) = actor_get(&st, &aid)? else {
-                return Ok(Vec::new());
-            };
-            if actor.offline {
-                return Ok(Vec::new());
-            }
-            Ok(actor.endpoints)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        let ext_eps: Vec<String> = endpoints
-            .into_iter()
-            .filter(|ep| self.is_external_actor_endpoint(ep))
-            .collect();
+        let endpoints: Vec<String> =
+            tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+                let Some(actor) = actor_get(&st, &aid)? else {
+                    return Ok(Vec::new());
+                };
+                if actor.offline {
+                    return Ok(Vec::new());
+                }
+                Ok(actor.endpoints)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        let ext_eps: Vec<String> =
+            endpoints.into_iter().filter(|ep| self.is_external_actor_endpoint(ep)).collect();
         if ext_eps.is_empty() {
             return Ok(false);
         }
@@ -589,7 +622,8 @@ impl ActorBridge {
         let child_token = mint_store_auth_token(&secret, Some(&scope), &canonical)?;
         let opener: Arc<dyn StoreServerOpener> =
             Arc::new(InprocSharedStoreOpener { store: self.cfg.store.clone() });
-        let mut server_auth = StoreServerAuth::with_secret(secret, Some(scope));
+        let mut server_auth =
+            StoreServerAuth::with_secret(secret, Some(scope)).with_primary_target(":inproc:");
         if let Some(hooks) = self.cfg.store.hooks() {
             server_auth = server_auth.with_preinstalled_hooks(Arc::clone(hooks));
         }
@@ -675,7 +709,8 @@ impl ActorBridge {
         Ok(())
     }
 
-    /// Processes a single `supervisor:<self>` or `supervisor:role:lead` control event.
+    /// Processes a single `supervisor:<self>` or configured shared `control_handle` event
+    /// (defaulting to `supervisor:role:lead` for legacy `lead` supervisors).
     /// Rejects (returns `Ok(false)`) any event not emitted by `human`, `human:*`, `store`, or
     /// `agent:<self_principal>` targeting its own `supervisor:<self_principal>`.
     pub async fn handle_control_event(&self, ev: &StoreEvent) -> Result<bool, String> {
@@ -683,7 +718,8 @@ impl ActorBridge {
         let self_bare = strip_agent_prefix(&scfg.self_principal);
         let my_sup = format!("supervisor:{self_bare}");
         let target = ev.target.trim();
-        if target != my_sup && !(scfg.is_lead && target == "supervisor:role:lead") {
+        let matches_shared = scfg.control_handle().is_some_and(|h| target == h);
+        if target != my_sup && !matches_shared {
             return Ok(false);
         }
         if !is_authorized_supervisor_caller(&ev.actor, target) {
@@ -743,6 +779,7 @@ impl ActorBridge {
                 let Some(principal) = p.get("principal").and_then(Value::as_str) else {
                     return Err("agent.start missing 'principal'".into());
                 };
+                let resume = p.get("resume").and_then(Value::as_bool).unwrap_or(false);
                 let workspace = match p.get("workspace").filter(|v| !v.is_null()) {
                     Some(v) => Some(
                         serde_json::from_value::<SpawnWorkspace>(v.clone())
@@ -750,20 +787,122 @@ impl ActorBridge {
                     ),
                     None => None,
                 };
-                self.cfg
-                    .spawn
-                    .tool_start(AgentStartArgs {
-                        principal: principal.to_string(),
-                        role: p.get("role").and_then(Value::as_str).map(str::to_string),
-                        model: p.get("model").and_then(Value::as_str).map(str::to_string),
-                        prompt: p.get("prompt").and_then(Value::as_str).map(str::to_string),
-                        cwd: p.get("cwd").and_then(Value::as_str).map(str::to_string),
-                        workspace,
-                        keep_alive: p.get("keep_alive").and_then(Value::as_bool),
-                        reset_circuit: Some(true),
-                        ..Default::default()
+                let mut args = AgentStartArgs {
+                    principal: principal.to_string(),
+                    role: p.get("role").and_then(Value::as_str).map(str::to_string),
+                    model: p.get("model").and_then(Value::as_str).map(str::to_string),
+                    prompt: p.get("prompt").and_then(Value::as_str).map(str::to_string),
+                    cwd: p.get("cwd").and_then(Value::as_str).map(str::to_string),
+                    workspace,
+                    keep_alive: p.get("keep_alive").and_then(Value::as_bool),
+                    reset_circuit: Some(true),
+                    ..Default::default()
+                };
+                if resume {
+                    let bare = strip_agent_prefix(principal).to_string();
+                    let existing = actor_get(&self.cfg.store, &bare).ok().flatten();
+                    if existing.as_ref().is_some_and(crate::role_fork::is_fork_actor) {
+                        return Err(format!("cannot resume ephemeral prefix fork '{bare}'"));
+                    }
+                    let outcome = self
+                        .resume_task_worker_via_bridge(&bare, self_bare, &scfg.default_scheme)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if outcome.handled_as_task_worker {
+                        return Ok(true);
+                    }
+                    if let Some(ref a) = existing {
+                        let was_stopped =
+                            a.meta.get(META_MANUALLY_STOPPED).and_then(Value::as_bool)
+                                == Some(true);
+                        if crate::actors::is_ephemeral_actor(a)
+                            && is_retired_actor(a)
+                            && !was_stopped
+                        {
+                            return Err(format!("cannot resume retired ephemeral worker '{bare}'"));
+                        }
+                    }
+                    self.cfg.spawn.clear_last_exit(&bare);
+                    if self.cfg.spawn.is_running(&bare) {
+                        self.patch_manually_stopped(&bare, false).await;
+                        return Ok(true);
+                    }
+                    self.patch_manually_stopped(&bare, false).await;
+                    let st_cur = self.cfg.store.clone();
+                    let bare_cur = bare.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        advance_cursor_past_shutdown(&st_cur, &bare_cur);
                     })
-                    .await?;
+                    .await;
+                    if args.cwd.is_none() && args.workspace.is_none() {
+                        let saved_cwd = existing.as_ref().and_then(|a| {
+                            opt_trimmed(a.spec.get("cwd").and_then(Value::as_str)).or_else(|| {
+                                opt_trimmed(a.meta.get("workspace_path").and_then(Value::as_str))
+                            })
+                        });
+                        if let Some(dir) = saved_cwd.filter(|d| std::path::Path::new(d).is_dir()) {
+                            args.cwd = Some(dir);
+                        }
+                    }
+                    let scheme = self
+                        .cfg
+                        .spawn
+                        .saved_spec(&bare)
+                        .and_then(|s| parse_emit_scheme(&s.target))
+                        .or_else(|| {
+                            existing
+                                .as_ref()
+                                .and_then(|a| a.spec.get("target").and_then(Value::as_str))
+                                .and_then(parse_emit_scheme)
+                        })
+                        .unwrap_or_else(|| scfg.default_scheme.clone());
+                    let resume_tape = if crate::role_pool::is_local_tape_scheme(&scheme) {
+                        crate::role_pool::discover_principal_tape(
+                            scfg.state_dir.as_deref(),
+                            &bare,
+                            &scheme,
+                            None,
+                        )
+                        .map(|(_, path)| path.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
+                    match self.cfg.spawn.resume_start(args, resume_tape).await {
+                        Ok(_) => {}
+                        Err(err) if err.contains("is already running") => return Ok(true),
+                        Err(err) => return Err(err),
+                    }
+                    let st_wake = self.cfg.store.clone();
+                    let bare_wake = bare.clone();
+                    let self_wake = self_bare.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let holds_manual = st_wake
+                            .node_query(impromptu_store::NodeQuery {
+                                tags: vec!["task".into(), "status:in_progress".into()],
+                                limit: None,
+                                ..Default::default()
+                            })
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|t| {
+                                !t.deleted
+                                    && strip_agent_prefix(&t.owner) == bare_wake
+                                    && t.body.get("auto_dispatched").and_then(Value::as_bool)
+                                        != Some(true)
+                            });
+                        if holds_manual {
+                            let _ = st_wake.emit_event(
+                                &Caller::new(&self_wake),
+                                "wake",
+                                &format!("agent:{bare_wake}"),
+                                Some(json!({ "reason": "operator_resume" })),
+                            );
+                        }
+                    })
+                    .await;
+                    return Ok(true);
+                }
+                self.cfg.spawn.tool_start(args).await?;
                 Ok(true)
             }
             "agent.stop" => {
@@ -771,49 +910,40 @@ impl ActorBridge {
                     return Err("agent.stop missing 'principal'".into());
                 };
                 let delete = p.get("delete").and_then(Value::as_bool).unwrap_or(false);
-                if let Ok(cid) = canonical_actor_id(strip_agent_prefix(principal)) {
+                let reason = opt_trimmed(p.get("reason").and_then(Value::as_str));
+                let bare = strip_agent_prefix(principal).to_string();
+                if bare == self_bare {
+                    return Err(format!("cannot stop self principal '{self_bare}'"));
+                }
+                if let Ok(cid) = canonical_actor_id(&bare) {
                     self.cancel_page_in_retry(&cid);
+                }
+                if !delete {
+                    let outcome = self
+                        .stop_task_worker_via_bridge(
+                            &bare,
+                            self_bare,
+                            &scfg.default_scheme,
+                            &ev.actor,
+                            reason.as_deref(),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if outcome.handled_as_task_worker {
+                        self.patch_manually_stopped(&bare, true).await;
+                        return Ok(true);
+                    }
                 }
                 self.cfg
                     .spawn
                     .tool_stop(AgentStopArgs {
                         principal: principal.to_string(),
                         delete: Some(delete),
-                        reason: Some("supervisor_control_stop".into()),
+                        reason: Some(STOP_REASON_SUPERVISOR_CONTROL.into()),
                     })
                     .await?;
                 if !delete {
-                    let bare = strip_agent_prefix(principal).to_string();
-                    let st = self.cfg.store.clone();
-                    let extras = self.cfg.extra_stores.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let caller = Caller::new(&bare);
-                        if let Err(err) = actor_patch_meta(
-                            &st,
-                            &caller,
-                            &bare,
-                            [(META_MANUALLY_STOPPED.into(), Some(json!(true)))],
-                            None,
-                        ) {
-                            eprintln!(
-                                "[swarm] failed marking manually_stopped on '{bare}': {err}"
-                            );
-                        }
-                        if let Err(err) = clear_paged_out_meta(&st, &bare) {
-                            eprintln!("[swarm] failed clearing paged_out on '{bare}': {err}");
-                        }
-                        for ex in &extras {
-                            let _ = actor_patch_meta(
-                                ex,
-                                &caller,
-                                &bare,
-                                [(META_MANUALLY_STOPPED.into(), Some(json!(true)))],
-                                None,
-                            );
-                            let _ = clear_paged_out_meta(ex, &bare);
-                        }
-                    })
-                    .await;
+                    self.patch_manually_stopped(&bare, true).await;
                 }
                 Ok(true)
             }
@@ -841,13 +971,128 @@ impl ActorBridge {
                 Ok(true)
             }
             "agent.reload" => {
-                let args: AgentReloadArgs =
-                    serde_json::from_value(p.clone()).unwrap_or_default();
+                let args: AgentReloadArgs = serde_json::from_value(p.clone()).unwrap_or_default();
                 let _ = self.cfg.spawn.reload(args).await?;
                 Ok(true)
             }
             _ => Ok(false),
         }
+    }
+
+    fn dispatch_lifecycle_params<'a>(
+        &'a self,
+        self_bare: &'a str,
+        fallback_scheme: &'a str,
+    ) -> (&'a str, &'a str, &'a [String], std::time::Duration) {
+        let dispatcher_principal = self
+            .task_dispatch
+            .as_ref()
+            .and_then(|c| c.dispatcher_principal.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self_bare);
+        let default_scheme = self
+            .task_dispatch
+            .as_ref()
+            .map(|c| c.worker_target_scheme.as_str())
+            .unwrap_or(fallback_scheme);
+        let cleanup_cmd =
+            self.task_dispatch.as_ref().map_or(&[][..], |c| c.stage_cleanup_cmd.as_slice());
+        let cleanup_secs =
+            self.task_dispatch.as_ref().map_or(DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS, |c| {
+                c.gate_cmd_timeout_secs.clamp(1, DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS)
+            });
+        (
+            dispatcher_principal,
+            default_scheme,
+            cleanup_cmd,
+            std::time::Duration::from_secs(cleanup_secs),
+        )
+    }
+
+    async fn stop_task_worker_via_bridge(
+        &self,
+        bare: &str,
+        self_bare: &str,
+        fallback_scheme: &str,
+        requested_by: &str,
+        reason: Option<&str>,
+    ) -> Result<
+        crate::task_dispatch::WorkerLifecycleOutcome,
+        crate::task_dispatch::WorkerLifecycleError,
+    > {
+        let (dispatcher_principal, default_scheme, stage_cleanup_cmd, stage_cleanup_timeout) =
+            self.dispatch_lifecycle_params(self_bare, fallback_scheme);
+        let ctx = WorkerLifecycleCtx {
+            store: &self.cfg.store,
+            spawn: &self.cfg.spawn,
+            ledger_lock: &self.dispatch_ledger_lock,
+            wake: &self.dispatch_wake,
+            dispatcher_principal,
+            default_scheme,
+            stage_cleanup_cmd,
+            stage_cleanup_timeout,
+            background_cleanup: true,
+        };
+        stop_dispatched_worker(&ctx, bare, requested_by, reason).await
+    }
+
+    async fn resume_task_worker_via_bridge(
+        &self,
+        bare: &str,
+        self_bare: &str,
+        fallback_scheme: &str,
+    ) -> Result<
+        crate::task_dispatch::WorkerLifecycleOutcome,
+        crate::task_dispatch::WorkerLifecycleError,
+    > {
+        let (dispatcher_principal, default_scheme, stage_cleanup_cmd, stage_cleanup_timeout) =
+            self.dispatch_lifecycle_params(self_bare, fallback_scheme);
+        let ctx = WorkerLifecycleCtx {
+            store: &self.cfg.store,
+            spawn: &self.cfg.spawn,
+            ledger_lock: &self.dispatch_ledger_lock,
+            wake: &self.dispatch_wake,
+            dispatcher_principal,
+            default_scheme,
+            stage_cleanup_cmd,
+            stage_cleanup_timeout,
+            background_cleanup: true,
+        };
+        resume_dispatched_worker(&ctx, bare).await
+    }
+
+    async fn patch_manually_stopped(&self, bare: &str, stopped: bool) {
+        let bare = bare.to_string();
+        let st = self.cfg.store.clone();
+        let extras = self.cfg.extra_stores.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let caller = Caller::new(&bare);
+            let val = stopped.then(|| json!(true));
+            if let Err(err) = actor_patch_meta(
+                &st,
+                &caller,
+                &bare,
+                [(META_MANUALLY_STOPPED.into(), val.clone())],
+                None,
+            ) {
+                eprintln!("[swarm] failed updating manually_stopped on '{bare}': {err}");
+            }
+            if let Err(err) = clear_paged_out_meta(&st, &bare) {
+                eprintln!("[swarm] failed clearing paged_out on '{bare}': {err}");
+            }
+            for ex in &extras {
+                let _ = actor_patch_meta(
+                    ex,
+                    &caller,
+                    &bare,
+                    [(META_MANUALLY_STOPPED.into(), val.clone())],
+                    None,
+                );
+                let _ = clear_paged_out_meta(ex, &bare);
+            }
+        })
+        .await;
     }
 
     pub(super) fn build_actor_tags_and_body(
@@ -882,12 +1127,14 @@ impl ActorBridge {
             }
         }
         if let Some(ref m) = model {
-            let mtag = format!("{}{}", crate::actors::TAG_PREFIX_MODEL, m.trim().to_ascii_lowercase());
+            let mtag =
+                format!("{}{}", crate::actors::TAG_PREFIX_MODEL, m.trim().to_ascii_lowercase());
             tags.retain(|t| !t.starts_with(crate::actors::TAG_PREFIX_MODEL));
             tags.push(mtag);
         }
         if let Some(ref ch) = spec.channel {
-            let ctag = format!("channel:{}", ch.trim().trim_start_matches('#').to_ascii_lowercase());
+            let ctag =
+                format!("channel:{}", ch.trim().trim_start_matches('#').to_ascii_lowercase());
             if !tags.contains(&ctag) {
                 tags.push(ctag);
             }
@@ -896,10 +1143,8 @@ impl ActorBridge {
             tags.push(TAG_STATUS_STARTING.into());
         }
 
-        let mut meta = existing
-            .map(|a| a.meta.clone())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
+        let mut meta =
+            existing.map(|a| a.meta.clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
         meta["parent_agent_id"] = json!(parent);
         meta["depth"] = json!(child_depth);
         let was_starting =
@@ -942,15 +1187,22 @@ impl ActorBridge {
             }
         }
 
-        let mut spec_json = existing
-            .map(|a| a.spec.clone())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
+        let mut spec_json =
+            existing.map(|a| a.spec.clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
         if let Some(ref r) = spec.role {
             spec_json["role"] = json!(r);
         }
         if let Some(ref m) = model {
             spec_json["model"] = json!(m);
+        }
+        if let Some(ef) = spec.effort {
+            spec_json["effort"] = json!(ef);
+        }
+        if let Some(tj) = spec.token_job {
+            spec_json["token_job"] = json!(tj);
+        }
+        if let Some(ref ap) = spec.allowed_peers {
+            spec_json["allowed_peers"] = json!(ap);
         }
         if let Some(ref sp) = spec.system_prompt {
             spec_json["system_prompt"] = json!(sp);
@@ -1011,7 +1263,8 @@ impl ActorBridge {
             if bare == self_bare {
                 continue;
             }
-            if actor.parent_actor_id().as_deref().map(strip_agent_prefix) != Some(self_bare.as_str())
+            if actor.parent_actor_id().as_deref().map(strip_agent_prefix)
+                != Some(self_bare.as_str())
             {
                 continue;
             }
@@ -1029,19 +1282,37 @@ impl ActorBridge {
                     || has_tag(TAG_USER_CREATED)
                     || has_tag(TAG_STANDING));
 
-            // Preserve surviving detached `proc://` pool children so `TaskDispatcher` can re-adopt
-            // their live PIDs instead of treating them as offline/retired and double-spawning.
-            if !is_persisted_standing && !is_fork {
+            // Preserve surviving detached `proc://` pool children and prefix forks so
+            // `TaskDispatcher` and `RoleForkCoordinator` can re-adopt their live PIDs instead of
+            // treating them as offline/retired and double-spawning or dropping their wakes.
+            if !is_persisted_standing {
                 let actor_pid = actor
                     .meta
                     .get("pid")
                     .and_then(Value::as_u64)
                     .and_then(|p| u32::try_from(p).ok());
-                let actor_trace_id = actor.meta.get("trace_id").and_then(Value::as_str);
-                if actor_pid.is_some_and(|pid| {
-                    crate::role_pool::is_live_detached_pool_child_pid(pid, actor_trace_id)
-                }) {
-                    continue;
+                if is_fork {
+                    let trunk = crate::role_fork::fork_parent_of_actor(&actor);
+                    if actor_pid.is_some_and(|pid| {
+                        crate::role_fork::is_live_detached_fork_pid(
+                            pid,
+                            Some(&bare),
+                            trunk.as_deref(),
+                        )
+                    }) {
+                        continue;
+                    }
+                } else {
+                    let actor_trace_id = actor
+                        .meta
+                        .get("pool_trace_id")
+                        .or_else(|| actor.meta.get("trace_id"))
+                        .and_then(Value::as_str);
+                    if actor_pid.is_some_and(|pid| {
+                        crate::role_pool::is_live_detached_pool_child_pid(pid, actor_trace_id)
+                    }) {
+                        continue;
+                    }
                 }
             }
 
@@ -1079,12 +1350,30 @@ impl ActorBridge {
                             "[swarm] boot reconcile failed to restart persisted worker '{bare}': {err}"
                         );
                         if !actor.offline && !self.cfg.spawn.is_running(&bare) {
-                            mark_actor_offline_clean(&self.cfg.store, &self.cfg.extra_stores, &bare)
-                                .await;
+                            mark_actor_offline_clean(
+                                &self.cfg.store,
+                                &self.cfg.extra_stores,
+                                &bare,
+                            )
+                            .await;
                         }
                     }
                 }
             } else if is_ephemeral && !is_paged_out {
+                let keep_user_stopped = !is_fork
+                    && manually_stopped
+                    && super::watchdog::ephemeral_for_tasks(&actor).iter().any(|tid| {
+                        open_tasks
+                            .iter()
+                            .any(|t| &t.id == tid && crate::task_dispatch::is_task_user_stopped(t))
+                    });
+                if keep_user_stopped {
+                    if !actor.offline {
+                        mark_actor_offline_clean(&self.cfg.store, &self.cfg.extra_stores, &bare)
+                            .await;
+                    }
+                    continue;
+                }
                 let already_retired = if is_fork {
                     crate::role_fork::is_fork_actor_retired(&actor)
                 } else {
@@ -1105,11 +1394,68 @@ impl ActorBridge {
         }
     }
 
+    /// Re-adopts surviving detached prefix forks and recovers/drains any interrupted prefix forks
+    /// persisted under this supervisor's trunk state namespace.
+    pub async fn reconcile_persisted_forks(&self) {
+        let self_bare = strip_agent_prefix(&self.cfg.spawn.config().self_principal).to_string();
+        if self_bare.is_empty() {
+            return;
+        }
+        let st = self.cfg.store.clone();
+        let spawn = self.cfg.spawn.clone();
+        let rf = self.role_fork.clone();
+        let plans = tokio::task::spawn_blocking(move || {
+            let mut trunks = std::collections::BTreeSet::new();
+            trunks.insert(self_bare.clone());
+            if let Ok(actors) = agent_list(&st, None, None) {
+                for a in actors {
+                    if a.parent_actor_id().as_deref().map(strip_agent_prefix)
+                        == Some(self_bare.as_str())
+                    {
+                        if let Some(tb) = crate::role_fork::fork_parent_of_actor(&a) {
+                            trunks.insert(tb);
+                        }
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            for tb in trunks {
+                out.extend(rf.reconcile_persisted_forks_sync(&st, &spawn, &tb));
+            }
+            out
+        })
+        .await
+        .unwrap_or_default();
+        for plan in plans {
+            self.deliver_fork_exit_plan(plan).await;
+        }
+        self.poll_adopted_forks().await;
+    }
+
+    async fn poll_adopted_forks(&self) {
+        if !self.role_fork.has_adopted_forks() {
+            return;
+        }
+        let st = self.cfg.store.clone();
+        let spawn = self.cfg.spawn.clone();
+        let rf = self.role_fork.clone();
+        let plans = tokio::task::spawn_blocking(move || rf.poll_adopted_forks_sync(&st, &spawn))
+            .await
+            .unwrap_or_default();
+        for plan in plans {
+            self.deliver_fork_exit_plan(plan).await;
+        }
+    }
+
     pub(super) fn spawn_control_loop(&self, start_seq: u64, shutdown: CancellationToken) {
         let this = self.clone();
         tokio::spawn(async move {
+            if this.role_fork.config().any_enabled() || this.cfg.spawn.config().persistent {
+                this.reconcile_persisted_forks().await;
+            }
             this.reconcile_persisted_children_on_boot(&shutdown).await;
             let mut cursor = start_seq;
+            let mut last_fork_poll = tokio::time::Instant::now();
             loop {
                 if shutdown.is_cancelled() {
                     return;
@@ -1143,6 +1489,12 @@ impl ActorBridge {
                     }
                 }
                 let _ = this.retry_pending_page_ins(epoch_now_ms()).await;
+                if this.role_fork.has_adopted_forks()
+                    && last_fork_poll.elapsed() >= Duration::from_millis(100)
+                {
+                    this.poll_adopted_forks().await;
+                    last_fork_poll = tokio::time::Instant::now();
+                }
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {}
@@ -1153,10 +1505,7 @@ impl ActorBridge {
 }
 
 fn build_urgent_interrupt_event(ev: &StoreEvent, target: &str) -> Event {
-    let detail = ev
-        .payload
-        .as_str()
-        .map_or_else(|| ev.payload.to_string(), str::to_string);
+    let detail = ev.payload.as_str().map_or_else(|| ev.payload.to_string(), str::to_string);
     let post_id = format!("{}:{target}", ev.kind);
     let reason =
         opt_trimmed(ev.payload["reason"].as_str()).unwrap_or_else(|| format!("store:{post_id}"));
@@ -1191,22 +1540,29 @@ async fn mark_actor_offline_clean(store: &Store, extra_stores: &[Store], bare: &
     let bare_c = bare.to_string();
     let _ = tokio::task::spawn_blocking(move || {
         let caller = Caller::new(&bare_c);
-        let _ = actor_patch_meta(&st, &caller, &bare_c, crate::activity::clear_active_turn_patch(), None);
+        let _ = actor_patch_meta(
+            &st,
+            &caller,
+            &bare_c,
+            crate::activity::clear_active_turn_patch(),
+            None,
+        );
         mark_actor_offline(&st, &bare_c);
         for ex in &extras {
-            let _ = actor_patch_meta(ex, &caller, &bare_c, crate::activity::clear_active_turn_patch(), None);
+            let _ = actor_patch_meta(
+                ex,
+                &caller,
+                &bare_c,
+                crate::activity::clear_active_turn_patch(),
+                None,
+            );
             mark_actor_offline(ex, &bare_c);
         }
     })
     .await;
 }
 
-async fn mark_actor_retired_clean(
-    store: &Store,
-    extra_stores: &[Store],
-    bare: &str,
-    reason: &str,
-) {
+async fn mark_actor_retired_clean(store: &Store, extra_stores: &[Store], bare: &str, reason: &str) {
     let st = store.clone();
     let extras = extra_stores.to_vec();
     let bare_c = bare.to_string();
@@ -1219,7 +1575,8 @@ async fn mark_actor_retired_clean(
                 .flatten()
                 .is_some_and(|a| crate::role_fork::is_fork_actor(&a));
             if is_fork {
-                let _ = crate::role_fork::retire_fork_actor(s, Some(&caller), &bare_c, Some(&reason_c));
+                let _ =
+                    crate::role_fork::retire_fork_actor(s, Some(&caller), &bare_c, Some(&reason_c));
             } else {
                 let _ = mark_actor_retired_as(s, Some(&caller), &bare_c, Some(&reason_c));
             }

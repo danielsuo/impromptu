@@ -3,13 +3,13 @@
 use crate::config::{validate_timezone, TurnConfig, DEFAULT_TIMEZONE, MAX_STEP_DECISION_RETRIES};
 use crate::contract;
 use crate::policy::StructuredModelError;
+use crate::{
+    ContextToolExt, ContextTurnExt, Message, ModelReply, Part, StepDecision, StreamChunk, ToolCall,
+    ToolResult, TurnPark,
+};
 use impromptu_core::{
     has_pending_event, matches_event, matches_event_pattern, state_get, Context, Event, EventQueue,
     Preempted, TraceRecord,
-};
-use crate::{
-    ContextToolExt, ContextTurnExt, Message, ModelReply, Part, StepDecision, StreamChunk,
-    ToolCall, ToolResult, TurnPark,
 };
 use serde_json::{json, Value};
 use std::collections::{hash_map::DefaultHasher, BTreeMap};
@@ -234,7 +234,10 @@ fn parse_posix_rule(s: &str) -> Option<PosixRule> {
     let month: u32 = parts.next()?.parse().ok()?;
     let week: u32 = parts.next()?.parse().ok()?;
     let weekday: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=5).contains(&week) || weekday > 6
+    if parts.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=5).contains(&week)
+        || weekday > 6
     {
         return None;
     }
@@ -424,12 +427,27 @@ fn format_now_stamp_at(unix_secs: i64, zone: &str) -> String {
     format_stamp_with_zone(unix_secs, parsed.as_ref())
 }
 
+const WIRE_NOW_GRANULARITY_SECS: i64 = 60;
+
 fn current_now_stamp(zone: &str) -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0);
     format_now_stamp_at(secs, zone)
+}
+
+fn current_wire_now_stamp_at(unix_secs: i64, zone: &str) -> String {
+    let floored = unix_secs - unix_secs.rem_euclid(WIRE_NOW_GRANULARITY_SECS);
+    format_now_stamp_at(floored, zone)
+}
+
+fn current_wire_now_stamp(zone: &str) -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    current_wire_now_stamp_at(secs, zone)
 }
 
 fn is_now_stamp_line(line: &str) -> bool {
@@ -609,15 +627,20 @@ impl TurnCursor {
             completed.sort_by_key(|(idx, _)| *idx);
             let results: Vec<ToolResult> = completed.into_iter().map(|(_, r)| r).collect();
             ctx.update_turn_state(|s| {
-                Arc::make_mut(&mut s.messages)
-                    .push(Message { role: "user".into(), results, ..Default::default() });
+                Arc::make_mut(&mut s.messages).push(Message {
+                    role: "user".into(),
+                    results,
+                    ..Default::default()
+                });
             });
         }
     }
 }
 
 pub(crate) fn reset_step_queue(q: &EventQueue, push_model_call: bool) {
-    q.retain(|e| !matches!(e.kind.as_str(), contract::MODEL_CALL_EVENT | contract::TOOL_EXEC_EVENT));
+    q.retain(|e| {
+        !matches!(e.kind.as_str(), contract::MODEL_CALL_EVENT | contract::TOOL_EXEC_EVENT)
+    });
     if push_model_call {
         q.push(Event::new(contract::MODEL_CALL_EVENT, Value::Null));
     }
@@ -769,12 +792,11 @@ struct ModelAttempt {
 
 async fn invoke_model_attempt(
     ctx: &mut Context,
+    t: &TurnCursor,
+    num: u64,
     msgs: &[Message],
     specs: &[Value],
-    turn: u64,
-    step: u64,
-    q: &EventQueue,
-    stop: &CancellationToken,
+    effort: Option<crate::ReasoningEffort>,
 ) -> Result<ModelAttempt, Preempted> {
     let Some(model) = ctx.model() else {
         return Ok(ModelAttempt {
@@ -791,7 +813,7 @@ async fn invoke_model_attempt(
         .cloned()
         .collect();
     let (state, snap, (tx, rx)) =
-        (ctx.state_fn(), ctx.snap_with_stop(stop), tokio::sync::mpsc::unbounded_channel());
+        (ctx.state_fn(), ctx.snap_with_stop(&t.stop), tokio::sync::mpsc::unbounded_channel());
     let run = async {
         let mut on_c = |c: StreamChunk| {
             if matches!(&c, StreamChunk::Thought(s) | StreamChunk::Text(s) if !s.is_empty()) {
@@ -801,16 +823,16 @@ async fn invoke_model_attempt(
                 let _ = tx.send(c);
             }
         };
-        let res = model.complete(msgs, specs, &mut on_c).await;
+        let res =
+            model.complete_with_effort(msgs, specs, effort, t.stop.child_token(), &mut on_c).await;
         drop(tx);
         res
     };
-    let drain =
-        crate::plugin::drain_model_stream(&cbs, rx, turn, step, &snap, &state, q);
-    let (reply, outs) = ctx.race_preempt(q, stop, async { tokio::join!(run, drain) }).await?;
+    let drain = crate::plugin::drain_model_stream(&cbs, rx, num, t.step, &snap, &state, &t.q);
+    let (reply, outs) = ctx.race_preempt(&t.q, &t.stop, async { tokio::join!(run, drain) }).await?;
     let ms = t0.elapsed().as_millis() as u64;
     for (_name, o) in outs {
-        let _ = ctx.apply_turn_output(o, q).await;
+        let _ = ctx.apply_turn_output(o, &t.q).await;
     }
     Ok(ModelAttempt { reply, ms, ttft_ms: ttft })
 }
@@ -837,10 +859,7 @@ fn resolve_turn_model_id(ctx: &Context) -> Option<String> {
     {
         return Some(mid);
     }
-    ctx.model()
-        .and_then(|m| m.model_id())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    ctx.model().and_then(|m| m.model_id()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 enum ModelPreCallAction {
@@ -849,21 +868,55 @@ enum ModelPreCallAction {
     Exit(Option<TurnOutcome>),
 }
 
+fn resolve_turn_token_job(ctx: &Context, cfg: &TurnConfig) -> Option<crate::TokenJob> {
+    if let Some(tj) = cfg.token_job {
+        return Some(tj);
+    }
+    ctx.trusted()
+        .get("token_job")
+        .and_then(Value::as_str)
+        .and_then(|raw| crate::TokenJob::parse(raw).ok())
+}
+
+fn stamp_job_and_effort(
+    obj: &mut Value,
+    token_job: Option<crate::TokenJob>,
+    effort: Option<crate::ReasoningEffort>,
+) {
+    if let Some(tj) = token_job {
+        obj["token_job"] = json!(tj.as_str());
+    }
+    if let Some(ef) = effort {
+        obj["effort"] = json!(ef.as_str());
+    }
+}
+
 async fn handle_model_call_decision(
     ctx: &mut Context,
     t: &mut TurnCursor,
     num: u64,
     attempt: u32,
     pre_call_retries: &mut u32,
-    timezone: &str,
+    cfg: &TurnConfig,
+    token_job: Option<crate::TokenJob>,
 ) -> Result<ModelPreCallAction, Preempted> {
-    let mut mc_pl =
-        json!({ "turn": num, "step": t.step, "attempt": attempt, "now": current_now_stamp(timezone) });
+    let mut mc_pl = json!({
+        "turn": num,
+        "step": t.step,
+        "attempt": attempt,
+        "now": current_now_stamp(&cfg.timezone),
+    });
     if let Some(mid) = resolve_turn_model_id(ctx) {
         mc_pl["model"] = json!(mid);
     }
+    stamp_job_and_effort(&mut mc_pl, token_job, cfg.effort);
     let mc_dir = match ctx
-        .dispatch_turn_event(Event::new(contract::MODEL_CALL_EVENT, mc_pl.clone()), num, &t.q, &t.stop)
+        .dispatch_turn_event(
+            Event::new(contract::MODEL_CALL_EVENT, mc_pl.clone()),
+            num,
+            &t.q,
+            &t.stop,
+        )
         .await
     {
         Ok(dir) => dir,
@@ -882,9 +935,12 @@ async fn handle_model_call_decision(
     match mc_dir.decision {
         Some(StepDecision::Fail { reason }) => {
             let err = reason.unwrap_or_else(|| "model call failed".into());
-            let sd = json!({"turn": num, "step": t.step, "error": &err, "ms": 0});
+            let mut sd = json!({"turn": num, "step": t.step, "error": &err, "ms": 0});
+            stamp_job_and_effort(&mut sd, token_job, cfg.effort);
             let _ = ctx.dispatch_turn_event(Event::new("step.done", sd), num, &t.q, &t.stop).await;
-            Ok(ModelPreCallAction::Exit(Some(TurnOutcome::Failure(format!("[model error: {err}]")))))
+            Ok(ModelPreCallAction::Exit(Some(TurnOutcome::Failure(format!(
+                "[model error: {err}]"
+            )))))
         }
         Some(StepDecision::Park(park)) => {
             enter_park(ctx, t, park, ParkedResume::ModelCall { attempt }).await;
@@ -897,9 +953,12 @@ async fn handle_model_call_decision(
         }
         Some(StepDecision::Retry { .. }) => {
             let err = format!("model.call retry limit ({MAX_STEP_DECISION_RETRIES}) exceeded");
-            let sd = json!({"turn": num, "step": t.step, "error": &err, "ms": 0});
+            let mut sd = json!({"turn": num, "step": t.step, "error": &err, "ms": 0});
+            stamp_job_and_effort(&mut sd, token_job, cfg.effort);
             let _ = ctx.dispatch_turn_event(Event::new("step.done", sd), num, &t.q, &t.stop).await;
-            Ok(ModelPreCallAction::Exit(Some(TurnOutcome::Failure(format!("[model error: {err}]")))))
+            Ok(ModelPreCallAction::Exit(Some(TurnOutcome::Failure(format!(
+                "[model error: {err}]"
+            )))))
         }
         None => Ok(ModelPreCallAction::Proceed),
     }
@@ -917,6 +976,8 @@ struct ModelErrorCtx {
     active_model: Option<String>,
     max_retries: u32,
     explicit_retries: bool,
+    token_job: Option<crate::TokenJob>,
+    effort: Option<crate::ReasoningEffort>,
 }
 
 struct ModelAttemptCounters {
@@ -931,7 +992,16 @@ async fn handle_model_error_decision(
     info: ModelErrorCtx,
     counters: &mut ModelAttemptCounters,
 ) -> Result<ModelErrorAction, Preempted> {
-    let ModelErrorCtx { num, err, ms, active_model, max_retries, explicit_retries } = info;
+    let ModelErrorCtx {
+        num,
+        err,
+        ms,
+        active_model,
+        max_retries,
+        explicit_retries,
+        token_job,
+        effort,
+    } = info;
     let structured = StructuredModelError::parse_from_error(&err);
     let mut me_pl = json!({
         "turn": num,
@@ -939,6 +1009,8 @@ async fn handle_model_error_decision(
         "error": &err,
         "ms": ms,
         "attempt": counters.attempt,
+        "attempt_idx": counters.attempt,
+        "is_retry": counters.attempt > 0,
         "max_retries": max_retries,
         "retryable": structured.retryable,
     });
@@ -954,6 +1026,7 @@ async fn handle_model_error_decision(
     if let Some(kind) = structured.error_kind {
         me_pl["error_kind"] = json!(kind);
     }
+    stamp_job_and_effort(&mut me_pl, token_job, effort);
     let me_res = ctx
         .dispatch_turn_event(Event::new(contract::MODEL_ERROR_EVENT, me_pl), num, &t.q, &t.stop)
         .await;
@@ -999,7 +1072,8 @@ async fn handle_model_error_decision(
             None => {}
         }
     }
-    let sd = json!({"turn": num, "step": t.step, "error": &final_err, "ms": ms});
+    let mut sd = json!({"turn": num, "step": t.step, "error": &final_err, "ms": ms});
+    stamp_job_and_effort(&mut sd, token_job, effort);
     let _ = ctx.dispatch_turn_event(Event::new("step.done", sd), num, &t.q, &t.stop).await;
     Ok(ModelErrorAction::Exit(Some(TurnOutcome::Failure(format!("[model error: {final_err}]")))))
 }
@@ -1012,6 +1086,8 @@ struct FinalizedAttempt<'a> {
     attempt: u32,
     model: Option<String>,
     timezone: &'a str,
+    token_job: Option<crate::TokenJob>,
+    effort: Option<crate::ReasoningEffort>,
 }
 
 async fn finalize_model_reply(
@@ -1028,6 +1104,8 @@ async fn finalize_model_reply(
         attempt: final_attempt,
         model: final_model,
         timezone,
+        token_job,
+        effort,
     } = done;
     (r.ms, r.ttft_ms) = (if r.ms == 0 { ms } else { r.ms }, r.ttft_ms.or(ttft));
     for (i, c) in r.calls.iter_mut().enumerate().filter(|(_, c)| c.id.is_empty()) {
@@ -1064,6 +1142,7 @@ async fn finalize_model_reply(
     if let Some(ref mid) = stamped_model {
         md["model"] = json!(mid);
     }
+    stamp_job_and_effort(&mut md, token_job, effort);
     let _ = ctx.dispatch_turn_event(Event::new("model.done", md), num, &t.q, &t.stop).await;
     if !r.text.is_empty() {
         t.text = r.text.clone();
@@ -1074,8 +1153,9 @@ async fn finalize_model_reply(
         (r.thought.clone(), r.signature.clone(), r.calls.clone(), stamped_model);
     ctx.update_turn_state(|s| Arc::make_mut(&mut s.messages).push(m));
     let mut sd = json!(&r);
-    (sd["turn"], sd["step"], sd["now"], sd["reply"]) =
-        (json!(num), json!(t.step), json!(now_stamp), json!(&r));
+    (sd["turn"], sd["step"], sd["attempt"], sd["now"], sd["reply"]) =
+        (json!(num), json!(t.step), json!(final_attempt), json!(now_stamp), json!(&r));
+    stamp_job_and_effort(&mut sd, token_job, effort);
     if let Err((_, e)) =
         ctx.dispatch_turn_event(Event::new("step.done", sd), num, &t.q, &t.stop).await
     {
@@ -1254,10 +1334,16 @@ pub(crate) async fn step_model(
     }
     let st_now = ctx.turn_state();
     let live_state = ctx.state_fn();
-    let eff_cfg = match seed_cfg.effective_for_state_fn_or(&live_state, Some(&st_now)).await {
+    let eff_cfg = match seed_cfg
+        .effective_for_state_fn_or(&live_state, Some(&st_now))
+        .await
+        .and_then(|c| c.with_trusted_bounds(&ctx.trusted()))
+    {
         Ok(c) => c,
         Err(e) => return Ok(Some(TurnOutcome::Failure(format!("[turn config error: {e}]")))),
     };
+    let eff_token_job = resolve_turn_token_job(ctx, &eff_cfg);
+    let eff_effort = eff_cfg.effort;
     if let Some(abort) = record_compaction_delta_and_check(ctx, t, &eff_cfg, num).await {
         return Ok(Some(abort));
     }
@@ -1274,7 +1360,8 @@ pub(crate) async fn step_model(
             num,
             counters.attempt,
             &mut counters.pre_call_retries,
-            &eff_cfg.timezone,
+            &eff_cfg,
+            eff_token_job,
         )
         .await?
         {
@@ -1288,14 +1375,14 @@ pub(crate) async fn step_model(
         }
         let cur = ctx.turn_state();
         let (msgs, specs) = (cur.messages.clone(), cur.tool_specs.clone());
-        let mut wire_msgs = stamp_wire_messages(&msgs, &current_now_stamp(&eff_cfg.timezone));
+        let mut wire_msgs = stamp_wire_messages(&msgs, &current_wire_now_stamp(&eff_cfg.timezone));
         if let Some(notice) = compaction_progress_notice(
             t.compactions_since_progress,
             eff_cfg.max_compactions_per_turn,
         ) {
             append_wire_user_notice(&mut wire_msgs, &notice);
         }
-        let att = invoke_model_attempt(ctx, &wire_msgs, &specs, num, t.step, &t.q, &t.stop).await?;
+        let att = invoke_model_attempt(ctx, t, num, &wire_msgs, &specs, eff_effort).await?;
         let names: Vec<_> = specs.iter().filter_map(|s| s["name"].as_str()).collect();
         let m_in = json!({"turn": num, "step": t.step, "messages": *msgs, "tools": names});
         match att.reply {
@@ -1309,6 +1396,8 @@ pub(crate) async fn step_model(
                     active_model,
                     max_retries,
                     explicit_retries,
+                    token_job: eff_token_job,
+                    effort: eff_effort,
                 };
                 match handle_model_error_decision(ctx, t, info, &mut counters).await? {
                     ModelErrorAction::Retry => {
@@ -1336,6 +1425,8 @@ pub(crate) async fn step_model(
             attempt: final_attempt,
             model: final_model,
             timezone: &eff_cfg.timezone,
+            token_job: eff_token_job,
+            effort: eff_effort,
         },
     )
     .await)
@@ -1348,8 +1439,11 @@ fn push_completed_tool_results(ctx: &mut Context, mut completed: Vec<(usize, Too
     completed.sort_by_key(|(idx, _)| *idx);
     let results: Vec<ToolResult> = completed.into_iter().map(|(_, r)| r).collect();
     ctx.update_turn_state(|s| {
-        Arc::make_mut(&mut s.messages)
-            .push(Message { role: "user".into(), results, ..Default::default() });
+        Arc::make_mut(&mut s.messages).push(Message {
+            role: "user".into(),
+            results,
+            ..Default::default()
+        });
     });
 }
 
@@ -1398,12 +1492,7 @@ async fn classify_tool_batch(
             "now": current_now_stamp(timezone),
         });
         let dec = ctx
-            .dispatch_turn_event(
-                Event::new(contract::TOOL_ERROR_EVENT, te_pl),
-                num,
-                &t.q,
-                &t.stop,
-            )
+            .dispatch_turn_event(Event::new(contract::TOOL_ERROR_EVENT, te_pl), num, &t.q, &t.stop)
             .await
             .ok()
             .and_then(|d| d.effective_decision());
@@ -1421,9 +1510,7 @@ async fn classify_tool_batch(
                 });
                 to_park.push((orig_idx, call, res));
             }
-            Some(StepDecision::Retry { after_ms })
-                if step_retries < MAX_STEP_DECISION_RETRIES =>
-            {
+            Some(StepDecision::Retry { after_ms }) if step_retries < MAX_STEP_DECISION_RETRIES => {
                 retry_after_ms = match (retry_after_ms, after_ms) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
@@ -1483,16 +1570,14 @@ pub(crate) async fn step_tools(
     let mut step_retries: u32 = 0;
     loop {
         let batch_calls: Vec<ToolCall> = pending.iter().map(|(_, c)| c.clone()).collect();
-        let batch_results = match ctx
-            .invoke_tools_checked(batch_calls, num, t.step, &t.q, &t.stop)
-            .await
-        {
-            Ok(r) => r,
-            Err(pre) => {
-                push_completed_tool_results(ctx, completed);
-                return Err(pre);
-            }
-        };
+        let batch_results =
+            match ctx.invoke_tools_checked(batch_calls, num, t.step, &t.q, &t.stop).await {
+                Ok(r) => r,
+                Err(pre) => {
+                    push_completed_tool_results(ctx, completed);
+                    return Err(pre);
+                }
+            };
         for ((_, call), res) in pending.iter().zip(batch_results.iter()) {
             if res.output.is_ok() && is_write_progress_tool(&call.name) {
                 t.compactions_since_progress = 0;
@@ -1604,9 +1689,8 @@ pub(crate) fn repair_unmatched_tool_calls_collect(
             }
         }
         let calls = messages[i].calls.clone();
-        let next_has_results = messages
-            .get(i + 1)
-            .is_some_and(|m| m.role == "user" && !m.results.is_empty());
+        let next_has_results =
+            messages.get(i + 1).is_some_and(|m| m.role == "user" && !m.results.is_empty());
         if next_has_results {
             let mut pos_cursor = 0usize;
             for r in &mut messages[i + 1].results {
@@ -1726,6 +1810,11 @@ mod tests {
             "1970-01-01T00:00:00Z (Thu Jan 1, 5:30 AM +0530)"
         );
 
+        // Wire `now:` coarsens to 60-second buckets so sub-minute consecutive steps match byte-for-byte.
+        assert_eq!(current_wire_now_stamp_at(1_797_312_240, "UTC"), "2026-12-15T05:24:00Z (UTC)");
+        assert_eq!(current_wire_now_stamp_at(1_797_312_299, "UTC"), "2026-12-15T05:24:00Z (UTC)");
+        assert_eq!(current_wire_now_stamp_at(1_797_312_300, "UTC"), "2026-12-15T05:25:00Z (UTC)");
+
         // Exact `unix_secs == last` uses the authoritative final transition entry; strictly after
         // `last` switches to the POSIX footer.
         let boundary_zone = ParsedZone {
@@ -1777,7 +1866,10 @@ mod tests {
         // Multipart message appends to trailing text part or pushes a new text part.
         let mp = vec![Message {
             role: "user".into(),
-            parts: vec![Part::InlineData { mime_type: "image/png".into(), data_base64: "AA==".into() }],
+            parts: vec![Part::InlineData {
+                mime_type: "image/png".into(),
+                data_base64: "AA==".into(),
+            }],
             ..Default::default()
         }];
         let stamped_mp = stamp_wire_messages(&mp, s1);
@@ -1790,7 +1882,17 @@ mod tests {
 
     #[test]
     fn timezone_validation_rejects_traversal_and_oversized_tzif() {
-        for bad in ["", "   ", "/etc/passwd", "../UTC", "America/../UTC", "America//LA", "UTC/", "a\\b", "a.b"] {
+        for bad in [
+            "",
+            "   ",
+            "/etc/passwd",
+            "../UTC",
+            "America/../UTC",
+            "America//LA",
+            "UTC/",
+            "a\\b",
+            "a.b",
+        ] {
             assert!(validate_timezone(bad).is_err(), "expected {bad:?} to be rejected");
         }
         assert_eq!(validate_timezone(" America/Los_Angeles ").unwrap(), "America/Los_Angeles");

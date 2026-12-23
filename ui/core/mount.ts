@@ -32,6 +32,8 @@ export interface SyncStatus {
   readonly storeId: string;
   readonly phase: 'hydrating' | 'connecting' | 'live' | 'reconnecting' | 'offline' | 'paused_auth' | 'error';
   readonly lastSeq: number; readonly pendingCount: number; readonly conflictCount: number; readonly unknownCount: number;
+  readonly authRequired?: boolean; readonly lastSyncedAt?: number | null;
+  readonly failedCount?: number; readonly visiblePendingCount?: number; readonly storageDegraded?: boolean;
 }
 export type SqlScalar = string | number | boolean | null;
 export interface NodeQuerySpec { readonly kind: 'nodes'; readonly owner?: string; readonly tags?: readonly string[]; readonly anyTags?: readonly string[]; readonly excludeTags?: readonly string[]; readonly orderBy?: { readonly field: 'updated_at' | 'id' | `body.${string}`; readonly dir: 'asc' | 'desc' }; readonly limit?: number; readonly cursor?: string; }
@@ -53,6 +55,7 @@ export interface UiState {
   query?(spec: NodeQuerySpec, o?: { readonly signal?: AbortSignal }): ReadonlySignal<QueryResult>;
   queryTable?(spec: TableQuerySpec, o?: { readonly signal?: AbortSignal }): ReadonlySignal<QueryResult>;
   mutate(tx: MutateTx): Promise<unknown>;
+  enqueue?(tx: MutateTx): Promise<unknown>;
   dismissOp?(clientOpId: string): void;
   local<T extends JsonValue>(scope: 'transient' | 'persisted' | 'url', key: string, fallback: T): Signal<T>;
 }
@@ -179,6 +182,11 @@ export function intersectManifests(hi: CapabilityManifest, lo?: CapabilityManife
 export function guardState(raw: UiState, caps: () => CapabilityManifest, ns: string, die: (c: 'E_PROTO_KEY' | 'E_CAPABILITY_DENIED' | 'E_TAINT_BLOCKED') => never): UiState {
   const rd = (ss: readonly string[]): void => { if ((ss.length ? ss : ['*']).some((s) => !s || isProtoKey(s) || !canRead(s, caps()))) die('E_CAPABILITY_DENIED'); };
   const wr = (ops: readonly CommitOp[]): boolean => ops.some((op) => opScopes(op).some((s) => !canWrite(s, caps())));
+  const chk = (tx: MutateTx): MutateTx => {
+    if (caps().tainted) die('E_TAINT_BLOCKED');
+    const clean = sanitizeRecord(tx) as unknown as MutateTx | null;
+    return !clean || !Array.isArray(clean.ops) || !clean.ops.length || wr(clean.ops) ? die('E_CAPABILITY_DENIED') : clean;
+  };
   return Object.freeze<UiState>({
     ...(raw.sync ? { sync: raw.sync } : {}),
     ...(raw.outbox ? { outbox: { get value() { rd(['*']); return raw.outbox!.value; }, peek: () => (rd(['*']), raw.outbox!.peek()) } } : {}),
@@ -187,11 +195,8 @@ export function guardState(raw: UiState, caps: () => CapabilityManifest, ns: str
     ...(raw.edges ? { edges: (id, d, k) => (rd(['*']), raw.edges!(id, d, k)) } : {}),
     ...(raw.query ? { query: (s, o) => { const q = sanitizeRecord(s) as NodeQuerySpec | null; if (!q || q.kind !== 'nodes') die('E_CAPABILITY_DENIED'); rd(nodeReadScopes(q)); return raw.query!(q, o); } } : {}),
     ...(raw.queryTable ? { queryTable: (s, o) => { const q = sanitizeRecord(s) as TableQuerySpec | null; if (!q || q.kind !== 'table' || typeof q.table !== 'string') die('E_CAPABILITY_DENIED'); rd([q.table]); return raw.queryTable!(q, o); } } : {}),
-    mutate: async (tx) => {
-      if (caps().tainted) die('E_TAINT_BLOCKED');
-      const clean = sanitizeRecord(tx) as unknown as Parameters<UiState['mutate']>[0] | null;
-      return !clean || !Array.isArray(clean.ops) || !clean.ops.length || wr(clean.ops) ? die('E_CAPABILITY_DENIED') : raw.mutate(clean);
-    },
+    mutate: async (tx) => raw.mutate(chk(tx)),
+    ...(raw.enqueue ? { enqueue: async (tx) => raw.enqueue!(chk(tx)) } : {}),
     ...(raw.dismissOp ? { dismissOp(id) {
       if (caps().tainted) die('E_TAINT_BLOCKED');
       const e = raw.outbox?.peek().find((x) => x.clientOpId === id);

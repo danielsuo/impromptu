@@ -465,6 +465,11 @@ impl PluginHost {
                     let host_ctx = HostContext {
                         config_path: self.0.config.cfg_path.clone(),
                         store_target,
+                        principal: spec
+                            .host
+                            .principal
+                            .clone()
+                            .or_else(|| self.0.config.principal.clone()),
                         ..spec.host.clone()
                     };
                     apply_host_config_and_groups_with_overlay(

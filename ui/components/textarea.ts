@@ -22,7 +22,7 @@ export class ImpTextarea extends ImpElement {
   declare value: string; declare placeholder: string; declare rows: number; declare name: string;
   declare invalid: boolean; declare disabled: boolean; declare required: boolean; declare loading: boolean;
   #ta: HTMLTextAreaElement | null = null; #ro: ResizeObserver | null = null;
-  #defaultValue = ''; #hasDefault = false; #composing = false; #lastW = -1; #raf = 0;
+  #defaultValue = ''; #hasDefault = false; #composing = false; #lastW = -1; #raf = 0; #roRaf = 0;
 
   get autoResize(): boolean { return this.getAttribute('auto-resize') !== 'false'; }
   set autoResize(v: boolean) { if (v) this.removeAttribute('auto-resize'); else this.setAttribute('auto-resize', 'false'); }
@@ -100,7 +100,7 @@ export class ImpTextarea extends ImpElement {
     });
     if (typeof ResizeObserver !== 'undefined') {
       this.#lastW = Math.round(this.clientWidth);
-      (this.#ro = new ResizeObserver(() => { const w = Math.round(this.clientWidth); if (!signal.aborted && this.isConnected && w !== this.#lastW) { this.#lastW = w; this.resize(); } })).observe(this);
+      (this.#ro = new ResizeObserver(() => { const w = Math.round(this.clientWidth); if (signal.aborted || !this.isConnected || w === this.#lastW) return; this.#lastW = w; const v = this.ownerDocument.defaultView; if (!v?.requestAnimationFrame) { this.resize(); return; } if (!this.#roRaf) this.#roRaf = v.requestAnimationFrame(() => { this.#roRaf = 0; if (!signal.aborted && this.isConnected) this.resize(); }); })).observe(this);
     }
     const onIme = (): void => { this.#composing = true; };
     ta.addEventListener('compositionstart', onIme, { signal }); ta.addEventListener('compositionupdate', onIme, { signal });
@@ -116,7 +116,7 @@ export class ImpTextarea extends ImpElement {
     const form = this.closest('form');
     if (form && !this.closest('imp-form')) form.addEventListener('reset', () => queueMicrotask(() => { if (!signal.aborted) { this.#composing = false; this.value = this.#defaultValue; if (this.#ta) this.#ta.value = this.#defaultValue; this.resize(); } }), { signal });
   }
-  protected override teardown(): void { if (this.#raf) cancelAnimationFrame(this.#raf); this.#raf = 0; this.#ro?.disconnect(); this.#ro = null; this.#composing = false; this.#lastW = -1; }
+  protected override teardown(): void { if (this.#raf) cancelAnimationFrame(this.#raf); if (this.#roRaf) this.ownerDocument.defaultView?.cancelAnimationFrame?.(this.#roRaf); this.#raf = this.#roRaf = 0; this.#ro?.disconnect(); this.#ro = null; this.#composing = false; this.#lastW = -1; }
   #commit(raw: string): string {
     const next = this.maxLength !== undefined ? raw.slice(0, this.maxLength) : raw;
     this.value = next; if (this.#ta && this.#ta.value !== next) this.#ta.value = next;

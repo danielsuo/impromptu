@@ -200,3 +200,21 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
     verify both enabled and disabled paths, desktop and narrow mobile viewports,
     and `light` and `dark` themes (`ui/tests/plugin_disable_modularity_test.rs`,
     `ui/tests/ui_cdp_core_test.rs`).
+3.  **Write-protected deterministic UI invariant suite**:
+    -   `ui/tests/invariants.test.ts` (`<1s`, zero LLM) dynamically scans
+        `ui/**` and `plugins/*/ui/**` (plus built `dist/` outputs) and runs
+        unconditionally alongside
+        `verifiers/doctor.sh --ui-only --skip-build-fe --strict` on every diff
+        touching `ui/**` or `plugins/*/ui/**` (including plugin-only CSS/TS and
+        mixed Rust+UI diffs) in `verifiers/pre_push_audit.sh`,
+        `verifiers/test.sh`, and stage checks.
+    -   `ui/tests/invariants_cdp.test.ts` runs targeted `[INV-*]`
+        headless-Chrome CDP subtests (`--enable-features=ElasticOverscroll`)
+        via `--test-name-pattern` whenever matching UI surfaces change; it
+        skips cleanly only when no Chrome binary exists and
+        `IMP_REQUIRE_CDP != 1`.
+    -   **Write-protection**: Edit `ui/tests/invariants*.test.ts` only when
+        explicitly changing the feature or appending a new invariant without
+        weakening existing ones. Set both `IMPROMPTU_UI_INVARIANT_CHANGE=1` and
+        `IMPROMPTU_UI_INVARIANT_REASON="<justification>"`; edits are excluded
+        from review auto-fast-track and always require `1/1` review.

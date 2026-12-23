@@ -14,10 +14,11 @@ use crate::activity::{
     META_ACTIVE_TURN_STARTED_MS, META_ACTIVE_WAKE_SEQ,
 };
 use crate::actors::{
-    actor_get, actor_patch_meta, canonical_actor_id, is_ephemeral_actor, is_retired_actor,
-    mark_actor_retired_as, strip_agent_prefix, Actor, ActorBody, META_LIFECYCLE, META_RETIRED,
-    META_RETIRED_AT_MS, META_RETIRED_REASON, TAG_ACTOR, TAG_AGENT, TAG_EPHEMERAL, TAG_OFFLINE,
-    TAG_PREFIX_MODEL, TAG_PREFIX_ROLE, TAG_RETIRED, TAG_STANDING, TAG_USER_CREATED,
+    actor_get, actor_patch_meta, canonical_actor_id, is_ephemeral_actor, is_lifecycle_role_name,
+    is_retired_actor, is_standing_lifecycle_tag, mark_actor_retired_as, strip_agent_prefix, Actor,
+    ActorBody, META_LIFECYCLE, META_RETIRED, META_RETIRED_AT_MS, META_RETIRED_REASON, TAG_ACTOR,
+    TAG_AGENT, TAG_EPHEMERAL, TAG_OFFLINE, TAG_PREFIX_MODEL, TAG_PREFIX_ROLE, TAG_RETIRED,
+    TAG_USER_CREATED,
 };
 use crate::attention_cap::EVENT_WAKE_DELIVER;
 use crate::edges::{is_non_post_node, is_urgent_event};
@@ -30,15 +31,20 @@ use crate::spawn::{
     STDIO_SCHEME,
 };
 use crate::store_util::status_of;
-use impromptu_core::config::{load_config_json, match_role_iter, state_dir, trace_id};
+use crate::wake_router::{
+    is_auto_audit_feedback, is_automated_feedback_label, WAKE_REASON_FEEDBACK_PROMOTED,
+};
+use impromptu_core::config::{
+    load_config_json, match_role_iter, state_dir, trace_id, write_file_atomic_mode,
+};
 use impromptu_core::{lock_or_recover, Context, Event};
 use impromptu_store::backend::{
-    canonical_caller_principal, is_human_principal, Caller, CommitError, CommitOp, Node, NodeQuery,
-    Precondition, StoreEvent, StoreEventKind,
+    canonical_caller_principal, is_agent_principal, is_human_principal, is_store_principal, Caller,
+    CommitError, CommitOp, Node, NodeQuery, Precondition, StoreEvent, StoreEventKind,
 };
 use impromptu_store::watcher::truncate_preview_chars;
 use impromptu_store::{format_state_node_id, Store, STORE_PRINCIPAL};
-use impromptu_turn::ContextTurnExt;
+use impromptu_turn::{ContextTurnExt, Message, TurnDirective, TurnMutation, TurnState};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -65,21 +71,24 @@ pub const META_FORK_ORIGIN_THREAD: &str = "fork_origin_thread";
 pub const META_FORK_ORIGIN_NODE: &str = "fork_origin_node";
 pub const META_FORKED_FROM_TURN_ID: &str = "forked_from_turn_id";
 pub const META_LAST_COMMITTED_TURN_ID: &str = "last_committed_turn_id";
+pub const META_LAST_COMMITTED_SESSION_ID: &str = "last_committed_session_id";
 pub const META_LAST_COMMITTED_TAPE_PATH: &str = "last_committed_tape_path";
+pub const META_LAST_COMMITTED_PREFIX_PATH: &str = "last_committed_prefix_path";
 pub const META_TAPE_STATE_HOME: &str = "tape_state_home";
 pub const META_SESSION_ID: &str = "session_id";
 pub const META_TRACE_ID: &str = "trace_id";
 pub const META_LAST_TURN_SUMMARY: &str = "last_turn_summary";
 pub const META_LAST_TURN_STATUS: &str = "last_turn_status";
 
-/// Environment marker injected into spawned prefix-fork subprocesses (`<trunk_short_id>`).
-pub const ENV_FORK_OF: &str = "IMP_FORK_OF";
-/// Environment variable carrying the forked-from turn ID for opt-in custom fork commands.
-pub const ENV_FORK_TURN_ID: &str = "IMP_FORK_TURN_ID";
-/// Environment variable carrying the routed origin root thread ID for opt-in custom fork commands.
-pub const ENV_FORK_ORIGIN_THREAD: &str = "IMP_FORK_ORIGIN_THREAD";
-/// Environment variable carrying the routed origin node ID for opt-in custom fork commands.
-pub const ENV_FORK_ORIGIN_NODE: &str = "IMP_FORK_ORIGIN_NODE";
+pub use crate::process::{
+    ENV_FORK_OF, ENV_FORK_ORIGIN_NODE, ENV_FORK_ORIGIN_THREAD, ENV_FORK_PREFIX_PATH,
+    ENV_FORK_PRINCIPAL, ENV_FORK_TURN_ID, ENV_SWARM_AGENT,
+};
+
+/// Schema version for persisted [`ForkPrefixSnapshot`] files.
+pub const FORK_PREFIX_SNAPSHOT_VERSION: u32 = 1;
+/// Hard byte cap on persisted and loaded [`ForkPrefixSnapshot`] files (`32 MiB`).
+pub const MAX_FORK_PREFIX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Leading marker on trailing trunk messages injected from unconsumed [`ForkReceipt`] nodes.
 pub const FORK_RECEIPT_PREFIX: &str = "[fork_receipts]";
@@ -118,10 +127,19 @@ const TAPE_TAIL_SCAN_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const ENV_CUSTOM_PROMPT: &str = "IMP_PROMPT";
 const MAX_TURN_THREAD_NESTING: usize = 3;
 const TAG_STATE: &str = "state";
+const TAG_FORK_INFLIGHT: &str = "fork_inflight";
+const MAX_FORK_INFLIGHT_QUERY_LIMIT: usize = 256;
 const TAG_TASK: &str = "task";
 const TAG_STATUS_STARTING: &str = "status:starting";
 const TAG_PAGED_OUT: &str = "paged_out";
 const TAPE_PLUGIN_STATE_KEY: &str = "tape";
+const COMPACTION_PLUGIN_STATE_KEY: &str = "compaction";
+const COMPACTION_CONFIG_PLUGIN_STATE_KEY: &str = "compaction.config";
+const SKILLS_PLUGIN_STATE_KEY: &str = "skills";
+const SKILLS_PLUGIN_STATE_PREFIX: &str = "skills.";
+const SKILLS_CONFIG_PLUGIN_STATE_KEY: &str = "skills.config";
+const FORK_PREFIX_DIR_NAME: &str = "fork_prefixes";
+const MAX_RETAINED_FORK_PREFIX_SNAPSHOTS: usize = 4;
 
 /// Per-role standing prefix-fork policy parsed from `[swarm.pools.<role>]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -268,7 +286,9 @@ impl RoleForkConfig {
             let Some(swarm) = raw_swarm.as_object() else {
                 return Err(format!("invalid config [swarm] in {}: expected table", cp.display()));
             };
-            if swarm.get("pools").is_some_and(Value::is_null) {
+            if swarm.get("pools").is_some_and(Value::is_null)
+                && root.get("deploy").is_none_or(Value::is_null)
+            {
                 return Ok(Self::default());
             }
         }
@@ -289,7 +309,9 @@ pub(crate) fn config_declares_pool_role(path: &Path, role: &str) -> Result<bool,
         return Ok(false);
     }
     let root = load_config_json(path)?;
-    if root.get("swarm").and_then(|s| s.get("pools")).is_some_and(Value::is_null) {
+    if root.get("swarm").and_then(|s| s.get("pools")).is_some_and(Value::is_null)
+        && root.get("deploy").is_none_or(Value::is_null)
+    {
         return Ok(false);
     }
     let pools = parse_role_pools_from_root(&root, path)?;
@@ -378,6 +400,7 @@ pub enum ForkSkipReason {
     Followup,
     Urgent,
     AuditNoise,
+    InternalWake,
     MultiThreadCoalesced,
     NoThread,
     TrunkIdle,
@@ -430,6 +453,31 @@ impl WakeForkDecision {
 pub(crate) struct PendingForkLaunch {
     pub(crate) extra_args: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
+    pub(crate) detach_on_shutdown: bool,
+}
+
+/// Durable snapshot of an in-flight prefix fork stored under the owning trunk's protected state
+/// namespace (`state:agent:<trunk>:fork-inflight:<fork>`) so a restarted supervisor can re-adopt
+/// live detached forks or recover/drain interrupted wakes and queued same-thread follow-ups.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedActiveFork {
+    fork_principal: String,
+    trunk_canonical: String,
+    trunk_bare: String,
+    origin_thread: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_node: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    scopes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    terminal_eligible_tasks: BTreeSet<String>,
+    forked_from_turn_id: String,
+    start_seq: u64,
+    original_wake: StoreEvent,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    queued_followups: Vec<StoreEvent>,
+    #[serde(default)]
+    created_at_ms: i64,
 }
 
 /// Follow-up actions produced when a tracked prefix fork finishes in `after_exit`.
@@ -459,7 +507,55 @@ struct ActiveFork {
     start_seq: u64,
     original_wake: StoreEvent,
     spawning: bool,
+    adopted_pid: Option<u32>,
+    created_at_ms: i64,
     queued_followups: VecDeque<StoreEvent>,
+}
+
+impl ActiveFork {
+    fn is_live(&self, spawn: &SpawnHandle) -> bool {
+        self.spawning
+            || spawn.is_running(&self.fork_principal)
+            || self.adopted_pid.is_some_and(|pid| {
+                is_live_detached_fork_pid(pid, Some(&self.fork_principal), Some(&self.trunk_bare))
+            })
+    }
+
+    fn to_persisted(&self) -> PersistedActiveFork {
+        PersistedActiveFork {
+            fork_principal: self.fork_principal.clone(),
+            trunk_canonical: self.trunk_canonical.clone(),
+            trunk_bare: self.trunk_bare.clone(),
+            origin_thread: self.origin_thread.clone(),
+            origin_node: self.origin_node.clone(),
+            scopes: self.scopes.clone(),
+            terminal_eligible_tasks: self.terminal_eligible_tasks.clone(),
+            forked_from_turn_id: self.forked_from_turn_id.clone(),
+            start_seq: self.start_seq,
+            original_wake: self.original_wake.clone(),
+            queued_followups: self.queued_followups.iter().cloned().collect(),
+            created_at_ms: self.created_at_ms,
+        }
+    }
+
+    fn from_persisted(p: PersistedActiveFork, adopted_pid: Option<u32>) -> Self {
+        Self {
+            fork_principal: p.fork_principal,
+            trunk_canonical: p.trunk_canonical,
+            trunk_bare: p.trunk_bare,
+            origin_thread: p.origin_thread,
+            origin_node: p.origin_node,
+            scopes: p.scopes,
+            terminal_eligible_tasks: p.terminal_eligible_tasks,
+            forked_from_turn_id: p.forked_from_turn_id,
+            start_seq: p.start_seq,
+            original_wake: p.original_wake,
+            spawning: false,
+            adopted_pid,
+            created_at_ms: p.created_at_ms,
+            queued_followups: p.queued_followups.into_iter().collect(),
+        }
+    }
 }
 
 /// Bounded record of a fork that completed cleanly so immediate duplicate/corollary task-lifecycle
@@ -497,6 +593,36 @@ struct ForkState {
     /// All local active root threads & correlated scopes observed on `turn.start` (including
     /// coalesced `items[]`), supplementing single-valued Store `meta.active_thread`.
     local_active_threads: BTreeMap<String, BTreeSet<String>>,
+    /// Active tape `session_id` observed locally on `turn.start` before `meta.session_id` is
+    /// patched in Store, closing the restart race against stale prior-session checkpoints.
+    local_session_ids: BTreeMap<String, String>,
+    /// Cached `(trunk_bare, system_prompt, tool_specs, host_only_tools)` for prefix forks already
+    /// checked on their first `turn.start` (`None` when no snapshot existed), so subsequent turns
+    /// keep `system + tools` pinned without re-loading or resetting `messages`/`compaction` state.
+    hydrated_forks: BTreeMap<String, Option<HydratedForkPrefix>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PinnedForkPrefix {
+    pub(crate) system_prompt: String,
+    pub(crate) tool_specs: Vec<Value>,
+    pub(crate) tainted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ForkHydrationState {
+    Unchecked,
+    Absent,
+    Pinned(PinnedForkPrefix),
+}
+
+#[derive(Clone, Debug)]
+struct HydratedForkPrefix {
+    trunk_bare: String,
+    system_prompt: String,
+    tool_specs: Vec<Value>,
+    tainted: bool,
+    host_only_tools: BTreeSet<String>,
 }
 
 impl ForkState {
@@ -530,7 +656,7 @@ impl ForkState {
                 let still_live = self
                     .active_by_principal
                     .get(owner)
-                    .is_some_and(|f| f.spawning || spawn.is_running(&f.fork_principal));
+                    .is_some_and(|f| f.is_live(spawn));
                 if still_live {
                     return Some(owner.clone());
                 }
@@ -578,10 +704,7 @@ impl ForkState {
     fn live_count_for_trunk(&self, trunk_canonical: &str, spawn: &SpawnHandle) -> usize {
         self.active_by_principal
             .values()
-            .filter(|f| {
-                f.trunk_canonical == trunk_canonical
-                    && (f.spawning || spawn.is_running(&f.fork_principal))
-            })
+            .filter(|f| f.trunk_canonical == trunk_canonical && f.is_live(spawn))
             .count()
     }
 }
@@ -664,6 +787,77 @@ impl RoleForkCoordinator {
         lock_or_recover(&self.state).local_active_threads.remove(actor_id);
     }
 
+    pub(crate) fn set_local_session_id(&self, actor_id: &str, session_id: Option<&str>) {
+        if let Some(sid) = opt_trimmed(session_id) {
+            lock_or_recover(&self.state).local_session_ids.insert(actor_id.to_string(), sid);
+        }
+    }
+
+    /// Returns whether `actor_id` has already attempted first-turn snapshot hydration, and its
+    /// pinned `system + tools` prefix when hydrated.
+    pub(crate) fn hydrated_fork_prefix_for(&self, actor_id: &str) -> ForkHydrationState {
+        match lock_or_recover(&self.state).hydrated_forks.get(actor_id) {
+            None => ForkHydrationState::Unchecked,
+            Some(None) => ForkHydrationState::Absent,
+            Some(Some(h)) => ForkHydrationState::Pinned(PinnedForkPrefix {
+                system_prompt: h.system_prompt.clone(),
+                tool_specs: h.tool_specs.clone(),
+                tainted: h.tainted,
+            }),
+        }
+    }
+
+    pub(crate) fn record_fork_hydration_absent(&self, actor_id: &str) {
+        lock_or_recover(&self.state).hydrated_forks.entry(actor_id.to_string()).or_insert(None);
+    }
+
+    pub(crate) fn record_hydrated_fork_prefix(
+        &self,
+        actor_id: &str,
+        snap: &ForkPrefixSnapshot,
+        installed_tools: &BTreeSet<String>,
+    ) {
+        let host_only_tools = snap
+            .tool_specs
+            .iter()
+            .filter_map(|v| v.get("name").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !installed_tools.contains(*n))
+            .map(str::to_string)
+            .collect();
+        lock_or_recover(&self.state).hydrated_forks.insert(
+            actor_id.to_string(),
+            Some(HydratedForkPrefix {
+                trunk_bare: snap.trunk.clone(),
+                system_prompt: snap.system_prompt.clone(),
+                tool_specs: snap.tool_specs.clone(),
+                tainted: snap.tainted,
+                host_only_tools,
+            }),
+        );
+    }
+
+    /// Returns the owning standing trunk's bare principal when `tool_name` was declared in
+    /// `actor_id`'s hydrated [`ForkPrefixSnapshot`] for KV-cache parity but is not installed in
+    /// the fork's local tool registry.
+    pub(crate) fn host_only_tool_trunk(&self, actor_id: &str, tool_name: &str) -> Option<String> {
+        let guard = lock_or_recover(&self.state);
+        let entry = guard.hydrated_forks.get(actor_id)?.as_ref()?;
+        entry.host_only_tools.contains(tool_name).then(|| entry.trunk_bare.clone())
+    }
+
+    /// Returns the `forked_from_turn_id` values currently pinned by live/spawning forks of `trunk`
+    /// so snapshot retention never prunes a checkpoint while a fork is still booting from it.
+    pub(crate) fn active_fork_turn_ids_for(&self, trunk_bare: &str) -> BTreeSet<String> {
+        let bare = strip_agent_prefix(trunk_bare).trim();
+        lock_or_recover(&self.state)
+            .active_by_principal
+            .values()
+            .filter(|f| f.trunk_bare == bare)
+            .map(|f| f.forked_from_turn_id.clone())
+            .collect()
+    }
+
     pub(crate) fn take_pending_launch(&self, principal: &str) -> Option<PendingForkLaunch> {
         lock_or_recover(&self.state).pending_launches.remove(strip_agent_prefix(principal))
     }
@@ -707,9 +901,15 @@ impl RoleForkCoordinator {
                 return Ok(cached);
             }
         }
-        let decision = self
-            .route_wake_locked(store, spawn, trunk_canonical, ev, mid_turn_hint, now_ms)
-            .await?;
+        let decision = Box::pin(self.route_wake_locked(
+            store,
+            spawn,
+            trunk_canonical,
+            ev,
+            mid_turn_hint,
+            now_ms,
+        ))
+        .await?;
         lock_or_recover(&self.state).record_decision(cache_key, decision.clone());
         Ok(decision)
     }
@@ -766,10 +966,56 @@ impl RoleForkCoordinator {
             return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::AuditNoise));
         }
 
+        // If `watcher_cursor` stayed behind an interrupted earlier trunk turn, a restart can
+        // replay a `wake.deliver` already completed by a prefix fork; suppress it idempotently.
+        if ev.seq > 0
+            && trunk_actor
+                .meta
+                .get(crate::activity::META_FORK_CONSUMED_SEQS)
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_u64() == Some(ev.seq)))
+        {
+            return Ok(WakeForkDecision::AlreadyHandledByFork {
+                fork_principal: String::new(),
+                origin_thread: inspected.origin_thread.unwrap_or_default(),
+            });
+        }
+
+        // Adopt any persisted live detached fork for this trunk before routing so a watcher wake
+        // replayed right after restart cannot race `ActorBridge`'s boot reconcile loop, and skip
+        // wakes already owned by a dead inflight record (awaiting recovery) or a non-SpawnFailed
+        // `ForkReceipt`.
+        if ev.seq > 0 {
+            let st_rec = store.clone();
+            let tb_rec = trunk_bare.clone();
+            let spawn_rec = spawn.clone();
+            let this_rec = self.clone();
+            let wake_seq = ev.seq;
+            let prior_owner = tokio::task::spawn_blocking(move || {
+                this_rec.adopt_live_inflight_for_trunk_sync(&st_rec, &spawn_rec, &tb_rec);
+                find_persisted_fork_owner_for_wake(&st_rec, &tb_rec, wake_seq)
+            })
+            .await
+            .map_err(|e| format!("role_fork inflight check join: {e}"))?;
+            if let Some((fp, ot)) = prior_owner {
+                let is_live_tracked = lock_or_recover(&self.state)
+                    .active_by_principal
+                    .get(&fp)
+                    .is_some_and(|f| f.is_live(spawn));
+                if !is_live_tracked {
+                    return Ok(WakeForkDecision::AlreadyHandledByFork {
+                        fork_principal: fp,
+                        origin_thread: ot,
+                    });
+                }
+            }
+        }
+
         // Serialize same-thread and same-task/correlated-scope follow-ups behind any active fork
         // (even before checking `MultiThreadCoalesced` or if trunk just went idle), preventing
         // sibling-fork or trunk/fork concurrent double-handling across correlated IDs (`task-*`,
         // `lock-*`, `review-*`, thread root).
+        let mut queued_persist: Option<(PersistedActiveFork, WakeForkDecision)> = None;
         {
             let mut st_guard = lock_or_recover(&self.state);
             if let Some(owner) =
@@ -791,13 +1037,27 @@ impl RoleForkCoordinator {
                         return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::QueueFull));
                     }
                     entry.queued_followups.push_back(ev.clone());
-                    return Ok(WakeForkDecision::QueuedOnFork {
+                    let decision = WakeForkDecision::QueuedOnFork {
                         fork_principal: owner,
                         origin_thread: owner_thread,
                         queued_len: entry.queued_followups.len(),
-                    });
+                    };
+                    queued_persist = Some((entry.to_persisted(), decision));
                 }
             }
+        }
+        if let Some((snap, decision)) = queued_persist {
+            let st_p = store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = persist_fork_inflight(&st_p, &snap) {
+                    eprintln!(
+                        "[role_fork] failed persisting queued follow-up for '{}': {err}",
+                        snap.fork_principal
+                    );
+                }
+            })
+            .await;
+            return Ok(decision);
         }
 
         if inspected.multi_thread {
@@ -858,6 +1118,12 @@ impl RoleForkCoordinator {
         {
             return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::SameThreadAsTrunk));
         }
+        // Only spawn a new prefix-forked branch for concurrent human/external requests while the
+        // trunk is busy; routine internal task/worker/reviewer/dispatch/goal wakes stay on the
+        // trunk (unconsumed until the trunk drains them).
+        if !inspected.is_human_or_external {
+            return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::InternalWake));
+        }
         let spawn_cfg = spawn.config();
         let custom_cmd = resolve_custom_command(&policy, &trunk_actor, &spawn_cfg.imp_binary);
         if (custom_cmd.is_some() || has_stdio_endpoint(&trunk_actor)) && !policy.supports_fork {
@@ -871,6 +1137,11 @@ impl RoleForkCoordinator {
         else {
             return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::ColdTrunk));
         };
+        let local_sid =
+            lock_or_recover(&self.state).local_session_ids.get(trunk_canonical).cloned();
+        if !is_checkpoint_from_current_session(&trunk_actor, &turn_id, local_sid.as_deref()) {
+            return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::ColdTrunk));
+        }
 
         let counter = {
             let mut st_guard = lock_or_recover(&self.state);
@@ -892,9 +1163,19 @@ impl RoleForkCoordinator {
         .map_err(|e| format!("role_fork id join: {e}"))??;
 
         let (fork_arg, tape_state_home) = resolve_fork_target(&trunk_actor, &turn_id);
+        let prefix_path = resolve_spawn_prefix_snapshot_path(
+            &trunk_actor,
+            &trunk_bare,
+            &turn_id,
+            tape_state_home.as_deref(),
+            spawn_cfg.state_dir.as_deref(),
+        );
+        let trunk_is_self =
+            strip_agent_prefix(&spawn_cfg.self_principal).eq_ignore_ascii_case(&trunk_bare);
         let (args, pending) = build_fork_spawn_args(ForkSpawnInput {
             fork_principal: &fork_principal,
             trunk_bare: &trunk_bare,
+            trunk_is_self,
             trunk_actor: &trunk_actor,
             role: role.as_deref(),
             policy: &policy,
@@ -903,6 +1184,7 @@ impl RoleForkCoordinator {
             turn_id: &turn_id,
             fork_arg: &fork_arg,
             tape_state_home: tape_state_home.as_deref(),
+            prefix_path: prefix_path.as_deref(),
             origin_thread: &origin_thread,
             origin_node: inspected.origin_node.as_deref(),
             wake: ev,
@@ -921,12 +1203,27 @@ impl RoleForkCoordinator {
             start_seq: inspected.head_seq,
             original_wake: ev.clone(),
             spawning: true,
+            adopted_pid: None,
+            created_at_ms: now_ms,
             queued_followups: VecDeque::new(),
         };
+        let inflight_snap = active.to_persisted();
         {
             let mut st_guard = lock_or_recover(&self.state);
             st_guard.pending_launches.insert(fork_principal.clone(), pending);
             st_guard.insert_active_fork(active);
+        }
+        {
+            let st_p = store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = persist_fork_inflight(&st_p, &inflight_snap) {
+                    eprintln!(
+                        "[role_fork] failed persisting inflight record for '{}': {err}",
+                        inflight_snap.fork_principal
+                    );
+                }
+            })
+            .await;
         }
 
         match spawn.tool_spawn(args).await {
@@ -947,6 +1244,15 @@ impl RoleForkCoordinator {
                     let mut st_guard = lock_or_recover(&self.state);
                     st_guard.pending_launches.remove(&fork_principal);
                     st_guard.remove_active_fork(&fork_principal);
+                }
+                {
+                    let st_d = store.clone();
+                    let tb_d = trunk_bare.clone();
+                    let fp_d = fork_principal.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = delete_fork_inflight(&st_d, &tb_d, &fp_d);
+                    })
+                    .await;
                 }
                 if !is_capacity_limit_error(&err) {
                     let receipt = ForkReceipt {
@@ -999,22 +1305,36 @@ impl RoleForkCoordinator {
             st_guard.remove_active_fork(&bare)
         };
 
-        let Some(active) = tracked else {
-            // Untracked fork (e.g. restored across supervisor restart): still suppress noisy
-            // generic parent wake if it carries `fork_of:*`.
-            let trunk_bare = fork_actor
-                .and_then(fork_parent_of_actor)
-                .or_else(|| fork_parent_of_spec(&info.spec))?;
-            let trunk_canonical = canonical_actor_id(&trunk_bare)
-                .unwrap_or_else(|_| format!("agent:{trunk_bare}"));
-            return Some(ForkExitPlan {
-                trunk_canonical,
-                trunk_bare,
-                fork_principal: bare,
-                receipt: None,
-                recovery_wake: None,
-                queued_followups: Vec::new(),
-            });
+        let active = match tracked {
+            Some(a) => a,
+            None => {
+                // Untracked fork (e.g. explicitly stopped after supervisor restart before boot
+                // reconcile ran): load its durable inflight record if present so its receipt,
+                // recovery wake, and queued follow-ups are still finalized once.
+                let trunk_bare = fork_actor
+                    .and_then(fork_parent_of_actor)
+                    .or_else(|| fork_parent_of_spec(&info.spec))?;
+                let trunk_canonical = canonical_actor_id(&trunk_bare)
+                    .unwrap_or_else(|_| format!("agent:{trunk_bare}"));
+                let persisted = load_fork_inflight(store, &trunk_bare, &bare);
+                let already_receipted = has_fork_receipt(store, &trunk_canonical, &bare);
+                match persisted {
+                    Some(p) if !already_receipted => ActiveFork::from_persisted(p, None),
+                    _ => {
+                        if already_receipted {
+                            let _ = delete_fork_inflight(store, &trunk_bare, &bare);
+                        }
+                        return Some(ForkExitPlan {
+                            trunk_canonical,
+                            trunk_bare,
+                            fork_principal: bare,
+                            receipt: None,
+                            recovery_wake: None,
+                            queued_followups: Vec::new(),
+                        });
+                    }
+                }
+            }
         };
 
         let touched = collect_fork_touched_nodes(store, &bare, active.start_seq);
@@ -1136,14 +1456,260 @@ impl RoleForkCoordinator {
             }
         }
 
+        let recovery_wake = needs_recovery.then_some(active.original_wake);
+        if recovery_wake.is_none() && surviving_followups.is_empty() {
+            let _ = delete_fork_inflight(store, &active.trunk_bare, &bare);
+        }
+
         Some(ForkExitPlan {
             trunk_canonical: active.trunk_canonical,
             trunk_bare: active.trunk_bare,
             fork_principal: bare,
             receipt: Some(receipt),
-            recovery_wake: needs_recovery.then_some(active.original_wake),
+            recovery_wake,
             queued_followups: surviving_followups,
         })
+    }
+
+    /// Returns `true` when at least one detached prefix fork was re-adopted from a prior supervisor
+    /// and needs periodic PID-exit polling.
+    pub(crate) fn has_adopted_forks(&self) -> bool {
+        lock_or_recover(&self.state)
+            .active_by_principal
+            .values()
+            .any(|f| f.adopted_pid.is_some())
+    }
+
+    /// Clears a fork's durable inflight marker after its exit plan's durable recovery/follow-up
+    /// wakes have been emitted.
+    pub(crate) fn clear_inflight_sync(store: &Store, trunk_bare: &str, fork_principal: &str) {
+        let _ = delete_fork_inflight(store, trunk_bare, fork_principal);
+    }
+
+    fn adopt_live_inflight_for_trunk_sync(
+        &self,
+        store: &Store,
+        spawn: &SpawnHandle,
+        trunk_bare: &str,
+    ) {
+        let Ok(records) = list_fork_inflight_for_trunk(store, trunk_bare) else {
+            return;
+        };
+        for rec in records {
+            let fp = strip_agent_prefix(&rec.fork_principal).to_string();
+            if fp.is_empty() || spawn.is_running(&fp) || self.is_tracked_fork(&fp) {
+                continue;
+            }
+            let actor = actor_get(store, &fp).ok().flatten();
+            let pid = actor
+                .as_ref()
+                .and_then(|a| a.meta.get("pid").and_then(Value::as_u64))
+                .and_then(|p| u32::try_from(p).ok());
+            if let Some(pid) = pid.filter(|&p| {
+                is_live_detached_fork_pid(p, Some(&fp), Some(&rec.trunk_bare))
+            }) {
+                let mut st_guard = lock_or_recover(&self.state);
+                if !st_guard.active_by_principal.contains_key(&fp) {
+                    st_guard.insert_active_fork(ActiveFork::from_persisted(rec, Some(pid)));
+                }
+            }
+        }
+    }
+
+    /// Reconciles persisted in-flight prefix forks for `trunk_bare` after a supervisor restart:
+    /// - Re-adopts still-running detached `proc://` forks (PID + `/proc` environ verified) so
+    ///   same-thread follow-ups keep serializing and their exits emit receipts/follow-ups.
+    /// - Finalizes dead forks that never produced a receipt (recovering unhandled wakes and
+    ///   draining persisted queued follow-ups without replaying already-completed wakes).
+    /// - Re-emits any recovery/follow-up wakes that were interrupted between receipt persistence
+    ///   and durable `wake.deliver` emission.
+    pub(crate) fn reconcile_persisted_forks_sync(
+        &self,
+        store: &Store,
+        spawn: &SpawnHandle,
+        trunk_bare: &str,
+    ) -> Vec<ForkExitPlan> {
+        let trunk_bare = strip_agent_prefix(trunk_bare).trim().to_string();
+        if trunk_bare.is_empty() {
+            return Vec::new();
+        }
+        let trunk_canonical = canonical_trunk_actor_id(&trunk_bare);
+        let Ok(records) = list_fork_inflight_for_trunk(store, &trunk_bare) else {
+            return Vec::new();
+        };
+        let mut plans = Vec::new();
+        for rec in records {
+            let fp = strip_agent_prefix(&rec.fork_principal).to_string();
+            if fp.is_empty() || spawn.is_running(&fp) || self.is_tracked_fork(&fp) {
+                continue;
+            }
+            let actor = actor_get(store, &fp).ok().flatten();
+            let pid = actor
+                .as_ref()
+                .and_then(|a| a.meta.get("pid").and_then(Value::as_u64))
+                .and_then(|p| u32::try_from(p).ok());
+            if let Some(pid) = pid.filter(|&p| {
+                is_live_detached_fork_pid(p, Some(&fp), Some(&rec.trunk_bare))
+            }) {
+                let mut st_guard = lock_or_recover(&self.state);
+                if !st_guard.active_by_principal.contains_key(&fp) {
+                    st_guard.insert_active_fork(ActiveFork::from_persisted(rec, Some(pid)));
+                }
+                continue;
+            }
+
+            if let Some(existing_receipt) = load_fork_receipt(store, &trunk_canonical, &fp) {
+                let emitted = collect_emitted_fork_dispatch_ids(store, rec.start_seq);
+                let recovery_wake = if existing_receipt.status != ForkReceiptStatus::Completed
+                    && !existing_receipt.handled
+                {
+                    let (did, _, _) =
+                        build_recovery_wake(&trunk_canonical, &rec.original_wake, &existing_receipt);
+                    (!emitted.contains(&did)).then_some(rec.original_wake.clone())
+                } else {
+                    None
+                };
+                let consumed_seqs: BTreeSet<u64> = actor_get(store, &trunk_bare)
+                    .ok()
+                    .flatten()
+                    .and_then(|a| {
+                        a.meta
+                            .get(crate::activity::META_FORK_CONSUMED_SEQS)
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                    })
+                    .unwrap_or_default();
+                let mut pending_followups = Vec::new();
+                for (idx, fu) in rec.queued_followups.iter().enumerate() {
+                    if fu.seq > 0 && consumed_seqs.contains(&fu.seq) {
+                        continue;
+                    }
+                    let (did, _, _) = build_followup_wake(
+                        &trunk_canonical,
+                        fu,
+                        Some(&existing_receipt.id),
+                        idx,
+                    );
+                    let seq_prefix = (fu.seq > 0)
+                        .then(|| format!("followup:{}:{}:", existing_receipt.id, fu.seq));
+                    let already_emitted = emitted.contains(&did)
+                        || seq_prefix
+                            .as_deref()
+                            .is_some_and(|pfx| emitted.iter().any(|id| id.starts_with(pfx)));
+                    if !already_emitted {
+                        pending_followups.push(fu.clone());
+                    }
+                }
+                if recovery_wake.is_none() && pending_followups.is_empty() {
+                    let _ = delete_fork_inflight(store, &trunk_bare, &fp);
+                } else {
+                    plans.push(ForkExitPlan {
+                        trunk_canonical: trunk_canonical.clone(),
+                        trunk_bare: trunk_bare.clone(),
+                        fork_principal: fp.clone(),
+                        receipt: Some(existing_receipt),
+                        recovery_wake,
+                        queued_followups: pending_followups,
+                    });
+                }
+                continue;
+            }
+
+            {
+                let mut st_guard = lock_or_recover(&self.state);
+                if st_guard.active_by_principal.contains_key(&fp) {
+                    continue;
+                }
+                st_guard.insert_active_fork(ActiveFork::from_persisted(rec, None));
+            }
+            if let Some(plan) =
+                self.finalize_detached_fork_sync(store, &fp, pid, actor.as_ref(), "supervisor_restart_reconcile")
+            {
+                plans.push(plan);
+            }
+        }
+        plans
+    }
+
+    /// Polls re-adopted detached prefix forks and finalizes any whose OS process has exited.
+    pub(crate) fn poll_adopted_forks_sync(
+        &self,
+        store: &Store,
+        spawn: &SpawnHandle,
+    ) -> Vec<ForkExitPlan> {
+        let exited: Vec<(String, u32)> = {
+            let st_guard = lock_or_recover(&self.state);
+            st_guard
+                .active_by_principal
+                .values()
+                .filter_map(|f| {
+                    let pid = f.adopted_pid?;
+                    if spawn.is_running(&f.fork_principal)
+                        || is_live_detached_fork_pid(
+                            pid,
+                            Some(&f.fork_principal),
+                            Some(&f.trunk_bare),
+                        )
+                    {
+                        None
+                    } else {
+                        Some((f.fork_principal.clone(), pid))
+                    }
+                })
+                .collect()
+        };
+        let mut plans = Vec::new();
+        for (fp, pid) in exited {
+            let actor = actor_get(store, &fp).ok().flatten();
+            if let Some(plan) =
+                self.finalize_detached_fork_sync(store, &fp, Some(pid), actor.as_ref(), "fork_exited")
+            {
+                plans.push(plan);
+            }
+        }
+        plans
+    }
+
+    fn finalize_detached_fork_sync(
+        &self,
+        store: &Store,
+        fork_bare: &str,
+        pid: Option<u32>,
+        actor: Option<&Actor>,
+        retire_reason: &str,
+    ) -> Option<ForkExitPlan> {
+        let completed = actor
+            .and_then(|a| a.meta.get(META_LAST_TURN_STATUS).and_then(Value::as_str))
+            .is_some_and(|s| s.trim() == "completed");
+        let manually_stopped = actor
+            .and_then(|a| a.meta.get(crate::actors::META_MANUALLY_STOPPED).and_then(Value::as_bool))
+            == Some(true);
+        if actor.is_some_and(|a| !is_fork_actor_retired(a)) {
+            let retire_caller = Caller::new(fork_bare);
+            let _ = retire_fork_actor(store, Some(&retire_caller), fork_bare, Some(retire_reason));
+        }
+        let info = ChildExitInfo {
+            principal: fork_bare.to_string(),
+            scheme: PROC_SCHEME.to_string(),
+            endpoint: format!("{PROC_SCHEME}://{fork_bare}"),
+            pid,
+            exit_code: completed.then_some(0),
+            summary: if completed {
+                "detached fork completed".into()
+            } else if manually_stopped {
+                "stopped".into()
+            } else {
+                "detached fork exited before turn completion".into()
+            },
+            clean: completed,
+            stopped_by_parent: manually_stopped,
+            stop_reason: Some(retire_reason.to_string()),
+            delete_actor: false,
+            uptime_ms: 0,
+            log_tail: None,
+            spec: ChildSpec { principal: fork_bare.to_string(), ..Default::default() },
+        };
+        self.finalize_fork_exit_sync(store, &info, actor)
     }
 }
 
@@ -1157,6 +1723,7 @@ struct WakeInspection {
     pure_lifecycle_tasks: Option<BTreeSet<String>>,
     terminal_eligible_tasks: BTreeSet<String>,
     is_audit_noise: bool,
+    is_human_or_external: bool,
     multi_thread: bool,
     head_seq: u64,
 }
@@ -1211,14 +1778,23 @@ fn inspect_wake(
     let mut scopes = BTreeSet::new();
     let mut first_node: Option<String> = None;
     let mut any_non_audit = false;
+    let mut any_human_or_external = false;
     let mut saw_item = false;
 
     if let Some(arr) = items.filter(|a| !a.is_empty()) {
+        let single_fallback_actor = (arr.len() == 1 && !is_agent_principal(&ev.actor))
+            .then(|| opt_trimmed(ev.payload.get("actor").and_then(Value::as_str)))
+            .flatten();
+        let fallback_actor = single_fallback_actor.as_deref().unwrap_or(ev.actor.as_str());
         for item in arr {
             saw_item = true;
-            let (nid, tid, audit) = inspect_wake_item_with_scopes(store, item, &mut scopes);
+            let (nid, tid, audit, human_or_ext) =
+                inspect_wake_item_classified(store, item, fallback_actor, &mut scopes);
             if !audit {
                 any_non_audit = true;
+            }
+            if human_or_ext {
+                any_human_or_external = true;
             }
             if first_node.is_none() {
                 first_node = nid;
@@ -1229,8 +1805,10 @@ fn inspect_wake(
         }
     }
     if !saw_item {
-        let (nid, tid, audit) = inspect_wake_item_with_scopes(store, &ev.payload, &mut scopes);
+        let (nid, tid, audit, human_or_ext) =
+            inspect_wake_item_classified(store, &ev.payload, &ev.actor, &mut scopes);
         any_non_audit = !audit;
+        any_human_or_external = human_or_ext;
         first_node = nid;
         if let Some(t) = tid {
             threads.insert(t);
@@ -1275,6 +1853,7 @@ fn inspect_wake(
         pure_lifecycle_tasks,
         terminal_eligible_tasks,
         is_audit_noise: !any_non_audit,
+        is_human_or_external: any_human_or_external,
         multi_thread,
         head_seq,
     })
@@ -1782,6 +2361,17 @@ fn inspect_wake_item_with_scopes(
     val: &Value,
     scopes: &mut BTreeSet<String>,
 ) -> (Option<String>, Option<String>, bool) {
+    let (raw_node, resolved_thread, audit, _) =
+        inspect_wake_item_classified(store, val, "", scopes);
+    (raw_node, resolved_thread, audit)
+}
+
+fn inspect_wake_item_classified(
+    store: &Store,
+    val: &Value,
+    wake_actor: &str,
+    scopes: &mut BTreeSet<String>,
+) -> (Option<String>, Option<String>, bool, bool) {
     let raw_node = ["node_id", "post_id", "message_id", "task_id"]
         .into_iter()
         .find_map(|k| val.get(k).and_then(Value::as_str).and_then(normalize_node_ref));
@@ -1811,7 +2401,254 @@ fn inspect_wake_item_with_scopes(
         })
         .or_else(|| raw_node.clone());
     let audit = is_audit_noise_item(val, node.as_ref());
-    (raw_node, resolved_thread, audit)
+    let human_or_ext = !audit && is_human_or_external_wake_item(val, node.as_ref(), wake_actor);
+    (raw_node, resolved_thread, audit, human_or_ext)
+}
+
+fn is_external_principal(principal: &str) -> bool {
+    let t = principal.trim();
+    t.strip_prefix("external:")
+        .or_else(|| t.strip_prefix("ext:"))
+        .or_else(|| t.strip_prefix("user:"))
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+fn is_human_or_external_principal(principal: &str) -> bool {
+    is_human_principal(principal) || is_external_principal(principal)
+}
+
+fn is_external_source_label(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    low == "external"
+        || low == "bridge"
+        || low == "bridged"
+        || low.starts_with("external:")
+        || low.starts_with("bridge:")
+}
+
+fn is_feedback_wake_reason(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    let stripped = low.strip_prefix("event:").unwrap_or(&low);
+    stripped == WAKE_REASON_FEEDBACK_PROMOTED
+        || matches!(stripped, "trace.feedback_promoted" | "user_feedback" | "human_feedback")
+}
+
+fn is_internal_wake_reason(raw: &str) -> bool {
+    if is_feedback_wake_reason(raw) {
+        return false;
+    }
+    let low = raw.trim().to_ascii_lowercase();
+    let stripped = low.strip_prefix("event:").unwrap_or(&low);
+    matches!(
+        stripped,
+        "audit"
+            | "task_audit"
+            | "goal_audit"
+            | "task_approved"
+            | "task_promoted"
+            | "task_done"
+            | "task_unblocked"
+            | "task_blocked"
+            | "task_created"
+            | "task_updated"
+            | "task_assigned"
+            | "task_failed"
+            | "task_cancelled"
+            | "task_canceled"
+            | "changes_requested"
+            | "review_requested"
+            | "review_approved"
+            | "review_reconcile"
+            | "goal_stale"
+            | "goal_updated"
+            | "goal_shipped"
+            | "worker_error"
+            | "worker_exited"
+            | "worker_stalled"
+            | "agent_error"
+            | "error_relay"
+            | "wake.retry_exhausted"
+            | "assigned_to"
+            | "review_by"
+            | "edge_put"
+            | "edge_deleted"
+            | "heartbeat"
+            | "watchdog"
+            | "spare_quota"
+            | "reconcile"
+            | "node.tags_added"
+            | "node.tags_removed"
+            | "node.deleted"
+    ) || [
+        "task.",
+        "task_dispatch.",
+        "task_dispatch_",
+        "dispatch.",
+        "review.",
+        "goal.",
+        "worker.",
+        "agent.",
+        "edge.",
+        "spawn.",
+        "supervisor.",
+        "supervisor:",
+        "cron.",
+        "watchdog.",
+        "table.",
+        "trace.",
+    ]
+    .iter()
+    .any(|pfx| stripped.starts_with(pfx))
+}
+
+fn is_automated_payload(payload: &Value) -> bool {
+    if payload.get("auto_audit").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    payload.get("source").and_then(Value::as_str).is_some_and(|s| {
+        is_automated_feedback_label(s) || s.trim().to_ascii_lowercase().starts_with("cron:")
+    })
+}
+
+fn node_has_external_bridge_marker(node: &Node) -> bool {
+    opt_trimmed(node.body.get("external_id").and_then(Value::as_str)).is_some()
+        || node.body.get("external").and_then(Value::as_bool) == Some(true)
+        || node
+            .body
+            .get("source")
+            .and_then(Value::as_str)
+            .is_some_and(is_external_source_label)
+        || node.tags.iter().any(|t| {
+            matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "external" | "source:external" | "source:human" | "bridged" | "inbound"
+            )
+        })
+}
+
+/// Returns `true` when a wake item (and optional referenced Store node) represents a human,
+/// user-feedback (excluding automated audits), or external/bridged user-originated request
+/// eligible to spawn a prefix-forked branch while the standing trunk is busy.
+///
+/// Routine internal wakes (`agent:*` worker/reviewer/fork messages, `store` lifecycle events such
+/// as `task.approved`, `task_dispatch.*`, `worker.error`, `goal_stale`, and edge/audit events)
+/// return `false` so they remain queued on the trunk.
+pub fn is_human_or_external_wake_item(
+    payload: &Value,
+    node: Option<&Node>,
+    wake_actor: &str,
+) -> bool {
+    if is_audit_noise_item(payload, node) || is_automated_payload(payload) {
+        return false;
+    }
+    if node.is_some_and(is_auto_audit_feedback) {
+        return false;
+    }
+    let reason =
+        opt_trimmed(payload.get("reason").and_then(Value::as_str)).map(|s| s.to_ascii_lowercase());
+    if reason.as_deref().is_some_and(is_internal_wake_reason) {
+        return false;
+    }
+    for key in ["event_kind", "source_kind", "kind"] {
+        if let Some(k) = opt_trimmed(payload.get(key).and_then(Value::as_str)) {
+            if is_internal_wake_reason(&k) {
+                return false;
+            }
+        }
+    }
+    let wake_actor_trimmed = opt_trimmed(Some(wake_actor));
+    // Never let an `agent:*` event emitter spoof a `human:*` / `external:*` `payload.actor`;
+    // only `store`/system/human/unattributed envelopes forward `payload.actor`.
+    let effective_actor = if wake_actor_trimmed.as_deref().is_some_and(is_agent_principal) {
+        wake_actor_trimmed
+    } else {
+        opt_trimmed(payload.get("actor").and_then(Value::as_str)).or(wake_actor_trimmed)
+    };
+    if effective_actor.as_deref().is_some_and(is_human_or_external_principal) {
+        return true;
+    }
+    let actor_is_agent = effective_actor.as_deref().is_some_and(is_agent_principal);
+    let actor_is_internal_unattributed = effective_actor
+        .as_deref()
+        .is_none_or(|a| is_store_principal(a) || a.eq_ignore_ascii_case("system"));
+    let payload_author_human = payload
+        .get("author")
+        .and_then(Value::as_str)
+        .is_some_and(is_human_or_external_principal);
+    let payload_author_agent =
+        payload.get("author").and_then(Value::as_str).is_some_and(is_agent_principal);
+    if reason.as_deref().is_some_and(is_feedback_wake_reason) {
+        let actor_is_feedback_ingest = effective_actor.as_deref() == Some("agent:feedback");
+        return !payload_author_agent
+            && (!actor_is_agent || actor_is_feedback_ingest || payload_author_human);
+    }
+
+    let payload_external = payload.get("external").and_then(Value::as_bool) == Some(true)
+        || payload.get("origin").and_then(Value::as_str).is_some_and(|o| {
+            matches!(
+                o.trim().to_ascii_lowercase().as_str(),
+                "human" | "external" | "bridge" | "bridged"
+            )
+        })
+        || payload
+            .get("source")
+            .and_then(Value::as_str)
+            .is_some_and(is_external_source_label);
+    if payload_external && !payload_author_agent {
+        return true;
+    }
+    if !actor_is_agent
+        && (payload_author_human
+            || matches!(
+                reason.as_deref(),
+                Some("human_post" | "external" | "external_message" | "external_request" | "external_post")
+            ))
+    {
+        return true;
+    }
+
+    if let Some(n) = node {
+        let is_feedback_node = n.has_tag("feedback") || n.has_tag("source:human_feedback");
+        if is_feedback_node && !n.has_tag(TAG_TASK) && !is_non_post_node(n) {
+            let actor_is_feedback_ingest = effective_actor.as_deref() == Some("agent:feedback");
+            let owner_is_non_ingest_agent =
+                is_agent_principal(&n.owner) && n.owner.trim() != "agent:feedback";
+            let body_author = opt_trimmed(n.body.get("author").and_then(Value::as_str));
+            let author_is_agent = body_author
+                .as_deref()
+                .is_some_and(|a| is_agent_principal(a) && a != "agent:feedback");
+            if !author_is_agent
+                && !owner_is_non_ingest_agent
+                && (!actor_is_agent || actor_is_feedback_ingest)
+            {
+                return true;
+            }
+        }
+        if !is_non_post_node(n)
+            && !n.has_tag(TAG_TASK)
+            && !n.has_tag("review")
+            && !n.has_tag("goal")
+        {
+            let body_author = opt_trimmed(n.body.get("author").and_then(Value::as_str));
+            let author_is_agent = body_author.as_deref().is_some_and(is_agent_principal);
+            let author_is_human_or_ext =
+                body_author.as_deref().is_some_and(is_human_or_external_principal);
+            let owner_is_human_or_ext = is_human_or_external_principal(&n.owner);
+            let bridged = node_has_external_bridge_marker(n);
+            if actor_is_internal_unattributed
+                && !author_is_agent
+                && (owner_is_human_or_ext || author_is_human_or_ext || bridged)
+            {
+                return true;
+            }
+            let actor_is_node_owner =
+                effective_actor.as_deref().is_some_and(|a| a == n.owner.trim());
+            if actor_is_agent && actor_is_node_owner && bridged && !author_is_agent {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Returns `true` when a wake payload (and optional referenced Store node) represents internal
@@ -1858,6 +2695,7 @@ fn is_audit_prefix_text(raw: &str) -> bool {
 struct ForkSpawnInput<'a> {
     fork_principal: &'a str,
     trunk_bare: &'a str,
+    trunk_is_self: bool,
     trunk_actor: &'a Actor,
     role: Option<&'a str>,
     policy: &'a RoleForkPolicy,
@@ -1866,6 +2704,7 @@ struct ForkSpawnInput<'a> {
     turn_id: &'a str,
     fork_arg: &'a str,
     tape_state_home: Option<&'a str>,
+    prefix_path: Option<&'a Path>,
     origin_thread: &'a str,
     origin_node: Option<&'a str>,
     wake: &'a StoreEvent,
@@ -1910,19 +2749,16 @@ fn build_fork_spawn_args(inp: ForkSpawnInput<'_>) -> (AgentSpawnArgs, PendingFor
     for t in &inp.trunk_actor.tags {
         let low = t.trim().to_ascii_lowercase();
         if low.is_empty()
+            || is_standing_lifecycle_tag(&low)
             || matches!(
                 low.as_str(),
                 TAG_ACTOR
                     | TAG_AGENT
                     | TAG_OFFLINE
                     | TAG_RETIRED
-                    | TAG_STANDING
                     | TAG_USER_CREATED
                     | TAG_STATUS_STARTING
                     | TAG_PAGED_OUT
-                    | "service"
-                    | "role:standing"
-                    | "role:service"
             )
             || low.starts_with(TAG_PREFIX_ROLE)
             || low.starts_with(TAG_PREFIX_MODEL)
@@ -1962,6 +2798,7 @@ fn build_fork_spawn_args(inp: ForkSpawnInput<'_>) -> (AgentSpawnArgs, PendingFor
 
     let mut env = inp.policy.env.clone();
     env.insert(ENV_FORK_OF.into(), inp.trunk_bare.to_string());
+    env.insert(ENV_FORK_PRINCIPAL.into(), inp.fork_principal.to_string());
     env.insert(ENV_FORK_TURN_ID.into(), inp.turn_id.to_string());
     env.insert(ENV_FORK_ORIGIN_THREAD.into(), inp.origin_thread.to_string());
     if let Some(nid) = inp.origin_node {
@@ -1970,6 +2807,22 @@ fn build_fork_spawn_args(inp: ForkSpawnInput<'_>) -> (AgentSpawnArgs, PendingFor
     if let Some(home) = inp.tape_state_home {
         env.entry("XDG_STATE_HOME".into()).or_insert_with(|| home.to_string());
     }
+    env.remove(ENV_FORK_PREFIX_PATH);
+    if let Some(pp) = inp.prefix_path {
+        env.insert(ENV_FORK_PREFIX_PATH.into(), pp.to_string_lossy().into_owned());
+    }
+    // Route prefix forks to their trunk's warm KV-cache affinity bucket (`SWARM_AGENT` and
+    // `IMP_SESSION_ID` aligned) so step 0 hits `turns[0..k]` on the standing trunk's replica.
+    let affinity = if inp.trunk_is_self {
+        std::env::var(ENV_SWARM_AGENT)
+            .ok()
+            .and_then(|v| opt_trimmed(Some(&v)))
+            .unwrap_or_else(|| inp.trunk_bare.to_string())
+    } else {
+        inp.trunk_bare.to_string()
+    };
+    env.insert(ENV_SWARM_AGENT.into(), affinity.clone());
+    env.insert("IMP_SESSION_ID".into(), affinity);
 
     let (cmd, extra_args) = if let Some(base_cmd) = inp.custom_cmd {
         // `proc://` custom commands bypass `build_process_command`'s `-p` flag (and have no stdin
@@ -2019,7 +2872,7 @@ fn build_fork_spawn_args(inp: ForkSpawnInput<'_>) -> (AgentSpawnArgs, PendingFor
         meta: Some(Value::Object(meta)),
         ..AgentSpawnArgs::default()
     };
-    (spawn_args, PendingForkLaunch { extra_args, env })
+    (spawn_args, PendingForkLaunch { extra_args, env, detach_on_shutdown: true })
 }
 
 fn resolve_fork_target(trunk_actor: &Actor, turn_id: &str) -> (String, Option<String>) {
@@ -2061,10 +2914,8 @@ pub fn derive_state_home_from_tape_path(tape_path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve_actor_role(actor: &Actor) -> Option<String> {
-    let is_lifecycle_role = |r: &str| {
-        r.eq_ignore_ascii_case(TAG_STANDING) || r.eq_ignore_ascii_case("service")
-    };
+pub(crate) fn resolve_actor_role(actor: &Actor) -> Option<String> {
+    let is_lifecycle_role = is_lifecycle_role_name;
     let normalize = |raw: &str| {
         let t = raw.trim();
         opt_trimmed(Some(t.strip_prefix(TAG_PREFIX_ROLE).unwrap_or(t)))
@@ -2299,6 +3150,255 @@ pub fn is_fork_process_env() -> bool {
     std::env::var(ENV_FORK_OF).ok().and_then(|s| opt_trimmed(Some(&s))).is_some()
 }
 
+/// Returns `true` when `pid` is a live non-zombie detached ephemeral prefix fork
+/// (`IMP_DIE_WITH_PARENT=0`, non-empty `IMP_FORK_OF` and `IMP_FORK_ORIGIN_THREAD`), optionally
+/// verifying `IMP_FORK_PRINCIPAL` and `IMP_FORK_OF` in `/proc/<pid>/environ` to guard against PID
+/// recycling across supervisor restarts.
+pub fn is_live_detached_fork_pid(
+    pid: u32,
+    expected_principal: Option<&str>,
+    expected_trunk: Option<&str>,
+) -> bool {
+    if !crate::role_pool::is_live_non_zombie_pid(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/environ")) else {
+            return false;
+        };
+        if !crate::process::environ_is_detached_fork_child(&raw) {
+            return false;
+        }
+        if let Some(want_trunk) = expected_trunk
+            .map(|s| strip_agent_prefix(s).trim())
+            .filter(|s| !s.is_empty())
+        {
+            let got = crate::process::environ_value(&raw, ENV_FORK_OF)
+                .map(|s| strip_agent_prefix(s).trim());
+            if !got.is_some_and(|g| g.eq_ignore_ascii_case(want_trunk)) {
+                return false;
+            }
+        }
+        if let Some(want_p) = expected_principal
+            .map(|s| strip_agent_prefix(s).trim())
+            .filter(|s| !s.is_empty())
+        {
+            let got = crate::process::environ_value(&raw, ENV_FORK_PRINCIPAL)
+                .map(|s| strip_agent_prefix(s).trim());
+            if !got.is_some_and(|g| g.eq_ignore_ascii_case(want_p)) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (expected_principal, expected_trunk);
+        false
+    }
+}
+
+/// Terminates a live detached prefix-fork process (and its process group when it is the group
+/// leader) adopted across a supervisor restart, verifying `IMP_FORK_PRINCIPAL` (and optional
+/// `IMP_FORK_OF`) in `/proc/<pid>/environ` before signaling so a recycled PID is never killed.
+pub fn terminate_detached_fork_pid(
+    pid: u32,
+    expected_principal: &str,
+    expected_trunk: Option<&str>,
+    grace: std::time::Duration,
+) -> bool {
+    let want = strip_agent_prefix(expected_principal).trim();
+    if want.is_empty() || !is_live_detached_fork_pid(pid, Some(want), expected_trunk) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = i32::try_from(pid) else {
+            return false;
+        };
+        let target_pid = nix::unistd::Pid::from_raw(raw);
+        let is_pg_leader = nix::unistd::getpgid(Some(target_pid)).ok() == Some(target_pid);
+        let sig_target =
+            if is_pg_leader { nix::unistd::Pid::from_raw(-raw) } else { target_pid };
+        let _ = nix::sys::signal::kill(sig_target, nix::sys::signal::Signal::SIGTERM);
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline
+            && crate::role_pool::is_live_non_zombie_pid(pid)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(crate::process::REAP_POLL_MS));
+        }
+        if is_live_detached_fork_pid(pid, Some(want), expected_trunk) {
+            let _ = nix::sys::signal::kill(sig_target, nix::sys::signal::Signal::SIGKILL);
+            let kill_dl = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < kill_dl
+                && crate::role_pool::is_live_non_zombie_pid(pid)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(crate::process::REAP_POLL_MS));
+            }
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = grace;
+        false
+    }
+}
+
+fn fork_inflight_id(trunk: &str, fork_principal: &str) -> Result<(String, String), String> {
+    let trunk_bare = strip_agent_prefix(trunk).trim();
+    let owner = canonical_actor_id(trunk_bare)?;
+    let fork_bare = strip_agent_prefix(fork_principal).trim();
+    if fork_bare.is_empty() {
+        return Err("fork inflight missing fork_principal".into());
+    }
+    let id = format_state_node_id(&owner, &format!("fork-inflight:{fork_bare}"))?;
+    Ok((owner, id))
+}
+
+fn persist_fork_inflight(store: &Store, rec: &PersistedActiveFork) -> Result<(), String> {
+    let (owner, id) = fork_inflight_id(&rec.trunk_bare, &rec.fork_principal)?;
+    let tags = vec![
+        TAG_STATE.to_string(),
+        TAG_FORK_INFLIGHT.to_string(),
+        fork_trunk_tag(&rec.trunk_bare),
+    ];
+    let body = serde_json::to_value(rec).map_err(|e| e.to_string())?;
+    let op = CommitOp::PutNode { id: Some(id), tags, owner, body };
+    store
+        .commit_as(&Caller::new(&rec.trunk_bare), &[], &[op])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn delete_fork_inflight(store: &Store, trunk_bare: &str, fork_principal: &str) -> Result<(), String> {
+    let (owner, id) = fork_inflight_id(trunk_bare, fork_principal)?;
+    let Some(node) = store.node_get(&id)? else {
+        return Ok(());
+    };
+    if node.deleted || node.owner != owner {
+        return Ok(());
+    }
+    let op = CommitOp::DeleteNode { id, actor: owner };
+    store
+        .commit_as(&Caller::new(strip_agent_prefix(trunk_bare)), &[], &[op])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn load_fork_inflight(
+    store: &Store,
+    trunk_bare: &str,
+    fork_principal: &str,
+) -> Option<PersistedActiveFork> {
+    let (owner, id) = fork_inflight_id(trunk_bare, fork_principal).ok()?;
+    let node = store.node_get(&id).ok().flatten()?;
+    if node.deleted || node.owner != owner {
+        return None;
+    }
+    serde_json::from_value(node.body).ok()
+}
+
+/// Returns `true` when a fork actor still has a pending durable `fork-inflight` state record
+/// awaiting `RoleForkCoordinator` exit finalization.
+pub fn has_fork_inflight(store: &Store, actor: &Actor) -> bool {
+    let Some(trunk) = fork_parent_of_actor(actor) else {
+        return false;
+    };
+    load_fork_inflight(store, &trunk, actor.short_id()).is_some()
+}
+
+fn list_fork_inflight_for_trunk(
+    store: &Store,
+    trunk_bare: &str,
+) -> Result<Vec<PersistedActiveFork>, String> {
+    let trunk_canonical = canonical_trunk_actor_id(trunk_bare);
+    let prefix = format!("state:{trunk_canonical}:fork-inflight:");
+    let nodes = store.node_query(NodeQuery {
+        owner: Some(trunk_canonical.clone()),
+        tags: vec![TAG_FORK_INFLIGHT.to_string(), fork_trunk_tag(trunk_bare)],
+        limit: Some(MAX_FORK_INFLIGHT_QUERY_LIMIT),
+        ..NodeQuery::default()
+    })?;
+    let mut out = Vec::new();
+    for n in nodes {
+        if n.deleted || n.owner != trunk_canonical || !n.id.starts_with(&prefix) {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_value::<PersistedActiveFork>(n.body) {
+            out.push(rec);
+        }
+    }
+    out.sort_by(|a, b| {
+        (a.created_at_ms, a.original_wake.seq, &a.fork_principal).cmp(&(
+            b.created_at_ms,
+            b.original_wake.seq,
+            &b.fork_principal,
+        ))
+    });
+    Ok(out)
+}
+
+fn load_fork_receipt(
+    store: &Store,
+    trunk_canonical: &str,
+    fork_principal: &str,
+) -> Option<ForkReceipt> {
+    let id = fork_receipt_id(trunk_canonical, fork_principal);
+    let node = store.node_get(&id).ok().flatten()?;
+    if node.deleted || node.owner != trunk_canonical {
+        return None;
+    }
+    serde_json::from_value(node.body).ok()
+}
+
+fn has_fork_receipt(store: &Store, trunk_canonical: &str, fork_principal: &str) -> bool {
+    load_fork_receipt(store, trunk_canonical, fork_principal).is_some()
+}
+
+fn find_persisted_fork_owner_for_wake(
+    store: &Store,
+    trunk_bare: &str,
+    wake_seq: u64,
+) -> Option<(String, String)> {
+    if wake_seq == 0 {
+        return None;
+    }
+    if let Ok(inflight) = list_fork_inflight_for_trunk(store, trunk_bare) {
+        for rec in inflight {
+            if rec.original_wake.seq == wake_seq
+                || rec.queued_followups.iter().any(|q| q.seq == wake_seq)
+            {
+                return Some((rec.fork_principal, rec.origin_thread));
+            }
+        }
+    }
+    if let Ok(receipts) = list_fork_receipts(store, trunk_bare, false) {
+        for r in receipts {
+            if r.source_wake_seq == wake_seq && r.status != ForkReceiptStatus::SpawnFailed {
+                return Some((r.fork_principal, r.origin_thread));
+            }
+        }
+    }
+    None
+}
+
+fn collect_emitted_fork_dispatch_ids(store: &Store, since_seq: u64) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(events) = store.events_since(since_seq, Some(MAX_FORK_EVENT_SCAN)) else {
+        return out;
+    };
+    for ev in events {
+        if ev.kind == EVENT_WAKE_DELIVER {
+            if let Some(id) = ev.payload.get(PAYLOAD_FORK_DISPATCH_ID).and_then(Value::as_str) {
+                out.insert(id.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Generates a unique `<trunk>-f-<short>` principal ID (`<= 64` chars, validated).
 pub fn next_fork_principal(
     trunk: &str,
@@ -2368,10 +3468,7 @@ pub fn retire_fork_actor(
             return Ok(retired_via_helper);
         };
         if actor.tags.iter().any(|t| {
-            matches!(
-                t.trim().to_ascii_lowercase().as_str(),
-                TAG_STANDING | TAG_USER_CREATED | "service" | "role:standing" | "role:service"
-            )
+            is_standing_lifecycle_tag(t) || t.trim().eq_ignore_ascii_case(TAG_USER_CREATED)
         }) {
             return Ok(false);
         }
@@ -3103,7 +4200,17 @@ pub fn record_actor_turn_checkpoint(
     }
     if checkpoint.status.as_deref() == Some("completed") {
         if let Some(turn_id) = resolve_committed_turn_id(checkpoint) {
+            let committed_sid = opt_trimmed(checkpoint.session_id.as_deref())
+                .or_else(|| session_id_from_turn_id(&turn_id).map(str::to_string));
             patch.push((META_LAST_COMMITTED_TURN_ID.into(), Some(json!(turn_id))));
+            patch.push((
+                META_LAST_COMMITTED_SESSION_ID.into(),
+                committed_sid.map(|csid| json!(csid)),
+            ));
+            patch.push((
+                META_LAST_COMMITTED_PREFIX_PATH.into(),
+                opt_trimmed(checkpoint.prefix_path.as_deref()).map(|p| json!(p)),
+            ));
             if let Some(ref tp) = checkpoint.tape_path {
                 patch.push((META_LAST_COMMITTED_TAPE_PATH.into(), Some(json!(tp))));
                 if let Some(home) = derive_state_home_from_tape_path(Path::new(tp)) {
@@ -3144,9 +4251,491 @@ pub struct TurnCheckpoint {
     pub tape_path: Option<String>,
     pub trace_id: Option<String>,
     pub summary: Option<String>,
+    pub prefix_path: Option<String>,
 }
 
-fn resolve_committed_turn_id(cp: &TurnCheckpoint) -> Option<String> {
+/// Extracts the tape `session_id` prefix from a canonical `<session_id>:turn-<N>[.b<M>]` turn ID.
+fn session_id_from_turn_id(turn_id: &str) -> Option<&str> {
+    let (sid, rest) = turn_id.rsplit_once(":turn-")?;
+    let sid = sid.trim();
+    (!sid.is_empty() && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)).then_some(sid)
+}
+
+/// Returns `true` when `turn_id` belongs to the trunk actor's currently active tape session (or
+/// when no active session ID is recorded yet), preventing forks from branching off a stale
+/// pre-restart tape checkpoint during a fresh session's first turn.
+fn is_checkpoint_from_current_session(
+    trunk_actor: &Actor,
+    turn_id: &str,
+    local_session_id: Option<&str>,
+) -> bool {
+    let active_sid = opt_trimmed(local_session_id)
+        .or_else(|| opt_trimmed(trunk_actor.meta.get(META_SESSION_ID).and_then(Value::as_str)));
+    let Some(active_sid) = active_sid else {
+        return true;
+    };
+    let committed_sid = opt_trimmed(
+        trunk_actor
+            .meta
+            .get(META_LAST_COMMITTED_SESSION_ID)
+            .and_then(Value::as_str),
+    )
+    .or_else(|| session_id_from_turn_id(turn_id).map(str::to_string));
+    committed_sid.is_none_or(|cs| cs == active_sid)
+}
+
+/// Authoritative committed `system + tools + turns[0..k]` snapshot written atomically (`0600`) by
+/// a standing trunk on completed `turn.done` and hydrated onto spawned ephemeral prefix forks on
+/// their first `turn.start` (at `priority = i32::MAX`) so a fork's first model request shares a
+/// byte-identical KV-cache prefix with its trunk — even when the fork runs without UI/host-only
+/// plugins or after the trunk has compacted or recorded background `turn=0` tool calls.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForkPrefixSnapshot {
+    pub version: u32,
+    pub trunk: String,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub system_prompt: String,
+    #[serde(default)]
+    pub tool_specs: Vec<Value>,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_state: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_config: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skills_state: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub tainted: bool,
+}
+
+fn is_fork_prefix_skills_state_key(key: &str) -> bool {
+    key == SKILLS_PLUGIN_STATE_KEY
+        || (key.starts_with(SKILLS_PLUGIN_STATE_PREFIX) && key != SKILLS_CONFIG_PLUGIN_STATE_KEY)
+}
+
+pub(crate) fn verify_hydrated_fork_prefix_parity(
+    pinned: &PinnedForkPrefix,
+    state: &TurnState,
+) -> Result<(), String> {
+    if state.system_prompt != pinned.system_prompt {
+        return Err(format!(
+            "prefix-fork drift detected post-turn.start: system_prompt bytes {} != pinned {} bytes",
+            state.system_prompt.len(),
+            pinned.system_prompt.len()
+        ));
+    }
+    if state.tool_specs != pinned.tool_specs {
+        let first_diff = state
+            .tool_specs
+            .iter()
+            .zip(pinned.tool_specs.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| state.tool_specs.len().min(pinned.tool_specs.len()));
+        return Err(format!(
+            "prefix-fork drift detected post-turn.start: tool_specs len {} != pinned {} (first diff idx {})",
+            state.tool_specs.len(),
+            pinned.tool_specs.len(),
+            first_diff
+        ));
+    }
+    Ok(())
+}
+
+impl ForkPrefixSnapshot {
+    /// Captures the exact committed prefix from a standing trunk's `TurnState` at `turn.done`.
+    pub fn capture(
+        trunk: &str,
+        turn_id: &str,
+        session_id: Option<&str>,
+        state: &TurnState,
+    ) -> Self {
+        let trunk_bare = strip_agent_prefix(trunk).trim().to_ascii_lowercase();
+        let system_prompt = state
+            .messages
+            .first()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.clone())
+            .unwrap_or_else(|| state.system_prompt.trim().to_string());
+        let skills_state = state
+            .plugin_state
+            .iter()
+            .filter(|(k, _)| is_fork_prefix_skills_state_key(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Self {
+            version: FORK_PREFIX_SNAPSHOT_VERSION,
+            trunk: trunk_bare,
+            turn_id: turn_id.trim().to_string(),
+            session_id: opt_trimmed(session_id),
+            system_prompt,
+            tool_specs: state.tool_specs.clone(),
+            messages: (*state.messages).clone(),
+            compaction_state: state.plugin_state.get(COMPACTION_PLUGIN_STATE_KEY).cloned(),
+            compaction_config: state.plugin_state.get(COMPACTION_CONFIG_PLUGIN_STATE_KEY).cloned(),
+            skills_state,
+            tainted: state.tainted,
+        }
+    }
+
+    /// Applies this snapshot onto a fork's first-turn `TurnState`, placing any messages appended by
+    /// earlier `turn.start` hooks (such as current-turn skill hints) strictly after `turns[0..k]`.
+    pub fn apply_to_fork_turn_state(
+        &self,
+        mut next: TurnState,
+        trailing_turn_start_messages: Vec<Message>,
+    ) -> TurnState {
+        next.system_prompt = self.system_prompt.clone();
+        next.tool_specs = self.tool_specs.clone();
+        next.preserve_wire_tool_specs = true;
+        next.tainted |= self.tainted;
+        let mut msgs = Vec::with_capacity(self.messages.len() + trailing_turn_start_messages.len());
+        msgs.extend(self.messages.iter().cloned());
+        msgs.extend(trailing_turn_start_messages);
+        next.messages = Arc::new(msgs);
+        match &self.compaction_state {
+            Some(v) => {
+                next.plugin_state.insert(COMPACTION_PLUGIN_STATE_KEY.to_string(), v.clone());
+            }
+            None => {
+                next.plugin_state.remove(COMPACTION_PLUGIN_STATE_KEY);
+            }
+        }
+        if let Some(ref cfg) = self.compaction_config {
+            let mut merged = cfg.clone();
+            if let Some(obj) = merged.as_object_mut() {
+                // Keep threshold/strategy parity without pointing the fork at the trunk's
+                // segment archive path or overriding the fork's own `IMP_SPAWN_DEPTH`.
+                obj.remove("local_history_path");
+                obj.remove("spawn_depth");
+                if let Some(existing) =
+                    next.plugin_state.get(COMPACTION_CONFIG_PLUGIN_STATE_KEY).and_then(Value::as_object)
+                {
+                    for key in ["local_history_path", "spawn_depth"] {
+                        if let Some(v) = existing.get(key) {
+                            obj.insert(key.to_string(), v.clone());
+                        }
+                    }
+                }
+            }
+            next.plugin_state.insert(COMPACTION_CONFIG_PLUGIN_STATE_KEY.to_string(), merged);
+        }
+        if !self.skills_state.is_empty() {
+            next.plugin_state.retain(|k, _| !is_fork_prefix_skills_state_key(k));
+            for (k, v) in &self.skills_state {
+                next.plugin_state.insert(k.clone(), v.clone());
+            }
+        }
+        next
+    }
+}
+
+/// Collects messages appended by earlier `turn.start` handlers in the current dispatch (after any
+/// `Next` or `replace_messages` mutation) so fork hydration preserves them strictly after
+/// `turns[0..k]`.
+pub(crate) fn collect_turn_start_appended_messages(ctx: &Context) -> Vec<Message> {
+    let Some(dir) = ctx.extensions.get::<TurnDirective>() else {
+        return Vec::new();
+    };
+    let mut appended = Vec::new();
+    for m in &dir.mutations {
+        match m {
+            TurnMutation::Next(_) => appended.clear(),
+            TurnMutation::Patch(patch) => {
+                if patch.replace_messages.is_some() {
+                    appended.clear();
+                }
+                if !patch.append_messages.is_empty() {
+                    appended.extend(patch.append_messages.iter().cloned());
+                }
+            }
+            TurnMutation::StatePatch(_) => {}
+        }
+    }
+    appended
+}
+
+fn sanitize_snapshot_component(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    for ch in raw.chars() {
+        if out.len() >= max_len {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches(['_', '-']);
+    if trimmed.is_empty() { "id".to_string() } else { trimmed.to_string() }
+}
+
+fn fork_prefix_file_name(turn_id: &str) -> String {
+    let slug = sanitize_snapshot_component(turn_id, 48);
+    format!("{slug}-{:016x}.json", fnv1a_64(turn_id))
+}
+
+fn fork_prefix_trunk_dir(root: &Path, trunk_bare: &str) -> PathBuf {
+    let bare = strip_agent_prefix(trunk_bare).trim().to_ascii_lowercase();
+    let slug = sanitize_snapshot_component(&bare, 48);
+    root.join(format!("{slug}-{:08x}", fnv1a_64(&bare) as u32))
+}
+
+fn fork_prefix_candidate_roots(
+    tape_path: Option<&str>,
+    tape_state_home: Option<&str>,
+    spawn_state_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(4);
+    let mut push_unique = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    if let Some(tp) = opt_trimmed(tape_path) {
+        if let Some(home) = derive_state_home_from_tape_path(Path::new(&tp)) {
+            push_unique(home.join("impromptu").join(FORK_PREFIX_DIR_NAME));
+        }
+    }
+    if let Some(home) = opt_trimmed(tape_state_home) {
+        push_unique(PathBuf::from(home).join("impromptu").join(FORK_PREFIX_DIR_NAME));
+    }
+    if let Some(sd) = spawn_state_dir.filter(|p| !p.as_os_str().is_empty()) {
+        push_unique(sd.join(FORK_PREFIX_DIR_NAME));
+    }
+    push_unique(state_dir().join(FORK_PREFIX_DIR_NAME));
+    roots
+}
+
+/// Returns the deterministic [`ForkPrefixSnapshot`] path for `(trunk_bare, turn_id)` under `root`
+/// (an `impromptu` state directory or `SpawnConfig::state_dir`).
+pub fn fork_prefix_snapshot_path(state_root: &Path, trunk_bare: &str, turn_id: &str) -> PathBuf {
+    fork_prefix_trunk_dir(&state_root.join(FORK_PREFIX_DIR_NAME), trunk_bare)
+        .join(fork_prefix_file_name(turn_id.trim()))
+}
+
+/// Atomically writes `snapshot` (`0600`) under the trunk's `fork_prefixes` directory and prunes
+/// older snapshots past `MAX_RETAINED_FORK_PREFIX_SNAPSHOTS` (preserving `pinned_turn_ids`).
+/// Returns `Ok(None)` when the serialized snapshot exceeds [`MAX_FORK_PREFIX_SNAPSHOT_BYTES`].
+pub fn write_fork_prefix_snapshot(
+    snapshot: &ForkPrefixSnapshot,
+    tape_path: Option<&str>,
+    spawn_state_dir: Option<&Path>,
+    pinned_turn_ids: &BTreeSet<String>,
+) -> Result<Option<PathBuf>, String> {
+    let bytes = serde_json::to_vec(snapshot)
+        .map_err(|e| format!("serialize fork prefix snapshot '{}': {e}", snapshot.turn_id))?;
+    if bytes.len() > MAX_FORK_PREFIX_SNAPSHOT_BYTES {
+        return Ok(None);
+    }
+    let root = fork_prefix_candidate_roots(tape_path, None, spawn_state_dir)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| state_dir().join(FORK_PREFIX_DIR_NAME));
+    let dir = fork_prefix_trunk_dir(&root, &snapshot.trunk);
+    let file_name = fork_prefix_file_name(&snapshot.turn_id);
+    let path = dir.join(&file_name);
+    write_file_atomic_mode(&path, &bytes, true)?;
+    let mut keep_names: BTreeSet<String> =
+        pinned_turn_ids.iter().map(|tid| fork_prefix_file_name(tid)).collect();
+    keep_names.insert(file_name);
+    prune_fork_prefix_snapshots(&dir, &keep_names);
+    Ok(Some(path))
+}
+
+fn prune_fork_prefix_snapshots(dir: &Path, keep_names: &BTreeSet<String>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let path = ent.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        entries.push((mtime, name, path));
+    }
+    if entries.len() <= MAX_RETAINED_FORK_PREFIX_SNAPSHOTS {
+        return;
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut kept = 0usize;
+    for (_, name, path) in entries {
+        if keep_names.contains(&name) {
+            kept += 1;
+            continue;
+        }
+        if kept < MAX_RETAINED_FORK_PREFIX_SNAPSHOTS {
+            kept += 1;
+            continue;
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Loads and validates a [`ForkPrefixSnapshot`] file (regular file, bounded to
+/// [`MAX_FORK_PREFIX_SNAPSHOT_BYTES`], matching schema version, `expected_trunk`, and
+/// `expected_turn_id`).
+pub fn load_fork_prefix_snapshot(
+    path: &Path,
+    expected_trunk: &str,
+    expected_turn_id: &str,
+) -> Result<ForkPrefixSnapshot, String> {
+    let lmeta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("stat fork prefix snapshot '{}': {e}", path.display()))?;
+    if !lmeta.file_type().is_file() {
+        return Err(format!("fork prefix snapshot '{}' is not a regular file", path.display()));
+    }
+    if lmeta.len() > MAX_FORK_PREFIX_SNAPSHOT_BYTES as u64 {
+        return Err(format!(
+            "fork prefix snapshot '{}' exceeds {} bytes",
+            path.display(),
+            MAX_FORK_PREFIX_SNAPSHOT_BYTES
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("open fork prefix snapshot '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("fstat fork prefix snapshot '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("fork prefix snapshot '{}' is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_FORK_PREFIX_SNAPSHOT_BYTES as u64 {
+        return Err(format!(
+            "fork prefix snapshot '{}' exceeds {} bytes",
+            path.display(),
+            MAX_FORK_PREFIX_SNAPSHOT_BYTES
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_FORK_PREFIX_SNAPSHOT_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read fork prefix snapshot '{}': {e}", path.display()))?;
+    if buf.len() > MAX_FORK_PREFIX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "fork prefix snapshot '{}' exceeds {} bytes",
+            path.display(),
+            MAX_FORK_PREFIX_SNAPSHOT_BYTES
+        ));
+    }
+    let snap: ForkPrefixSnapshot = serde_json::from_slice(&buf)
+        .map_err(|e| format!("decode fork prefix snapshot '{}': {e}", path.display()))?;
+    if snap.version != FORK_PREFIX_SNAPSHOT_VERSION {
+        return Err(format!(
+            "unsupported fork prefix snapshot version {} in '{}'",
+            snap.version,
+            path.display()
+        ));
+    }
+    let want_trunk = strip_agent_prefix(expected_trunk).trim().to_ascii_lowercase();
+    if snap.trunk != want_trunk {
+        return Err(format!(
+            "fork prefix snapshot trunk mismatch: expected '{want_trunk}', got '{}'",
+            snap.trunk
+        ));
+    }
+    let want_turn = expected_turn_id.trim();
+    if snap.turn_id != want_turn {
+        return Err(format!(
+            "fork prefix snapshot turn_id mismatch: expected '{want_turn}', got '{}'",
+            snap.turn_id
+        ));
+    }
+    Ok(snap)
+}
+
+fn resolve_spawn_prefix_snapshot_path(
+    trunk_actor: &Actor,
+    trunk_bare: &str,
+    turn_id: &str,
+    tape_state_home: Option<&str>,
+    spawn_state_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let tape_path = trunk_actor.meta.get(META_LAST_COMMITTED_TAPE_PATH).and_then(Value::as_str);
+    let file_name = fork_prefix_file_name(turn_id.trim());
+    // Always derive the file path from trusted state roots (never open an arbitrary path from
+    // actor `meta`).
+    for root in fork_prefix_candidate_roots(tape_path, tape_state_home, spawn_state_dir) {
+        let cand = fork_prefix_trunk_dir(&root, trunk_bare).join(&file_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Resolves and loads the committed [`ForkPrefixSnapshot`] for a booting prefix fork `fork_bare`.
+/// Prefers host-injected [`ENV_FORK_PREFIX_PATH`] when the process environment matches `fork_bare`,
+/// and otherwise searches the deterministic `fork_prefixes` path under trusted state roots.
+pub(crate) fn load_fork_prefix_snapshot_for_actor(
+    fork_bare: &str,
+    fork_actor: Option<&Actor>,
+    fork_tape_path: Option<&str>,
+    spawn_state_dir: Option<&Path>,
+) -> Option<ForkPrefixSnapshot> {
+    let env_principal = std::env::var(ENV_FORK_PRINCIPAL).ok().and_then(|s| opt_trimmed(Some(&s)));
+    let env_matches = is_fork_process_env()
+        && env_principal
+            .as_deref()
+            .is_none_or(|p| strip_agent_prefix(p).eq_ignore_ascii_case(fork_bare));
+    let trunk_bare = env_matches
+        .then(|| std::env::var(ENV_FORK_OF).ok().and_then(|s| opt_trimmed(Some(&s))))
+        .flatten()
+        .map(|s| strip_agent_prefix(&s).to_ascii_lowercase())
+        .or_else(|| fork_actor.and_then(fork_parent_of_actor))?;
+    let turn_id = env_matches
+        .then(|| std::env::var(ENV_FORK_TURN_ID).ok().and_then(|s| opt_trimmed(Some(&s))))
+        .flatten()
+        .or_else(|| {
+            fork_actor.and_then(|a| {
+                opt_trimmed(a.meta.get(META_FORKED_FROM_TURN_ID).and_then(Value::as_str))
+            })
+        })?;
+
+    if env_matches {
+        if let Some(raw) =
+            std::env::var(ENV_FORK_PREFIX_PATH).ok().and_then(|s| opt_trimmed(Some(&s)))
+        {
+            match load_fork_prefix_snapshot(Path::new(&raw), &trunk_bare, &turn_id) {
+                Ok(snap) => return Some(snap),
+                Err(err) => {
+                    eprintln!("[role_fork] ignoring invalid {ENV_FORK_PREFIX_PATH} for '{fork_bare}': {err}");
+                }
+            }
+        }
+    }
+    let file_name = fork_prefix_file_name(&turn_id);
+    for root in fork_prefix_candidate_roots(fork_tape_path, None, spawn_state_dir) {
+        let cand = fork_prefix_trunk_dir(&root, &trunk_bare).join(&file_name);
+        if cand.is_file() {
+            match load_fork_prefix_snapshot(&cand, &trunk_bare, &turn_id) {
+                Ok(snap) => return Some(snap),
+                Err(err) => {
+                    eprintln!(
+                        "[role_fork] ignoring invalid fork prefix snapshot for '{fork_bare}': {err}"
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_committed_turn_id(cp: &TurnCheckpoint) -> Option<String> {
     let turn = cp.turn.filter(|&n| n > 0)?;
     if let Some(tp) = cp.tape_path.as_deref().and_then(|s| opt_trimmed(Some(s))) {
         // When `tape_path` is set, only commit a verified ID read from disk so `.b2` branch

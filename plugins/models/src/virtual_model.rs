@@ -378,6 +378,43 @@ where
     }
 }
 
+fn default_branch_sticky() -> StickyPolicy {
+    StickyPolicy::BranchSticky
+}
+
+/// Deterministic FNV-1a 64-bit hash used to shard equal-tier peer pool slots across sessions.
+fn fnv1a_hash(s: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Rotates only the leading equal-tier peer slice `candidates[..n]` (`n = shard_count` clamped to
+/// `1..=candidates.len()`) deterministically by `scope.session_id`, leaving any lower-tier tail
+/// fallbacks (`candidates[n..]`) strictly after the sharded peer tier.
+pub fn shard_candidates_for_scope(
+    candidates: &[String],
+    scope: &BranchScope,
+    shard_count: Option<usize>,
+) -> Vec<String> {
+    if candidates.len() <= 1 {
+        return candidates.to_vec();
+    }
+    let n = shard_count.unwrap_or(candidates.len()).clamp(1, candidates.len());
+    if n <= 1 {
+        return candidates.to_vec();
+    }
+    let offset = (fnv1a_hash(&scope.session_id) as usize) % n;
+    let mut out = Vec::with_capacity(candidates.len());
+    out.extend(candidates[offset..n].iter().cloned());
+    out.extend(candidates[..offset].iter().cloned());
+    out.extend(candidates[n..].iter().cloned());
+    out
+}
+
 /// Registration descriptor for a logical virtual model on [`crate::ModelRouter`].
 #[derive(Clone)]
 pub struct VirtualModelSpec {
@@ -426,6 +463,33 @@ impl VirtualModelSpec {
             .with_sticky(StickyPolicy::BranchSticky)
     }
 
+    /// Registers a branch-sticky candidate pool whose top `shard_count` equal-tier peer slots are
+    /// deterministically sharded across `scope.session_id` while keeping any tail fallbacks in
+    /// order behind the sharded peer tier.
+    pub fn sharded_sticky_candidates<I, S>(
+        id: impl Into<String>,
+        candidates: I,
+        shard_count: Option<usize>,
+    ) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let ordered: Vec<String> = candidates
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Self::from_fn(id, move |inp| {
+            Ok(VirtualResolution::candidates(shard_candidates_for_scope(
+                &ordered,
+                inp.scope,
+                shard_count,
+            )))
+        })
+        .with_sticky(StickyPolicy::BranchSticky)
+    }
+
     pub fn with_sticky(mut self, sticky: StickyPolicy) -> Self {
         self.sticky = sticky;
         self
@@ -470,13 +534,19 @@ impl VirtualModelSpec {
 }
 
 /// Declarative TOML/JSON configuration entry for `[[models.virtual]]`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeclarativeVirtualModel {
     pub id: String,
     pub candidates: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_branch_sticky")]
     pub sticky: StickyPolicy,
+    /// When `true`, shard the leading equal-tier peer slots (`shard_count`, or all candidates if
+    /// omitted) across `scope.session_id` while staying `BranchSticky` within each branch/tape.
+    #[serde(default)]
+    pub sharded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -485,7 +555,30 @@ pub struct DeclarativeVirtualModel {
     pub initial_state: Value,
 }
 
+impl Default for DeclarativeVirtualModel {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            candidates: Vec::new(),
+            sticky: StickyPolicy::BranchSticky,
+            sharded: false,
+            shard_count: None,
+            context_tokens: None,
+            tags: Vec::new(),
+            initial_state: Value::Null,
+        }
+    }
+}
+
 impl DeclarativeVirtualModel {
+    pub fn ordered_candidates_for_scope(&self, scope: &BranchScope) -> Vec<String> {
+        if self.sharded {
+            shard_candidates_for_scope(&self.candidates, scope, self.shard_count)
+        } else {
+            self.candidates.clone()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let id = self.id.trim();
         if id.is_empty() {
@@ -496,13 +589,20 @@ impl DeclarativeVirtualModel {
         if clean.is_empty() {
             return Err(format!("virtual model '{id}' requires at least one candidate"));
         }
+        if matches!(self.shard_count, Some(0)) {
+            return Err(format!("virtual model '{id}': shard_count must be >= 1"));
+        }
         Ok(())
     }
 
     pub fn into_spec(self) -> Result<VirtualModelSpec, String> {
         self.validate()?;
-        let mut spec =
-            VirtualModelSpec::sticky_candidates(&self.id, self.candidates).with_sticky(self.sticky);
+        let mut spec = if self.sharded {
+            VirtualModelSpec::sharded_sticky_candidates(&self.id, self.candidates, self.shard_count)
+        } else {
+            VirtualModelSpec::sticky_candidates(&self.id, self.candidates)
+        }
+        .with_sticky(self.sticky);
         if let Some(ct) = self.context_tokens {
             spec = spec.with_context_tokens(ct);
         }

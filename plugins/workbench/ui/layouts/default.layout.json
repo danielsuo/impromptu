@@ -9,10 +9,16 @@
     "title": "Impromptu",
     "params": {
       "view":     { "default": "chat",   "url": true },
+      "channel":  { "default": "",       "url": true },
       "thread":   { "default": "",       "url": true },
+      "task":     { "default": "",       "url": true },
       "tab":      { "default": "",       "url": true },
-      "window":   { "default": "24h",    "url": true },
+      "window":   { "default": "",       "url": true },
       "focus":    { "default": "",       "url": true },
+      "scope":    { "default": "",       "url": true },
+      "executor": { "default": "",       "url": true },
+      "source":   { "default": "",       "url": true },
+      "filter":   { "default": "",       "url": true },
       "agent":    { "default": "",       "url": true },
       "section":  { "default": "",       "url": true },
       "status":   { "default": "all",    "url": true },
@@ -53,7 +59,7 @@
             "variant": "workspace",
             "tablist": "hidden",
             "keepAlive": true,
-            "maxKeepAlive": 4,
+            "maxKeepAlive": 6,
             "lazy": true
           },
           "bind": { "target": "param.view", "prop": "value", "event": "imp-change", "history": "push" },
@@ -97,6 +103,56 @@
                   }
                 }
               ]
+            },
+            {
+              "id": "tasks",
+              "tag": "imp-split",
+              "props": {
+                "title": "Tasks",
+                "orientation": "horizontal",
+                "ratios": [0.58, 0.42],
+                "minSizesPx": [340, 320],
+                "collapsible": [false, true],
+                "persistKey": "workbench.tasks.split",
+                "breakpoints": [
+                  { "belowPx": 1120, "mode": "drawer-trail", "primaryChildId": "pane-tasks" },
+                  { "belowPx": 768,  "mode": "nav-stack",    "primaryChildId": "pane-tasks" }
+                ]
+              },
+              "children": [
+                {
+                  "id": "pane-tasks",
+                  "tag": "imp-pane",
+                  "props": {
+                    "widget": "tasks.board",
+                    "title": "Tasks",
+                    "surface": 2,
+                    "chrome": "quiet"
+                  }
+                },
+                {
+                  "id": "pane-task-detail",
+                  "tag": "imp-pane",
+                  "when": { "$ne": [{ "$ref": "param.task" }, ""] },
+                  "props": {
+                    "widget": "tasks.detail",
+                    "title": "Task",
+                    "surface": 1,
+                    "chrome": "quiet",
+                    "edgePeek": true
+                  }
+                }
+              ]
+            },
+            {
+              "id": "flywheel",
+              "tag": "imp-pane",
+              "props": {
+                "widget": "flywheel.dashboard",
+                "title": "Flywheel",
+                "surface": 2,
+                "chrome": "quiet"
+              }
             },
             {
               "id": "quota",

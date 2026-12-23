@@ -95,6 +95,7 @@ pub trait EmitSink: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct PluginHostConfig {
     pub agent_id: String,
+    pub principal: Option<String>,
     pub cfg_path: Option<PathBuf>,
     /// Optional user `config.toml` overlaid onto `cfg_path` during reconciliation when `cfg_path`
     /// points to a bundle-default config (e.g. `state_dir()/imp.default.toml`) or base file,
@@ -117,6 +118,7 @@ impl Default for PluginHostConfig {
     fn default() -> Self {
         Self {
             agent_id: "plugin-host".into(),
+            principal: None,
             cfg_path: None,
             user_cfg_path: None,
             lock_path: None,

@@ -3,6 +3,7 @@ import { type DrivableHandle, type JsonObject, attachDrivable } from '../core/dr
 import { type ScrollAlign, type VirtualRange, type Virtualizer, createVirtualizer } from '../core/virtual';
 import { emitEvent, moveChild } from './element';
 import { type ImpRow, defineRow } from './row';
+import { attachKeyboardScrollAnchor } from './scroll_helpers';
 
 export const IMP_LIST_TAG = 'imp-list' as const;
 export type ListSelectionMode = 'none' | 'single' | 'multiple';
@@ -84,7 +85,7 @@ export class ImpList<T = unknown> extends BaseEl {
       for (const e of es) { const k = this.#elKey.get(e.target), h = (e.target as HTMLElement).offsetHeight; if (k !== undefined && Number.isFinite(h) && h > 0) { const d = this.#virt.measureKey(k, h); if (d) this.scrollTop += d; dirty = true; } }
       if (dirty) this.#spacers(this.#virt.range());
     });
-    this.#rebuild(false); this.#virt.attach(this, { axis: 'y', signal: ac.signal, onChange: (r) => this.#paint(r) });
+    this.#rebuild(false); attachKeyboardScrollAnchor(this, { signal: ac.signal }); this.#virt.attach(this, { axis: 'y', signal: ac.signal, onChange: (r) => this.#paint(r) });
     this.addEventListener('keydown', (e) => this.#onKey(e), { signal: ac.signal });
     this.addEventListener('click', (e) => this.#onClick(e, false), { signal: ac.signal });
     this.addEventListener('dblclick', (e) => this.#onClick(e, true), { signal: ac.signal });

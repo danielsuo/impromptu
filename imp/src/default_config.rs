@@ -17,6 +17,11 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
         oop_toml: "",
     },
     DefaultPluginEntry {
+        name: "codemode",
+        embedded_manifest: include_str!("../../plugins/codemode/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
         name: "workbench",
         embedded_manifest: include_str!("../../plugins/workbench/plugin.toml"),
         oop_toml: "",
@@ -54,6 +59,16 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
     DefaultPluginEntry {
         name: "flywheel",
         embedded_manifest: include_str!("../../plugins/flywheel/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
+        name: "github",
+        embedded_manifest: include_str!("../../plugins/github/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
+        name: "tasks",
+        embedded_manifest: include_str!("../../plugins/tasks/plugin.toml"),
         oop_toml: "",
     },
     DefaultPluginEntry {

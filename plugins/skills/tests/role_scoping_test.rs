@@ -297,6 +297,158 @@ shell_access = true
 }
 
 #[test]
+fn canonical_agents_config_resolves_cos_nested_extends_and_legacy_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let global_dir = tmp.path().join("global");
+    let inline_dir = tmp.path().join("inline_sk");
+    let legacy_dir = tmp.path().join("legacy_sk");
+    let cos_bundle = tmp.path().join("bundles/cos");
+    let nested_bundle = cos_bundle.join("agents/workflow-auditor");
+    std::fs::create_dir_all(&ws).unwrap();
+    write_file(&ws.join("prompts/ops.md"), "OPS_CHANNEL_PROMPT_MARKER\n");
+
+    let write_sk = |dir: &Path, name: &str| {
+        write_file(
+            &dir.join(name).join("SKILL.md"),
+            &format!("---\nname: {name}\ndescription: {name} skill\n---\nbody\n"),
+        );
+    };
+    write_sk(&global_dir, "global-only");
+    write_sk(&cos_bundle.join("skills"), "cos-pulse");
+    write_sk(&nested_bundle.join("skills"), "audit-cycle");
+    write_sk(&inline_dir, "inline-sub-sk");
+    write_sk(&legacy_dir, "legacy-rev-sk");
+
+    write_file(
+        &cos_bundle.join("config.toml"),
+        "shell_access = false\nchannel = \"ops\"\n",
+    );
+    write_file(
+        &nested_bundle.join("config.toml"),
+        "shell_access = false\n",
+    );
+
+    let cfg_path = write_file(
+        &tmp.path().join("config.toml"),
+        &format!(
+            r#"
+[skills]
+paths = [{global:?}]
+workspace = {ws:?}
+no_global_skills = true
+
+[channels.ops]
+prompt_files = ["prompts/ops.md"]
+
+[agents.cos]
+bundle = "bundles/cos"
+
+[agents."cos/inline-sub"]
+extends = "cos"
+[agents."cos/inline-sub".config.skills]
+paths = [{inline:?}]
+enforce_allowed_tools = true
+
+[agents.program_manager.config]
+shell_access = false
+skills = [{inline:?}]
+
+[roles.reviewer]
+shell_access = false
+skills = [{legacy:?}]
+"#,
+            global = global_dir.to_string_lossy(),
+            ws = ws.to_string_lossy(),
+            inline = inline_dir.to_string_lossy(),
+            legacy = legacy_dir.to_string_lossy(),
+        ),
+    );
+
+    let run_role = |role: &str| -> Vec<String> {
+        let mut st = state_with_cfg(SkillsConfigState {
+            config_path: Some(cfg_path.clone()),
+            role: Some(role.into()),
+            cwd: Some(ws.clone()),
+            no_global_skills: true,
+            ..Default::default()
+        });
+        let patch = handle_turn_start(&st, &json!({"user_input": "go"})).unwrap();
+        st.apply_patch(patch);
+        available_names(&read_skills_state(&st))
+    };
+
+    // Custom `cos` bundle loads `shell_access = false`, sibling `skills/`, and `channel = "ops"`.
+    assert_eq!(run_role("cos"), vec!["cos-pulse"]);
+    let cos_app = state_with_cfg(SkillsConfigState {
+        config_path: Some(cfg_path.clone()),
+        role: Some("cos".into()),
+        cwd: Some(ws.clone()),
+        no_global_skills: true,
+        ..Default::default()
+    });
+    let app_patch = handle_app_start(&cos_app, &json!({"cwd": ws.to_string_lossy()})).unwrap();
+    assert!(
+        app_patch
+            .append_system
+            .as_deref()
+            .is_some_and(|s| s.contains("OPS_CHANNEL_PROMPT_MARKER")),
+        "expected cos channel prompt file in {:?}",
+        app_patch.append_system
+    );
+
+    // Discovered `/`-nested bundle, inline `/`-nested `extends`, hyphenated lookup, and legacy fallback.
+    assert_eq!(run_role("cos/workflow-auditor"), vec!["audit-cycle"]);
+    assert_eq!(run_role("cos/inline-sub"), vec!["cos-pulse", "inline-sub-sk"]);
+    assert_eq!(run_role("program-manager"), vec!["inline-sub-sk"]);
+    assert_eq!(run_role("reviewer"), vec!["legacy-rev-sk"]);
+
+    // Duplicate `[roles.<id>]` + `[agents.<id>]` and malformed `shell_access` fail loudly.
+    let dup_cfg = write_file(&tmp.path().join("dup.toml"), "[roles.Cos]\n[agents.cos]\n");
+    let dup_state = state_with_cfg(SkillsConfigState {
+        config_path: Some(dup_cfg),
+        role: Some("cos".into()),
+        cwd: Some(ws.clone()),
+        no_global_skills: true,
+        ..Default::default()
+    });
+    let dup_err = handle_turn_start(&dup_state, &json!({"user_input": "hi"})).unwrap_err();
+    assert!(dup_err.contains("conflicting agent definition"), "err={dup_err}");
+
+    let bad_cfg = write_file(
+        &tmp.path().join("bad_agent.toml"),
+        "[agents.cos.config]\nshell_access = \"no\"\n",
+    );
+    let bad_state = state_with_cfg(SkillsConfigState {
+        config_path: Some(bad_cfg),
+        role: Some("cos".into()),
+        cwd: Some(ws.clone()),
+        no_global_skills: true,
+        ..Default::default()
+    });
+    let bad_err = handle_turn_start(&bad_state, &json!({"user_input": "hi"})).unwrap_err();
+    assert!(
+        bad_err.contains("[agents.cos.config].shell_access") && bad_err.contains("boolean"),
+        "err={bad_err}"
+    );
+
+    // Nested bundle traversal outside parent bundle root is rejected.
+    write_file(
+        &nested_bundle.join("config.toml"),
+        "shell_access = false\nskills = [\"../../../global\"]\n",
+    );
+    let esc_state = state_with_cfg(SkillsConfigState {
+        config_path: Some(cfg_path),
+        role: Some("cos/workflow-auditor".into()),
+        cwd: Some(ws),
+        no_global_skills: true,
+        ..Default::default()
+    });
+    let esc_err = handle_turn_start(&esc_state, &json!({"user_input": "hi"})).unwrap_err();
+    assert!(esc_err.contains("escapes confined bundle root"), "err={esc_err}");
+}
+
+#[test]
 fn agents_md_role_slicing_is_commonmark_fence_safe() {
     let md = "\
 # Shared Header
@@ -1419,4 +1571,57 @@ fn store_role_skill_bindings_and_channel_prompt_files_round_trip() {
     let patch = handle_turn_start(&state, &json!({"user_input": "cite"})).unwrap();
     state.apply_patch(patch);
     assert_eq!(available_names(&read_skills_state(&state)), vec!["kb-cite"]);
+}
+
+#[test]
+fn workspace_agents_md_and_channel_prompt_files_emit_repo_relative_source_identical_across_workspaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut outputs = Vec::new();
+    for ws_name in ["worker6527-ws-a", "worker6528-ws-b"] {
+        let ws = tmp.path().join(ws_name).join("repo");
+        let sub = ws.join("plugins/compaction");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("prompts")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "# Shared Repo Instructions\nBe concise.\n").unwrap();
+        std::fs::write(ws.join("prompts/ops.md"), "Channel ops rules.\n").unwrap();
+
+        let cfg = ws.join("impromptu.toml");
+        std::fs::write(
+            &cfg,
+            "[channels.impromptu]\nprompt_files = [\"prompts/ops.md\"]\n",
+        )
+        .unwrap();
+
+        let st = state_with_cfg(SkillsConfigState {
+            config_path: Some(cfg),
+            channel: Some("impromptu".into()),
+            cwd: Some(sub.clone()),
+            no_global_skills: true,
+            ..Default::default()
+        });
+        let patch = handle_app_start(&st, &json!({"cwd": sub.to_string_lossy()})).unwrap();
+        let sys = patch.append_system.expect("expected prompt sections");
+        assert!(
+            !sys.contains(ws_name),
+            "workspace-specific path leaked into system prompt: {sys}"
+        );
+        assert!(sys.contains("source: AGENTS.md\n"), "expected relative source: AGENTS.md in:\n{sys}");
+        assert!(
+            sys.contains("source: prompts/ops.md\n"),
+            "expected relative source: prompts/ops.md in:\n{sys}"
+        );
+
+        // Pre-existing relative `source: AGENTS.md` deduplicates cleanly on re-discovery.
+        let mut pre = st;
+        pre.system_prompt = sys.clone();
+        let patch2 = handle_app_start(&pre, &json!({"cwd": sub.to_string_lossy()})).unwrap();
+        assert!(
+            patch2.append_system.is_none(),
+            "relative source: AGENTS.md must deduplicate cleanly: {:?}",
+            patch2.append_system
+        );
+        outputs.push(sys);
+    }
+    assert_eq!(outputs[0], outputs[1], "two distinct workspace dirs must produce byte-identical cold prefix");
 }

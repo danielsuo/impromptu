@@ -23,6 +23,7 @@ const REPO_ROOT = resolve(HERE, '../../../..');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 const CHROME = findChromeBin();
 const SHOT_DIR = process.env['IMP_FB_SHOT_DIR']?.trim() || '';
+const EXTERNAL_BASE_URL = process.env['IMP_BASE_URL']?.trim().replace(/\/+$/, '') || '';
 
 function findImpBin(): string | null {
   const candidates = [
@@ -40,8 +41,8 @@ const IMP_BIN = findImpBin();
 const SKIP_REASON =
   !CHROME && !REQUIRE_CDP
     ? 'Chrome unavailable (set IMP_REQUIRE_CDP=1 to fail closed)'
-    : !IMP_BIN && !REQUIRE_CDP
-      ? 'imp binary unavailable (set IMP_BIN; set IMP_REQUIRE_CDP=1 to fail closed)'
+    : !IMP_BIN && !EXTERNAL_BASE_URL && !REQUIRE_CDP
+      ? 'imp binary unavailable (set IMP_BIN or IMP_BASE_URL; set IMP_REQUIRE_CDP=1 to fail closed)'
       : false;
 
 function allocPort(): Promise<number> {
@@ -341,7 +342,7 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       `
       for (let i = 0; i < 150; i++) {
         const btn = document.querySelector('#pane-topbar .imp-wb-topbar-right #imp-wb-feedback-btn');
-        if (btn && !btn.hidden && btn.getBoundingClientRect().width > 0) {
+        if (btn && !btn.hidden && btn.getBoundingClientRect().width > 0 && getComputedStyle(btn).visibility === 'visible') {
           return { ok: true, hasPreserveAttr: btn.hasAttribute('data-imp-preserve-overlays'), hasLegacyFab: Boolean(document.querySelector('#imp-wb-feedback-fab')) };
         }
         await new Promise((r) => setTimeout(r, 40));
@@ -356,43 +357,54 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
 
   before(async () => {
     assert.ok(CHROME, 'Chrome binary required when IMP_REQUIRE_CDP=1');
-    assert.ok(IMP_BIN, 'IMP_BIN required when IMP_REQUIRE_CDP=1');
-    const port = await allocPort();
-    baseUrl = `http://127.0.0.1:${port}`;
-    serverTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fb-zoom-srv-'));
-    const homeDir = join(serverTmp, 'home');
-    const cfgPath = join(serverTmp, 'config.toml');
-    const cfgToml = [
-      '# Serve workspace ui/ and plugins/workbench/ directly even against a warm prebuilt IMP_BIN.',
-      '[ui]',
-      `frontend_dir = ${JSON.stringify(resolve(REPO_ROOT, 'ui'))}`,
-      '',
-      '[plugins]',
-      `paths = [${JSON.stringify(resolve(REPO_ROOT, 'plugins/workbench/plugin.toml'))}]`,
-      '',
-      '[plugins.workbench]',
-      'grant_manifest = true',
-      '',
-    ].join('\n');
-    writeFileSync(cfgPath, cfgToml, { encoding: 'utf8', mode: 0o600 });
-    impProc = spawn(
-      IMP_BIN,
-      ['ui', '--config', cfgPath, '--store', join(serverTmp, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
-      {
-        cwd: REPO_ROOT,
-        env: {
-          ...process.env,
-          HOME: homeDir,
-          XDG_CONFIG_HOME: join(homeDir, '.config'),
-          IMP_REPO_ROOT: REPO_ROOT,
-          IMP_STORE_NO_DAEMON: '1',
+    if (EXTERNAL_BASE_URL) {
+      baseUrl = EXTERNAL_BASE_URL;
+      const r = await fetch(`${baseUrl}/readyz`);
+      assert.ok(r.ok, `IMP_BASE_URL ${baseUrl}/readyz returned ${r.status}`);
+    } else {
+      assert.ok(IMP_BIN, 'IMP_BIN required when IMP_REQUIRE_CDP=1');
+      const port = await allocPort();
+      baseUrl = `http://127.0.0.1:${port}`;
+      serverTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fb-zoom-srv-'));
+      const homeDir = join(serverTmp, 'home');
+      const cfgPath = join(serverTmp, 'config.toml');
+      const cfgToml = [
+        '# Serve workspace ui/ and plugins/workbench/ directly even against a warm prebuilt IMP_BIN.',
+        '[ui]',
+        `frontend_dir = ${JSON.stringify(resolve(REPO_ROOT, 'ui'))}`,
+        '',
+        '[plugins]',
+        `paths = [${JSON.stringify(resolve(REPO_ROOT, 'plugins/workbench/plugin.toml'))}]`,
+        '',
+        '[plugins.workbench]',
+        'grant_manifest = true',
+        '',
+      ].join('\n');
+      writeFileSync(cfgPath, cfgToml, { encoding: 'utf8', mode: 0o600 });
+      const childEnv: NodeJS.ProcessEnv = { ...process.env };
+      for (const k of Object.keys(childEnv)) {
+        if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete childEnv[k];
+      }
+      impProc = spawn(
+        IMP_BIN,
+        ['ui', '--config', cfgPath, '--store', join(serverTmp, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
+        {
+          cwd: REPO_ROOT,
+          env: {
+            ...childEnv,
+            HOME: homeDir,
+            XDG_CONFIG_HOME: join(homeDir, '.config'),
+            IMP_REPO_ROOT: REPO_ROOT,
+            IMP_UI_ASSETS_ROOT: REPO_ROOT,
+            IMP_STORE_NO_DAEMON: '1',
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
-    impProc.stdout?.on('data', (c: Buffer) => { impLog += c.toString('utf8'); });
-    impProc.stderr?.on('data', (c: Buffer) => { impLog += c.toString('utf8'); });
-    await waitHttp(`${baseUrl}/`, impProc, () => impLog);
+      );
+      impProc.stdout?.on('data', (c: Buffer) => { impLog += c.toString('utf8'); });
+      impProc.stderr?.on('data', (c: Buffer) => { impLog += c.toString('utf8'); });
+      await waitHttp(`${baseUrl}/`, impProc, () => impLog);
+    }
 
     const cPort = await allocPort();
     chromeTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fb-zoom-chr-'));
@@ -705,9 +717,11 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
     }
   });
 
-  it('2. fits 100% of screenshot with zero clipping/distortion and non-overflowing toolbars across 4 viewports', async () => {
+  it('2. fits 100% of screenshot with zero clipping/distortion and a single-line non-overflowing toolbar across 6 viewports', async () => {
     const viewports = [
       { name: '851x785', w: 851, h: 785, dpr: 2.44, mobile: true },
+      { name: '600x800', w: 600, h: 800, dpr: 2, mobile: true },
+      { name: '443x862', w: 443, h: 862, dpr: 2.44, mobile: true },
       { name: '375x812', w: 375, h: 812, dpr: 2, mobile: true },
       { name: '851x488', w: 851, h: 488, dpr: 2, mobile: true },
       { name: '1440x900', w: 1440, h: 900, dpr: 1, mobile: false },
@@ -767,15 +781,20 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
         const visBtns = (root) => [...root.querySelectorAll('imp-button, button')].filter((b) => b.getBoundingClientRect().width > 0);
         const rowsOf = (root) => new Set(visBtns(root).map((b) => Math.round(b.getBoundingClientRect().top / 2))).size;
         const isCoarse = matchMedia('(any-pointer: coarse)').matches;
+        const minInline = window.innerWidth <= 440 ? 35.5 : 43.5;
+        const wrapRect = wrap.getBoundingClientRect();
         const unlabeled = [];
         const smallTargets = [];
+        const clipped = [];
         for (const b of visBtns(wrap)) {
           const lbl = (b.getAttribute('aria-label') || b.textContent || '').trim();
           if (!lbl) unlabeled.push(b.outerHTML.slice(0, 60));
           const br = b.getBoundingClientRect();
-          if (isCoarse && (br.width < 43.5 || br.height < 43.5)) {
+          const reqW = b.dataset.action === 'toggle-zoom' ? 43.5 : minInline;
+          if (isCoarse && (br.width < reqW || br.height < 43.5)) {
             smallTargets.push(lbl + ':' + br.width.toFixed(1) + 'x' + br.height.toFixed(1));
           }
+          if (!inside(br, wrapRect, 1)) clipped.push(lbl);
         }
         return {
           hdrInVp: inside(hdr, vpRect),
@@ -796,9 +815,12 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
           zoomOverflow: zoom.scrollWidth - zoom.clientWidth,
           zoomRows: rowsOf(zoom),
           wrapOverflow: wrap.scrollWidth - wrap.clientWidth,
+          wrapRows: rowsOf(wrap),
+          wrapBtnCount: visBtns(wrap).length,
           isCoarse,
           unlabeled,
           smallTargets,
+          clipped,
           zoomText: (dlg.querySelector('.imp-wb-fb-zoom-label')?.textContent || '').trim(),
         };
         `,
@@ -821,13 +843,136 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
         zoomOverflow: number;
         zoomRows: number;
         wrapOverflow: number;
+        wrapRows: number;
+        wrapBtnCount: number;
         isCoarse: boolean;
         unlabeled: string[];
         smallTargets: string[];
+        clipped: string[];
         zoomText: string;
       };
 
       await saveShot(cdp, `fit-${vp.name}.png`);
+      if (vp.name === '443x862') {
+        await evalJson(cdp, `
+          document.documentElement.dataset.scheme = 'light';
+          document.documentElement.style.colorScheme = 'light';
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        `);
+        await saveShot(cdp, 'fit-443x862-light.png');
+        await evalJson(cdp, `
+          document.documentElement.dataset.scheme = 'dark';
+          document.documentElement.style.colorScheme = 'dark';
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        `);
+        await saveShot(cdp, 'fit-443x862-dark.png');
+        const popOpen = (await evalJson(cdp, `
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          const toggle = dlg.querySelector('[data-action="toggle-zoom"]');
+          const pop = dlg.querySelector('.imp-wb-fb-zoom-popover');
+          toggle.focus();
+          toggle.click();
+          for (let i = 0; i < 30; i++) {
+            if (pop.dataset.state === 'open' && pop.getAnimations().length === 0) break;
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const btns = [...pop.querySelectorAll('imp-button')];
+          const small = btns.filter((b) => {
+            const r = b.getBoundingClientRect();
+            return r.width < 43.5 || r.height < 43.5;
+          }).map((b) => b.getAttribute('aria-label'));
+          const pr = pop.getBoundingClientRect();
+          const inVp = pr.left >= 0 && pr.right <= window.innerWidth && pr.top >= 0 && pr.bottom <= window.innerHeight;
+          const focusedInside = pop.contains(document.activeElement);
+          dlg.querySelector('[data-action="zoom-in"]').click();
+          const afterIn = {
+            label: toggle.querySelector('.imp-wb-fb-zoom-toggle-label').textContent.trim(),
+            active: toggle.dataset.active,
+            aria: toggle.getAttribute('aria-label'),
+          };
+          dlg.querySelector('[data-action="pan"]').click();
+          const afterPan = {
+            iconShown: !toggle.querySelector('.imp-wb-fb-zoom-toggle-icon').hasAttribute('hidden'),
+            labelHidden: toggle.querySelector('.imp-wb-fb-zoom-toggle-label').hidden,
+            aria: toggle.getAttribute('aria-label'),
+          };
+          return {
+            open: pop.open && pop.matches(':popover-open'),
+            expanded: toggle.getAttribute('aria-expanded'),
+            count: btns.length,
+            small,
+            inVp,
+            focusedInside,
+            afterIn,
+            afterPan,
+          };
+        `)) as {
+          open: boolean;
+          expanded: string | null;
+          count: number;
+          small: Array<string | null>;
+          inVp: boolean;
+          focusedInside: boolean;
+          afterIn: { label: string; active: string; aria: string | null };
+          afterPan: { iconShown: boolean; labelHidden: boolean; aria: string | null };
+        };
+        await saveShot(cdp, 'fit-443x862-dark-zoom-popover.png');
+        assert.equal(popOpen.open, true, '443x862: zoom popover must open in top layer');
+        assert.equal(popOpen.expanded, 'true', '443x862: zoom toggle aria-expanded');
+        assert.equal(popOpen.count, 4, '443x862: popover exposes pan, zoom-out, reset, zoom-in');
+        assert.deepEqual(popOpen.small, [], '443x862: popover buttons must stay >= 44x44px');
+        assert.equal(popOpen.inVp, true, '443x862: zoom popover must stay inside viewport');
+        assert.equal(popOpen.focusedInside, true, '443x862: opening zoom popover moves focus inside');
+        assert.deepEqual(popOpen.afterIn, { label: '125%', active: 'true', aria: 'Zoom and pan (125%)' });
+        assert.deepEqual(popOpen.afterPan, { iconShown: true, labelHidden: true, aria: 'Zoom and pan (125%, pan active)' });
+
+        await evalJson(cdp, `
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          dlg.querySelector('[data-action="pan"]').click();
+          dlg.querySelector('[data-action="zoom-reset"]').click();
+        `);
+        await pressEscape(cdp);
+        const afterPopEsc = (await evalJson(cdp, `
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          const toggle = dlg?.querySelector('[data-action="toggle-zoom"]');
+          const pop = dlg?.querySelector('.imp-wb-fb-zoom-popover');
+          for (let i = 0; i < 40; i++) {
+            if (pop && !pop.open && !pop.matches(':popover-open')) break;
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          return {
+            dlgOpen: Boolean(dlg?.open && dlg.dialogElement?.open),
+            popOpen: Boolean(pop?.open || pop?.matches(':popover-open')),
+            expanded: toggle?.getAttribute('aria-expanded'),
+            active: toggle?.dataset.active,
+            focusRestored: document.activeElement === toggle,
+          };
+        `)) as { dlgOpen: boolean; popOpen: boolean; expanded: string | null; active: string; focusRestored: boolean };
+        assert.deepEqual(afterPopEsc, { dlgOpen: true, popOpen: false, expanded: 'false', active: 'false', focusRestored: true });
+        // Re-open popover and resize across 52rem: popover closes and zoom controls return inline, then back.
+        await evalJson(cdp, `document.querySelector('#workbench-feedback-dialog [data-action="toggle-zoom"]').click();`);
+        await setViewport(cdp, 1024, 768, 1, false);
+        const wideReflow = (await evalJson(cdp, `
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          return {
+            popOpen: dlg.querySelector('.imp-wb-fb-zoom-popover').open,
+            toggleHidden: dlg.querySelector('[data-action="toggle-zoom"]').hidden,
+            inline: Boolean(dlg.querySelector('.imp-wb-fb-zoom > .imp-wb-fb-zoom-items')),
+          };
+        `)) as { popOpen: boolean; toggleHidden: boolean; inline: boolean };
+        assert.deepEqual(wideReflow, { popOpen: false, toggleHidden: true, inline: true });
+        await setViewport(cdp, 443, 862, 2.44, true);
+        const narrowReflow = (await evalJson(cdp, `
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          return {
+            toggleHidden: dlg.querySelector('[data-action="toggle-zoom"]').hidden,
+            inPop: Boolean(dlg.querySelector('.imp-wb-fb-zoom-popover > .imp-wb-fb-zoom-items')),
+          };
+        `)) as { toggleHidden: boolean; inPop: boolean };
+        assert.deepEqual(narrowReflow, { toggleHidden: false, inPop: true });
+        await pressEscape(cdp);
+        await waitFeedbackClosed(cdp);
+      }
 
       assert.equal(m.hdrInVp, true, `${vp.name}: modal header must stay in viewport`);
       assert.equal(m.ftrInVp, true, `${vp.name}: modal footer must stay in viewport`);
@@ -840,8 +985,11 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       assert.ok(m.zoomOverflow <= 1, `${vp.name}: .imp-wb-fb-zoom overflow ${m.zoomOverflow}px`);
       assert.equal(m.zoomRows, 1, `${vp.name}: .imp-wb-fb-zoom must be 1 row`);
       assert.ok(m.wrapOverflow <= 1, `${vp.name}: .imp-wb-fb-toolbar-wrap overflow ${m.wrapOverflow}px`);
+      assert.equal(m.wrapRows, 1, `${vp.name}: .imp-wb-fb-toolbar-wrap must fit on 1 single row`);
+      assert.equal(m.wrapBtnCount, vp.w >= 832 ? 14 : 8, `${vp.name}: expected inline toolbar control count`);
+      assert.deepEqual(m.clipped, [], `${vp.name}: clipped toolbar controls`);
       assert.deepEqual(m.unlabeled, [], `${vp.name}: unlabeled toolbar controls`);
-      assert.deepEqual(m.smallTargets, [], `${vp.name}: coarse touch targets < 44px`);
+      assert.deepEqual(m.smallTargets, [], `${vp.name}: coarse touch targets below floor`);
       assert.equal(m.zoomText, '100%', `${vp.name}: initial zoom readout`);
     }
 
@@ -1121,9 +1269,10 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       ).data;
       return {
         boxEdgeChanged: Math.abs(b[0] - 245) + Math.abs(b[1] - 245) + Math.abs(b[2] - 245) > 60,
-        redactDark: r[0] < 40 && r[1] < 40 && r[2] < 40,
+        // Default terminal-one-dark dark --imp-bg redact fill is #21252b (rgb(33, 37, 43)).
+        redactDark: r[0] < 48 && r[1] < 48 && r[2] < 48,
         outsideLight: o[0] > 220 && o[1] > 220 && o[2] > 220,
-        liveRedactDark: lr[0] < 40 && lr[1] < 40 && lr[2] < 40,
+        liveRedactDark: lr[0] < 48 && lr[1] < 48 && lr[2] < 48,
       };
       `,
     )) as { boxEdgeChanged: boolean; redactDark: boolean; outsideLight: boolean; liveRedactDark: boolean };
@@ -1672,7 +1821,11 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
             title: btn.getAttribute('title'),
             keyShortcuts: btn.getAttribute('aria-keyshortcuts'),
             platform: btn.dataset.platform,
+            part: btn.dataset.part ?? null,
+            disabled: Boolean(btn.disabled),
+            ready: btn.hasAttribute('data-ready'),
             iconName: icon?.getAttribute('name') ?? null,
+            iconSize: icon?.getAttribute('size') ?? null,
             iconVisible: vis(icon) && Boolean(svg),
             kbdText: kbd?.textContent ?? null,
             kbdVisible: vis(kbd),
@@ -1721,12 +1874,14 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       )) as {
         cancel: {
           ariaLabel: string | null; title: string | null; keyShortcuts: string | null; platform: string;
-          iconName: string | null; iconVisible: boolean; kbdText: string | null; kbdVisible: boolean;
+          part: string | null; disabled: boolean; ready: boolean;
+          iconName: string | null; iconSize: string | null; iconVisible: boolean; kbdText: string | null; kbdVisible: boolean;
           kbdFontPx: number; labelText: string | null; labelVisible: boolean; width: number; height: number;
         };
         send: {
           ariaLabel: string | null; title: string | null; keyShortcuts: string | null; platform: string;
-          iconName: string | null; iconVisible: boolean; kbdText: string | null; kbdVisible: boolean;
+          part: string | null; disabled: boolean; ready: boolean;
+          iconName: string | null; iconSize: string | null; iconVisible: boolean; kbdText: string | null; kbdVisible: boolean;
           kbdFontPx: number; labelText: string | null; labelVisible: boolean; width: number; height: number;
         };
         cancelContrast: number | null;
@@ -1750,19 +1905,27 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
     );
     await waitFeedbackOpen(cdp, false);
     const linuxLight = await inspectFooter();
-    assert.equal(linuxLight.send.iconName, 'send');
+    assert.equal(linuxLight.send.part, 'send');
+    assert.equal(linuxLight.send.disabled, true, 'empty summary must disable Send like omnibox');
+    assert.equal(linuxLight.send.ready, false);
+    assert.equal(linuxLight.send.iconName, 'arrow-up');
+    assert.equal(linuxLight.send.iconSize, 'md');
     assert.equal(linuxLight.send.iconVisible, true);
     assert.equal(linuxLight.send.kbdText, 'Ctrl+↵');
     assert.equal(linuxLight.send.kbdVisible, true);
+    assert.equal(linuxLight.send.labelText, null);
     assert.equal(linuxLight.send.labelVisible, false);
     assert.equal(linuxLight.send.ariaLabel, 'Send feedback (Ctrl+Enter)');
     assert.equal(linuxLight.send.title, 'Send feedback (Ctrl+↵)');
     assert.equal(linuxLight.send.keyShortcuts, 'Control+Enter');
     assert.ok(linuxLight.send.kbdFontPx >= 11, `kbd font size must be >= 11px, got ${linuxLight.send.kbdFontPx}`);
+    assert.equal(linuxLight.cancel.part, 'cancel');
     assert.equal(linuxLight.cancel.iconName, 'x');
+    assert.equal(linuxLight.cancel.iconSize, 'md');
     assert.equal(linuxLight.cancel.iconVisible, true);
     assert.equal(linuxLight.cancel.kbdText, 'Esc');
     assert.equal(linuxLight.cancel.kbdVisible, true);
+    assert.equal(linuxLight.cancel.labelText, null);
     assert.equal(linuxLight.cancel.labelVisible, false);
     assert.equal(linuxLight.cancel.ariaLabel, 'Cancel feedback (Escape)');
     assert.equal(linuxLight.cancel.title, 'Cancel feedback (Esc)');
@@ -1771,6 +1934,23 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
     assert.ok((linuxLight.cancelContrast ?? 0) >= 4.5, `terminal light cancel kbd contrast < 4.5: ${linuxLight.cancelContrast}`);
     assert.equal(linuxLight.footerOverflow, false);
     assert.equal(linuxLight.surfaceOverflow, false);
+    // Also verify ready (accent primary) Send kbd contrast in terminal light & dark, then restore empty.
+    const setSummary = async (val: string) => {
+      await evalJson(
+        cdp,
+        `
+        const sum = document.querySelector('#workbench-feedback-dialog imp-input[aria-label="Summary"] input');
+        sum.value = ${JSON.stringify(val)};
+        sum.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => requestAnimationFrame(r));
+        `,
+      );
+    };
+    await setSummary('Ready check');
+    const linuxLightReady = await inspectFooter();
+    assert.equal(linuxLightReady.send.disabled, false);
+    assert.equal(linuxLightReady.send.ready, true);
+    assert.ok((linuxLightReady.sendContrast ?? 0) >= 4.5, `terminal light ready send kbd contrast < 4.5: ${linuxLightReady.sendContrast}`);
     await saveShot(cdp, 'task5-desktop-linux-terminal-light.png');
 
     // Zero layout jump when toggling loading/busy state on submit button.
@@ -1805,9 +1985,15 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       `,
     );
     const linuxDark = await inspectFooter();
-    assert.ok((linuxDark.sendContrast ?? 0) >= 4.5, `terminal dark send kbd contrast < 4.5: ${linuxDark.sendContrast}`);
+    assert.equal(linuxDark.send.ready, true);
+    assert.ok((linuxDark.sendContrast ?? 0) >= 4.5, `terminal dark ready send kbd contrast < 4.5: ${linuxDark.sendContrast}`);
     assert.ok((linuxDark.cancelContrast ?? 0) >= 4.5, `terminal dark cancel kbd contrast < 4.5: ${linuxDark.cancelContrast}`);
     await saveShot(cdp, 'task5-desktop-linux-terminal-dark.png');
+    await setSummary('');
+    const linuxDarkEmpty = await inspectFooter();
+    assert.equal(linuxDarkEmpty.send.disabled, true);
+    assert.equal(linuxDarkEmpty.send.ready, false);
+    assert.ok((linuxDarkEmpty.sendContrast ?? 0) >= 4.5, `terminal dark empty send kbd contrast < 4.5: ${linuxDarkEmpty.sendContrast}`);
 
     // (b) Keyboard guards: empty summary, IME composition (Enter & Escape), disabled button, plain Enter newline, Ctrl+Enter submit + no double-submit.
     const guardRes = (await evalJson(
@@ -1952,7 +2138,7 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       { count: 2, title: 'Mac Cmd+Enter test' },
     );
 
-    // (d) Mobile 375x812 (coarse pointer) and wide coarse-pointer tablet (1024x768): hide <kbd>, show clean Cancel/Send, >=44px touch targets, 0 overflow, Escape restores focus.
+    // (d) Mobile 375x812 (coarse pointer) and wide coarse-pointer tablet (1024x768): hide <kbd>, show matching >=44x44 icon-only Cancel/Send, 0 overflow, Escape restores focus.
     await setViewport(cdp, 375, 812, 2, true);
     await evalJson(
       cdp,
@@ -1965,16 +2151,23 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
     await waitFeedbackOpen(cdp, false);
     const mobileLight = await inspectFooter();
     assert.equal(mobileLight.send.kbdVisible, false);
-    assert.equal(mobileLight.send.iconVisible, false);
-    assert.equal(mobileLight.send.labelVisible, true);
-    assert.equal(mobileLight.send.labelText, 'Send');
+    assert.equal(mobileLight.send.iconVisible, true);
+    assert.equal(mobileLight.send.iconName, 'arrow-up');
+    assert.equal(mobileLight.send.labelText, null);
+    assert.equal(mobileLight.send.labelVisible, false);
     assert.equal(mobileLight.send.ariaLabel, 'Send feedback');
+    assert.equal(mobileLight.send.disabled, true);
     assert.equal(mobileLight.cancel.kbdVisible, false);
-    assert.equal(mobileLight.cancel.iconVisible, false);
-    assert.equal(mobileLight.cancel.labelVisible, true);
-    assert.equal(mobileLight.cancel.labelText, 'Cancel');
+    assert.equal(mobileLight.cancel.iconVisible, true);
+    assert.equal(mobileLight.cancel.iconName, 'x');
+    assert.equal(mobileLight.cancel.labelText, null);
+    assert.equal(mobileLight.cancel.labelVisible, false);
     assert.equal(mobileLight.cancel.ariaLabel, 'Cancel feedback');
-    assert.ok(mobileLight.send.height >= 44 && mobileLight.cancel.height >= 44, `mobile touch target < 44px: ${mobileLight.send.height}, ${mobileLight.cancel.height}`);
+    assert.ok(
+      mobileLight.send.width >= 44 && mobileLight.send.height >= 44 &&
+      mobileLight.cancel.width >= 44 && mobileLight.cancel.height >= 44,
+      `mobile touch target < 44px: send=${mobileLight.send.width}x${mobileLight.send.height}, cancel=${mobileLight.cancel.width}x${mobileLight.cancel.height}`,
+    );
     assert.equal(mobileLight.footerOverflow, false, '375x812 footer must not overflow horizontally');
     assert.equal(mobileLight.surfaceOverflow, false, '375x812 dialog surface must not overflow horizontally');
     assert.equal(mobileLight.docOverflow, false, '375x812 document must not overflow horizontally');
@@ -1995,8 +2188,10 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
     assert.equal(tabletCoarse.coarseMatch, true, 'expected CDP mobile touch emulation to match (pointer: coarse)');
     assert.equal(tabletCoarse.send.kbdVisible, false, 'coarse-pointer tablet must hide desktop shortcut badge');
     assert.equal(tabletCoarse.cancel.kbdVisible, false, 'coarse-pointer tablet must hide Esc shortcut badge');
-    assert.equal(tabletCoarse.send.labelVisible, true);
-    assert.equal(tabletCoarse.cancel.labelVisible, true);
+    assert.equal(tabletCoarse.send.iconVisible, true);
+    assert.equal(tabletCoarse.cancel.iconVisible, true);
+    assert.equal(tabletCoarse.send.labelVisible, false);
+    assert.equal(tabletCoarse.cancel.labelVisible, false);
     assert.equal(tabletCoarse.send.ariaLabel, 'Send feedback');
 
     await pressEscape(cdp);

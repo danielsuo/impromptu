@@ -2,7 +2,7 @@
 // @generated
 // <imp-tooltip> — WCAG 1.4.13 Top-Layer hint: 400ms cold, 0ms warm handoff & single-level Esc (ui/SPEC.md §7.3 #93).
 import { attachFloating } from '../core/floating.js';
-import { isElementInert, registerEscapePreemptor } from '../core/focus.js';
+import { isElementInert, registerEscapePreemptor, setAnchorOwner } from '../core/focus.js';
 import { formatChord } from '../core/key.js';
 import { WARM_HANDOFF_MS, presence } from '../core/motion.js';
 export const TOOLTIP_COLD_DELAY_MS = 400;
@@ -213,7 +213,7 @@ export class ImpTooltip extends HTMLElement {
         const sched = () => {
             clearTimeout(this._openT);
             clearTimeout(this._closeT);
-            this._closeT = setTimeout(() => { if (!this._hovA && !this._hovS && !this._focA)
+            this._closeT = setTimeout(() => { if (!isElementInert(this) && !this._hovA && !this._hovS && !this._focA)
                 this.hide(); }, BRIDGE_MS);
         };
         anc.addEventListener('pointerenter', (e) => {
@@ -243,20 +243,22 @@ export class ImpTooltip extends HTMLElement {
             clearTimeout(this._closeT);
             this._setOpen(true, true, this._isWarm());
         }, { signal: sig });
-        anc.addEventListener('focusout', () => { this._focA = false; if (!this._hovA && !this._hovS)
+        anc.addEventListener('focusout', (e) => { if (isElementInert(this) || (e.relatedTarget instanceof Element && e.relatedTarget.closest('[data-imp-preserve-overlays]')))
+            return; this._focA = false; if (!this._hovA && !this._hovS)
             this.hide(); }, { signal: sig });
         this.addEventListener('pointerenter', () => { this._hovS = true; clearTimeout(this._closeT); }, { signal: sig });
-        this.addEventListener('pointerleave', () => { this._hovS = false; sched(); }, { signal: sig });
+        this.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') {
+            this._hovS = false;
+            sched();
+        } }, { signal: sig });
     }
     _place() {
         this._floatAc?.abort();
         this._floatAc = null;
         const anc = this._resolveAnchor();
-        if (!anc) {
-            this.removeAttribute('data-anchor-owner');
+        setAnchorOwner(this, anc);
+        if (!anc)
             return;
-        }
-        this.setAttribute('data-anchor-owner', uid(anc, 'anc'));
         const arrow = this.querySelector(':scope > [data-imp-arrow]') ?? undefined;
         attachFloating(anc, this, { placement: this.placement, offset: arrow ? 8 : 6, flip: true, shift: true, ...(arrow ? { arrow } : {}), signal: (this._floatAc = new AbortController()).signal });
     }

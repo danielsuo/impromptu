@@ -1,0 +1,942 @@
+// Deterministic unit tests for plugins/workbench/ui/ios_shell_warm.ts and native Zone B wiring
+// (specs/mobile-native.md §§3.3, 4.4, 5.4; specs/offline.md §§4.1, 6.3).
+
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { dirname, extname, resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { SafeInsets, SessionState, ShellStateReport, WarmPolicy, WarmReport } from '@imp/core/platform';
+import type { DeepLinkPatch, TimerHandle, WarmManifest } from '../ios_shell_warm';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const WB_UI = resolve(HERE, '..');
+const REPO_ROOT = resolve(WB_UI, '..', '..', '..');
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@imp/theme') {
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+    }
+    if (specifier.startsWith('@imp/core/')) {
+      const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('@imp/components/')) {
+      const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+      const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
+      if (base) {
+        const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${base}.ts`);
+        if (existsSync(candidate)) return nextResolve(pathToFileURL(candidate).href, context);
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+if (typeof globalThis.HTMLElement === 'undefined') {
+  (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
+}
+
+const [platformMod, clientMod, idbMod, storeMod, warmMod, ocMod, shellMod, settingsMod] = await Promise.all([
+  import('@imp/core/platform'),
+  import('@imp/core/client'),
+  import('@imp/core/idb'),
+  import('@imp/core/transports/store'),
+  import('../ios_shell_warm.ts'),
+  import('../offline_cache.ts'),
+  import('../shell.ts'),
+  import('../settings.ts'),
+]);
+
+const ORIGIN = 'https://box.example.ts.net';
+const BASE = '/imp';
+const INST = 'inst_abc123';
+const HASH1 = '1111111111111111';
+const HASH2 = '2222222222222222';
+const HASH3 = '3333333333333333';
+
+function makeClock(start = 1_000_000) {
+  let t = start;
+  let seq = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  return {
+    now: () => t,
+    setTimer: (fn: () => void, ms: number): TimerHandle => {
+      const id = seq++;
+      timers.set(id, { at: t + Math.max(0, ms), fn });
+      return id as unknown as TimerHandle;
+    },
+    clearTimer: (h: TimerHandle): void => {
+      timers.delete(h as unknown as number);
+    },
+    pendingDelays: (): number[] => [...timers.values()].map((x) => x.at - t).sort((a, b) => a - b),
+    async advance(ms: number): Promise<void> {
+      const target = t + ms;
+      while (true) {
+        let nextId: number | null = null;
+        let nextAt = Infinity;
+        for (const [id, item] of timers) {
+          if (item.at <= target && item.at < nextAt) {
+            nextId = id;
+            nextAt = item.at;
+          }
+        }
+        if (nextId === null) break;
+        const item = timers.get(nextId)!;
+        timers.delete(nextId);
+        t = item.at;
+        item.fn();
+        await flushMicrotasks();
+      }
+      t = target;
+      await flushMicrotasks();
+    },
+  };
+}
+
+async function flushMicrotasks(rounds = 8): Promise<void> {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
+function makeFakeNative(initialPolicy?: Partial<WarmPolicy>) {
+  let policy: WarmPolicy = {
+    warmedUiVersion: null,
+    warmedSchemaVersion: null,
+    warmedAtMs: null,
+    needsRewarm: false,
+    isExpensive: false,
+    isConstrained: false,
+    lowStorage: false,
+    ...initialPolicy,
+  };
+  let session: SessionState = { authenticated: true, expiresAtMs: 9_000_000, deviceId: 'dev_1' };
+  let insets: SafeInsets = { top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 };
+  let refreshFn: () => Promise<boolean> = async () => true;
+  let reportWarmFail: Error | null = null;
+  let onReportWarm: ((r: WarmReport) => void) | null = null;
+  const warmReports: WarmReport[] = [];
+  const shellStates: ShellStateReport[] = [];
+  const queuedCounts: number[] = [];
+  const events = {
+    pause: new Set<() => void>(),
+    resume: new Set<(x: { hiddenMs: number }) => void>(),
+    network: new Set<(o: boolean) => void>(),
+    deepLink: new Set<(r: unknown) => void>(),
+    insets: new Set<(i: SafeInsets) => void>(),
+  };
+  let signOuts = 0;
+  const host = {
+    kind: 'ios',
+    protocol: 'imp-host-v1',
+    version: 1,
+    bridgeVersion: 1,
+    capabilities: new Set([
+      'auth.session_v1',
+      'share.out_v1',
+      'haptics.v1',
+      'lifecycle.v1',
+      'insets.v1',
+      'offline.shell_warm_v1',
+      'switcher.v1',
+    ]),
+    auth: {
+      getSessionState: async () => session,
+      refreshSession: () => refreshFn(),
+      signOut: async () => { signOuts += 1; },
+    },
+    lifecycle: {
+      onPause: (fn: () => void) => { events.pause.add(fn); return () => events.pause.delete(fn); },
+      onResume: (fn: (x: { hiddenMs: number }) => void) => { events.resume.add(fn); return () => events.resume.delete(fn); },
+      onNetworkChange: (fn: (o: boolean) => void) => { events.network.add(fn); return () => events.network.delete(fn); },
+      onDeepLink: (fn: (r: unknown) => void) => { events.deepLink.add(fn); return () => events.deepLink.delete(fn); },
+    },
+    insets: {
+      get: () => insets,
+      onChange: (fn: (i: SafeInsets) => void) => { events.insets.add(fn); return () => events.insets.delete(fn); },
+    },
+    offline: {
+      getWarmPolicy: async () => ({ ...policy }),
+      reportWarm: async (info: WarmReport) => {
+        if (reportWarmFail) throw reportWarmFail;
+        warmReports.push(info);
+        onReportWarm?.(info);
+        policy = {
+          ...policy,
+          warmedUiVersion: info.uiVersion,
+          warmedSchemaVersion: info.schemaVersion,
+          needsRewarm: false,
+        };
+      },
+      reportShellState: async (st: ShellStateReport) => {
+        shellStates.push(st);
+        if (st.status === 'invalidate') {
+          policy = { ...policy, warmedUiVersion: null, warmedSchemaVersion: null, warmedAtMs: null };
+        } else if (st.status === 'needs_rewarm') {
+          policy = { ...policy, needsRewarm: true };
+        }
+      },
+      reportQueuedCount: (n: number) => { queuedCounts.push(n); },
+      clearShellCache: async () => {
+        policy = { ...policy, warmedUiVersion: null, warmedSchemaVersion: null, warmedAtMs: null };
+      },
+    },
+    openExternal: async () => true,
+    openInstanceSwitcher: () => {},
+  };
+  const platform = platformMod.createPlatformAdapter({
+    host,
+    navigator: { onLine: true, userActivation: { isActive: true } } as unknown as Navigator,
+  });
+  return {
+    platform,
+    get policy() { return policy; },
+    setPolicy: (patch: Partial<WarmPolicy>) => { policy = { ...policy, ...patch }; },
+    setSession: (s: SessionState) => { session = s; },
+    setRefresh: (fn: () => Promise<boolean>) => { refreshFn = fn; },
+    setReportWarmFail: (e: Error | null) => { reportWarmFail = e; },
+    setOnReportWarm: (fn: ((r: WarmReport) => void) | null) => { onReportWarm = fn; },
+    warmReports,
+    shellStates,
+    queuedCounts,
+    get signOuts() { return signOuts; },
+    emitPause: () => { for (const f of events.pause) f(); },
+    emitResume: (hiddenMs = 1000) => { for (const f of events.resume) f({ hiddenMs }); },
+    emitNetwork: (online: boolean) => { for (const f of events.network) f(online); },
+    emitDeepLink: (r: unknown) => { for (const f of events.deepLink) f(r); },
+    emitInsets: (i: SafeInsets) => { insets = i; for (const f of events.insets) f(i); },
+  };
+}
+
+function makeManifest(ver: string, hash: string, extraUi: string[] = [], extraPlugin: string[] = []): WarmManifest {
+  return {
+    uiVersion: ver,
+    assetManifestHash: hash,
+    shellUrl: `${BASE}/shell.html`,
+    uiAssets: [
+      `${BASE}/assets/${hash}/ui/shell_boot.js`,
+      `${BASE}/assets/${hash}/ui/bundle.css`,
+      `${BASE}/manifest.webmanifest`,
+      `${BASE}/api/plugins/widget.js`,
+      `${BASE}/favicon.svg?v=logo1`,
+      ...extraUi,
+    ],
+    enabled: [
+      { name: 'workbench', assetUrls: [`${BASE}/plugin-assets/workbench/${hash}/ui/dist/boot.js`] },
+      {
+        name: 'swarm',
+        assetUrls: [
+          `${BASE}/plugin-assets/swarm/${hash}/ui/dist/index.js`,
+          `${BASE}/plugin-assets/swarm/unhashed/widget.js`,
+          ...extraPlugin,
+        ],
+      },
+    ],
+  };
+}
+
+function makeShellHtml(inst = INST, ver = 'v2', hash = HASH2): string {
+  return `<!doctype html><html><head>
+    <meta charset="utf-8">
+    <meta name="imp-instance-id" content="${inst}">
+    <meta name="imp-ui-build-id" content="${ver}">
+    <meta name="imp-asset-manifest" content="${hash}">
+    <meta name="imp-static-shell" content="1">
+  </head><body><div id="imp-root"></div></body></html>`;
+}
+
+function okRes(body: string | Uint8Array, contentType: string, headers: Record<string, string> = {}): Response {
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'content-type': contentType,
+      'cache-control': 'public, max-age=31536000, immutable',
+      ...headers,
+    },
+  });
+}
+
+function sizedRes(byteLength: number, contentType = 'text/javascript', headers: Record<string, string> = {}): Response {
+  const h = new Headers({
+    'content-type': contentType,
+    'cache-control': 'public, max-age=31536000, immutable',
+    ...headers,
+  });
+  return {
+    status: 200,
+    ok: true,
+    redirected: false,
+    type: 'basic',
+    headers: h,
+    body: null,
+    arrayBuffer: async () => ({ byteLength } as ArrayBuffer),
+  } as unknown as Response;
+}
+
+function makeMemStorage(): Storage {
+  const m = new Map<string, string>();
+  return {
+    get length() { return m.size; },
+    clear: () => m.clear(),
+    getItem: (k) => m.get(k) ?? null,
+    key: (i) => [...m.keys()][i] ?? null,
+    removeItem: (k) => { m.delete(k); },
+    setItem: (k, v) => { m.set(k, String(v)); },
+  };
+}
+
+function makeCache(now: () => number) {
+  const idb = idbMod.createIdbStorage({
+    instanceId: INST,
+    principalHash: 'a'.repeat(32),
+    storeId: 'default',
+    indexedDB: null,
+  });
+  return ocMod.createOfflineCache({ idb, now });
+}
+
+describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
+  it('enforces strict same-origin allowlist and tier prioritization', () => {
+    const mf = makeManifest('v2', HASH2, [
+      `${BASE}/assets/${HASH2}/ui/components/canvas_annotator.js`,
+      `${BASE}/assets/${HASH2}/ui/gallery/demo.js`,
+      `${BASE}/assets/${HASH2}/ui/..%2fsecret.js`,
+      `${BASE}/favicon.svg`,
+      `${BASE}/sw.js`,
+      `${BASE}/auth/login`,
+      `${BASE}/widget_frame`,
+      `https://evil.example/imp/assets/${HASH2}/ui/boot.js`,
+      `/assets/${HASH2}/ui/outside-base.js`,
+    ], [
+      `${BASE}/plugin-assets/swarm/${HASH2}/assets/banner.png`,
+    ]);
+    const items = warmMod.collectWarmAssets(mf, ORIGIN, BASE);
+    assert.deepEqual(
+      items.map((i) => [i.tier, i.required, i.relPath]),
+      [
+        [1, true, `/assets/${HASH2}/ui/bundle.css`],
+        [1, true, `/assets/${HASH2}/ui/shell_boot.js`],
+        [1, true, `/plugin-assets/workbench/${HASH2}/ui/dist/boot.js`],
+        [2, true, `/plugin-assets/swarm/${HASH2}/ui/dist/index.js`],
+        [3, false, `/assets/${HASH2}/ui/components/canvas_annotator.js`],
+        [3, false, `/favicon.svg`],
+        [3, false, `/plugin-assets/swarm/${HASH2}/assets/banner.png`],
+      ],
+    );
+    assert.equal(warmMod.resolveWarmShellUrl(`${BASE}/shell.html`, ORIGIN, BASE, 'v2'), `${ORIGIN}${BASE}/shell.html?v=v2`);
+    assert.equal(warmMod.resolveWarmShellUrl('https://evil.example/shell.html', ORIGIN, BASE, 'v2'), null);
+    assert.equal(warmMod.resolveWarmShellUrl(`${BASE}/other.html`, ORIGIN, BASE, 'v2'), null);
+  });
+
+  it('commits atomic v1 -> v2 -> v3 warm (reportWarm last, <= 2 pinned manifests) and preserves v1 on reportWarm failure', async () => {
+    const clock = makeClock();
+    const cache = makeCache(clock.now);
+    await cache.putPage({ key: 'snap:mvp_plugins:v1', scopeKey: 'snap', kind: 'snap', pinned: 1, payload: { ui_version: 'v1' } });
+    const native = makeFakeNative({ warmedUiVersion: 'v1', warmedSchemaVersion: 1, warmedAtMs: clock.now() - 10_000 });
+    const order: string[] = [];
+    const seenInits = new Map<string, RequestInit>();
+    const updates: string[] = [];
+    native.setOnReportWarm((r) => {
+      order.push(`reportWarm:${r.uiVersion}`);
+      native.setPolicy({ warmedAtMs: clock.now() });
+    });
+
+    const warmer = warmMod.createIosShellWarmer({
+      platform: native.platform,
+      origin: ORIGIN,
+      basePath: BASE,
+      instanceId: INST,
+      liveUiVersion: 'v1',
+      getSchemaVersion: () => 1,
+      isOnline: () => true,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      fetchManifest: async () => makeManifest('v2', HASH2),
+      fetch: async (url, init) => {
+        seenInits.set(url, init);
+        if (url.includes('/shell.html?v=')) {
+          const ver = url.split('?v=')[1]!;
+          const hash = ver === 'v3' ? HASH3 : HASH2;
+          order.push(`shell:${ver}`);
+          return okRes(makeShellHtml(INST, ver, hash), 'text/html; charset=utf-8', {
+            'cache-control': 'public, max-age=0, must-revalidate',
+          });
+        }
+        order.push(`asset:${url.split('/').pop()}`);
+        const isPlugin = url.includes('/plugin-assets/');
+        return okRes('export {}', url.endsWith('.css') ? 'text/css' : 'text/javascript', {
+          'cache-control': isPlugin ? 'private, max-age=31536000, immutable' : 'public, max-age=31536000, immutable',
+        });
+      },
+      persistManifest: async (mf, ctx) => {
+        order.push(`persist:${mf.uiVersion}`);
+        const preserveKeys = [ctx.priorWarmedVersion, ctx.liveVersion, mf.uiVersion]
+          .filter((v): v is string => Boolean(v))
+          .map((v) => `snap:mvp_plugins:${v}`);
+        return cache.putPage({
+          key: `snap:mvp_plugins:${mf.uiVersion}`,
+          scopeKey: 'snap',
+          kind: 'snap',
+          pinned: 1,
+          schemaVersion: ctx.schemaVersion,
+          payload: { ui_version: mf.uiVersion ?? '' },
+          preserveKeys,
+        });
+      },
+      pruneManifests: async (keep) => {
+        order.push(`prune:${keep.join(',')}`);
+        return cache.prunePluginManifests(keep);
+      },
+      onUpdateReady: (v) => updates.push(v),
+    });
+
+    const out = await warmer.runNow({ manifest: makeManifest('v2', HASH2) });
+    assert.equal(out.status, 'warmed');
+    assert.equal(native.policy.warmedUiVersion, 'v2');
+    assert.deepEqual(updates, ['v2']);
+    assert.ok(order.indexOf('shell:v2') > order.indexOf('asset:index.js'));
+    assert.ok(order.indexOf('persist:v2') > order.indexOf('shell:v2'));
+    assert.ok(order.indexOf('reportWarm:v2') > order.indexOf('persist:v2'));
+    assert.ok(order.indexOf('prune:v1,v2') > order.indexOf('reportWarm:v2'));
+
+    const assetInit = seenInits.get(`${ORIGIN}${BASE}/assets/${HASH2}/ui/shell_boot.js`)!;
+    assert.equal(assetInit.mode, 'cors');
+    assert.equal(assetInit.credentials, 'same-origin');
+    assert.equal(assetInit.cache, 'default');
+    assert.equal(assetInit.redirect, 'error');
+    const shellInit = seenInits.get(`${ORIGIN}${BASE}/shell.html?v=v2`)!;
+    assert.equal(shellInit.mode, 'same-origin');
+    assert.equal(shellInit.cache, 'reload');
+    assert.equal(shellInit.redirect, 'error');
+    assert.equal(shellInit.headers, undefined);
+    assert.equal(seenInits.has(`${ORIGIN}${BASE}/manifest.webmanifest`), false);
+
+    // If v3 reportWarm fails while live=v1 and warmed=v2, v1 and v2 stay pinned and v3 is pruned.
+    native.setReportWarmFail(new Error('bridge_error'));
+    const failV3 = await warmer.runNow({ manifest: makeManifest('v3', HASH3) });
+    assert.equal(failV3.status, 'failed');
+    assert.equal(native.policy.warmedUiVersion, 'v2');
+    assert.ok(await cache.getPage('snap:mvp_plugins:v1'));
+    assert.ok(await cache.getPage('snap:mvp_plugins:v2'));
+    assert.equal(await cache.getPage('snap:mvp_plugins:v3'), null);
+
+    // Once v3 succeeds, only live v1 and warmed v3 remain (<= 2).
+    native.setReportWarmFail(null);
+    const okV3 = await warmer.runNow({ manifest: makeManifest('v3', HASH3), manual: true });
+    assert.equal(okV3.status, 'warmed');
+    assert.ok(await cache.getPage('snap:mvp_plugins:v1'));
+    assert.equal(await cache.getPage('snap:mvp_plugins:v2'), null);
+    assert.ok(await cache.getPage('snap:mvp_plugins:v3'));
+    warmer.dispose();
+  });
+
+  it('aborts partial v2 warm on bad headers, redirects, SSO HTML, meta mismatch, and budgets with 30s..15m backoff', async () => {
+    const cases: Array<{
+      name: string;
+      expectedReason: string;
+      manifest?: WarmManifest;
+      expensive?: boolean;
+      transfer?: number;
+      respond: (url: string) => Response;
+    }> = [
+      { name: 'non-200', expectedReason: 'http_503', respond: () => new Response('err', { status: 503 }) },
+      { name: 'no-store', expectedReason: 'no_store', respond: () => okRes('x', 'text/javascript', { 'cache-control': 'no-store' }) },
+      { name: 'pragma', expectedReason: 'pragma_no_cache', respond: () => okRes('x', 'text/javascript', { pragma: 'no-cache' }) },
+      { name: 'vary-star', expectedReason: 'bad_vary', respond: () => okRes('x', 'text/javascript', { vary: '*' }) },
+      { name: 'vary-cookie', expectedReason: 'bad_vary', respond: () => okRes('x', 'text/javascript', { vary: 'Accept-Encoding, Cookie' }) },
+      {
+        name: 'redirect',
+        expectedReason: 'redirect',
+        respond: () => ({ status: 200, redirected: true, type: 'basic', headers: new Headers(), body: null } as unknown as Response),
+      },
+      { name: 'asset-sso-html', expectedReason: 'sso_html', respond: () => okRes('<html>login</html>', 'text/html') },
+      { name: 'asset-oversize', expectedReason: 'asset_too_large', respond: () => sizedRes(warmMod.MAX_WARM_ASSET_BYTES + 1) },
+      {
+        name: 'too-many-urls',
+        expectedReason: 'too_many_assets',
+        manifest: makeManifest('v2', HASH2, Array.from({ length: 510 }, (_, i) => `${BASE}/assets/${HASH2}/ui/m${i}.js`)),
+        respond: () => okRes('x', 'text/javascript'),
+      },
+      {
+        name: 'decoded-over-32m',
+        expectedReason: 'decoded_budget_exceeded',
+        manifest: makeManifest('v2', HASH2, Array.from({ length: 14 }, (_, i) => `${BASE}/assets/${HASH2}/ui/b${i}.js`)),
+        transfer: 0,
+        respond: () => sizedRes(2 * 1024 * 1024),
+      },
+      {
+        name: 'transfer-over-16m',
+        expectedReason: 'transfer_budget_exceeded',
+        manifest: makeManifest('v2', HASH2, Array.from({ length: 6 }, (_, i) => `${BASE}/assets/${HASH2}/ui/t${i}.js`)),
+        respond: () => sizedRes(2 * 1024 * 1024),
+      },
+      {
+        name: 'expensive-over-8m',
+        expectedReason: 'transfer_budget_exceeded',
+        expensive: true,
+        manifest: makeManifest('v2', HASH2, [`${BASE}/assets/${HASH2}/ui/e1.js`]),
+        respond: () => sizedRes(2 * 1024 * 1024),
+      },
+      {
+        name: 'shell-sso-html',
+        expectedReason: 'sso_html',
+        respond: (u) => u.includes('/shell.html') ? okRes('<html><head><title>Sign in</title></head></html>', 'text/html') : okRes('x', 'text/javascript'),
+      },
+      {
+        name: 'meta-instance',
+        expectedReason: 'meta_mismatch',
+        respond: (u) => u.includes('/shell.html') ? okRes(makeShellHtml('other', 'v2', HASH2), 'text/html') : okRes('x', 'text/javascript'),
+      },
+      {
+        name: 'meta-version',
+        expectedReason: 'meta_mismatch',
+        respond: (u) => u.includes('/shell.html') ? okRes(makeShellHtml(INST, 'v3', HASH2), 'text/html') : okRes('x', 'text/javascript'),
+      },
+      {
+        name: 'meta-hash',
+        expectedReason: 'meta_mismatch',
+        respond: (u) => u.includes('/shell.html') ? okRes(makeShellHtml(INST, 'v2', HASH1), 'text/html') : okRes('x', 'text/javascript'),
+      },
+    ];
+
+    for (const tc of cases) {
+      const clock = makeClock();
+      const cache = makeCache(clock.now);
+      await cache.putPage({ key: 'snap:mvp_plugins:v1', scopeKey: 'snap', kind: 'snap', pinned: 1, payload: { ui_version: 'v1' } });
+      const native = makeFakeNative({ warmedUiVersion: 'v1', warmedSchemaVersion: 1, warmedAtMs: clock.now(), isExpensive: tc.expensive === true });
+      let persistCalls = 0;
+      const warmer = warmMod.createIosShellWarmer({
+        platform: native.platform,
+        origin: ORIGIN,
+        basePath: BASE,
+        instanceId: INST,
+        liveUiVersion: 'v1',
+        getSchemaVersion: () => 1,
+        isOnline: () => true,
+        now: clock.now,
+        setTimer: clock.setTimer,
+        clearTimer: clock.clearTimer,
+        ...(tc.transfer !== undefined ? { getTransferSize: () => tc.transfer! } : {}),
+        fetchManifest: async () => tc.manifest ?? makeManifest('v2', HASH2),
+        fetch: async (u) => tc.respond(u),
+        persistManifest: async () => { persistCalls += 1; return true; },
+      });
+      const res = await warmer.runNow({ manifest: tc.manifest ?? makeManifest('v2', HASH2) });
+      assert.equal(res.status, 'failed', tc.name);
+      assert.equal(res.reason, tc.expectedReason, tc.name);
+      assert.equal(res.backoffMs, 30_000, tc.name);
+      assert.equal(persistCalls, 0, `${tc.name}: must not persist before shell verifies`);
+      assert.equal(native.warmReports.length, 0, `${tc.name}: must not call reportWarm`);
+      assert.equal(native.policy.warmedUiVersion, 'v1', tc.name);
+      assert.ok(await cache.getPage('snap:mvp_plugins:v1'), tc.name);
+      warmer.dispose();
+    }
+
+    // Exponential backoff caps at 15 minutes (900_000 ms).
+    const clock = makeClock();
+    const native = makeFakeNative();
+    const warmer = warmMod.createIosShellWarmer({
+      platform: native.platform,
+      origin: ORIGIN,
+      basePath: BASE,
+      instanceId: INST,
+      liveUiVersion: 'v1',
+      getSchemaVersion: () => 1,
+      isOnline: () => true,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      fetchManifest: async () => makeManifest('v2', HASH2),
+      fetch: async () => new Response('down', { status: 500 }),
+      persistManifest: async () => true,
+    });
+    const backoffs: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      const r = await warmer.runNow({ manifest: makeManifest('v2', HASH2) });
+      assert.equal(r.status, 'failed');
+      backoffs.push(r.backoffMs);
+    }
+    assert.deepEqual(backoffs, [30_000, 60_000, 120_000, 240_000, 480_000, 900_000, 900_000]);
+    warmer.dispose();
+  });
+
+  it('gates on lowStorage, hotReload, isConstrained, isExpensive concurrency, 24h freshness, debounce, cooldown, and pause/dispose abort', async () => {
+    const clock = makeClock();
+    const native = makeFakeNative({ warmedUiVersion: 'v1', warmedSchemaVersion: 1, warmedAtMs: clock.now() - 1_000 });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let abortedCount = 0;
+    let holdFetches = false;
+    const releases: Array<() => void> = [];
+    let fetchCount = 0;
+
+    const mkWarmer = (hotReload = false) => warmMod.createIosShellWarmer({
+      platform: native.platform,
+      origin: ORIGIN,
+      basePath: BASE,
+      instanceId: INST,
+      liveUiVersion: 'v1',
+      hotReload,
+      getSchemaVersion: () => 1,
+      isOnline: () => true,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      fetchManifest: async () => makeManifest('v2', HASH2),
+      fetch: async (url, init) => {
+        fetchCount += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (holdFetches) {
+            await new Promise<void>((res, rej) => {
+              init.signal?.addEventListener('abort', () => { abortedCount += 1; rej(new Error('aborted')); }, { once: true });
+              releases.push(res);
+            });
+          } else {
+            await Promise.resolve();
+          }
+          if (url.includes('/shell.html')) return okRes(makeShellHtml(INST, 'v2', HASH2), 'text/html');
+          if (url.endsWith('huge.png')) return sizedRes(warmMod.MAX_WARM_ASSET_BYTES + 10, 'image/png');
+          return okRes('x', 'text/javascript');
+        } finally {
+          inFlight -= 1;
+        }
+      },
+      persistManifest: async () => true,
+    });
+
+    // hotReload skips completely.
+    const hr = mkWarmer(true);
+    assert.deepEqual(await hr.runNow(), { status: 'skipped', reason: 'hot_reload' });
+    hr.dispose();
+
+    const w = mkWarmer(false);
+    // Fresh (< 24h) skips without fetching.
+    assert.deepEqual(await w.runNow({ hintUiVersion: 'v1' }), { status: 'skipped', reason: 'fresh' });
+    assert.equal(fetchCount, 0);
+
+    // lowStorage skips.
+    native.setPolicy({ lowStorage: true });
+    assert.deepEqual(await w.runNow({ manifest: makeManifest('v2', HASH2) }), { status: 'skipped', reason: 'low_storage' });
+    native.setPolicy({ lowStorage: false });
+
+    // isConstrained defers auto warm, allows manual; optional oversize asset is skipped cleanly.
+    native.setPolicy({ isConstrained: true, isExpensive: true });
+    assert.deepEqual(await w.runNow({ manifest: makeManifest('v2', HASH2) }), { status: 'deferred', reason: 'constrained' });
+    assert.equal(fetchCount, 0);
+
+    const mfWithOpt = makeManifest('v2', HASH2, [], [`${BASE}/plugin-assets/swarm/${HASH2}/assets/huge.png`]);
+    const manualRes = await w.runNow({ manifest: mfWithOpt, manual: true });
+    assert.equal(manualRes.status, 'warmed');
+    assert.equal(manualRes.skippedOptional, 1);
+    assert.equal(maxInFlight, 2, 'isExpensive must cap concurrency at 2');
+
+    // Cooldown (30s) and debounce (10s).
+    native.setPolicy({ isConstrained: false, isExpensive: false, warmedAtMs: clock.now() });
+    w.schedule({ reason: 'version_change', hintUiVersion: 'v3' });
+    assert.deepEqual(clock.pendingDelays(), [30_000]);
+    await clock.advance(30_000);
+    await clock.advance(35_000);
+    w.schedule({ reason: 'version_change', hintUiVersion: 'v4' });
+    assert.deepEqual(clock.pendingDelays(), [10_000]);
+    w.cancel();
+
+    // Pause immediately aborts in-flight fetches without calling reportWarm.
+    const reportsBefore = native.warmReports.length;
+    holdFetches = true;
+    native.setPolicy({ needsRewarm: true });
+    const running = w.runNow({ manifest: makeManifest('v2', HASH2) });
+    await flushMicrotasks();
+    assert.ok(inFlight > 0 && inFlight <= 4);
+    w.pause();
+    const aborted = await running;
+    assert.equal(aborted.status, 'aborted');
+    assert.ok(abortedCount > 0);
+    assert.equal(native.warmReports.length, reportsBefore);
+
+    // Web adapter is a complete no-op.
+    const web = platformMod.createPlatformAdapter({ host: null, window: null, document: null, navigator: null });
+    const webW = warmMod.createIosShellWarmer({
+      platform: web,
+      origin: ORIGIN,
+      instanceId: INST,
+      liveUiVersion: 'v1',
+      getSchemaVersion: () => 1,
+      fetch: async () => { throw new Error('must not fetch'); },
+      fetchManifest: async () => null,
+      persistManifest: async () => false,
+    });
+    assert.equal(webW.enabled, false);
+    assert.deepEqual(await webW.runNow(), { status: 'skipped', reason: 'unsupported' });
+    webW.dispose();
+    w.dispose();
+  });
+
+  it('reports shell state transitions (ready/failed/needs_rewarm/invalidate) and debounced queued counts', async () => {
+    const clock = makeClock();
+    const native = makeFakeNative({ warmedUiVersion: 'v1', warmedSchemaVersion: 1, warmedAtMs: clock.now() });
+    const w = warmMod.createIosShellWarmer({
+      platform: native.platform,
+      origin: ORIGIN,
+      basePath: BASE,
+      instanceId: INST,
+      liveUiVersion: 'v1',
+      getSchemaVersion: () => 2,
+      isOnline: () => true,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      fetch: async () => okRes('x', 'text/javascript'),
+      fetchManifest: async () => null,
+      persistManifest: async () => true,
+    });
+
+    // needs_rewarm is ignored before ready, emitted once after ready.
+    await w.reportNeedsRewarm('missing_asset');
+    assert.equal(native.shellStates.length, 0);
+    await w.reportReady('v1');
+    await w.reportReady('v1');
+    await w.reportFailed('boot_error', 'v1');
+    await w.reportNeedsRewarm('missing_asset');
+    await w.reportNeedsRewarm('missing_asset');
+    assert.equal(await w.reportSchemaVersion(2), true);
+    assert.equal(native.policy.warmedUiVersion, null);
+    assert.deepEqual(native.shellStates, [
+      { status: 'ready', uiVersion: 'v1' },
+      { status: 'needs_rewarm', reason: 'missing_asset' },
+      { status: 'invalidate', reason: 'schema_changed' },
+    ]);
+
+    // Queued count debounces rapid changes and flushes immediately on pause.
+    w.reportQueuedCount(1);
+    w.reportQueuedCount(3);
+    assert.deepEqual(native.queuedCounts, []);
+    await clock.advance(250);
+    assert.deepEqual(native.queuedCounts, [3]);
+    w.reportQueuedCount(15_000, true);
+    assert.deepEqual(native.queuedCounts, [3, 10_000]);
+    w.dispose();
+  });
+
+  it('preserves offline cache/outbox on refreshSession transport rejection and calls platformSignOut on explicit sign-out', async () => {
+    const netErr = Object.assign(new Error('offline'), { code: 'network_error' });
+    const ac = new AbortController();
+    let expired = 0;
+    let reloads = 0;
+    let resumes = 0;
+    let refreshMode: 'reject' | 'true' | 'false' = 'reject';
+    let refreshCalls = 0;
+    const refresh = warmMod.createSingleFlightRefresh(async () => {
+      refreshCalls += 1;
+      if (refreshMode === 'reject') throw netErr;
+      return refreshMode === 'true';
+    });
+    const cl = clientMod.createImpClient({
+      auth: { kind: 'cookie', refreshSession: refresh },
+      fetch: async (url) => {
+        if (String(url).includes('/api/reply')) return new Response('expired', { status: 401 });
+        return new Response(JSON.stringify({ auth_required: true, authenticated: false }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+    const onAuth = shellMod.createAuthRequiredHandler({
+      signal: ac.signal,
+      client: cl,
+      refreshSession: refresh,
+      reload: () => { reloads += 1; },
+      resumeAuth: () => { resumes += 1; },
+      onAuthExpired: () => { expired += 1; },
+    });
+
+    const settle = () => new Promise<void>((r) => setImmediate(r)).then(() => flushMicrotasks(12));
+
+    // Transport rejection keeps session/cache/outbox untouched.
+    onAuth();
+    await settle();
+    assert.equal(refreshCalls, 1);
+    assert.equal(expired, 0);
+    assert.equal(reloads, 0);
+    assert.equal(resumes, 0);
+
+    // Reply send treats native refreshSession network_error as retryable (keeps outbox entry queued).
+    const backend = shellMod.createHttpWorkbenchBackend(cl);
+    const sendRes = await backend.commitReply({
+      clientOpId: 'op-1',
+      body: 'hi',
+      target: { kind: 'thread', threadId: 't-1' },
+      mentions: [],
+      attachments: [],
+    });
+    assert.equal(sendRes.ok, false);
+    if (!sendRes.ok) assert.equal(sendRes.retryable, true);
+
+    // Successful refresh resumes auth with zero wipe/reload.
+    refreshMode = 'true';
+    onAuth();
+    await settle();
+    assert.equal(resumes, 1);
+    assert.equal(expired, 0);
+
+    // Confirmed auth failure fires onAuthExpired once.
+    refreshMode = 'false';
+    onAuth();
+    await settle();
+    assert.equal(expired, 1);
+    assert.equal(reloads, 1);
+    ac.abort();
+
+    // Explicit sign-out wipes local storage BEFORE invoking platform.auth.signOut().
+    const ls = makeMemStorage();
+    const ss = makeMemStorage();
+    ls.setItem(ocMod.wbStorageKey(INST, 'session'), '{"principalHash":"x"}');
+    ls.setItem(ocMod.wbStorageKey('other_inst', 'session'), '{"keep":true}');
+    let sessionDuringNativeSignOut: string | null = 'unset';
+    await ocMod.performInstanceSignOut({
+      instanceId: INST,
+      basePath: BASE,
+      indexedDB: null,
+      localStorage: ls,
+      sessionStorage: ss,
+      serviceWorker: null,
+      caches: null,
+      platformSignOut: async () => {
+        sessionDuringNativeSignOut = ls.getItem(ocMod.wbStorageKey(INST, 'session'));
+      },
+    });
+    assert.equal(sessionDuringNativeSignOut, null);
+    assert.equal(ls.getItem(ocMod.wbStorageKey('other_inst', 'session')), '{"keep":true}');
+  });
+
+  it('wires Zone B insets, pause/resume/network SSE reopen, buffered deep links, link gating, and Settings status', async () => {
+    const clock = makeClock();
+    const native = makeFakeNative();
+    const css = new Map<string, string>();
+    const rootStyle = {
+      getPropertyValue: (k: string) => css.get(k) ?? '',
+      setProperty: (k: string, v: string) => { css.set(k, v); },
+    };
+    const log: string[] = [];
+    const routed: DeepLinkPatch[] = [];
+    let online = true;
+    let queued = 4;
+    const bridge = warmMod.attachNativePlatformBridge({
+      platform: native.platform,
+      warmer: {
+        pause: () => log.push('warm:pause'),
+        resume: () => log.push('warm:resume'),
+        cancel: () => log.push('warm:cancel'),
+        reportQueuedCount: (n, imm) => log.push(`queued:${n}:${Boolean(imm)}`),
+      },
+      rootStyle,
+      onInsetsApplied: (i) => log.push(`insets:${i.keyboard}`),
+      getQueuedCount: () => queued,
+      isOnline: () => online,
+      refreshSession: () => native.platform.auth.refreshSession(),
+      onFlushState: () => log.push('flush'),
+      onPauseSse: () => log.push('sse:pause'),
+      onNetworkState: (o) => log.push(`net:${o}`),
+      onReopenSse: (ref) => log.push(`sse:reopen:${ref}`),
+      onDrainOutbox: () => log.push('drain'),
+      onResumeWarm: () => log.push('warm:schedule'),
+      onDeepLink: (p) => routed.push(p),
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    assert.equal(css.get('--imp-inset-top'), '44px');
+    assert.equal(css.get('--imp-inset-bottom'), '34px');
+    assert.equal(css.get('--imp-inset-kb'), '0px');
+    native.emitInsets({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 310 });
+    assert.equal(css.get('--imp-inset-kb'), '310px');
+    // Native's bootstrap script sets --imp-inset-* before firing onChange; still notify shell layout.
+    css.set('--imp-inset-kb', '0px');
+    native.emitInsets({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 });
+    assert.equal(log.at(-1), 'insets:0');
+
+    // Deep links buffer until markReady() and reject unknown views/tokens.
+    native.emitDeepLink({ view: 'chat', channel: 'main', thread: 't-1' });
+    native.emitDeepLink({ view: 'guardrails' });
+    native.emitDeepLink({ view: 'unknown' });
+    assert.deepEqual(routed, []);
+    bridge.markReady();
+    assert.deepEqual(routed, [
+      { view: 'chat', channel: '', thread: 't-1' },
+      { view: 'quota', tab: 'guardrails' },
+    ]);
+
+    // Pause cancels warm, flushes queued count immediately, and closes SSE after grace window.
+    log.length = 0;
+    native.emitPause();
+    assert.deepEqual(log, ['warm:pause', 'queued:4:true', 'flush']);
+    await clock.advance(warmMod.SSE_PAUSE_GRACE_MS);
+    assert.equal(log.at(-1), 'sse:pause');
+
+    // Resume with expiring session + offline refresh rejection does not reopen or wipe.
+    log.length = 0;
+    native.setSession({ authenticated: true, expiresAtMs: clock.now() + 10_000, deviceId: 'dev_1' });
+    native.setRefresh(async () => { throw Object.assign(new Error('offline'), { code: 'network_error' }); });
+    native.emitResume(5_000);
+    await flushMicrotasks(10);
+    assert.deepEqual(log, ['warm:resume']);
+
+    // Reconnect with successful refresh reopens SSE, drains outbox, and schedules warm.
+    log.length = 0;
+    native.setRefresh(async () => true);
+    native.emitNetwork(true);
+    await flushMicrotasks(10);
+    assert.deepEqual(log, ['net:true', 'sse:reopen:true', 'drain', 'warm:schedule']);
+
+    // Network drop cancels warm.
+    log.length = 0;
+    online = false;
+    native.emitNetwork(false);
+    assert.deepEqual(log, ['warm:cancel', 'net:false']);
+    bridge.dispose();
+
+    // StoreTransport pause() closes direct SSE and reopen() re-subscribes with cursor.
+    let esOpens = 0;
+    let esCloses = 0;
+    const trAc = new AbortController();
+    const tr = storeMod.createStoreTransport({
+      useSharedWorker: false,
+      createEventSource: () => {
+        esOpens += 1;
+        return { onopen: null, onerror: null, addEventListener: () => {}, close: () => { esCloses += 1; } };
+      },
+      fetch: async () => new Response('{}', { status: 200 }),
+    });
+    tr.connect({ storeId: 'default', storeUid: 'u1', sinceSeq: 7, schemaVersion: 1 }, () => {}, trAc.signal);
+    assert.equal(esOpens, 1);
+    tr.pause();
+    assert.equal(esCloses, 1);
+    tr.reopen();
+    assert.equal(esOpens, 2);
+    trAc.abort();
+    tr.close();
+
+    // External link classification & Settings offline shell helpers.
+    assert.deepEqual(warmMod.classifyNativeLinkClick('/imp/?view=tasks', '', false, ORIGIN, BASE), { action: 'allow' });
+    assert.deepEqual(warmMod.classifyNativeLinkClick('?view=tasks', '', false, ORIGIN, BASE), { action: 'allow' });
+    assert.deepEqual(warmMod.classifyNativeLinkClick('/imp/?view=tasks', '_blank', false, ORIGIN, BASE), { action: 'open', url: `${ORIGIN}/imp/?view=tasks` });
+    assert.deepEqual(warmMod.classifyNativeLinkClick('/other', '', false, ORIGIN, BASE), { action: 'open', url: `${ORIGIN}/other` });
+    assert.deepEqual(warmMod.classifyNativeLinkClick('https://example.org/x', '', false, ORIGIN, BASE), { action: 'open', url: 'https://example.org/x' });
+    assert.deepEqual(warmMod.classifyNativeLinkClick('javascript:alert(1)', '', false, ORIGIN, BASE), { action: 'block' });
+    assert.deepEqual(warmMod.classifyNativeLinkClick('https://u:p@example.org/', '', false, ORIGIN, BASE), { action: 'block' });
+
+    assert.match(settingsMod.formatOfflineShellStatus({ phase: 'deferred', warmedUiVersion: 'v1', reason: 'constrained' }, false), /Low Data Mode/);
+    assert.match(settingsMod.formatOfflineShellStatus({ phase: 'failed', warmedUiVersion: 'v1', reason: 'decoded_budget_exceeded' }, true), /exceeded cache budget/);
+    assert.equal(settingsMod.matchesOfflineShellFilter('shell', false, ''), true);
+    assert.equal(settingsMod.matchesOfflineShellFilter('', true, ''), false);
+    assert.equal(settingsMod.matchesOfflineShellFilter('', false, 'plugins'), false);
+    queued = 0;
+  });
+});

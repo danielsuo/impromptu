@@ -215,8 +215,8 @@ fn contracts_and_plugin_substrate_work_in_core() {
     let bridge = DefaultRuntimeBridge;
     assert!(!bridge.is_subagent(&ctx));
     assert_eq!(bridge.spawn_id(&ctx), None);
-    let info = format_build_info_json("imp", "0.4.0", Some("@123456"), Some("abc"), None);
-    assert_eq!(info["current_cl"], 123456);
+    let info = format_build_info_json("imp", "0.4.0", Some("r123456"), Some("abc"), None);
+    assert_eq!(info["build_rev"], "r123456");
 }
 
 #[test]

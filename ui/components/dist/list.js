@@ -5,6 +5,7 @@ import { attachDrivable } from '../core/drivable.js';
 import { createVirtualizer } from '../core/virtual.js';
 import { emitEvent, moveChild } from './element.js';
 import { defineRow } from './row.js';
+import { attachKeyboardScrollAnchor } from './scroll_helpers.js';
 export const IMP_LIST_TAG = 'imp-list';
 const BaseEl = (typeof HTMLElement !== 'undefined' ? HTMLElement : class {
 });
@@ -126,6 +127,7 @@ export class ImpList extends BaseEl {
                     this.#spacers(this.#virt.range());
             });
         this.#rebuild(false);
+        attachKeyboardScrollAnchor(this, { signal: ac.signal });
         this.#virt.attach(this, { axis: 'y', signal: ac.signal, onChange: (r) => this.#paint(r) });
         this.addEventListener('keydown', (e) => this.#onKey(e), { signal: ac.signal });
         this.addEventListener('click', (e) => this.#onClick(e, false), { signal: ac.signal });

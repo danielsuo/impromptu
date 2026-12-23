@@ -1,5 +1,6 @@
 // Shared Store queries, edge/outbox bindings, URL navigation & offline-safe message send (WORKBENCH.md §§5.1-5.4).
 
+import { shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
 import { type CommandSpec, mintClientOpId } from '@imp/core/dispatch.js';
 import type { JsonObject, QueryResult, TableQuerySpec, UiState as MountUiState } from '@imp/core/mount.js';
 import { type ReadonlySignal, type Signal, computed, effect, signal, untrack } from '@imp/core/reactive.js';
@@ -15,6 +16,7 @@ import {
   extractAuxRefs,
   resolveAuxRef,
 } from './graph.js';
+import { resolveMessageOutboxDeps, submitSwarmMessageTx } from './outbox.js';
 
 export type AnyUiState = MountUiState | FullUiState;
 
@@ -23,9 +25,11 @@ export interface SwarmRoutePatch {
   readonly channel?: string | null;
   readonly thread?: string | null;
   readonly q?: string | null;
+  readonly filter?: string | null;
   readonly status?: string | null;
   readonly focus?: string | null;
   readonly agent?: string | null;
+  readonly human?: string | null;
   readonly tab?: string | null;
 }
 
@@ -34,9 +38,11 @@ export interface SwarmRouteSnapshot {
   readonly channel: string;
   readonly thread: string;
   readonly q: string;
+  readonly filter: string;
   readonly status: string;
   readonly focus: string;
   readonly agent: string;
+  readonly human: string;
   readonly tab: string;
 }
 
@@ -93,8 +99,9 @@ export interface SwarmSharedBus {
 }
 
 const ROUTE_DEFAULTS: SwarmRouteSnapshot = Object.freeze({
-  view: 'chat', channel: '', thread: '', q: '', status: 'all', focus: '', agent: '', tab: 'models',
+  view: 'chat', channel: '', thread: '', q: '', filter: '', status: 'all', focus: '', agent: '', human: '', tab: 'models',
 });
+const ROUTE_KEYS = ['view', 'channel', 'thread', 'q', 'filter', 'status', 'focus', 'agent', 'human', 'tab'] as const;
 export const DIRECT_EDGE_SCAN_LIMIT = 512;
 
 const docBuses = new WeakMap<Document, { bus: SwarmSharedBus; refs: number; ac: AbortController }>();
@@ -109,9 +116,11 @@ function readLocationRoute(win: Window | null): SwarmRouteSnapshot {
       channel: rawCh.toLowerCase() === 'main' ? '' : rawCh,
       thread: sp.get('thread') ?? '',
       q: sp.get('q') ?? '',
+      filter: (sp.get('filter') ?? '').trim(),
       status: sp.get('status') || 'all',
       focus: sp.get('focus') ?? '',
       agent: sp.get('agent') ?? '',
+      human: sp.get('human') ?? '',
       tab: sp.get('tab') || 'models',
     };
   } catch {
@@ -139,11 +148,7 @@ export function acquireSwarmBus(doc: Document, sig: AbortSignal): SwarmSharedBus
       syncFromLocation(w) {
         const next = readLocationRoute(w);
         const cur = route.peek();
-        if (cur.view !== next.view || cur.channel !== next.channel || cur.thread !== next.thread || cur.q !== next.q
-            || cur.status !== next.status || cur.focus !== next.focus || cur.agent !== next.agent
-            || cur.tab !== next.tab) {
-          route.value = next;
-        }
+        if (ROUTE_KEYS.some((k) => cur[k] !== next[k])) route.value = next;
       },
     };
     if (win) {
@@ -190,11 +195,7 @@ export function readRouteParam(
   return route[key] ?? fallback;
 }
 
-/**
- * Navigates within the workbench via shared route signal and `workbench.navigate`.
- * To avoid double-pushing history when hosted by `W2`, falls back to local `win.history`
- * only when `notifyHost === false` or `workbench.navigate` is unregistered (`E_NOT_FOUND`).
- */
+/** Navigates via shared route signal and `workbench.navigate`, falling back to `win.history` when standalone. */
 export function navigateSwarm(
   doc: Document,
   bus: SwarmSharedBus,
@@ -210,9 +211,11 @@ export function navigateSwarm(
     channel: rawNextCh.toLowerCase() === 'main' ? '' : rawNextCh,
     thread: patch.thread === undefined ? cur.thread : (patch.thread ?? ''),
     q: patch.q === undefined ? cur.q : (patch.q ?? ''),
+    filter: patch.filter === undefined ? cur.filter : (patch.filter ?? '').trim(),
     status: patch.status === undefined ? cur.status : (patch.status || 'all'),
     focus: patch.focus === undefined ? cur.focus : (patch.focus ?? ''),
     agent: patch.agent === undefined ? cur.agent : (patch.agent ?? ''),
+    human: patch.human === undefined ? cur.human : (patch.human ?? ''),
     tab: patch.tab === undefined ? cur.tab : (patch.tab || 'models'),
   };
   const applyLocalHistory = (): void => {
@@ -224,14 +227,9 @@ export function navigateSwarm(
         url.searchParams.delete('layout');
         for (const v of rest) url.searchParams.append('layout', v);
       }
-      const pairs: readonly [keyof SwarmRouteSnapshot, string][] = [
-        ['view', ROUTE_DEFAULTS.view], ['channel', ''], ['thread', ''], ['q', ''],
-        ['status', ROUTE_DEFAULTS.status], ['focus', ''], ['agent', ''], ['tab', ROUTE_DEFAULTS.tab],
-      ];
-      for (const [k, def] of pairs) {
+      for (const k of ROUTE_KEYS) {
         const v = next[k];
-        const explicitView = k === 'view' && patch.view !== undefined;
-        if (!v || (v === def && !explicitView)) url.searchParams.delete(k);
+        if (!v || (v === ROUTE_DEFAULTS[k] && !(k === 'view' && patch.view !== undefined))) url.searchParams.delete(k);
         else url.searchParams.set(k, v);
       }
       const nextHref = `${url.pathname}${url.search}${url.hash}`;
@@ -246,12 +244,17 @@ export function navigateSwarm(
   bus.route.value = next;
   if (opts.notifyHost !== false) {
     const args: Record<string, unknown> = {};
-    for (const k of ['view', 'channel', 'thread', 'q', 'status', 'focus', 'agent', 'tab'] as const) {
+    for (const k of ROUTE_KEYS) {
       if (patch[k] !== undefined) args[k] = next[k];
     }
     if (opts.replace) args['replace'] = true;
-    void Promise.resolve()
-      .then(() => ctx.dispatch('workbench.navigate', args))
+    let dispatched: Promise<Awaited<ReturnType<typeof ctx.dispatch>>>;
+    try {
+      dispatched = Promise.resolve(untrack(() => ctx.dispatch('workbench.navigate', args)));
+    } catch (err) {
+      dispatched = Promise.reject(err);
+    }
+    void dispatched
       .then((res) => {
         if (!res || (!res.ok && res.code === 'E_NOT_FOUND')) applyLocalHistory();
       })
@@ -277,10 +280,17 @@ export function focusOmniboxInput(
   signal?: AbortSignal,
 ): void {
   if (signal?.aborted) return;
+  if (shouldSuppressAutoFocus(doc.defaultView)) {
+    const box = doc.querySelector<HTMLElement & { closeModal?: () => void }>('imp-omnibox');
+    box?.closeModal?.();
+    const ae = doc.activeElement as HTMLElement | null;
+    if (ae && (box?.contains?.(ae) || ae.closest?.('imp-omnibox, imp-composer')) && typeof ae.blur === 'function') ae.blur();
+    return;
+  }
   void Promise.resolve()
     .then(() => ctx.dispatch('omnibox.focus'))
     .then((res) => {
-      if (signal?.aborted) return;
+      if (signal?.aborted || shouldSuppressAutoFocus(doc.defaultView)) return;
       if (!res || (!res.ok && res.code === 'E_NOT_FOUND')) {
         const box = doc.querySelector<HTMLElement & {
           closeModal?: () => void;
@@ -1046,23 +1056,6 @@ export function collectOutboxEntries(state: AnyUiState, bus: SwarmSharedBus): re
   return merged;
 }
 
-const OFFLINE_QUEUED = Symbol('swarm.offline.queued');
-const POLICY_ERROR_CODES: ReadonlySet<string> = new Set([
-  'E_CAPABILITY_DENIED',
-  'E_TAINT_BLOCKED',
-  'E_PROTO_KEY',
-  'E_PRECONDITION_FAILED',
-  'E_INVALID_ARGS',
-]);
-
-function isPolicyDenial(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const code = (err as { readonly code?: unknown }).code;
-  if (typeof code === 'string' && POLICY_ERROR_CODES.has(code)) return true;
-  const msg = (err as { readonly message?: unknown }).message;
-  return typeof msg === 'string' && [...POLICY_ERROR_CODES].some((c) => msg.includes(c));
-}
-
 function dismissOutboxOp(state: AnyUiState, bus: SwarmSharedBus, clientOpId: string): void {
   if (!clientOpId) return;
   bus.dismissedOpIds.add(clientOpId);
@@ -1123,92 +1116,64 @@ export async function enqueueSwarmMessage(
     if (oldest !== undefined) bus.sendCache.delete(oldest);
   }
 
-  // Only depend on a still-unacked optimistic parent `replyTo` so independent sends & retries never deadlock.
-  const parentOpId = input.replyTo
-    ? bus.pendingSends.peek().find(
-        (p) => p.input.id === input.replyTo
-          && p.entry.clientOpId !== clientOpId
-          && (p.entry.status === 'queued' || p.entry.status === 'inflight'),
-      )?.entry.clientOpId
-    : undefined;
-  const activeDep = parentOpId ? [parentOpId] : [];
+  // Chain only onto unacked parent reply, staged blob.upload, or queued channel.create (never blanket FIFO).
+  const { dependsOn: activeDep, blobRefs } = resolveMessageOutboxDeps({
+    state,
+    bus,
+    clientOpId,
+    replyTo: input.replyTo,
+    channel: input.channel,
+    attachments: input.attachments,
+    pendingSends: bus.pendingSends.peek(),
+    dismissedOpIds: bus.dismissedOpIds,
+  });
+  const preconditions = [{ NodeVersion: { id, expected: 0 } }];
+  const label = (input.text.trim() || (input.attachments?.length ? `Attachment (${input.attachments.length})` : 'Message')).slice(0, 60);
 
   const placeholder: OutboxEntry = {
     clientOpId,
     storeId: state.sync?.peek().storeId ?? 'default',
     door: 'two-way',
     dependsOn: activeDep,
-    preconditions: [],
+    preconditions,
     ops,
     baseSnapshot: {},
     status: 'queued',
     attempts: 0,
     createdAt,
+    mergePolicy: 'additive',
+    ...(blobRefs.length ? { blobRefs } : {}),
+    label,
   };
   const rec: PendingSendRecord = { input, entry: placeholder };
   bus.pendingSends.value = [...bus.pendingSends.peek().filter((p) => p.entry.clientOpId !== clientOpId), rec];
 
-  const isOffline = state.sync !== undefined && state.sync.peek().phase !== 'live';
-
-  const settledPromise: Promise<OutboxEntry> = Promise.resolve().then(() =>
-    (state as FullUiState).mutate({
+  return submitSwarmMessageTx({
+    state,
+    bus,
+    tx: {
       clientOpId,
       door: 'two-way',
+      preconditions,
+      mergePolicy: 'additive',
       ...(activeDep.length ? { dependsOn: activeDep } : {}),
+      ...(blobRefs.length ? { blobRefs } : {}),
+      label,
       ops,
-    }),
-  ).then(
-    (settled) => {
-      if (bus.dismissedOpIds.has(clientOpId)) {
-        return settled && typeof settled === 'object' && 'status' in settled
-          ? settled
-          : { ...placeholder, status: 'acked' as const };
-      }
-      const entry: OutboxEntry = settled && typeof settled === 'object' && 'status' in settled
-        ? settled
-        : { ...placeholder, status: 'acked' as const };
+    },
+    placeholder,
+    onSettled: (entry, removed) => {
+      if (bus.dismissedOpIds.has(clientOpId)) return;
       rec.entry = entry;
-      bus.pendingSends.value = entry.status === 'acked'
+      bus.pendingSends.value = entry.status === 'acked' || removed
         ? bus.pendingSends.peek().filter((p) => p.entry.clientOpId !== clientOpId)
         : bus.pendingSends.peek().map((p) => (p.entry.clientOpId === clientOpId ? { ...p, input, entry } : p));
-      return entry;
     },
-    (err: unknown) => {
-      if (isPolicyDenial(err)) {
-        bus.sendCache.delete(clientOpId);
-        bus.pendingSends.value = bus.pendingSends.peek().filter((p) => p.entry.clientOpId !== clientOpId);
-        throw err;
-      }
-      const failed: OutboxEntry = {
-        ...placeholder,
-        status: 'failed',
-        attempts: 1,
-        error: { kind: 'backend', message: err instanceof Error ? err.message : String(err) },
-      };
-      rec.entry = failed;
-      if (!bus.dismissedOpIds.has(clientOpId)) {
-        bus.pendingSends.value = bus.pendingSends.peek().map(
-          (p) => (p.entry.clientOpId === clientOpId ? { input, entry: failed } : p),
-        );
-      }
-      return failed;
+    onRollback: () => {
+      bus.sendCache.delete(clientOpId);
+      bus.pendingSends.value = bus.pendingSends.peek().filter((p) => p.entry.clientOpId !== clientOpId);
     },
-  );
-
-  if (isOffline) {
-    // Allow immediate capability/taint rejections to surface while returning `'queued'` without blocking on reconnect.
-    const yieldGate = Promise.resolve()
-      .then(() => Promise.resolve())
-      .then(() => Promise.resolve(OFFLINE_QUEUED));
-    const raced = await Promise.race([settledPromise, yieldGate]);
-    if (raced === OFFLINE_QUEUED) {
-      void settledPromise.catch(() => undefined);
-      return rec.entry;
-    }
-    return raced;
-  }
-
-  return settledPromise;
+  });
 }
 
 export async function retrySwarmSend(

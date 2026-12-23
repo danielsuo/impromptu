@@ -1,5 +1,5 @@
 //! End-to-end HTTP integration suite for `GET /api/settings`, `GET /api/settings/raw`, and
-//! `PATCH /api/settings` (`todo/WORKBENCH.md` §§3.1–3.4 & §6.2 Gate #4).
+//! `PATCH /api/settings` (`specs/workbench.md` §§3.1–3.4 & §6.2 Gate #4).
 
 use agent_test_common::http::raw_http;
 use impromptu_services::settings_patch::{sha256_hex, EMPTY_CONFIG_SHA256};
@@ -693,11 +693,14 @@ async fn auth_401_csrf_403_tainted_403_agent_secret_403_cas_409_and_malformed_to
     .await;
     assert_eq!(st_unauth_patch, 401);
 
-    // 2. CSRF rejections (cross-origin Origin, Sec-Fetch-Site: cross-site, cross-origin Referer) -> 403.
+    // 2. Cookie CSRF rejections (cross-origin Origin, Sec-Fetch-Site: cross-site, cross-origin
+    //    Referer, and Bearer+Cookie) -> 403.
+    let cookie_auth = ("Cookie", "imp_ui_auth=ui-session-secret-token");
     for csrf_hdrs in [
-        vec![auth, ("Origin", "https://evil.example")],
-        vec![auth, ("Sec-Fetch-Site", "cross-site")],
-        vec![auth, ("x-omit-origin", "1"), ("Referer", "https://evil.example/page")],
+        vec![cookie_auth, ("Origin", "https://evil.example")],
+        vec![cookie_auth, ("Sec-Fetch-Site", "cross-site")],
+        vec![cookie_auth, ("x-omit-origin", "1"), ("Referer", "https://evil.example/page")],
+        vec![auth, cookie_auth, ("Origin", "https://evil.example")],
     ] {
         let (st_csrf, _, _) = http_json(
             addr,
@@ -1966,10 +1969,27 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
     }
     assert_eq!(
         show_in_chat_hits,
-        vec![("flywheel".to_string(), "plugins".to_string(), "flywheel.show_in_chat".to_string())],
-        "show_in_chat must live strictly under Settings > Plugins > flywheel"
+        vec![(
+            "plugins.flywheel".to_string(),
+            "plugins".to_string(),
+            "plugins.flywheel.show_in_chat".to_string(),
+        )],
+        "show_in_chat must live strictly under Settings > Plugins > plugins.flywheel"
     );
-    let field = find_field(&snap0, "flywheel.show_in_chat");
+    let fw_sec = snap0["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "plugins.flywheel")
+        .expect("plugins.flywheel section");
+    assert_eq!(fw_sec["enabledField"]["path"], json!("plugins.flywheel.enabled"));
+    assert_eq!(fw_sec["enabledField"]["defaultValue"], json!(true));
+    assert_eq!(fw_sec["enabledField"]["effectiveValue"], json!(true));
+    assert!(
+        fw_sec["fields"].as_array().unwrap().iter().all(|f| f["key"] != "enabled"),
+        "plugins.flywheel.enabled must live solely on enabledField (no duplicate field)"
+    );
+    let field = find_field(&snap0, "plugins.flywheel.show_in_chat");
     assert_eq!(field["defaultValue"], json!(true));
     assert_eq!(field["effectiveValue"], json!(true));
     let mut base_hash = snap0["file"]["baseHash"].as_str().unwrap().to_string();
@@ -2012,7 +2032,7 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
         assert_eq!(ids, vec!["msg-fw-root".to_string()], "{fw_q}: {ids:?}");
     }
 
-    // 4. Non-boolean `flywheel.show_in_chat` is rejected fail-closed.
+    // 4. Non-boolean `plugins.flywheel.show_in_chat` is rejected fail-closed.
     let (st_bad, _, bad_resp) = http_json(
         addr,
         "PATCH",
@@ -2021,14 +2041,15 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
         Some(json!({
             "clientOpId": "op-fw-bad",
             "baseHash": base_hash,
-            "ops": [{ "op": "set", "path": "flywheel.show_in_chat", "value": "true" }]
+            "ops": [{ "op": "set", "path": "plugins.flywheel.show_in_chat", "value": "true" }]
         })),
     )
     .await;
     assert!(matches!(st_bad, 400 | 422), "expected 400/422, got {st_bad}: {bad_resp}");
 
-    // 5. Toggle `flywheel.show_in_chat = false` -> `["main"]`, zero restart, zero leak into `main`,
-    //    and `?channel=imp::flywheel` falls back cleanly to `main`.
+    // 5. Toggle `plugins.flywheel.show_in_chat = false` -> `["main"]`, zero restart, zero leak into
+    //    `main`, writes canonical `[plugins.flywheel]` (no top-level `[flywheel]`), and
+    //    `?channel=imp::flywheel` falls back cleanly to `main`.
     let (st_off, _, snap_off) = http_json(
         addr,
         "PATCH",
@@ -2037,11 +2058,21 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
         Some(json!({
             "clientOpId": "op-fw-off",
             "baseHash": base_hash,
-            "ops": [{ "op": "set", "path": "flywheel.show_in_chat", "value": false }]
+            "ops": [{ "op": "set", "path": "plugins.flywheel.show_in_chat", "value": false }]
         })),
     )
     .await;
     assert_eq!(st_off, 200, "{snap_off}");
+    let disk_after_off: Value = impromptu_core::config::try_load_config(&cfg_path).unwrap();
+    assert!(
+        disk_after_off.get("flywheel").is_none(),
+        "PATCH /api/settings must not create legacy top-level [flywheel]: {disk_after_off}"
+    );
+    assert_eq!(disk_after_off["plugins"]["flywheel"]["show_in_chat"], json!(false));
+    assert_eq!(
+        find_field(&snap_off, "plugins.flywheel.show_in_chat")["effectiveValue"],
+        json!(false)
+    );
     base_hash = snap_off["file"]["baseHash"].as_str().unwrap().to_string();
     let ch_node = store.node_get("channel:imp::flywheel").unwrap().expect("channel node stays registered");
     assert_eq!(ch_node.body["visible"], json!(false), "PATCH /api/settings must sync Store channel immediately");
@@ -2051,7 +2082,7 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
     assert_eq!(f_hidden["channel"], json!("main"));
     assert!(!feed_ids(&f_hidden).contains(&"msg-fw-root".to_string()));
 
-    // 6. Toggle `flywheel.show_in_chat = true` -> immediately `["main", "imp::flywheel"]`.
+    // 6. Toggle `plugins.flywheel.show_in_chat = true` -> immediately `["main", "imp::flywheel"]`.
     let (st_on, _, snap_on) = http_json(
         addr,
         "PATCH",
@@ -2060,7 +2091,7 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
         Some(json!({
             "clientOpId": "op-fw-on",
             "baseHash": base_hash,
-            "ops": [{ "op": "set", "path": "flywheel.show_in_chat", "value": true }]
+            "ops": [{ "op": "set", "path": "plugins.flywheel.show_in_chat", "value": true }]
         })),
     )
     .await;
@@ -2070,7 +2101,7 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
     let (_, _, ch_on) = http_json(addr, "GET", "/api/channels", &[], None).await;
     assert_eq!(ch_on["channels"], json!(["main", "imp::flywheel"]));
 
-    // 7. Disable `flywheel.enabled = false` -> `["main"]`; re-enable -> `["main", "imp::flywheel"]`.
+    // 7. Disable `plugins.flywheel.enabled = false` -> `["main"]`; re-enable -> `["main", "imp::flywheel"]`.
     let (st_dis, _, snap_dis) = http_json(
         addr,
         "PATCH",
@@ -2079,11 +2110,14 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
         Some(json!({
             "clientOpId": "op-fw-dis",
             "baseHash": base_hash,
-            "ops": [{ "op": "set", "path": "flywheel.enabled", "value": false }]
+            "ops": [{ "op": "set", "path": "plugins.flywheel.enabled", "value": false }]
         })),
     )
     .await;
     assert_eq!(st_dis, 200, "{snap_dis}");
+    let disk_after_dis: Value = impromptu_core::config::try_load_config(&cfg_path).unwrap();
+    assert!(disk_after_dis.get("flywheel").is_none());
+    assert_eq!(disk_after_dis["plugins"]["flywheel"]["enabled"], json!(false));
     base_hash = snap_dis["file"]["baseHash"].as_str().unwrap().to_string();
     assert_eq!(store.node_get("channel:imp::flywheel").unwrap().unwrap().body["visible"], json!(false));
     let (_, _, ch_dis) = http_json(addr, "GET", "/api/channels", &[], None).await;
@@ -2097,7 +2131,7 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
         Some(json!({
             "clientOpId": "op-fw-en",
             "baseHash": base_hash,
-            "ops": [{ "op": "set", "path": "flywheel.enabled", "value": true }]
+            "ops": [{ "op": "set", "path": "plugins.flywheel.enabled", "value": true }]
         })),
     )
     .await;
@@ -2681,6 +2715,316 @@ async fn user_channels_http_crud_feed_isolation_and_restart_persistence() {
     let (st_re, _, re) = http_json(addr, "POST", "/api/channels", &[], Some(json!({"name": "product-ux"}))).await;
     assert_eq!(st_re, 201, "{re}");
     assert_eq!(re["channel"]["message_count"], 0);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn settings_role_overlay_resolves_canonical_agents_nested_types_and_legacy_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("store.db");
+    let bundle_cfg = tmp.path().join("imp.default.toml");
+    let cfg_path = tmp.path().join("config.toml");
+    let cos_bundle = tmp.path().join("bundles/cos");
+    let nested_bundle = cos_bundle.join("agents/workflow-auditor");
+    fs::create_dir_all(&nested_bundle).unwrap();
+    fs::write(
+        cos_bundle.join("config.toml"),
+        "model = \"cos-bundle-model\"\n\n[tool_policy]\nmax_door = \"read\"\n",
+    )
+    .unwrap();
+    fs::write(
+        nested_bundle.join("config.toml"),
+        "model = \"auditor-nested-model\"\n",
+    )
+    .unwrap();
+
+    // Bundle-default legacy `[roles.cos]` is superseded by user `[agents.cos]` without conflict.
+    fs::write(&bundle_cfg, "[roles.cos]\nmodel = \"bundle-legacy-cos\"\n").unwrap();
+    fs::write(
+        &cfg_path,
+        concat!(
+            "[models]\n",
+            "default = \"base-model\"\n\n",
+            "[agents.cos]\n",
+            "bundle = \"bundles/cos\"\n",
+            "[agents.cos.config.skills]\n",
+            "paths = [\"/tmp/cos-skill\"]\n",
+            "enforce_allowed_tools = true\n\n",
+            "[agents.\"cos/inline-sub\".config]\n",
+            "model = \"inline-sub-model\"\n",
+            "timeout_secs = 45\n\n",
+            "[roles.reviewer]\n",
+            "model = \"legacy-reviewer-model\"\n",
+        ),
+    )
+    .unwrap();
+
+    for (role, expected_model, expected_label) in [
+        ("cos", "cos-bundle-model", "[agents.cos.config]"),
+        (
+            "cos/workflow-auditor",
+            "auditor-nested-model",
+            "[agents.cos/workflow-auditor.config]",
+        ),
+        ("cos/inline-sub", "inline-sub-model", "[agents.cos/inline-sub.config]"),
+        ("reviewer", "legacy-reviewer-model", "[roles.reviewer]"),
+    ] {
+        let mut cfg = ServerConfig::new(&db)
+            .with_config_path(&cfg_path)
+            .with_bundle_config_path(&bundle_cfg)
+            .with_active_role(role)
+            .with_builtin_plugin_roots([workspace_plugins_dir()]);
+        cfg.port = 0;
+        cfg.hot_reload = false;
+        let srv = Box::pin(start_server(cfg)).await.expect("start server");
+        let (st, raw, snap) = http_json(srv.addr(), "GET", "/api/settings", &[], None).await;
+        assert_eq!(st, 200, "role={role}: {raw}");
+        let model = find_field(&snap, "models.default");
+        assert_eq!(model["source"], json!("role"), "role={role}");
+        assert_eq!(model["sourceLabel"], json!(expected_label), "role={role}");
+        assert_eq!(model["effectiveValue"], json!(expected_model), "role={role}");
+        if role == "cos" {
+            assert_eq!(
+                find_field(&snap, "plugins.tool_policy.max_door")["effectiveValue"],
+                json!("read")
+            );
+            assert_eq!(
+                find_field(&snap, "skills.paths")["effectiveValue"],
+                json!(["/tmp/cos-skill"])
+            );
+            assert_eq!(
+                find_field(&snap, "skills.enforce_allowed_tools")["effectiveValue"],
+                json!(true)
+            );
+        } else if role == "cos/inline-sub" {
+            assert_eq!(
+                find_field(&snap, "plugins.shell.timeout_secs")["effectiveValue"],
+                json!(45)
+            );
+        }
+        srv.shutdown().await;
+    }
+
+    // Same-file `[roles.cos]` + `[agents.cos]` conflict fails loudly on both live `GET /api/settings`
+    // and server startup.
+    let mut live_cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_active_role("cos")
+        .with_builtin_plugin_roots([workspace_plugins_dir()]);
+    live_cfg.port = 0;
+    live_cfg.hot_reload = false;
+    let srv = Box::pin(start_server(live_cfg)).await.expect("start server");
+    fs::write(&cfg_path, "[roles.cos]\n[agents.cos]\n").unwrap();
+    let (st, raw, _) = http_json(srv.addr(), "GET", "/api/settings", &[], None).await;
+    assert_ne!(st, 200, "expected conflict error, got {raw}");
+    assert!(raw.contains("conflicting agent definition"), "raw={raw}");
+    srv.shutdown().await;
+
+    let mut bad_cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_active_role("cos")
+        .with_builtin_plugin_roots([workspace_plugins_dir()]);
+    bad_cfg.port = 0;
+    bad_cfg.hot_reload = false;
+    let boot_err = match Box::pin(start_server(bad_cfg)).await {
+        Ok(s) => {
+            s.shutdown().await;
+            panic!("expected start_server to reject conflicting [roles.cos] + [agents.cos]");
+        }
+        Err(e) => e,
+    };
+    assert!(boot_err.contains("conflicting agent definition"), "boot_err={boot_err}");
+}
+
+#[tokio::test]
+async fn flywheel_health_http_auth_typed_body_multistore_and_live_plugin_host_run() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let sec_db = tmp.path().join("secondary.db");
+    let _s1 = open_store_path(&db).expect("open primary store");
+    let _s2 = open_store_path(&sec_db).expect("open secondary store");
+
+    let check_script = tmp.path().join("health_check.sh");
+    fs::write(
+        &check_script,
+        r#"#!/bin/sh
+echo '{"schema_version":1,"suite_id":"ui-http-suite","kind":"static","status":"pass","metrics":[{"id":"edges","label":"Edges","value":1,"unit":"count","direction":"down","baseline":3,"target":0}],"violations":[]}'
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&check_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&check_script, perms).unwrap();
+
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"[plugins.flywheel]
+enabled = true
+
+[plugins.flywheel.health]
+enabled = true
+
+[[plugins.flywheel.health.suites]]
+id = "ui-http-suite"
+label = "UI HTTP Suite"
+kind = "static"
+gate = "blocking"
+check_cmd = [{}]
+
+[plugins.skills]
+enabled = false
+
+[plugins.tape]
+enabled = false
+
+[plugins.models]
+enabled = false
+
+[plugins.quota_guard]
+enabled = false
+"#,
+            serde_json::to_string(&check_script.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let plugins_parent = workspace_plugins_dir();
+    let fw_bin_candidates = [
+        plugins_parent.join("flywheel/impromptu-flywheel"),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("impromptu-flywheel")))
+            .unwrap_or_default(),
+    ];
+    let fw_bin = fw_bin_candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+        .expect("locate impromptu-flywheel binary in runfiles");
+    let fw_dir = tmp.path().join("builtin-flywheel");
+    fs::create_dir_all(&fw_dir).unwrap();
+    let fw_toml = fs::read_to_string(plugins_parent.join("flywheel/plugin.toml"))
+        .unwrap()
+        .replace(
+            "cmd = [\"impromptu-flywheel\"]",
+            &format!("cmd = [{}]", serde_json::to_string(&fw_bin.to_string_lossy()).unwrap()),
+        );
+    fs::write(fw_dir.join("plugin.toml"), fw_toml).unwrap();
+
+    let store_plugin_dir = plugins_parent.join("store");
+    let mut cfg = ServerConfig::new(&db)
+        .with_store("secondary", &sec_db)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots([fw_dir, store_plugin_dir]);
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = start_server(cfg).await.expect("start server");
+    let addr = srv.addr();
+
+    // Wait for PluginHost to boot `flywheel` as a live child process (`pid` present).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (st, _, state) = http_json(addr, "GET", "/api/state", &[], None).await;
+        if st == 200
+            && state["plugins"]
+                .as_array()
+                .is_some_and(|arr| {
+                    arr.iter().any(|p| {
+                        p["name"] == "flywheel"
+                            && p["runtime"]["state"] == "running"
+                            && p["runtime"]["pid"].is_number()
+                    })
+                })
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "flywheel plugin never reached running state: {state}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 1. Untrusted / agent callers rejected 403; bad fields rejected 400; unknown store 404.
+    let (st_untrusted, raw_untrusted, _) = http_json(
+        addr,
+        "POST",
+        "/api/flywheel/health/run",
+        &[("x-impromptu-tainted", "1")],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_untrusted, 403, "untrusted raw={raw_untrusted}");
+
+    let (st_agent, _, _) = http_json(
+        addr,
+        "POST",
+        "/api/flywheel/health/run",
+        &[("x-impromptu-principal", "agent:worker1")],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_agent, 403);
+
+    let (st_bad_field, _, _) = http_json(
+        addr,
+        "POST",
+        "/api/flywheel/health/run",
+        &[],
+        Some(json!({ "unexpected": 1 })),
+    )
+    .await;
+    assert_eq!(st_bad_field, 400);
+
+    let (st_unknown_store, _, _) = http_json(
+        addr,
+        "POST",
+        "/api/flywheel/health/run?store=no_such_store",
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_unknown_store, 404);
+
+    // 2. Authorized human UI POST /api/flywheel/health/run succeeds 200 on real UI server (P1.1!).
+    let (st_ok, raw_ok, res_ok) = http_json(
+        addr,
+        "POST",
+        "/api/flywheel/health/run",
+        &[],
+        Some(json!({ "suite_id": "ui-http-suite", "force": true })),
+    )
+    .await;
+    assert_eq!(st_ok, 200, "POST /api/flywheel/health/run failed: {raw_ok}");
+    assert_eq!(res_ok["suites_run"], json!(1));
+    assert_eq!(res_ok["failures"], json!(0));
+
+    // 3. GET /api/flywheel/health reflects persisted snapshot on primary, while ?store=secondary stays pending.
+    let (st_get1, _, get1) = http_json(addr, "GET", "/api/flywheel/health", &[], None).await;
+    assert_eq!(st_get1, 200);
+    assert_eq!(get1["suites"][0]["last_status"], json!("pass"));
+    assert_eq!(get1["suites"][0]["history"].as_array().unwrap().len(), 1);
+
+    let (st_get2, _, get2) = http_json(addr, "GET", "/api/flywheel/health?store=secondary", &[], None).await;
+    assert_eq!(st_get2, 200);
+    assert_eq!(get2["suites"][0]["last_status"], json!("pending"));
+
+    // 4. POST /api/flywheel/health/run?store=secondary targets secondary store cleanly!
+    let (st_sec_run, raw_sec, res_sec) = http_json(
+        addr,
+        "POST",
+        "/api/flywheel/health/run?store=secondary",
+        &[],
+        Some(json!({ "suite_id": "ui-http-suite", "force": true })),
+    )
+    .await;
+    assert_eq!(st_sec_run, 200, "secondary store health run failed: {raw_sec}");
+    assert_eq!(res_sec["suites_run"], json!(1));
+
+    let (st_get2_after, _, get2_after) =
+        http_json(addr, "GET", "/api/flywheel/health?store=secondary", &[], None).await;
+    assert_eq!(st_get2_after, 200);
+    assert_eq!(get2_after["suites"][0]["last_status"], json!("pass"));
 
     srv.shutdown().await;
 }

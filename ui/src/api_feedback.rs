@@ -1,9 +1,14 @@
 //! Thin HTTP + incremental response-cache adapter for `impromptu_feedback`
-//! (`POST/GET /api/feedback`, `POST /api/feedback/{id}/status`), routing human UI
-//! feedback directly into `plugins/feedback/` (`P0` flywheel task promotion) with
-//! strictly explicit opt-in `[ui.feedback].script` outbound hook delivery.
+//! (`POST/GET /api/feedback`, `POST /api/feedback/{id}/status`), persisting human UI
+//! feedback directly into Store (and optional `[ui.feedback].channel` for `plugins/flywheel`
+//! triage) with strictly explicit opt-in `[ui.feedback].script` outbound hook delivery.
 
 use crate::api_blobs::store_blob_bytes;
+use crate::api_ops::{
+    bounded_op_outcome, resolve_client_op_id, run_reserved_op_sync, OpExecOk, ReservedOpCtx,
+    ReservedOpResult,
+};
+use crate::auth::{is_http_untrusted, resolve_http_caller};
 use crate::multistore::{extract_store_id_param, resolve_target_store};
 use crate::server::{blocking, json_ok, parse_req_json, ApiErr, AppState};
 use crate::services::{db_file_stamp, DbFileStamp};
@@ -13,17 +18,16 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use impromptu_core::config::{opt_trimmed, resolve_path};
 use impromptu_feedback::{
     decode_image_data_url, feedback_node_to_item, is_human_feedback, load_all_feedback_nodes,
-    normalize_feedback_context, promote_feedback_in_store, sanitize_attachment_inputs,
-    set_feedback_status_typed, submit_feedback_with_attachments, validate_bounded_text,
-    validate_optional_bounded_text, validate_scope_tokens, DecodedImage, FeedbackAttachmentInput,
-    FeedbackCounts, FeedbackPromoteReq, FeedbackStatus, FeedbackStatusError, FeedbackStatusReq,
-    NewFeedback, DEFAULT_FEEDBACK_LIST_LIMIT, FEEDBACK_NODE_KIND, MAX_BODY_CHARS,
-    MAX_FEEDBACK_IMAGES, MAX_FEEDBACK_LIST_LIMIT, MAX_TITLE_CHARS,
-    PLUGIN_NAME as FEEDBACK_PLUGIN_NAME,
+    normalize_feedback_context, sanitize_attachment_inputs, set_feedback_status_typed,
+    submit_feedback_with_attachments, validate_bounded_text, validate_optional_bounded_text,
+    validate_scope_tokens, DecodedImage, FeedbackAttachmentInput, FeedbackCounts, FeedbackStatus,
+    FeedbackStatusError, FeedbackStatusReq, NewFeedback, DEFAULT_FEEDBACK_LIST_LIMIT,
+    FEEDBACK_NODE_KIND, MAX_BODY_CHARS, MAX_FEEDBACK_IMAGES, MAX_FEEDBACK_LIST_LIMIT,
+    MAX_TITLE_CHARS,
 };
-use impromptu_core::config::{opt_trimmed, resolve_path};
 use impromptu_store::{
     epoch_now_ms, human_caller, CommitOp, Node, Precondition, Store, StoreEventKind,
     EVENT_TAGS_APPLIED,
@@ -112,11 +116,7 @@ fn prune_stale_feedback_dirs(base_dir: &Path, max_age: Duration) {
     };
     let now = SystemTime::now();
     for entry in entries.flatten() {
-        if !entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(FEEDBACK_TMP_DIR_PREFIX)
-        {
+        if !entry.file_name().to_string_lossy().starts_with(FEEDBACK_TMP_DIR_PREFIX) {
             continue;
         }
         let Ok(ft) = entry.file_type() else {
@@ -174,9 +174,9 @@ pub(crate) struct FeedbackReq {
     #[serde(default)]
     pub scopes: Vec<String>,
     #[serde(default)]
-    pub promote: Option<bool>,
-    #[serde(default)]
     pub store_id: Option<String>,
+    #[serde(default)]
+    pub client_op_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,6 +199,14 @@ pub(crate) async fn handle_post_feedback(
     body: Bytes,
 ) -> Result<Response, ApiErr> {
     let req: FeedbackReq = parse_req_json(&body, "feedback")?;
+    let client_op_id = resolve_client_op_id(&headers, req.client_op_id.as_deref())?;
+    if is_http_untrusted(&headers) && client_op_id.is_some() {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: untrusted_data provenance cannot reserve feedback ops".into(),
+        ));
+    }
+    let op_caller = resolve_http_caller(&headers)?;
     let sid_val = req.store_id.as_deref().map(|s| json!({ "store_id": s }));
     let sid = extract_store_id_param(&q, sid_val.as_ref())?;
     let title = validate_bounded_text("feedback title", &req.title, MAX_TITLE_CHARS)
@@ -227,6 +235,8 @@ pub(crate) async fn handle_post_feedback(
     let cfg_path = state.cfg.config_path.clone();
     let active_store_path = state.active.borrow().store_path.clone();
     let cfg_store_path = state.cfg.store_path.clone();
+    let boot_id = state.boot_id.clone();
+    let presence = Arc::clone(&state.presence);
 
     struct HookDispatchInput {
         script_raw: String,
@@ -241,21 +251,41 @@ pub(crate) async fn handle_post_feedback(
         cfg_store_path: PathBuf,
     }
 
-    // Persist to Store + promote to P0 flywheel task unconditionally FIRST inside blocking(...)
-    // so human UI feedback and screenshots are durable and queued for TaskDispatcher immediately
-    // regardless of optional external [ui.feedback].script config or latency.
-    let (
-        hook_store,
-        store_id,
-        node,
-        item,
-        attachment_items,
-        promoted_task_id,
-        task_created,
-        hook_configured,
-        hook_status,
-        hook_dispatch,
-    ) = blocking(move || {
+    // Persist feedback to Store + finalize `client_op_id` FIRST inside blocking(...) before
+    // spawning any optional external [ui.feedback].script hook so retries never duplicate
+    // feedback nodes, wakes, or hook invocations.
+    let op_res = blocking(move || {
+        let req_hash = client_op_id.as_ref().map(|_| {
+            use sha2::{Digest, Sha256};
+            let img_hashes: Vec<Value> = decoded_images
+                .iter()
+                .map(|img| {
+                    json!({
+                        "filename": &img.filename,
+                        "mime_type": &img.mime_type,
+                        "sha256": hex::encode(Sha256::digest(&img.bytes)),
+                    })
+                })
+                .collect();
+            impromptu_store::sha256_hex_json(&json!({
+                "op": "feedback.submit",
+                "store_id": &target.store_id,
+                "title": &title,
+                "body": &body_trimmed,
+                "scopes": &scopes,
+                "context": &context_val,
+                "images": img_hashes,
+            }))
+        });
+        let ctx = ReservedOpCtx {
+            store: &target.store,
+            store_id: &target.store_id,
+            caller: &op_caller,
+            boot_id: &boot_id,
+            presence: &presence,
+            client_op: client_op_id.as_deref().zip(req_hash.as_deref()),
+        };
+        run_reserved_op_sync(&ctx, || {
         let (channel_opt, script_opt, fb_args, fb_timeout, config_err) =
             match load_ui_feedback_config(cfg_path.as_deref()) {
                 Ok((_, fb_cfg)) => {
@@ -270,13 +300,9 @@ pub(crate) async fn handle_post_feedback(
                         None,
                     )
                 }
-                Err(e) => (
-                    None,
-                    None,
-                    Vec::new(),
-                    Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-                    Some(e),
-                ),
+                Err(e) => {
+                    (None, None, Vec::new(), Duration::from_secs(DEFAULT_TIMEOUT_SECS), Some(e))
+                }
             };
 
         let mut att_inputs: Vec<FeedbackAttachmentInput> = Vec::with_capacity(decoded_images.len());
@@ -376,7 +402,7 @@ pub(crate) async fn handle_post_feedback(
         });
         let attachments =
             sanitize_attachment_inputs(&target.store_id, &att_inputs).map_err(ApiErr::bad)?;
-        let submitted = submit_feedback_with_attachments(
+        let item = submit_feedback_with_attachments(
             &target.store,
             &caller,
             &target.store_id,
@@ -393,9 +419,9 @@ pub(crate) async fn handle_post_feedback(
         )
         .map_err(ApiErr::bad)?;
 
-        let submitted_node = target
+        let node = target
             .store
-            .node_get(&submitted.id)
+            .node_get(&item.id)
             .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
             .ok_or_else(|| {
                 ApiErr(
@@ -403,47 +429,6 @@ pub(crate) async fn handle_post_feedback(
                     "feedback node missing after commit".to_string(),
                 )
             })?;
-        let feedback_plugin_disabled = crate::plugins::disabled_plugin_names_or_warn(
-            &target.store,
-            cfg_path.as_deref(),
-        )
-        .contains(FEEDBACK_PLUGIN_NAME);
-        // Channel-posted feedback stays `status:open` for lead triage via its `human_post` wake
-        // unless the caller explicitly requests `promote = true`.
-        let should_promote = !feedback_plugin_disabled
-            && match req.promote {
-                Some(explicit) => explicit,
-                None => eff_channel.is_none() && is_human_feedback(&submitted_node),
-            };
-        let (item, node, promoted_task_id, task_created) = if should_promote {
-            let promoted = promote_feedback_in_store(
-                &target.store,
-                &caller,
-                &target.store_id,
-                &FeedbackPromoteReq {
-                    id: submitted.id.clone(),
-                    priority: None,
-                    scopes: scopes.clone(),
-                    acceptance: Vec::new(),
-                    store_id: Some(target.store_id.clone()),
-                },
-                &[],
-            )
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            let node = target
-                .store
-                .node_get(&promoted.feedback.id)
-                .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
-                .ok_or_else(|| {
-                    ApiErr(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "feedback node missing after promote".to_string(),
-                    )
-                })?;
-            (promoted.feedback, node, Some(promoted.task_id), promoted.created)
-        } else {
-            (submitted, submitted_node, None, false)
-        };
 
         let hook_dispatch = pending_script.map(|script_raw| HookDispatchInput {
             script_raw,
@@ -462,24 +447,55 @@ pub(crate) async fn handle_post_feedback(
         let item_val = serde_json::to_value(&item).map_err(|e| {
             ApiErr(StatusCode::INTERNAL_SERVER_ERROR, format!("serialize feedback item: {e}"))
         })?;
-        Ok::<_, ApiErr>((
-            target.store,
-            target.store_id,
-            node,
-            item_val,
-            attachment_items,
-            promoted_task_id,
-            task_created,
-            hook_configured,
-            hook_status,
-            hook_dispatch,
-        ))
+        let attachment_count = attachment_items.as_array().map_or(0, Vec::len);
+        let hook_queued = hook_dispatch.is_some();
+        let node_id = node.id.clone();
+        let hook_status_str = hook_status.as_str();
+        let resp_body = json!({
+            "ok": true,
+            "id": &node_id,
+            "store_id": &target.store_id,
+            "node": node,
+            "item": item_val,
+            "attachments": attachment_count,
+            "attachment_items": &attachment_items,
+            "persisted": true,
+            "hook_configured": hook_configured,
+            "hook_queued": hook_queued,
+            "hook_executed": false,
+            "hook_status": hook_status_str,
+        });
+        let stored_outcome = bounded_op_outcome(&resp_body, || {
+            json!({
+                "ok": true,
+                "id": &node_id,
+                "store_id": &target.store_id,
+                "attachments": attachment_count,
+                "attachment_items": &attachment_items,
+                "persisted": true,
+                "hook_configured": hook_configured,
+                "hook_queued": hook_queued,
+                "hook_executed": false,
+                "hook_status": hook_status_str,
+                "truncated": true,
+            })
+        });
+        Ok(OpExecOk {
+            status: StatusCode::OK,
+            body: resp_body,
+            stored_outcome,
+            seq: target.store.head_seq().ok(),
+            extra: hook_dispatch.map(|d| (target.store.clone(), node_id, d)),
+        })
+        })
     })
     .await?;
 
-    let hook_queued = hook_dispatch.is_some();
-    if let Some(dispatch) = hook_dispatch {
-        let node_id = node.id.clone();
+    let (resp_status, resp_body, pending_hook) = match op_res {
+        ReservedOpResult::Executed { status, body, extra } => (status, body, extra),
+        ReservedOpResult::Replayed { status, body } => return Ok(json_ok(status, body)),
+    };
+    if let Some((hook_store, node_id, dispatch)) = pending_hook {
         tokio::spawn(async move {
             let staged = blocking(move || {
                 let script_path = resolve_path(&dispatch.script_raw)
@@ -621,10 +637,7 @@ pub(crate) async fn handle_post_feedback(
                         }
                     }
                 }
-                Err(ApiErr(
-                    StatusCode::CONFLICT,
-                    format!("CAS retries exhausted: {last_err}"),
-                ))
+                Err(ApiErr(StatusCode::CONFLICT, format!("CAS retries exhausted: {last_err}")))
             })
             .await
             {
@@ -633,26 +646,7 @@ pub(crate) async fn handle_post_feedback(
         });
     }
 
-    let attachment_count = attachment_items.as_array().map_or(0, Vec::len);
-    Ok(json_ok(
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "id": node.id,
-            "store_id": store_id,
-            "node": node,
-            "item": item,
-            "promoted_task_id": promoted_task_id,
-            "task_created": task_created,
-            "attachments": attachment_count,
-            "attachment_items": attachment_items,
-            "persisted": true,
-            "hook_configured": hook_configured,
-            "hook_queued": hook_queued,
-            "hook_executed": false,
-            "hook_status": hook_status.as_str(),
-        }),
-    ))
+    Ok(json_ok(resp_status, resp_body))
 }
 
 const MAX_FEEDBACK_CACHE_STORES: usize = 32;
@@ -783,11 +777,8 @@ impl FeedbackStoreEntry {
         query_text: Option<&str>,
         limit: usize,
     ) -> Result<Bytes, ApiErr> {
-        let key = FeedbackResponseKey {
-            status: status_filter,
-            q: query_text.map(str::to_string),
-            limit,
-        };
+        let key =
+            FeedbackResponseKey { status: status_filter, q: query_text.map(str::to_string), limit };
         if let Some((used_at, cached)) = self.response_cache.get_mut(&key) {
             *used_at = Instant::now();
             return Ok(cached.clone());
@@ -817,17 +808,15 @@ impl FeedbackStoreEntry {
             "items": items,
             "counts": self.counts,
         });
-        let raw = serde_json::to_vec(&payload)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, format!("serialize feedback: {e}")))?;
+        let raw = serde_json::to_vec(&payload).map_err(|e| {
+            ApiErr(StatusCode::INTERNAL_SERVER_ERROR, format!("serialize feedback: {e}"))
+        })?;
         let bytes = Bytes::from(raw);
         if self.response_cache.len() >= MAX_FEEDBACK_RESPONSE_ENTRIES
             && !self.response_cache.contains_key(&key)
         {
-            if let Some(oldest) = self
-                .response_cache
-                .iter()
-                .min_by_key(|(_, (ts, _))| *ts)
-                .map(|(k, _)| k.clone())
+            if let Some(oldest) =
+                self.response_cache.iter().min_by_key(|(_, (ts, _))| *ts).map(|(k, _)| k.clone())
             {
                 self.response_cache.remove(&oldest);
             }
@@ -976,10 +965,7 @@ fn sync_feedback_entry_incremental(
         mutated |= entry.remove(&id);
     }
     for id in dirty_ids {
-        match store
-            .node_get(&id)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        {
+        match store.node_get(&id).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))? {
             Some(n) if !n.deleted && n.has_tag(FEEDBACK_NODE_KIND) => {
                 entry.upsert(store_id, &n);
                 mutated = true;
@@ -1008,8 +994,7 @@ fn build_fresh_feedback_entry(
         let stamp_before = db_file_stamp(store_path);
         let nodes = load_all_feedback_nodes(store)
             .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let mut entry =
-            FeedbackStoreEntry::from_nodes(seq_before, stamp_before, store_id, &nodes);
+        let mut entry = FeedbackStoreEntry::from_nodes(seq_before, stamp_before, store_id, &nodes);
         let seq_after =
             store.head_seq().map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let stamp_after = db_file_stamp(store_path);
@@ -1054,10 +1039,12 @@ fn get_feedback_response_bytes(
     if needs_rebuild {
         *guard = Some(build_fresh_feedback_entry(store_id, store_path, store)?);
     }
-    guard
-        .as_mut()
-        .expect("feedback cache entry initialized")
-        .render_response_bytes(store_id, status_filter, query_text, limit)
+    guard.as_mut().expect("feedback cache entry initialized").render_response_bytes(
+        store_id,
+        status_filter,
+        query_text,
+        limit,
+    )
 }
 
 pub(crate) async fn handle_get_feedback(
@@ -1069,10 +1056,7 @@ pub(crate) async fn handle_get_feedback(
         None | Some("") | Some("all") => None,
         Some(raw) => Some(FeedbackStatus::parse(raw).map_err(ApiErr::bad)?),
     };
-    let query_text = q
-        .get("q")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+    let query_text = q.get("q").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     let limit = q
         .get("limit")
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1232,16 +1216,10 @@ mod tests {
         store.commit_as(&caller, &[], &ops).unwrap();
 
         let boot_id = format!("unit-boot-{}", epoch_now_ms());
-        let raw = get_feedback_response_bytes(
-            &boot_id,
-            "default",
-            &db,
-            &store,
-            None,
-            None,
-            200,
-        )
-        .unwrap_or_else(|ApiErr(st, msg)| panic!("get_feedback_response_bytes failed ({st}): {msg}"));
+        let raw = get_feedback_response_bytes(&boot_id, "default", &db, &store, None, None, 200)
+            .unwrap_or_else(|ApiErr(st, msg)| {
+                panic!("get_feedback_response_bytes failed ({st}): {msg}")
+            });
         let v: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(v["counts"]["total"], json!(520));
         assert_eq!(v["counts"]["resolved"], json!(104));
@@ -1281,10 +1259,7 @@ mod tests {
                             "created_ms": 1_700_000_000_519i64,
                         }),
                     },
-                    CommitOp::DeleteNode {
-                        id: "fb-0518".into(),
-                        actor: caller.principal.clone(),
-                    },
+                    CommitOp::DeleteNode { id: "fb-0518".into(), actor: caller.principal.clone() },
                 ],
             )
             .unwrap();
@@ -1298,7 +1273,9 @@ mod tests {
             Some("triaged needle"),
             50,
         )
-        .unwrap_or_else(|ApiErr(st, msg)| panic!("get_feedback_response_bytes failed ({st}): {msg}"));
+        .unwrap_or_else(|ApiErr(st, msg)| {
+            panic!("get_feedback_response_bytes failed ({st}): {msg}")
+        });
         let v2: Value = serde_json::from_slice(&raw2).unwrap();
         assert_eq!(v2["counts"]["total"], json!(519));
         assert_eq!(v2["counts"]["triaged"], json!(1));

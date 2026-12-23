@@ -2323,13 +2323,22 @@ impl DesiredPluginSource for UiDesiredPluginSource {
             .into_iter()
             .filter(|r| {
                 // Host-managed builtin tools live in the agent runtime, except `tape` (`traces.db`
-                // query RPCs), `models` (interactive `models.refresh`), and any launchable builtin
+                // query RPCs), `models` (interactive `models.refresh`), `flywheel` (interactive
+                // `/api/flywheel/health/run` RPCs and widget actions), and any launchable builtin
                 // that declaratively exposes `[[ui.attachment_sources]]` RPCs for the omnibox.
                 let ui_hosted_builtin = r.name == "tape"
                     || (r.name == "models"
                         && (impromptu_core::plugin::lookup_builtin_plugin("models").is_some()
                             || impromptu_core::plugin::resolve_bare_plugin_exe("impromptu-models")
                                 .is_some()))
+                    || (r.name == "flywheel"
+                        && (impromptu_core::plugin::lookup_builtin_plugin("flywheel").is_some()
+                            || impromptu_core::plugin::resolve_bare_plugin_exe("impromptu-flywheel")
+                                .is_some()
+                            || crate::api_attachments::is_builtin_plugin_launchable(
+                                &r.record,
+                                self.cfg_path.as_deref(),
+                            )))
                     || (crate::api_attachments::plugin_record_declares_attachment_sources(&r.record)
                         && crate::api_attachments::is_builtin_plugin_launchable(
                             &r.record,

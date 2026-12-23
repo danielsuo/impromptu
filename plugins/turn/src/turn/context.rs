@@ -27,6 +27,12 @@ pub struct TrustedConfig(pub Arc<BTreeMap<String, Value>>);
 #[derive(Debug, Clone, Default)]
 pub struct SystemPrompt(pub String);
 
+/// Pinned wire `tool_specs` preserved across `app.start` / `turn.start` / `apply_tool_policy_now`
+/// on warm prefix-forked contexts so call-time authorization enforces restrictions without
+/// invalidating the parent's KV-cache tool schema prefix.
+#[derive(Debug, Clone, Default)]
+pub struct PinnedWireToolSpecs(pub Arc<Vec<Value>>);
+
 /// Trims any trailing unanswered (or partially answered) assistant tool-call turn from a forked
 /// message slice in place via copy-on-write, preserving all completed prior turns and tool results
 /// while guaranteeing the child never starts a step with a dangling `ToolCall`.
@@ -76,9 +82,11 @@ impl ForkHook for TurnForkHook {
         }
         if let Some(st) = parent.extensions.get::<TurnState>() {
             let mut next = (*st).clone();
+            next.preserve_wire_tool_specs = false;
             trim_trailing_unanswered_tool_calls(&mut next.messages);
             child.extensions.insert(next);
         }
+        let _ = child.extensions.remove::<PinnedWireToolSpecs>();
         if let Some(slot) = forked_slot {
             child.extensions.insert(slot);
         } else if let Some(slot) = parent.extensions.get::<crate::plugin::ActiveModelSlot>() {
@@ -329,6 +337,8 @@ pub trait ContextTurnExt {
     fn turn_state_arc(&self) -> Arc<TurnState>;
     fn set_turn_state(&mut self, state: TurnState) -> &mut Self;
     fn update_turn_state(&mut self, f: impl FnOnce(&mut TurnState)) -> &mut Self;
+    fn pin_wire_tool_specs(&mut self, specs: Vec<Value>) -> &mut Self;
+    fn pinned_wire_tool_specs(&self) -> Option<Arc<Vec<Value>>>;
     fn light_snapshot(&self, stop: &CancellationToken) -> Arc<Context>;
     fn plugin_state_get(&self, key: &str) -> Option<Value>;
     fn plugin_state_insert(&mut self, key: impl Into<String>, value: Value) -> &mut Self;
@@ -585,6 +595,18 @@ impl ContextTurnExt for Context {
         let mut st = self.turn_state();
         f(&mut st);
         self.set_turn_state(st)
+    }
+
+    fn pin_wire_tool_specs(&mut self, specs: Vec<Value>) -> &mut Self {
+        self.extensions.insert(PinnedWireToolSpecs(Arc::new(specs.clone())));
+        self.update_turn_state(|st| {
+            st.tool_specs = specs;
+            st.preserve_wire_tool_specs = true;
+        })
+    }
+
+    fn pinned_wire_tool_specs(&self) -> Option<Arc<Vec<Value>>> {
+        self.extensions.get::<PinnedWireToolSpecs>().map(|p| Arc::clone(&p.0))
     }
 
     fn light_snapshot(&self, stop: &CancellationToken) -> Arc<Context> {

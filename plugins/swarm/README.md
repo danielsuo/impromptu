@@ -15,8 +15,8 @@ Composable sub-agent supervision and cross-agent Store coordination plugins.
     `status:in_review` tasks, restart ledger, node watches, escalation) plus
     `TaskDispatcher` (`src/task_dispatch.rs`, opt-in bounded
     task watcher/dispatcher with `PathLocks::patterns_overlap` file-lock
-    serialization, WIP caps, `dev` sandbox spawning, `>=2` failure circuit
-    breaker, and `CanaryPromotionGate`), `TaskDag`, `ReviewGate`, `WakeRouter`,
+    serialization, WIP caps, `dev` sandbox spawning, role pools, and `>=2`
+    failure circuit breaker), `TaskDag`, `ReviewGate`, `WakeRouter`,
     `PathLocks`, `PoolCaps`, `AttentionCap`, and the `Swarm` bundle hosted
     in-process or via the out-of-process `impromptu-swarm` (`plugin.toml`,
     `scope = "store"`) binary.

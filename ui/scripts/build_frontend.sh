@@ -5,11 +5,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CHECK_ONLY=0
+NO_CHECK=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check)
       CHECK_ONLY=1
+      shift
+      ;;
+    --no-check)
+      NO_CHECK=1
       shift
       ;;
     --root)
@@ -18,14 +23,19 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: ui/scripts/build_frontend.sh [--check] [--root <DIR>]
+Usage: ui/scripts/build_frontend.sh [--check] [--no-check] [--root <DIR>]
 
 Typecheck all frontend TypeScript sources with strict tsconfig and emit or
-verify generated JavaScript artifacts under dist/.
+verify generated JavaScript artifacts under dist/. Pass --no-check to emit
+with `tsc --noCheck` when running `tsc --noEmit` in a separate parallel lane.
 
 Env overrides:
   TSC_BIN   Path to tsc executable or tsc script
   NODE_BIN  Optional Node.js binary used to execute TSC_BIN
+
+When node or tsc is still unresolved, optional downstream stack layers under
+<DIR> may provide <stack>/deploy/frontend_toolchain.sh (--root <DIR>) printing
+NODE_BIN=<path> and/or TSC_BIN=<path> lines (explicit overrides always win).
 EOF
       exit 0
       ;;
@@ -36,21 +46,218 @@ EOF
   esac
 done
 
-run_tsc() {
-  if [[ -n "${TSC_BIN:-}" ]]; then
-    if [[ -n "${NODE_BIN:-}" ]]; then
-      "${NODE_BIN}" "${TSC_BIN}" "$@"
-    else
-      "${TSC_BIN}" "$@"
+prepend_path_dir() {
+  local dir="$1"
+  [[ -n "${dir}" ]] || return 0
+  local cleaned="" entry=""
+  local -a parts=()
+  if [[ -n "${PATH:-}" ]]; then
+    IFS=':' read -r -a parts <<< "${PATH}"
+    for entry in ${parts[@]+"${parts[@]}"}; do
+      [[ -z "${entry}" || "${entry}" == "${dir}" ]] && continue
+      cleaned+="${cleaned:+:}${entry}"
+    done
+  fi
+  export PATH="${dir}${cleaned:+:${cleaned}}"
+}
+
+resolve_abs_path() {
+  local target="$1"
+  local dir
+  dir="$(cd "$(dirname -- "${target}")" 2>/dev/null && pwd)" || return 1
+  printf '%s/%s\n' "${dir%/}" "$(basename -- "${target}")"
+}
+
+is_node_script() {
+  local path="$1"
+  case "${path}" in
+    *.js|*.mjs|*.cjs) return 0 ;;
+  esac
+  local first_line=""
+  first_line="$(LC_ALL=C head -c 256 -- "${path}" 2>/dev/null | LC_ALL=C tr '\0' ' ' | LC_ALL=C head -n 1 | LC_ALL=C tr -d '\r')" || true
+  [[ "${first_line}" =~ ^#![[:space:]]*([^[:space:]]*/)?node([[:space:]]|$) ]] \
+    || [[ "${first_line}" =~ ^#![[:space:]]*([^[:space:]]*/)?env[[:space:]]+(.+[[:space:]]+)?node([[:space:]]|$) ]]
+}
+
+RESOLVED_NODE=""
+TSC_CMD=()
+STACK_NODE_BIN=""
+STACK_NODE_SRC=""
+STACK_TSC_BIN=""
+STACK_TSC_SRC=""
+
+# Discover optional downstream stack toolchain helpers without hardcoding any
+# vendor or stack directory name. Mirrors `discover_stack_dirs` in
+# plugins/services/src/contracts/arch.rs: non-hidden, non-symlink, non-OSS
+# top-level directories under ROOT containing `plugins/` or
+# `verifiers/arch_ratchet.toml` may provide `deploy/frontend_toolchain.sh`.
+# Output is strictly parsed as `NODE_BIN=<abs>` / `TSC_BIN=<abs>` (never sourced
+# or evaluated).
+discover_stack_toolchain() {
+  local need_node="$1" need_tsc="$2"
+  STACK_NODE_BIN=""
+  STACK_NODE_SRC=""
+  STACK_TSC_BIN=""
+  STACK_TSC_SRC=""
+  local sdir="" name="" helper="" rel_helper="" out="" line="" key="" val="" rc=0
+  while IFS= read -r -d '' sdir; do
+    name="${sdir##*/}"
+    case "${name}" in
+      agents|core|imp|plugins|ui|eval|specs|verifiers|scripts|docs|skills|target|node_modules)
+        continue
+        ;;
+    esac
+    [[ ! -L "${sdir}" ]] || continue
+    [[ -d "${sdir}/plugins" || -f "${sdir}/verifiers/arch_ratchet.toml" ]] || continue
+    [[ -d "${sdir}/deploy" && ! -L "${sdir}/deploy" ]] || continue
+    helper="${sdir}/deploy/frontend_toolchain.sh"
+    [[ -f "${helper}" && ! -L "${helper}" ]] || continue
+    rel_helper="${name}/deploy/frontend_toolchain.sh"
+    if [[ ! -r "${helper}" ]]; then
+      echo "  ✗ stack toolchain helper '${rel_helper}' is not readable" >&2
+      return 127
     fi
-  elif command -v tsc >/dev/null 2>&1; then
-    tsc "$@"
-  elif command -v npx >/dev/null 2>&1; then
-    npx --no-install tsc "$@"
+    rc=0
+    out="$("${BASH:-bash}" "${helper}" --root "${ROOT}")" || rc=$?
+    if [[ "${rc}" -ne 0 ]]; then
+      echo "  ✗ stack toolchain helper '${rel_helper}' failed (exit ${rc})" >&2
+      return 127
+    fi
+    if [[ -n "${out}" ]]; then
+      while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "${line}" ]] && continue
+        case "${line}" in
+          NODE_BIN=*|TSC_BIN=*)
+            key="${line%%=*}"
+            val="${line#*=}"
+            if [[ -z "${val}" || "${val}" != /* ]]; then
+              echo "  ✗ stack toolchain helper '${rel_helper}' emitted invalid ${key}='${val}' (expected absolute path)" >&2
+              return 127
+            fi
+            if [[ "${key}" == "NODE_BIN" && -z "${STACK_NODE_BIN}" ]]; then
+              STACK_NODE_BIN="${val}"
+              STACK_NODE_SRC="${rel_helper}"
+            elif [[ "${key}" == "TSC_BIN" && -z "${STACK_TSC_BIN}" ]]; then
+              STACK_TSC_BIN="${val}"
+              STACK_TSC_SRC="${rel_helper}"
+            fi
+            ;;
+          *)
+            echo "  ✗ stack toolchain helper '${rel_helper}' emitted unexpected line: ${line}" >&2
+            return 127
+            ;;
+        esac
+      done <<< "${out}"
+    fi
+    if [[ ( "${need_node}" == "0" || -n "${STACK_NODE_BIN}" ) \
+       && ( "${need_tsc}" == "0" || -n "${STACK_TSC_BIN}" ) ]]; then
+      break
+    fi
+  done < <(find "${ROOT}" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 | LC_ALL=C sort -z)
+}
+
+set_tsc_cmd() {
+  local label="$1"
+  local bin="$2"
+  shift 2
+  if is_node_script "${bin}"; then
+    if [[ -z "${RESOLVED_NODE}" ]]; then
+      echo "  ✗ Missing Node.js runtime required to run '${bin}' (set NODE_BIN to an executable node binary or add node to PATH)" >&2
+      return 127
+    fi
+    TSC_CMD=("${RESOLVED_NODE}" "${bin}" "$@")
+  elif [[ -x "${bin}" ]]; then
+    TSC_CMD=("${bin}" "$@")
   else
-    echo 'Missing TypeScript compiler (tsc in PATH or TSC_BIN)' >&2
+    echo "  ✗ ${label}='${bin}' is not executable (chmod +x it or point TSC_BIN at a tsc JS script with NODE_BIN)" >&2
     return 127
   fi
+}
+
+resolve_ts_toolchain() {
+  local node_cand="" tsc_path="" tsc_label="" need_node=0 need_tsc=0
+  if [[ -n "${NODE_BIN:-}" ]]; then
+    if [[ "${NODE_BIN}" == */* ]]; then
+      node_cand="${NODE_BIN}"
+    else
+      node_cand="$(command -v -- "${NODE_BIN}" 2>/dev/null || true)"
+    fi
+    if [[ -z "${node_cand}" || ! -f "${node_cand}" || ! -x "${node_cand}" ]]; then
+      echo "  ✗ explicit NODE_BIN='${NODE_BIN}' is missing or not executable (set NODE_BIN to an executable node binary or unset it)" >&2
+      return 127
+    fi
+    RESOLVED_NODE="$(resolve_abs_path "${node_cand}")"
+  elif node_cand="$(command -v node 2>/dev/null)" && [[ -f "${node_cand}" && -x "${node_cand}" ]]; then
+    RESOLVED_NODE="$(resolve_abs_path "${node_cand}")"
+  elif [[ -n "${TSC_BIN:-}" && "${TSC_BIN}" == */* ]]; then
+    node_cand="$(dirname -- "${TSC_BIN}")/node"
+    if [[ -f "${node_cand}" && -x "${node_cand}" ]]; then
+      RESOLVED_NODE="$(resolve_abs_path "${node_cand}")"
+    fi
+  fi
+
+  if [[ -n "${RESOLVED_NODE}" ]]; then
+    prepend_path_dir "$(dirname -- "${RESOLVED_NODE}")"
+    export NODE_BIN="${RESOLVED_NODE}"
+  fi
+
+  if [[ -n "${TSC_BIN:-}" ]]; then
+    if [[ "${TSC_BIN}" == */* ]]; then
+      tsc_path="${TSC_BIN}"
+    else
+      tsc_path="$(command -v -- "${TSC_BIN}" 2>/dev/null || true)"
+    fi
+    if [[ -z "${tsc_path}" || ! -f "${tsc_path}" ]]; then
+      echo "  ✗ explicit TSC_BIN='${TSC_BIN}' is missing or not a file (set TSC_BIN to a valid tsc executable/script or unset it)" >&2
+      return 127
+    fi
+    tsc_label="explicit TSC_BIN"
+  elif tsc_path="$(command -v tsc 2>/dev/null)" && [[ -f "${tsc_path}" ]]; then
+    tsc_label="TSC_BIN"
+  else
+    tsc_path=""
+  fi
+
+  [[ -z "${RESOLVED_NODE}" ]] && need_node=1
+  [[ -z "${tsc_path}" ]] && need_tsc=1
+  if [[ "${need_node}" == "1" || "${need_tsc}" == "1" ]]; then
+    discover_stack_toolchain "${need_node}" "${need_tsc}" || return "$?"
+    if [[ -z "${RESOLVED_NODE}" && -n "${STACK_NODE_BIN}" ]]; then
+      if [[ ! -f "${STACK_NODE_BIN}" || ! -x "${STACK_NODE_BIN}" ]]; then
+        echo "  ✗ stack toolchain helper '${STACK_NODE_SRC}' returned NODE_BIN='${STACK_NODE_BIN}' which is missing or not executable" >&2
+        return 127
+      fi
+      RESOLVED_NODE="$(resolve_abs_path "${STACK_NODE_BIN}")"
+      prepend_path_dir "$(dirname -- "${RESOLVED_NODE}")"
+      export NODE_BIN="${RESOLVED_NODE}"
+    fi
+    if [[ -z "${tsc_path}" && -n "${STACK_TSC_BIN}" ]]; then
+      if [[ ! -f "${STACK_TSC_BIN}" ]]; then
+        echo "  ✗ stack toolchain helper '${STACK_TSC_SRC}' returned TSC_BIN='${STACK_TSC_BIN}' which is missing or not a file" >&2
+        return 127
+      fi
+      tsc_path="${STACK_TSC_BIN}"
+      tsc_label="stack toolchain helper '${STACK_TSC_SRC}' TSC_BIN"
+    elif [[ -z "${tsc_path}" ]] && tsc_path="$(command -v tsc 2>/dev/null)" && [[ -f "${tsc_path}" ]]; then
+      tsc_label="TSC_BIN"
+    elif [[ -z "${tsc_label}" ]]; then
+      tsc_path=""
+    fi
+  fi
+
+  if [[ -n "${tsc_path}" ]]; then
+    set_tsc_cmd "${tsc_label}" "${tsc_path}" || return "$?"
+  elif tsc_path="$(command -v npx 2>/dev/null)" && [[ -f "${tsc_path}" ]]; then
+    set_tsc_cmd "npx" "${tsc_path}" --no-install tsc || return "$?"
+  else
+    echo '  ✗ Missing TypeScript compiler (tsc in PATH or TSC_BIN; also set NODE_BIN if node is not in PATH)' >&2
+    return 127
+  fi
+}
+
+run_tsc() {
+  "${TSC_CMD[@]}" "$@"
 }
 
 run_gen_cem() {
@@ -59,23 +266,18 @@ run_gen_cem() {
   local has_v2_css
   has_v2_css="$(find "${ROOT}/ui/components" -maxdepth 1 -type f -name '*.css' -print -quit 2>/dev/null || true)"
   [[ -n "${has_v2_css}" ]] || return 0
-  local node_cmd=""
-  if [[ -n "${NODE_BIN:-}" ]]; then
-    node_cmd="${NODE_BIN}"
-  elif command -v node >/dev/null 2>&1; then
-    node_cmd="$(command -v node)"
-  elif [[ -n "${TSC_BIN:-}" && -x "$(dirname "${TSC_BIN}")/node" ]]; then
-    node_cmd="$(dirname "${TSC_BIN}")/node"
-  else
-    echo 'Missing Node.js runtime for ui/scripts/gen_cem.ts (node in PATH or NODE_BIN)' >&2
+  if [[ -z "${RESOLVED_NODE}" ]]; then
+    echo '  ✗ Missing Node.js runtime for ui/scripts/gen_cem.ts (set NODE_BIN to an executable node binary or add node to PATH)' >&2
     return 127
   fi
   if [[ "${CHECK_ONLY}" == "1" ]]; then
-    "${node_cmd}" --experimental-strip-types --no-warnings "${gen}" --check --root "${ROOT}"
+    "${RESOLVED_NODE}" --experimental-strip-types --no-warnings "${gen}" --check --root "${ROOT}"
   else
-    "${node_cmd}" --experimental-strip-types --no-warnings "${gen}" --root "${ROOT}"
+    "${RESOLVED_NODE}" --experimental-strip-types --no-warnings "${gen}" --root "${ROOT}"
   fi
 }
+
+resolve_ts_toolchain || exit "$?"
 
 TMP_OUT="$(mktemp -d)"
 trap 'rm -rf "${TMP_OUT}"' EXIT
@@ -89,7 +291,11 @@ launch_tsc() {
   local label="$1"
   shift
   local log_file="${TMP_OUT}/tsc_${label}.log"
-  run_tsc "$@" >"${log_file}" 2>&1 &
+  if [[ "${NO_CHECK}" == "1" ]]; then
+    run_tsc "$@" --noCheck >"${log_file}" 2>&1 &
+  else
+    run_tsc "$@" >"${log_file}" 2>&1 &
+  fi
   TSC_PIDS+=("$!")
   TSC_LOGS+=("${log_file}")
   TSC_LABELS+=("${label}")
@@ -104,6 +310,9 @@ if [[ -f "${ROOT}/ui/core/tsconfig.sw.json" && -f "${ROOT}/ui/core/sw.ts" ]]; th
 fi
 if [[ -f "${ROOT}/ui/gallery/tsconfig.json" ]]; then
   launch_tsc "gallery" -p "${ROOT}/ui/gallery/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/gallery" --rootDir "${ROOT}/ui"
+fi
+if [[ -f "${ROOT}/ui/shell/tsconfig.json" && -f "${ROOT}/ui/shell/shell_boot.ts" ]]; then
+  launch_tsc "shell_boot" -p "${ROOT}/ui/shell/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/shell_boot" --rootDir "${ROOT}/ui/shell"
 fi
 if [[ -d "${ROOT}/plugins" ]]; then
   while IFS= read -r -d '' ptsconfig; do
@@ -319,8 +528,9 @@ check_stale_dist_dir() {
 
 pack_v2_assets() {
   [[ -f "${ROOT}/ui/theme/tokens.css" ]] || return 0
-  PYTHONDONTWRITEBYTECODE=1 python3 - "${ROOT}" "${CHECK_ONLY}" <<'PY'
+  PYTHONDONTWRITEBYTECODE=1 python3 - "${ROOT}" "${CHECK_ONLY}" "${TMP_OUT}" <<'PY'
 import ast
+import base64
 import gzip
 import hashlib
 import heapq
@@ -862,14 +1072,28 @@ if not theme_js_file.is_file():
     raise SystemExit("  ✗ Missing compiled ui/theme/dist/theme.js")
 theme_bootstrap = extract_theme_bootstrap(theme_js_file)
 
+# Standalone static-shell loader for GET /shell.html (specs/offline.md §4.1), compiled from ui/shell/shell_boot.ts.
+# Kept outside ui/core/ and ui/dist/boot.js so critical-boot and @imp/core budgets stay tight.
+shell_boot_compiled = pathlib.Path(sys.argv[3]) / "shell_boot" / "shell_boot.js"
+if not shell_boot_compiled.is_file():
+    raise SystemExit("  ✗ Missing compiled ui/shell/shell_boot.ts output")
+shell_boot_js = (
+    "// Code generated by tsc from ui/shell/shell_boot.ts. DO NOT EDIT.\n"
+    "// @generated\n"
+    + minify_js(shell_boot_compiled.read_text(encoding="utf-8")).strip()
+    + "\n"
+).encode("utf-8")
+
 assets: dict[str, dict[str, object]] = {
     "ui/boot.css": manifest_entry(boot_css, "text/css; charset=utf-8"),
     "ui/boot.js": manifest_entry(boot_js, "text/javascript; charset=utf-8"),
+    "ui/shell_boot.js": manifest_entry(shell_boot_js, "text/javascript; charset=utf-8"),
     "ui/theme.css": manifest_entry(theme_css, "text/css; charset=utf-8"),
 }
 embed_sources: dict[str, str] = {
     "ui/boot.css": "boot.css",
     "ui/boot.js": "boot.js",
+    "ui/shell_boot.js": "shell_boot.js",
     "ui/theme.css": "theme.css",
 }
 for mid, p in sorted(theme_mods.items()):
@@ -885,8 +1109,6 @@ for css_p in sorted((ui_dir / "theme" / "themes").glob("*.css")):
     assets[key] = manifest_entry(css_p.read_bytes(), "text/css; charset=utf-8")
     embed_sources[key] = f"../{css_p.relative_to(ui_dir).as_posix()}"
 for mid, p in sorted(core_mods.items()):
-    if mid == "core/sw.js":
-        continue
     key = f"ui/{mid}"
     assets[key] = manifest_entry(p.read_bytes(), "text/javascript; charset=utf-8")
     embed_sources[key] = f"../{p.relative_to(ui_dir).as_posix()}"
@@ -946,11 +1168,58 @@ for key in sorted(embed_sources):
 embed_lines.append("]")
 embedded_assets_bytes = ("\n".join(embed_lines) + "\n").encode("utf-8")
 
+def csp_sha256(src: str) -> str:
+    return "'sha256-" + base64.b64encode(hashlib.sha256(src.encode("utf-8")).digest()).decode("ascii") + "'"
+
+static_importmap = json.dumps(
+    {
+        "imports": {
+            "@imp/theme": f"./assets/{manifest_hash}/ui/theme/index.js",
+            "@imp/core/": f"./assets/{manifest_hash}/ui/core/",
+            "@imp/components/": f"./assets/{manifest_hash}/ui/components/",
+        }
+    },
+    separators=(",", ":"),
+)
+static_csp = (
+    f"default-src 'self'; script-src 'self' {csp_sha256(theme_bootstrap)} {csp_sha256(static_importmap)}; "
+    "style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; "
+    "worker-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
+)
+shell_html_bytes = (
+    "<!doctype html>\n"
+    '<html lang="en" data-theme="terminal-one-dark" data-scheme="dark">\n'
+    "<head>\n"
+    '  <meta charset="utf-8">\n'
+    '  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">\n'
+    f'  <meta http-equiv="Content-Security-Policy" content="{static_csp}">\n'
+    '  <meta name="color-scheme" content="dark">\n'
+    '  <meta name="theme-color" content="#282c34">\n'
+    f'  <meta name="imp-asset-manifest" content="{manifest_hash}">\n'
+    f'  <meta name="imp-ui-build-id" content="{manifest_hash}">\n'
+    '  <meta name="imp-instance-id" content="">\n'
+    '  <meta name="imp-base-path" content="">\n'
+    '  <meta name="imp-static-shell" content="1">\n'
+    "  <title>Impromptu</title>\n"
+    f"  <script>{theme_bootstrap}</script>\n"
+    f'  <script type="importmap">{static_importmap}</script>\n'
+    f'  <link rel="stylesheet" href="./assets/{manifest_hash}/ui/bundle.css" data-imp-ui-bundle="1">\n'
+    '  <link rel="manifest" href="./manifest.webmanifest" crossorigin="use-credentials">\n'
+    "</head>\n"
+    "<body>\n"
+    '  <div id="imp-root" data-imp-shell="mvp"></div>\n'
+    f'  <script type="module" src="./assets/{manifest_hash}/ui/shell_boot.js"></script>\n'
+    "</body>\n"
+    "</html>\n"
+).encode("utf-8")
+
 expected_outputs: dict[str, bytes] = {
     "asset_manifest.json": manifest_bytes,
     "boot.css": boot_css,
     "boot.js": boot_js,
     "embedded_assets.in": embedded_assets_bytes,
+    "shell.html": shell_html_bytes,
+    "shell_boot.js": shell_boot_js,
     "theme.css": theme_css,
 }
 

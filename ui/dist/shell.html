@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en" data-theme="terminal-one-dark" data-scheme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-yUeRd0aoLh/+D6HQY6TPxe6+KZP0L47nI0QEXW0K++g=' 'sha256-pQWZSOZPTy3rm0UQKHOuYXqnTkSbAxCJ9eQ+aSRMQxQ='; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#282c34">
+  <meta name="imp-asset-manifest" content="66dbcafde4646b6b">
+  <meta name="imp-ui-build-id" content="66dbcafde4646b6b">
+  <meta name="imp-instance-id" content="">
+  <meta name="imp-base-path" content="">
+  <meta name="imp-static-shell" content="1">
+  <title>Impromptu</title>
+  <script>(()=>{try{const r=document.documentElement;let s=null;try{s=localStorage.getItem("imp:theme");}catch{}
+const t=s?s.trim():'',d=!t?{}:t==='light'||t==='dark'?{theme:'default',scheme:t}:JSON.parse(t);if(!d||typeof d!=='object')return;
+const id=typeof d.theme==='string'?d.theme:d.id,domTh=r.getAttribute('data-theme');if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);else if(!t&&!domTh)r.setAttribute('data-theme','terminal-one-dark');
+const sc=d.scheme??d.colorScheme,domSc=r.getAttribute('data-scheme');if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}else if(t){r.removeAttribute('data-scheme');r.style.colorScheme='light dark';}else if(domSc==='light'||domSc==='dark'){r.style.colorScheme=domSc;}else if(!domTh){r.setAttribute('data-scheme','dark');r.style.colorScheme='dark';}
+if(d.contrast==='more'||d.contrast==='normal')r.setAttribute('data-contrast',d.contrast);
+const cl=(v,a,b)=>Math.round(Math.min(b,Math.max(a,v))*1e3)/1e3;
+if(typeof d.density==='number'&&Number.isFinite(d.density))r.style.setProperty('--imp-density',String(cl(d.density,0.8,1.25)));
+if(typeof d.textScale==='number'&&Number.isFinite(d.textScale))r.style.setProperty('--imp-text-scale',String(cl(d.textScale,0.85,2)));
+const m=typeof d.motionScale==='number'&&Number.isFinite(d.motionScale)?cl(d.motionScale,0,10):d.reducedMotion===true?0:d.reducedMotion===false?1:null;
+if(m!==null){r.setAttribute('data-motion',m===0?'reduce':'full');r.style.setProperty('--imp-motion-scale',String(m));}
+const b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110'],'terminal-one-dark':['#f3f4f6','#282c34']},k=r.getAttribute('data-theme')||'terminal-one-dark',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name="theme-color"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name="color-scheme"]'),ml=document.querySelector('link[rel="manifest"]');if(cm)cm.setAttribute('content',cs);if(ml)ml.setAttribute('href','/manifest.webmanifest?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';
+}catch{}})();</script>
+  <script type="importmap">{"imports":{"@imp/theme":"./assets/66dbcafde4646b6b/ui/theme/index.js","@imp/core/":"./assets/66dbcafde4646b6b/ui/core/","@imp/components/":"./assets/66dbcafde4646b6b/ui/components/"}}</script>
+  <link rel="stylesheet" href="./assets/66dbcafde4646b6b/ui/bundle.css" data-imp-ui-bundle="1">
+  <link rel="manifest" href="./manifest.webmanifest" crossorigin="use-credentials">
+</head>
+<body>
+  <div id="imp-root" data-imp-shell="mvp"></div>
+  <script type="module" src="./assets/66dbcafde4646b6b/ui/shell_boot.js"></script>
+</body>
+</html>

@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Self-contained verifier for out-of-process Rust plugin `{{NAME}}`.
+# Run from the plugin dir (`./verifiers/verify.sh`) or any working directory.
+# Exits 0 iff manifest/boundary, build, clippy (-D warnings), and tests pass.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PLUGIN_NAME="{{NAME}}"
+CRATE="{{CRATE_NAME}}"
+BIN_NAME="{{BIN_NAME}}"
+
+TARGET_DIR="${CARGO_TARGET_DIR:-${PLUGIN_DIR}/target}"
+mkdir -p "${TARGET_DIR}"
+TARGET_DIR="$(cd "${TARGET_DIR}" && pwd)"
+
+# 1. Manifest, test presence, and boundary checks.
+[[ -f "${PLUGIN_DIR}/plugin.toml" ]] || { echo "error: missing plugin.toml" >&2; exit 1; }
+[[ -f "${PLUGIN_DIR}/Cargo.toml" ]] || { echo "error: missing Cargo.toml" >&2; exit 1; }
+compgen -G "${PLUGIN_DIR}/tests/*.rs" >/dev/null || {
+  echo "error: ${PLUGIN_DIR}/tests/ must contain behavioral Rust tests" >&2
+  exit 1
+}
+
+python3 - "${PLUGIN_DIR}" "${PLUGIN_NAME}" "${CRATE}" <<'PY'
+import pathlib, re, sys, tomllib
+
+plugin_dir = pathlib.Path(sys.argv[1])
+expected_name, expected_crate = sys.argv[2], sys.argv[3]
+with (plugin_dir / "plugin.toml").open("rb") as fh:
+    manifest = tomllib.load(fh)
+with (plugin_dir / "Cargo.toml").open("rb") as fh:
+    cargo = tomllib.load(fh)
+
+errors: list[str] = []
+if manifest.get("name") != expected_name:
+    errors.append(f"plugin.toml name {manifest.get('name')!r} != {expected_name!r}")
+if manifest.get("rpc_version") != 1:
+    errors.append(f"plugin.toml rpc_version must be 1 (got {manifest.get('rpc_version')!r})")
+if manifest.get("handshake") is not True:
+    errors.append("plugin.toml must set handshake = true")
+caps = manifest.get("capabilities")
+if not isinstance(caps, dict):
+    errors.append("plugin.toml must declare [capabilities]")
+elif "*" in [str(x).strip() for x in caps.get("emit_allow", [])]:
+    errors.append('plugin.toml wildcard emit_allow = ["*"] is forbidden')
+for tool in manifest.get("tools", []):
+    if tool.get("door") not in {"read", "two_way", "one_way"}:
+        errors.append(f"tool {tool.get('name')!r} missing explicit door")
+if cargo.get("package", {}).get("name") != expected_crate:
+    errors.append(f"Cargo.toml package.name must be {expected_crate!r}")
+if cargo.get("features", {}).get("default") != []:
+    errors.append("Cargo.toml must declare [features] default = []")
+if not any(
+    re.search(r"#\[(?:[\w:]+::)?test\b", path.read_text(encoding="utf-8"))
+    for path in sorted((plugin_dir / "tests").glob("*.rs"))
+):
+    errors.append("tests/*.rs must define at least one #[test] function")
+
+if errors:
+    for err in errors:
+        print(f"error: {err}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+# 2. Build, clippy (-D warnings), and behavioral stdio tests.
+MANIFEST_PATH="${PLUGIN_DIR}/Cargo.toml"
+cargo build --manifest-path "${MANIFEST_PATH}" --target-dir "${TARGET_DIR}"
+cargo clippy --no-deps --manifest-path "${MANIFEST_PATH}" --all-targets \
+  --target-dir "${TARGET_DIR}" -- -D warnings
+cargo test --manifest-path "${MANIFEST_PATH}" --target-dir "${TARGET_DIR}"
+
+if [[ -f "${PLUGIN_DIR}/ui/tsconfig.json" ]]; then
+  TSC_CMD="${TSC_BIN:-$(command -v tsc || true)}"
+  if [[ -n "${TSC_CMD}" ]]; then
+    "${TSC_CMD}" -p "${PLUGIN_DIR}/ui/tsconfig.json" --noEmit
+  elif [[ "${REQUIRE_TSC:-0}" == "1" ]]; then
+    echo "error: REQUIRE_TSC=1 but tsc not found (set TSC_BIN or PATH)" >&2
+    exit 1
+  fi
+fi
+
+# 3. Host contract & compatibility checks (live when manifest cmd is built).
+IMP_CMD="${IMP_BIN:-$(command -v imp || true)}"
+if [[ -n "${IMP_CMD}" ]]; then
+  LIVE_ARGS=()
+  if [[ "${TARGET_DIR}" == "${PLUGIN_DIR}/target" && -x "${TARGET_DIR}/debug/${BIN_NAME}" ]]; then
+    LIVE_ARGS=(--live)
+  fi
+  "${IMP_CMD}" plugin check "${PLUGIN_DIR}" --strict ${LIVE_ARGS[@]+"${LIVE_ARGS[@]}"}
+  "${IMP_CMD}" plugin compat "${PLUGIN_DIR}" ${LIVE_ARGS[@]+"${LIVE_ARGS[@]}"}
+  if [[ -d "${PLUGIN_DIR}/ui/dist" ]]; then
+    "${IMP_CMD}" ui check "${PLUGIN_DIR}" --strict
+  fi
+elif [[ "${REQUIRE_IMP:-0}" == "1" ]]; then
+  echo "error: REQUIRE_IMP=1 but imp not found (set IMP_BIN or PATH)" >&2
+  exit 1
+fi
+
+echo "ok: ${PLUGIN_NAME} verified"

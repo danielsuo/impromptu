@@ -1,0 +1,292 @@
+name = "github"
+version = "0.1.0"
+rpc_version = 1
+description = "OSS GitHub Issues sync, idempotent comment/issue updates, commit lookup, author trust provenance, and public-safe outbound leak guards."
+default_enabled = false
+cmd = ["impromptu-github"]
+handshake = true
+handshake_timeout_ms = 5000
+emits = [
+    "github.issue.synced",
+    "github.comment.synced",
+    "github.rate_limited",
+]
+lifecycle_emits = [
+    "github.issue.synced",
+    "github.comment.synced",
+    "github.rate_limited",
+]
+
+[[sources]]
+name = "github_poll"
+description = "Background incremental GitHub REST polling into Store."
+
+[capabilities]
+allow = ["tools", "events.emit"]
+emit_allow = [
+    "github.issue.synced",
+    "github.comment.synced",
+    "github.rate_limited",
+]
+allow_in_subagent = true
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.github"
+"x-category" = "plugins"
+"x-title" = "GitHub"
+"x-description" = "GitHub Issues sync, outbound comment/issue tools, trust provenance, and public-safe leak guards."
+
+[config_schema.properties]
+api_base = { type = "string", minLength = 1, default = "https://api.github.com", title = "API base URL", description = "GitHub REST API base URL (override for GitHub Enterprise or mock servers).", "x-reload" = "restart" }
+poll_interval_secs = { type = "integer", minimum = 1, maximum = 86400, default = 60, title = "Poll interval (seconds)", description = "Background polling cadence in seconds when repositories are configured.", "x-reload" = "restart" }
+token_env = { type = "string", minLength = 1, default = "GITHUB_TOKEN", title = "Token env var", description = "Environment variable name providing the GitHub API token.", "x-reload" = "restart" }
+token_file = { type = ["string", "null"], minLength = 1, title = "Token file path", description = "Optional path to a 0600-permission file containing the GitHub API token.", "x-reload" = "restart" }
+allow_unauthenticated_read = { type = "boolean", default = false, title = "Allow unauthenticated reads", description = "Permit read-only polling and queries without a token (writes always fail closed).", "x-reload" = "hot" }
+public_safe = { type = "boolean", default = true, title = "Public-safe outbound guard", description = "Reject outbound comments/updates containing secrets, internal domains, or internal references.", "x-reload" = "hot" }
+trusted_authors = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Trusted authors", description = "GitHub logins tagged trusted:true on inbound issues and comments.", "x-reload" = "hot" }
+trust_collaborators = { type = "boolean", default = false, title = "Trust collaborators", description = "Treat OWNER, MEMBER, and COLLABORATOR author associations as trusted.", "x-reload" = "hot" }
+labels = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Label filters", description = "Default issue label filters applied when polling.", "x-reload" = "hot" }
+allowed_issue_labels = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed issue create labels", description = "Optional allowlist of labels permitted on github_issue_create (empty permits any public_safe label).", "x-reload" = "hot" }
+state = { type = "string", enum = ["open", "closed", "all"], default = "open", title = "Issue state filter", description = "Default issue state filter when polling (open, closed, or all).", "x-reload" = "hot" }
+include_pull_requests = { type = "boolean", default = false, title = "Include pull requests", description = "Include pull_request items returned by the GitHub issues endpoint.", "x-reload" = "hot" }
+bot_login = { type = ["string", "null"], minLength = 1, title = "Bot login", description = "Optional GitHub login whose comments are tagged is_self:true.", "x-reload" = "hot" }
+max_pages_per_poll = { type = "integer", minimum = 1, maximum = 50, default = 5, title = "Max pages per poll", description = "Maximum pagination pages followed per repo per poll cycle.", "x-reload" = "hot" }
+blocked_hosts = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Extra blocked hosts", description = "Additional private/internal host suffixes blocked when public_safe is true.", "x-reload" = "hot", "x-advanced" = true }
+blocked_patterns = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Extra blocked patterns", description = "Additional case-insensitive substrings blocked when public_safe is true.", "x-reload" = "hot", "x-advanced" = true }
+repos = { type = "array", items = { type = "object" }, default = [], title = "Repositories", description = "Configured GitHub repositories (owner/repo) to poll and target by default.", "x-reload" = "restart" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "github"
+"x-category" = "plugins"
+"x-title" = "GitHub Repositories"
+"x-description" = "Top-level [[github.repos]] repository entries merged into the GitHub plugin."
+
+[config_schema."x-sections".properties]
+repos = { type = "array", items = { type = "object" }, default = [], title = "Repository entries", description = "Repository entries declared via [[github.repos]].", "x-reload" = "restart" }
+
+[[tools]]
+name = "github_issue_list"
+description = "List GitHub issues from the GitHub REST API or synced Store nodes with state/label/trust metadata."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.repo]
+type = ["string", "null"]
+
+[tools.parameters.properties.state]
+type = ["string", "null"]
+enum = ["open", "closed", "all"]
+
+[tools.parameters.properties.labels]
+type = "array"
+default = []
+
+[tools.parameters.properties.labels.items]
+type = "string"
+
+[tools.parameters.properties.since]
+type = ["string", "null"]
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+minimum = 1
+maximum = 500
+
+[tools.parameters.properties.from_store]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.include_pull_requests]
+type = ["boolean", "null"]
+
+[[tools]]
+name = "github_issue_get"
+description = "Fetch a single GitHub issue and its comments with author trust and self-comment provenance."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["issue_number"]
+
+[tools.parameters.properties.repo]
+type = ["string", "null"]
+
+[tools.parameters.properties.issue_number]
+type = "integer"
+minimum = 1
+
+[tools.parameters.properties.include_comments]
+type = "boolean"
+default = true
+
+[tools.parameters.properties.from_store]
+type = "boolean"
+default = false
+
+[[tools]]
+name = "github_issue_create"
+description = "Create a new GitHub issue idempotently (create-once via idempotency_key) guarded by public_safe."
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["title", "body"]
+
+[tools.parameters.properties.repo]
+type = ["string", "null"]
+
+[tools.parameters.properties.title]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.body]
+type = "string"
+
+[tools.parameters.properties.labels]
+type = "array"
+default = []
+
+[tools.parameters.properties.labels.items]
+type = "string"
+
+[tools.parameters.properties.idempotency_key]
+type = ["string", "null"]
+
+[[tools]]
+name = "github_issue_comment"
+description = "Post a new GitHub issue comment or idempotently update an existing comment keyed by idempotency_key (guarded by public_safe)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["issue_number", "body"]
+
+[tools.parameters.properties.repo]
+type = ["string", "null"]
+
+[tools.parameters.properties.issue_number]
+type = "integer"
+minimum = 1
+
+[tools.parameters.properties.body]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.idempotency_key]
+type = ["string", "null"]
+
+[[tools]]
+name = "github_issue_update"
+description = "Update a GitHub issue (close/reopen with state_reason, add/remove/replace labels, title, or body) guarded by public_safe."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["issue_number"]
+
+[tools.parameters.properties.repo]
+type = ["string", "null"]
+
+[tools.parameters.properties.issue_number]
+type = "integer"
+minimum = 1
+
+[tools.parameters.properties.state]
+type = ["string", "null"]
+enum = ["open", "closed"]
+
+[tools.parameters.properties.state_reason]
+type = ["string", "null"]
+enum = ["completed", "not_planned", "reopened"]
+
+[tools.parameters.properties.labels]
+type = ["array", "null"]
+
+[tools.parameters.properties.labels.items]
+type = "string"
+
+[tools.parameters.properties.add_labels]
+type = "array"
+default = []
+
+[tools.parameters.properties.add_labels.items]
+type = "string"
+
+[tools.parameters.properties.remove_labels]
+type = "array"
+default = []
+
+[tools.parameters.properties.remove_labels.items]
+type = "string"
+
+[tools.parameters.properties.title]
+type = ["string", "null"]
+
+[tools.parameters.properties.body]
+type = ["string", "null"]
+
+[[tools]]
+name = "github_commit_lookup"
+description = "Lookup a commit by SHA or ref, parse git trailers, and check whether it has landed on the default or target branch."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["sha"]
+
+[tools.parameters.properties.repo]
+type = ["string", "null"]
+
+[tools.parameters.properties.sha]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.branch]
+type = ["string", "null"]
+
+[tools.parameters.properties.check_landed]
+type = "boolean"
+default = true
+
+[[tools]]
+name = "github_repo_preview"
+description = "Fetch read-only repository metadata, bounded README.md, releases, or search repositories without exposing tokens outside impromptu-github."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.repo]
+type = ["string", "null"]
+
+[tools.parameters.properties.search_query]
+type = ["string", "null"]
+
+[tools.parameters.properties.include_releases]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.include_prereleases]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.etag]
+type = ["string", "null"]
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+minimum = 1
+maximum = 25

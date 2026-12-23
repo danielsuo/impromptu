@@ -13,6 +13,7 @@ export const COPY_FEEDBACK_MS = 1500;
 const ALIAS = {
     ts: 'ts', tsx: 'ts', typescript: 'ts', js: 'js', jsx: 'js', mjs: 'js', cjs: 'js', javascript: 'js',
     rs: 'rust', rust: 'rust', py: 'python', python: 'python', json: 'json', jsonc: 'json', toml: 'toml', ini: 'toml',
+    c: 'c', h: 'c', cc: 'c', cpp: 'c', cxx: 'c', hpp: 'c', hh: 'c', lean: 'lean', lean4: 'lean',
     sh: 'bash', bash: 'bash', zsh: 'bash', shell: 'bash', html: 'html', xml: 'html', svg: 'html', css: 'css', scss: 'css', diff: 'diff', patch: 'diff',
 };
 const JS_KW = 'async await break case catch class const continue default delete do else export extends false finally for from function get if import in instanceof let new null of return set static super switch this throw true try typeof undefined var void while yield';
@@ -21,6 +22,8 @@ const KW = Object.fromEntries(Object.entries({
     ts: `${JS_KW} abstract as asserts declare enum implements interface is keyof namespace never override private protected public readonly satisfies type unknown`,
     rust: 'as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while',
     python: 'False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield',
+    c: 'NULL _Bool _Static_assert auto bool break case char class const constexpr continue default delete do double else enum explicit extern false float for goto if inline int int16_t int32_t int64_t int8_t long namespace new nullptr private protected public register restrict return short signed size_t sizeof static static_assert struct switch template this true typedef typename uint16_t uint32_t uint64_t uint8_t uintptr_t union unsigned using virtual void volatile while',
+    lean: 'abbrev axiom by class def deriving do else end example export extends false for forall fun have if import in inductive instance lemma let macro match mutual namespace noncomputable notation opaque open partial private protected return section set_option show structure syntax theorem then true universe unsafe variable where with',
     bash: 'case do done elif else esac export fi for function if in local readonly return select set shift then trap unset until while',
     json: 'true false null', toml: 'true false inf nan',
     css: 'auto block calc clamp currentcolor flex grid hidden inherit initial inline layer max min none normal relative round scope solid sticky transparent unset var',
@@ -127,7 +130,7 @@ export function tokenizeLine(line, language) {
         return out;
     }
     const kws = KW[lang], hashCmt = lang === 'python' || lang === 'toml' || lang === 'bash';
-    const slashCmt = lang === 'ts' || lang === 'js' || lang === 'rust' || lang === 'json';
+    const slashCmt = lang === 'ts' || lang === 'js' || lang === 'rust' || lang === 'json' || lang === 'c';
     let i = 0;
     if (lang === 'toml') {
         const ws = /^\s*/.exec(line)[0].length, e = line[ws] === '[' ? line.indexOf(']', ws) : -1;
@@ -137,9 +140,17 @@ export function tokenizeLine(line, language) {
             i = e + 1;
         }
     }
+    else if (lang === 'c') {
+        const pm = /^(\s*)(#\s*[A-Za-z_]\w*)/.exec(line);
+        if (pm) {
+            pushTok(out, 'plain', pm[1]);
+            pushTok(out, 'meta', pm[2]);
+            i = pm[0].length;
+        }
+    }
     while (i < n) {
         const ch = line[i], c2 = line.slice(i, i + 2);
-        if ((slashCmt && c2 === '//') || (hashCmt && ch === '#')) {
+        if ((slashCmt && c2 === '//') || (hashCmt && ch === '#') || (lang === 'lean' && c2 === '--')) {
             pushTok(out, 'cmt', line.slice(i));
             break;
         }
@@ -149,14 +160,20 @@ export function tokenizeLine(line, language) {
             i = j;
             continue;
         }
-        if (ch === '"' || (ch === "'" && lang !== 'json' && (lang !== 'rust' || /^'(?:\\.|[^'\\])'/.test(line.slice(i)))) || (ch === '`' && (lang === 'ts' || lang === 'js' || lang === 'bash'))) {
+        if (lang === 'lean' && c2 === '/-') {
+            const e = line.indexOf('-/', i + 2), j = e < 0 ? n : e + 2;
+            pushTok(out, 'cmt', line.slice(i, j));
+            i = j;
+            continue;
+        }
+        if (ch === '"' || (ch === "'" && lang !== 'json' && ((lang !== 'rust' && lang !== 'lean') || /^'(?:\\.|[^'\\])'/.test(line.slice(i)))) || (ch === '`' && (lang === 'ts' || lang === 'js' || lang === 'bash'))) {
             const q = (lang === 'python' || lang === 'toml') && line.startsWith(ch.repeat(3), i) ? ch.repeat(3) : ch, j = scanStr(line, i, q);
             pushTok(out, lang === 'json' && /^\s*:/.test(line.slice(j)) ? 'attr' : 'str', line.slice(i, j));
             i = j;
             continue;
         }
-        if ((lang === 'rust' && c2 === '#[') || ((lang === 'python' || lang === 'ts' || lang === 'css') && ch === '@') || (lang === 'bash' && ch === '$')) {
-            const mm = (ch === '#' ? /^#\[[^\]]*\]?/ : /^(?:@[\w.-]+|\$(?:\{[^}]*\}|[\w@#?*!-]+))/).exec(line.slice(i));
+        if ((lang === 'rust' && c2 === '#[') || (lang === 'lean' && c2 === '@[') || ((lang === 'python' || lang === 'ts' || lang === 'css') && ch === '@') || (lang === 'bash' && ch === '$')) {
+            const mm = (c2 === '#[' || c2 === '@[' ? /^[#@]\[[^\]]*\]?/ : /^(?:@[\w.-]+|\$(?:\{[^}]*\}|[\w@#?*!-]+))/).exec(line.slice(i));
             if (mm) {
                 pushTok(out, lang === 'css' ? 'kw' : 'meta', mm[0]);
                 i += mm[0].length;
@@ -180,7 +197,7 @@ export function tokenizeLine(line, language) {
             }
         }
         if (/[A-Za-z_$]/.test(ch)) {
-            const re = lang === 'css' || lang === 'toml' || lang === 'bash' ? /[\w$-]/ : /[\w$]/;
+            const re = lang === 'css' || lang === 'toml' || lang === 'bash' ? /[\w$-]/ : lang === 'lean' ? /[\w']/ : /[\w$]/;
             let j = i + 1;
             while (j < n && re.test(line[j]))
                 j++;

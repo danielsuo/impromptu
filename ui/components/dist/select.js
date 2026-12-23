@@ -2,12 +2,16 @@
 // @generated
 // <imp-select> — Top-Layer single/grouped select w/ typeahead, roving/activedescendant, form value & 0px jitter (ui/SPEC.md §7.3 #15).
 import { attachDrivable } from '../core/drivable.js';
-import { attachFloating } from '../core/floating.js';
+import { attachFloating, resolveSafeWorkRect } from '../core/floating.js';
 import { attachRovingFocus, getResponderChain, isElementInert, pushFocusScope } from '../core/focus.js';
 import { presence } from '../core/motion.js';
 import { attachPress } from '../core/press.js';
 const isGrp = (e) => 'options' in e && Array.isArray(e.options);
 const flat = (l) => l.flatMap((e) => (isGrp(e) ? e.options.map((o) => ({ ...o, group: e.label })) : [e]));
+const optSig = (l) => JSON.stringify(l.map((e) => isGrp(e) ? [1, e.label, e.options.map((o) => [o.value, o.label, Boolean(o.disabled), o.description ?? ''])] : [0, e.value, e.label, e.group ?? '', Boolean(e.disabled), e.description ?? '']));
+const FLD_DESC_RE = /^imp-fld-\d+-(hint|err)$/;
+const BaseEl = (typeof HTMLElement !== 'undefined' ? HTMLElement : class {
+});
 let seq = 0;
 const uid = (el, p) => el.id || (el.id = `imp-${p}-${++seq}`);
 const topOn = (el) => { try {
@@ -33,7 +37,7 @@ const upgrade = (el, ks) => { const r = el; for (const k of ks)
         delete r[k];
         r[k] = v;
     } };
-export class ImpSelect extends HTMLElement {
+export class ImpSelect extends BaseEl {
     static observedAttributes = ['value', 'placeholder', 'name', 'size', 'open', 'disabled', 'invalid', 'loading', 'required', 'placement', 'aria-label', 'aria-labelledby', 'aria-describedby'];
     _opts = [];
     _val = '';
@@ -50,11 +54,13 @@ export class ImpSelect extends HTMLElement {
     _itemAc = null;
     _scopeAc = null;
     _floatAc = null;
+    _float = null;
     _drv = null;
     _bufT;
     _sig = mkSig();
     get options() { return this._opts; }
-    set options(v) { this._opts = Array.isArray(v) ? [...v] : []; if (this._ac)
+    set options(v) { const next = Array.isArray(v) ? [...v] : []; const same = optSig(this._opts) === optSig(next); this._opts = next; if (same)
+        return; if (this._ac)
         this._render(); this._drv?.bumpEpoch(); }
     get value() { return this._val; }
     set value(v) { const s = v == null ? '' : String(v); if (this._val !== s) {
@@ -87,7 +93,10 @@ export class ImpSelect extends HTMLElement {
     get form() { return this._inp?.form ?? this.closest('form'); }
     get triggerElement() { return this._btn; }
     get popupElement() { return this._pop; }
-    focus(options) { this._btn?.focus(options); }
+    focus(options) { if (this._btn)
+        this._btn.focus(options);
+    else
+        super.focus(options); }
     connectedCallback() {
         upgrade(this, ['options', 'value', 'placeholder', 'name', 'size', 'placement', 'disabled', 'invalid', 'loading', 'required', 'open']);
         if (!this._val && this.hasAttribute('value'))
@@ -103,13 +112,21 @@ export class ImpSelect extends HTMLElement {
         presence(this._pop, this._sig, { keepAlive: true, onExited: () => { if (!this.open && this._pop) {
                 this._floatAc?.abort();
                 this._floatAc = null;
+                this._float = null;
                 topOff(this._pop);
             } }, signal: ac.signal });
         attachRovingFocus(this._pop, { selector: '[role="option"]:not([aria-disabled="true"])', orientation: 'vertical', loop: false, typeahead: true, signal: ac.signal });
         this._pop.addEventListener('focusin', (e) => { if (e.target instanceof HTMLElement && e.target.getAttribute('role') === 'option' && e.target.id)
             this._btn?.setAttribute('aria-activedescendant', e.target.id); }, { signal: ac.signal });
         this._pop.addEventListener('keydown', (e) => { if (e.key === 'Tab')
-            this.hide(); }, { signal: ac.signal });
+            this.hide();
+        else if (isEsc(e) && this.open && isTopEsc(this._pop)) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.hide();
+        } }, { signal: ac.signal });
+        this._pop.addEventListener('click', (e) => { if (this.closest('label'))
+            e.preventDefault(); }, { signal: ac.signal });
         this.closest('form')?.addEventListener('reset', () => { this.value = this._defVal; }, { signal: ac.signal });
         this._drv = attachDrivable(this, {
             kind: 'select', label: () => this.getAttribute('aria-label') ?? (this.name || 'Select'),
@@ -150,6 +167,7 @@ export class ImpSelect extends HTMLElement {
         this._floatAc?.abort();
         this._ac?.abort();
         this._itemAc = this._scopeAc = this._floatAc = this._ac = null;
+        this._float = null;
         if (this._pop) {
             delete this._pop.dataset['impEsc'];
             topOff(this._pop);
@@ -210,6 +228,7 @@ export class ImpSelect extends HTMLElement {
             const btn = (this._btn = doc.createElement('button'));
             btn.type = 'button';
             btn.className = 'imp-select-trigger';
+            btn.setAttribute('data-part', 'trigger');
             uid(btn, 'sel-btn');
             btn.setAttribute('role', 'combobox');
             btn.setAttribute('aria-haspopup', 'listbox');
@@ -241,6 +260,7 @@ export class ImpSelect extends HTMLElement {
             pop.className = 'imp-select-popup';
             pop.setAttribute('popover', 'manual');
             pop.setAttribute('role', 'listbox');
+            pop.tabIndex = -1;
             uid(pop, 'sel-list');
             pop.setAttribute('data-anchor-owner', btn.id);
             btn.setAttribute('aria-controls', pop.id);
@@ -251,11 +271,21 @@ export class ImpSelect extends HTMLElement {
         this._syncBtn();
     }
     _onKey(e) {
+        if (isEsc(e) && this.open && this._pop && isTopEsc(this._pop)) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.hide();
+            return;
+        }
         if (this.disabled || this.loading || e.altKey || e.ctrlKey || e.metaKey)
             return;
-        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
             e.preventDefault();
             this.show();
+            if (e.key === 'Home' || e.key === 'End') {
+                const en = this._pop?.querySelectorAll('[role="option"]:not([aria-disabled="true"])');
+                en?.[e.key === 'Home' ? 0 : en.length - 1]?.focus();
+            }
             return;
         }
         if (!this.open && e.key.length === 1 && (e.key !== ' ' || this._buf)) {
@@ -286,6 +316,8 @@ export class ImpSelect extends HTMLElement {
         this._itemAc?.abort();
         const isig = this._ac ? (this._itemAc = new AbortController()).signal : null;
         const [doc, groups, top] = [this.ownerDocument, new Map(), []];
+        const ae = doc.activeElement, prevScroll = pop.scrollTop;
+        const activeVal = this.open && ae instanceof HTMLElement && pop.contains(ae) && ae.getAttribute('role') === 'option' ? ae.dataset['value'] : undefined;
         for (const e of this._opts) {
             if (isGrp(e))
                 groups.set(e.label, [...(groups.get(e.label) ?? []), ...e.options]);
@@ -333,22 +365,39 @@ export class ImpSelect extends HTMLElement {
             out.push(e);
         }
         pop.replaceChildren(...out);
-        this._syncSel();
+        const tgt = this._syncSel(activeVal);
         this._syncSizer();
         this._syncBtn();
-    }
-    _syncSel() {
-        const rows = Array.from(this._pop?.querySelectorAll('[role="option"]') ?? []);
-        let tgt = null;
-        for (const r of rows) {
-            const sel = r.dataset['value'] === this._val;
-            r.setAttribute('aria-selected', String(sel));
-            if (sel && r.getAttribute('aria-disabled') !== 'true')
-                tgt = r;
+        if (this.open) {
+            pop.scrollTop = prevScroll;
+            if (activeVal !== undefined) {
+                const f = tgt ?? pop;
+                f.focus({ preventScroll: true });
+                if (tgt?.id)
+                    this._btn?.setAttribute('aria-activedescendant', tgt.id);
+                else
+                    this._btn?.removeAttribute('aria-activedescendant');
+            }
+            this._float?.update();
         }
-        tgt ??= rows.find((r) => r.getAttribute('aria-disabled') !== 'true') ?? null;
+    }
+    _syncSel(preferVal) {
+        const pop = this._pop, rows = Array.from(pop?.querySelectorAll('[role="option"]') ?? []);
+        const ae = this.open && pop ? this.ownerDocument.activeElement : null;
+        const keepVal = preferVal !== undefined ? preferVal : (ae instanceof HTMLElement && pop?.contains(ae) && ae.getAttribute('role') === 'option' ? ae.dataset['value'] : undefined);
+        let kept = null, selTgt = null;
+        for (const r of rows) {
+            const sel = r.dataset['value'] === this._val, en = r.getAttribute('aria-disabled') !== 'true';
+            r.setAttribute('aria-selected', String(sel));
+            if (en && keepVal !== undefined && r.dataset['value'] === keepVal)
+                kept = r;
+            if (en && sel)
+                selTgt = r;
+        }
+        const tgt = kept ?? selTgt ?? rows.find((r) => r.getAttribute('aria-disabled') !== 'true') ?? null;
         for (const r of rows)
             r.tabIndex = r === tgt ? 0 : -1;
+        return tgt;
     }
     _syncSizer() {
         this._sizer?.replaceChildren(...[this.placeholder, ...flat(this._opts).map((o) => o.label)].map((t) => { const s = this.ownerDocument.createElement('span'); s.textContent = t; return s; }));
@@ -362,19 +411,29 @@ export class ImpSelect extends HTMLElement {
         btn.toggleAttribute('data-placeholder', !sel);
         btn.disabled = this.disabled;
         btn.setAttribute('aria-expanded', String(this.open));
-        for (const [on, a] of [[this.invalid, 'aria-invalid'], [this.loading, 'aria-busy'], [this.required, 'aria-required']]) {
+        if (this.invalid)
+            btn.setAttribute('aria-invalid', 'true');
+        else if (!this.closest('imp-field[data-invalid]'))
+            btn.removeAttribute('aria-invalid');
+        for (const [on, a] of [[this.loading, 'aria-busy'], [this.required, 'aria-required']]) {
             if (on)
                 btn.setAttribute(a, 'true');
             else
                 btn.removeAttribute(a);
         }
-        for (const a of ['aria-label', 'aria-labelledby', 'aria-describedby']) {
+        for (const a of ['aria-label', 'aria-labelledby']) {
             const v = this.getAttribute(a);
             if (v)
                 btn.setAttribute(a, v);
             else
                 btn.removeAttribute(a);
         }
+        const fld = (btn.getAttribute('aria-describedby') ?? '').split(/\s+/).filter((id) => FLD_DESC_RE.test(id));
+        const desc = [...new Set([...(this.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean), ...fld])].join(' ');
+        if (desc)
+            btn.setAttribute('aria-describedby', desc);
+        else
+            btn.removeAttribute('aria-describedby');
         if (this.name)
             inp.name = this.name;
         else
@@ -409,8 +468,12 @@ export class ImpSelect extends HTMLElement {
         this._syncBtn();
         pop.hidden = false;
         topOn(pop);
-        attachFloating(btn, pop, { placement: this.placement, offset: 4, flip: true, shift: true, matchWidth: true, signal: fc.signal });
-        pop.style.minInlineSize = `${btn.offsetWidth}px`;
+        pop.style.inlineSize = '';
+        pop.style.maxInlineSize = '';
+        pop.style.maxBlockSize = '';
+        const safeRect = () => { const r = resolveSafeWorkRect(btn), mw = `${Math.min(btn.offsetWidth, Math.max(0, Math.floor(r.width - (r.width >= 16 ? 16 : 0))))}px`; if (pop.style.minInlineSize !== mw)
+            pop.style.minInlineSize = mw; return r; };
+        this._float = attachFloating(btn, pop, { placement: this.placement, offset: 4, flip: true, shift: true, safeRect, signal: fc.signal });
         this._sig.set(true);
         pushFocusScope(pop, { layer: 'popover', trap: false, modal: false, restoreFocus: true, initialFocus: () => pop.querySelector('[role="option"][tabindex="0"]') ?? pop, onDismiss: () => this.hide(), signal: sc.signal });
         const g = globalThis;
@@ -425,5 +488,6 @@ export class ImpSelect extends HTMLElement {
     }
     _deactivate() { delete this._pop?.dataset['impEsc']; this._btn?.removeAttribute('aria-activedescendant'); this._syncBtn(); this._scopeAc?.abort(); this._scopeAc = null; this._sig.set(false); }
 }
-if (typeof customElements !== 'undefined' && !customElements.get('imp-select'))
-    customElements.define('imp-select', ImpSelect);
+export const defineSelect = () => { if (typeof customElements !== 'undefined' && !customElements.get('imp-select'))
+    customElements.define('imp-select', ImpSelect); return ImpSelect; };
+defineSelect();

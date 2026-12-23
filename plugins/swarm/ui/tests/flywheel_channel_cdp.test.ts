@@ -146,7 +146,7 @@ function buildHtml(origin: string): string {
         `  <link rel="stylesheet" href="${origin}/plugin-assets/workbench/${c}">`,
     )
     .join('\n');
-  const swCss = ['feed.css', 'thread.css', 'activity_preview.css', 'agents_pet.css', 'agents.css']
+  const swCss = ['feed.css', 'thread.css', 'activity_preview.css', 'provenance.css', 'reactions.css', 'agents_pet.css', 'agents.css']
     .map(
       (c) =>
         `  <link rel="stylesheet" href="${origin}/plugin-assets/swarm/${c}">`,
@@ -161,6 +161,7 @@ function buildHtml(origin: string): string {
   <link rel="stylesheet" href="${uiBase}/theme.css">
   <link rel="stylesheet" href="${uiBase}/theme/themes/warm-paper.css">
   <link rel="stylesheet" href="${uiBase}/theme/themes/terminal.css">
+  <link rel="stylesheet" href="${uiBase}/theme/themes/terminal-one-dark.css">
   <link rel="stylesheet" href="${uiBase}/boot.css">
 ${compCss}
 ${wbCss}
@@ -305,18 +306,18 @@ ${swCss}
           fields: [],
         },
         {
-          id: 'flywheel',
+          id: 'plugins.flywheel',
           category: 'plugins',
           title: 'Flywheel',
           description: 'Autonomous task lifecycle plugin.',
           order: 50,
           plugin: 'flywheel',
           enabledField: {
-            path: 'flywheel.enabled',
+            path: 'plugins.flywheel.enabled',
             key: 'enabled',
             title: 'Enabled',
             description: 'Enable the flywheel plugin.',
-            owner: { kind: 'plugin', id: 'flywheel' },
+            owner: { kind: 'group', id: 'flywheel', groupKind: 'capability', scope: 'agent' },
             control: 'boolean',
             schema: { type: 'boolean', default: true },
             defaultValue: true,
@@ -330,7 +331,7 @@ ${swCss}
           },
           fields: [
             {
-              path: 'flywheel.show_in_chat',
+              path: 'plugins.flywheel.show_in_chat',
               key: 'show_in_chat',
               title: 'Show in chat',
               description: 'Show the imp::flywheel task activity channel in Chat.',
@@ -360,24 +361,23 @@ ${swCss}
       loadPlugins: false,
       url: createBrowserUrlDriver(window),
       draftPersistence: { loadSync: () => ({}), save: () => {} },
-      outboxPersistence: { loadSync: () => [], save: () => {} },
       backend: {
         settings: {
           async getSettings() { return makeSnapshot(); },
           async getRawSettings() {
             return {
               file: makeSnapshot().file,
-              toml: '[flywheel]\\nenabled = ' + fwState.enabled + '\\nshow_in_chat = ' + fwState.showInChat + '\\n',
+              toml: '[plugins.flywheel]\\nenabled = ' + fwState.enabled + '\\nshow_in_chat = ' + fwState.showInChat + '\\n',
             };
           },
           async patchSettings(_baseHash, patchOps) {
             const changedPaths = [];
             for (const op of patchOps) {
               patchLog.push(op);
-              if (op.path === 'flywheel.show_in_chat') {
+              if (op.path === 'plugins.flywheel.show_in_chat') {
                 fwState.showInChat = op.op === 'unset' ? true : Boolean(op.value);
                 changedPaths.push(op.path);
-              } else if (op.path === 'flywheel.enabled') {
+              } else if (op.path === 'plugins.flywheel.enabled') {
                 fwState.enabled = op.op === 'unset' ? true : Boolean(op.value);
                 changedPaths.push(op.path);
               }
@@ -1092,18 +1092,18 @@ describe(
 
       // Navigate to Settings > Plugins > flywheel while `channel=imp::flywheel` is active.
       await cdp.eval(
-        'window.__t6346.wb.dispatcher.dispatch("workbench.navigate", { view: "settings", section: "flywheel" })',
+        'window.__t6346.wb.dispatcher.dispatch("workbench.navigate", { view: "settings", section: "plugins.flywheel" })',
       );
       await waitFor(
         cdp,
-        'Boolean(document.querySelector(\'[data-setting-input="flywheel.show_in_chat"]\'))',
-        'flywheel.show_in_chat switch rendered in Settings > Plugins > flywheel',
+        'Boolean(document.querySelector(\'[data-setting-input="plugins.flywheel.show_in_chat"]\'))',
+        'plugins.flywheel.show_in_chat switch rendered in Settings > Plugins > plugins.flywheel',
       );
       await waitFrames(cdp, 4);
       await maybeShot(cdp, 'desktop_1440_settings_flywheel');
 
       // Toggle `show_in_chat` OFF via the real <imp-switch>.
-      await clickCenter(cdp, '[data-setting-input="flywheel.show_in_chat"]');
+      await clickCenter(cdp, '[data-setting-input="plugins.flywheel.show_in_chat"]');
       await waitFor(
         cdp,
         'window.__t6346.fwState.showInChat === false',
@@ -1142,15 +1142,15 @@ describe(
 
       // Toggle `show_in_chat` back ON -> `imp::flywheel` reappears with zero reload.
       await cdp.eval(
-        'window.__t6346.wb.dispatcher.dispatch("workbench.navigate", { view: "settings", section: "flywheel" })',
+        'window.__t6346.wb.dispatcher.dispatch("workbench.navigate", { view: "settings", section: "plugins.flywheel" })',
       );
       await waitFor(
         cdp,
-        '(() => { const el = document.querySelector(\'[data-setting-input="flywheel.show_in_chat"]\'); if (!el || el.hasAttribute("disabled")) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.checked; })()',
-        'flywheel.show_in_chat switch re-shown and unchecked',
+        '(() => { const el = document.querySelector(\'[data-setting-input="plugins.flywheel.show_in_chat"]\'); if (!el || el.hasAttribute("disabled")) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.checked; })()',
+        'plugins.flywheel.show_in_chat switch re-shown and unchecked',
       );
       await waitFrames(cdp, 4);
-      await clickCenter(cdp, '[data-setting-input="flywheel.show_in_chat"]');
+      await clickCenter(cdp, '[data-setting-input="plugins.flywheel.show_in_chat"]');
       await waitFor(
         cdp,
         'window.__t6346.fwState.showInChat === true',
@@ -1191,21 +1191,21 @@ describe(
         'all toggles must happen with zero page reload',
       );
 
-      // Also verify `flywheel.enabled` switch in Settings > Plugins > flywheel.
+      // Also verify `plugins.flywheel.enabled` switch in Settings > Plugins > plugins.flywheel.
       await cdp.eval(
-        'window.__t6346.wb.dispatcher.dispatch("workbench.navigate", { view: "settings", section: "flywheel" })',
+        'window.__t6346.wb.dispatcher.dispatch("workbench.navigate", { view: "settings", section: "plugins.flywheel" })',
       );
       await waitFor(
         cdp,
-        '(() => { const el = document.querySelector(\'[data-setting-input="flywheel.enabled"]\'); if (!el || el.hasAttribute("disabled")) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && el.checked; })()',
-        'flywheel.enabled switch visible and checked',
+        '(() => { const el = document.querySelector(\'[data-setting-input="plugins.flywheel.enabled"]\'); if (!el || el.hasAttribute("disabled")) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && el.checked; })()',
+        'plugins.flywheel.enabled switch visible and checked',
       );
       await waitFrames(cdp, 4);
-      await clickCenter(cdp, '[data-setting-input="flywheel.enabled"]');
+      await clickCenter(cdp, '[data-setting-input="plugins.flywheel.enabled"]');
       await waitFor(
         cdp,
         'window.__t6346.fwState.enabled === false',
-        'flywheel.enabled patched to false',
+        'plugins.flywheel.enabled patched to false',
       );
 
       // Deep-linking to `imp::flywheel` while hidden/disabled, and legacy channels, all fall back to `main`.
@@ -1387,7 +1387,7 @@ describe(
       assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
     });
 
-    it('docks active feed filter inside the in-flow channel bar with zero reply-count overlap, truncation, Escape clear & SSE focus preservation', async () => {
+    it('keeps active feed filter consolidated in page-scoped search with zero reply-count overlap, truncation, Escape clear & SSE focus preservation', async () => {
       assert.ok(cdp);
       errors.length = 0;
 
@@ -1450,21 +1450,31 @@ describe(
         })()`);
       };
 
+      const searchBtnSel = '#pane-topbar [data-action="toggle-chat-filter"]';
+      const pressEscape = async (): Promise<void> => {
+        await cdp!.send('Input.dispatchKeyEvent', {type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27});
+        await cdp!.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27});
+      };
+      const openPageSearch = async (): Promise<void> => {
+        await clickCenter(cdp!, searchBtnSel);
+        await waitFor(
+          cdp!,
+          '(() => { const p = document.querySelector("#imp-wb-page-search[open][mode=\\"search\\"] [data-part=\\"popup\\"]"); return Boolean(p && p.dataset.state === "open" && p.getAnimations().length === 0); })()',
+          'page-scoped search overlay open',
+        );
+      };
       const measureFilterLayout = async () =>
         cdp!.eval<{
-          hasBar: boolean;
+          barHidden: boolean;
+          barH: number;
           pillInBar: boolean;
-          navInBar: boolean;
-          pillsPosition: string;
           pillVisible: boolean;
           pillText: string;
-          pillRect: {left: number; top: number; right: number; bottom: number; width: number; height: number} | null;
-          barRect: {left: number; top: number; right: number; bottom: number; width: number; height: number} | null;
+          indicatorLit: boolean;
+          searchExpanded: string | null;
           navRect: {left: number; top: number; right: number; bottom: number; width: number; height: number} | null;
-          feedRect: {left: number; top: number; right: number; bottom: number; width: number; height: number} | null;
-          clearIconInsidePill: boolean;
+          searchRect: {left: number; top: number; right: number; bottom: number; width: number; height: number} | null;
           docOverflow: number;
-          barOverflow: number;
           navOverflow: number;
           overlapsFeedStream: boolean;
           overlapsNav: boolean;
@@ -1472,9 +1482,6 @@ describe(
           replyText: string;
           indicatorWidth: number;
           channelElCount: number;
-          pillBg: string;
-          pillFg: string;
-          barBorderColor: string;
         }>(`(() => {
           const rect = (el) => {
             if (!el) return null;
@@ -1488,48 +1495,38 @@ describe(
           );
           const feedWrap = document.querySelector('.swarm-feed');
           const bar = document.querySelector('.swarm-feed-bar');
-          const pills = document.querySelector('.swarm-feed-pills');
-          const pill = document.querySelector('.swarm-filter-pill');
+          const pill = document.querySelector('.swarm-feed-filter');
           const nav = document.querySelector('#pane-topbar button[data-view-action="true"]');
+          const searchBtn = document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]');
+          const pip = searchBtn?.querySelector('[data-part="action-indicator"]');
           const stream = document.querySelector('.swarm-feed-stream');
           const reply = document.querySelector('.swarm-feed article[data-message-id="msg-main-1"] .swarm-entry-actions');
-          const icons = pill ? [...pill.querySelectorAll('imp-icon')] : [];
-          const clearIcon = icons[icons.length - 1] || null;
           const ind = nav ? nav.querySelector('.imp-wb-breadcrumb-label') : null;
           const pr = rect(pill);
           const br = rect(bar);
           const nr = rect(nav);
+          const sbr = rect(searchBtn);
           const sr = rect(stream);
           const rr = rect(reply);
-          const cr = rect(clearIcon);
           const de = document.documentElement;
-          const pillCs = pill ? getComputedStyle(pill) : null;
-          const barCs = bar ? getComputedStyle(bar) : null;
-          const pillsCs = pills ? getComputedStyle(pills) : null;
           return {
-            hasBar: Boolean(bar && !bar.hidden),
+            barHidden: Boolean(bar?.hidden),
+            barH: br?.height ?? 0,
             pillInBar: Boolean(bar && pill && bar.contains(pill)),
-            navInBar: Boolean(bar && nav && bar.contains(nav)),
-            pillsPosition: pillsCs ? pillsCs.position : '',
-            pillVisible: Boolean(pill && !pill.hidden && pr && pr.width > 0 && pr.height > 0),
-            pillText: pill?.querySelector('.swarm-filter-pill-text')?.textContent ?? '',
-            pillRect: pr,
-            barRect: br,
+            pillVisible: Boolean(pill && (!pill.hidden || pill.open || (pr && (pr.width > 0 || pr.height > 0)))),
+            pillText: pill ? (pill.value ?? '') : '',
+            indicatorLit: Boolean(pip && !pip.hidden),
+            searchExpanded: searchBtn?.getAttribute('aria-expanded') ?? null,
             navRect: nr,
-            feedRect: sr,
-            clearIconInsidePill: Boolean(pr && cr && cr.width > 0 && cr.right <= pr.right + 0.5 && cr.left >= pr.left - 0.5),
+            searchRect: sbr,
             docOverflow: de.scrollWidth - de.clientWidth,
-            barOverflow: bar ? bar.scrollWidth - bar.clientWidth : 0,
             navOverflow: nav ? nav.scrollWidth - nav.clientWidth : 0,
-            overlapsFeedStream: overlaps(pr, sr),
-            overlapsNav: overlaps(pr, nr),
-            overlapsReplyPill: overlaps(pr, rr),
+            overlapsFeedStream: overlaps(sbr, sr) || overlaps(br, sr),
+            overlapsNav: overlaps(sbr, nr),
+            overlapsReplyPill: overlaps(sbr, rr) || overlaps(br, rr),
             replyText: reply?.textContent?.trim() ?? '',
             indicatorWidth: ind ? ind.getBoundingClientRect().width : 0,
             channelElCount: (feedWrap ? feedWrap.querySelectorAll('[class*="channel"], [data-channel]').length : 0) + document.querySelectorAll('.swarm-channel-drawer').length,
-            pillBg: pillCs?.backgroundColor ?? '',
-            pillFg: pillCs?.color ?? '',
-            barBorderColor: barCs?.borderBlockEndColor ?? '',
           };
         })()`);
 
@@ -1553,26 +1550,39 @@ describe(
       await waitFrames(cdp, 5);
 
       const m1680 = await measureFilterLayout();
-      assert.equal(m1680.pillVisible, true, 'filter pill visible from ?q=%40alex');
+      assert.equal(m1680.barHidden && m1680.barH === 0 && !m1680.pillVisible, true, 'legacy docked filter bar stays hidden in shell on ?q=%40alex');
+      assert.equal(m1680.pillInBar, true, 'backing filter box stays mounted inside .swarm-feed-bar');
       assert.equal(m1680.pillText, '@alex');
-      assert.equal(m1680.overlapsReplyPill, false, `filter pill must not overlap 11 replies: ${JSON.stringify({pill: m1680.pillRect, reply: m1680.replyText})}`);
-      assert.equal(m1680.overlapsFeedStream, false, 'filter pill must sit strictly above feed stream');
-      assert.equal(m1680.hasBar && m1680.pillInBar && !m1680.navInBar, true, 'filter pill lives in .swarm-feed-bar while channel trigger lives in topbar');
-      assert.notEqual(m1680.pillsPosition, 'absolute', 'filter pills must be in normal flow');
-      assert.equal(m1680.overlapsNav, false, 'filter pill must not overlap channel trigger');
-      assert.equal(m1680.clearIconInsidePill, true, 'clear icon must remain inside filter pill');
+      assert.equal(m1680.indicatorLit, true, 'topbar search indicator lit for ?q=%40alex');
+      assert.equal(m1680.searchExpanded, 'false');
+      assert.equal(m1680.overlapsReplyPill, false, `search chrome must not overlap 11 replies: ${JSON.stringify(m1680)}`);
+      assert.equal(m1680.overlapsFeedStream, false, 'search chrome must sit strictly above feed stream');
+      assert.equal(m1680.overlapsNav, false, 'search button must not overlap channel trigger');
       assert.ok(m1680.indicatorWidth > 0, 'active channel trigger label must measure non-zero width');
-      assert.ok(m1680.docOverflow <= 0 && m1680.barOverflow <= 0 && m1680.navOverflow <= 0, `1680 overflow: ${JSON.stringify(m1680)}`);
+      assert.ok(m1680.docOverflow <= 0 && m1680.navOverflow <= 0, `1680 overflow: ${JSON.stringify(m1680)}`);
       await maybeShot(cdp, 'filter_1680x1822_terminal_light');
 
-      // Also verify terminal dark theme updates resolved token colors cleanly.
+      // Also verify page-search overlay query chip and terminal dark theme token updates cleanly.
+      await openPageSearch();
+      const readChipColors = () => cdp!.eval<{bg: string; fg: string; border: string; text: string}>(`(() => {
+        const chip = document.querySelector('#imp-wb-page-search [data-part="page-filter-query"]');
+        const lbl = chip?.querySelector('.imp-wb-page-search-query-label');
+        const cs = getComputedStyle(chip);
+        const pcs = getComputedStyle(chip, '::before');
+        const strip = getComputedStyle(document.querySelector('#imp-wb-page-search [data-part="page-filters"]'));
+        return { bg: pcs.backgroundColor, fg: cs.color, border: strip.borderBlockEndColor, text: lbl?.textContent ?? '' };
+      })()`);
+      const cLight = await readChipColors();
+      assert.equal(cLight.text, '@alex');
       await cdp.eval(`document.documentElement.dataset.scheme = 'dark'`);
       await waitFrames(cdp, 3);
-      const mDark = await measureFilterLayout();
-      assert.notEqual(mDark.pillBg, m1680.pillBg, 'terminal dark must update filter pill background token');
-      assert.notEqual(mDark.pillFg, m1680.pillFg, 'terminal dark must update filter pill foreground token');
-      assert.notEqual(mDark.barBorderColor, m1680.barBorderColor, 'terminal dark must update bar border token');
+      const cDark = await readChipColors();
+      assert.notEqual(cDark.bg, cLight.bg, 'terminal dark must update query chip background token');
+      assert.notEqual(cDark.fg, cLight.fg, 'terminal dark must update query chip foreground token');
+      assert.notEqual(cDark.border, cLight.border, 'terminal dark must update filter strip border token');
       await maybeShot(cdp, 'filter_1680x1822_terminal_dark');
+      await pressEscape();
+      await waitFor(cdp, '!document.querySelector("#imp-wb-page-search")', 'close page search after theme check');
       await cdp.eval(`document.documentElement.dataset.scheme = 'light'`);
 
       // 2. Check 1440x900 split view (top + scrolled), 768x1024 tablet, and 375x812 mobile (short + long query).
@@ -1583,17 +1593,15 @@ describe(
       })()`);
       await waitFrames(cdp, 4);
       const m1440Top = await measureFilterLayout();
-      assert.equal(m1440Top.overlapsFeedStream, false, '1440x900 top: no stream overlap');
-      assert.equal(m1440Top.overlapsReplyPill, false, '1440x900 top: no reply overlap');
-      assert.ok(m1440Top.barOverflow <= 0 && m1440Top.docOverflow <= 0);
+      assert.equal(m1440Top.barHidden && !m1440Top.overlapsFeedStream && !m1440Top.overlapsReplyPill, true, '1440x900 top: no docked bar or overlap');
+      assert.ok(m1440Top.docOverflow <= 0);
       await cdp.eval(`(() => {
         const sc = document.querySelector('.swarm-feed-stream')?.scrollerElement;
         if (sc) { sc.scrollTop = 180; sc.dispatchEvent(new Event('scroll')); }
       })()`);
       await waitFrames(cdp, 4);
       const m1440Scrolled = await measureFilterLayout();
-      assert.equal(m1440Scrolled.overlapsFeedStream, false, '1440x900 scrolled: no stream overlap');
-      assert.ok(m1440Scrolled.barRect!.bottom <= m1440Scrolled.feedRect!.top + 0.5, 'feed bar stays strictly above clipped feed stream while scrolled');
+      assert.equal(m1440Scrolled.barHidden && !m1440Scrolled.overlapsFeedStream, true, '1440x900 scrolled: no stream overlap');
 
       // 3. Long filter query + 3rd plugin channel across tablet (768x1024) and mobile (375x812 coarse).
       const longQ = 'about:msg-01a291d1-193a-74a7-9a9e-ff6045a13b12 extra multi-word query terms';
@@ -1614,7 +1622,7 @@ describe(
       })()`);
       await waitFor(
         cdp,
-        `document.querySelectorAll('.swarm-channel-list .swarm-channel-row').length === 3 && document.querySelector('.swarm-filter-pill-text')?.textContent === ${JSON.stringify(longQ)}`,
+        `document.querySelectorAll('.swarm-channel-list .swarm-channel-row').length === 3 && document.querySelector('.swarm-feed-filter')?.value === ${JSON.stringify(longQ)}`,
         '3 channels + long filter query',
       );
       for (const vp of [
@@ -1623,24 +1631,44 @@ describe(
       ] as const) {
         await setViewport(cdp, vp.w, vp.h, vp.coarse);
         const m = await measureFilterLayout();
-        assert.equal(m.pillVisible, true, `${vp.name} pill visible`);
-        assert.equal(m.overlapsNav, false, `${vp.name} pill does not overlap trigger`);
-        assert.equal(m.clearIconInsidePill, true, `${vp.name} clear icon stays visible inside pill`);
-        assert.ok(m.pillRect!.right <= m.barRect!.right + 0.5, `${vp.name} pill stays inside bar right edge`);
+        assert.equal(m.barHidden && !m.pillVisible && m.indicatorLit, true, `${vp.name} docked bar hidden & indicator lit`);
+        assert.equal(m.overlapsNav, false, `${vp.name} search button does not overlap trigger`);
         assert.ok(m.navRect!.width >= 44 && m.navRect!.height >= 44 && m.indicatorWidth > 16, `${vp.name} top-left Chat trigger keeps >=44x44 readable size (${m.navRect!.width}x${m.navRect!.height})`);
-        assert.ok(m.pillRect!.height >= 44 && m.pillRect!.width >= 44, `${vp.name} touch target ${m.pillRect!.width}x${m.pillRect!.height} >= 44x44`);
-        assert.ok(m.docOverflow <= 0 && m.barOverflow <= 0 && m.navOverflow <= 0, `${vp.name} overflow: doc=${m.docOverflow} bar=${m.barOverflow} nav=${m.navOverflow}`);
+        assert.ok(m.searchRect!.height >= 44 && m.searchRect!.width >= 44, `${vp.name} search touch target >= 44x44`);
+        assert.ok(m.docOverflow <= 0 && m.navOverflow <= 0, `${vp.name} overflow: doc=${m.docOverflow} nav=${m.navOverflow}`);
+        await openPageSearch();
+        const qg = await cdp.eval<{w: number; h: number; fitsPop: boolean; ellipsis: boolean; iconInside: boolean; popOv: number; docOv: number}>(`(() => {
+          const pop = document.querySelector('#imp-wb-page-search [data-part="popup"]');
+          const chip = document.querySelector('#imp-wb-page-search [data-part="page-filter-query"]');
+          const lbl = chip.querySelector('.imp-wb-page-search-query-label');
+          const ic = chip.querySelector('imp-icon');
+          const pr = pop.getBoundingClientRect();
+          const cr = chip.getBoundingClientRect();
+          const ir = ic.getBoundingClientRect();
+          return {
+            w: cr.width, h: cr.height,
+            fitsPop: cr.right <= pr.right + 0.5,
+            ellipsis: getComputedStyle(lbl).textOverflow === 'ellipsis' && lbl.scrollWidth > lbl.clientWidth,
+            iconInside: ir.width > 0 && ir.right <= cr.right + 0.5 && ir.left >= cr.left - 0.5,
+            popOv: pop.scrollWidth - pop.clientWidth,
+            docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          };
+        })()`);
+        assert.ok(qg.w >= 44 && qg.h >= 44 && qg.fitsPop && qg.ellipsis && qg.iconInside && qg.popOv <= 0 && qg.docOv <= 0, `${vp.name} long query chip: ${JSON.stringify(qg)}`);
         await maybeShot(cdp, `filter_${vp.name}_long`);
+        await pressEscape();
+        await waitFor(cdp, '!document.querySelector("#imp-wb-page-search")', `${vp.name} close page search`);
       }
 
       // 4. Focus preservation across live Store/SSE updates + click clear + @mention/about: + Escape clear.
       await setViewport(cdp, 1440, 900, false);
       await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: 'msg-main-1', q: '@alex' })`);
-      await waitFor(cdp, 'document.querySelector(".swarm-filter-pill-text")?.textContent === "@alex" && Boolean(document.querySelector("#pane-thread .swarm-thread[data-open=\\"true\\"]"))', 'restore @alex + thread');
+      await waitFor(cdp, 'document.querySelector(".swarm-feed-filter")?.value === "@alex" && Boolean(document.querySelector("#pane-thread .swarm-thread[data-open=\\"true\\"]"))', 'restore @alex + thread');
+      await openPageSearch();
       await cdp.eval(`(() => {
-        const p = document.querySelector('.swarm-filter-pill');
-        window.__pillRef = p;
-        p.focus();
+        window.__pillRef = document.querySelector('.swarm-feed-filter');
+        window.__omniRef = document.querySelector('#imp-wb-page-search');
+        window.__omniRef.inputElement.focus();
       })()`);
       await cdp.eval(`(async () => {
         await window.__t6346.transport.commit({
@@ -1657,25 +1685,33 @@ describe(
         }, new AbortController().signal);
       })()`);
       await waitFrames(cdp, 5);
-      const focusKept = await cdp.eval<{sameNode: boolean; focused: boolean}>(`(() => {
-        const p = document.querySelector('.swarm-filter-pill');
-        return { sameNode: p === window.__pillRef, focused: document.activeElement === p };
+      const focusKept = await cdp.eval<{sameBox: boolean; sameOmni: boolean; focused: boolean}>(`(() => {
+        const o = document.querySelector('#imp-wb-page-search');
+        return {
+          sameBox: document.querySelector('.swarm-feed-filter') === window.__pillRef,
+          sameOmni: o === window.__omniRef,
+          focused: document.activeElement === o?.inputElement,
+        };
       })()`);
-      assert.deepEqual(focusKept, {sameNode: true, focused: true}, 'filter pill DOM node and focus preserved across live Store update');
+      assert.deepEqual(focusKept, {sameBox: true, sameOmni: true, focused: true}, 'page-search DOM node and focus preserved across live Store update');
 
-      // Escape while filter pill is focused clears filter WITHOUT closing the open thread pane.
-      await cdp.send('Input.dispatchKeyEvent', {type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27});
-      await cdp.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27});
+      // Clearing via page-search query chip clears q without opening docked bar; Escape closes overlay WITHOUT closing thread.
+      await clickCenter(cdp, '#imp-wb-page-search [data-action="clear-page-query"]');
       await waitFor(
         cdp,
-        'window.__t6346.wb.params.peek().q === "" && document.querySelector(".swarm-filter-pill")?.hidden === true',
-        'Escape on filter pill clears filter',
+        'window.__t6346.wb.params.peek().q === "" && document.querySelector(".swarm-feed-filter")?.hidden === true && Boolean(document.querySelector("#imp-wb-page-search[open]"))',
+        'query chip clears filter while keeping overlay open and docked bar hidden',
       );
-      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().thread'), 'msg-main-1', 'Escape on filter pill preserves open thread');
       assert.equal(await cdp.eval<string | null>('new URLSearchParams(window.location.search).get("q")'), null, 'q removed from URL');
-      assert.equal(await cdp.eval<boolean>('document.querySelector(".swarm-feed-bar")?.hidden === true && document.querySelector(".swarm-feed-bar")?.getBoundingClientRect().height === 0'), true, 'feed bar collapses to 0px even with multiple channels when filter is cleared');
+      await pressEscape();
+      await waitFor(
+        cdp,
+        '!document.querySelector("#imp-wb-page-search") && document.querySelector(".swarm-feed-bar")?.hidden === true && document.querySelector(".swarm-feed-bar")?.getBoundingClientRect().height === 0',
+        'Escape closes overlay and keeps feed bar collapsed at 0px',
+      );
+      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().thread'), 'msg-main-1', 'Escape on page search preserves open thread');
 
-      // Click @mention and about: chips -> sets q + URL; click clear button -> clears q.
+      // Click @mention chip -> navigates to human profile & Back returns to Chat; about: chip sets q + URL; omnibox Clear clears.
       await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '' })`);
       await waitFrames(cdp, 3);
       await cdp.eval(`(() => {
@@ -1684,34 +1720,38 @@ describe(
       })()`);
       await waitFor(cdp, 'Boolean(document.querySelector(\'.swarm-feed article[data-message-id="msg-main-chip"] .swarm-mention-chip\'))', 'mention chip mounted');
       await clickCenter(cdp, '.swarm-feed article[data-message-id="msg-main-chip"] .swarm-mention-chip');
-      await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === "@alex"', '@mention click syncs URL q');
-      await clickCenter(cdp, '.swarm-filter-pill');
-      await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === null && document.querySelector(".swarm-filter-pill")?.hidden === true', 'clicking filter pill clears URL q');
+      await waitFor(cdp, '(() => { const sp = new URLSearchParams(window.location.search); return sp.get("view") === "agents" && sp.get("human") === "alex"; })()', '@mention click navigates to human profile');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.nav.back')`);
+      await waitFor(cdp, 'new URLSearchParams(window.location.search).get("view") === null && new URLSearchParams(window.location.search).get("human") === null', 'Back returns from profile to Chat');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', q: '@alex' })`);
+      await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === "@alex"', 'filter query syncs URL q');
+      await openPageSearch();
+      await clickCenter(cdp, '#imp-wb-page-search [data-action="clear-page-filters"]');
+      await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === null && document.querySelector(".swarm-feed-filter")?.value === "" && !document.querySelector("#imp-wb-page-search") && document.querySelector(".swarm-feed-filter")?.hidden === true', 'clicking omnibox Clear clears URL q and dismisses overlay with docked box hidden');
 
       await cdp.eval(`document.querySelector('.swarm-feed-stream')?.scrollToItem?.('msg-main-chip', { align: 'center' })`);
       await waitFor(cdp, 'Boolean(document.querySelector(\'.swarm-feed article[data-message-id="msg-main-chip"] .swarm-link-chip\'))', 'about chip mounted');
       await clickCenter(cdp, '.swarm-feed article[data-message-id="msg-main-chip"] .swarm-link-chip');
       await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === "about:note-77"', 'about: click syncs URL q');
       // Escape with no open thread clears active filter.
-      await cdp.send('Input.dispatchKeyEvent', {type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27});
-      await cdp.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27});
+      await pressEscape();
       await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === null', 'Escape clears active filter when no thread is open');
 
-      // Editing/updating the filter via /find in the omnibox updates the docked pill & URL q.
+      // Editing/updating the filter via /find in the omnibox updates backing filter state & URL q without opening docked bar.
       await sendViaOmnibox(cdp, '/find @alex');
       await waitFor(
         cdp,
-        'new URLSearchParams(window.location.search).get("q") === "@alex" && document.querySelector(".swarm-filter-pill-text")?.textContent === "@alex"',
-        '/find updates docked filter pill and URL q',
+        'new URLSearchParams(window.location.search).get("q") === "@alex" && document.querySelector(".swarm-feed-filter")?.value === "@alex" && document.querySelector(".swarm-feed-filter")?.hidden === true',
+        '/find updates filter state and URL q while keeping docked bar hidden',
       );
       await sendViaOmnibox(cdp, '/find');
       await waitFor(
         cdp,
-        'new URLSearchParams(window.location.search).get("q") === null && document.querySelector(".swarm-filter-pill")?.hidden === true',
-        'empty /find clears docked filter pill and URL q',
+        'new URLSearchParams(window.location.search).get("q") === null && document.querySelector(".swarm-feed-filter")?.hidden === true',
+        'empty /find clears filter state and URL q',
       );
 
-      // 5. Single-channel mode: active filter shows compact in-flow bar with 0 channel elements; clearing hides bar completely.
+      // 5. Single-channel mode: active filter keeps bar collapsed with 0 channel elements and clears via page search.
       await loadPage('/?view=chat&seed_show=0&q=%40alex');
       await seedElevenRepliesAndMention();
       await waitFor(
@@ -1725,12 +1765,15 @@ describe(
       })()`);
       await waitFrames(cdp, 4);
       const mSingle = await measureFilterLayout();
-      assert.equal(mSingle.hasBar && mSingle.pillInBar, true, 'single-channel shows compact in-flow bar when filter is active');
+      assert.equal(mSingle.barHidden && mSingle.pillInBar && mSingle.indicatorLit, true, 'single-channel keeps bar collapsed and lights search indicator');
       assert.equal(mSingle.channelElCount, 0, 'single-channel renders 0 channel DOM elements');
-      assert.equal(mSingle.overlapsFeedStream, false, 'single-channel filter pill never overlaps feed stream');
-      assert.equal(mSingle.overlapsReplyPill, false, 'single-channel filter pill never overlaps 11 replies');
-      await clickCenter(cdp, '.swarm-filter-pill');
-      await waitFor(cdp, 'document.querySelector(".swarm-feed-bar")?.hidden === true', 'single-channel bar collapses completely when filter is cleared');
+      assert.equal(mSingle.overlapsFeedStream, false, 'single-channel search chrome never overlaps feed stream');
+      assert.equal(mSingle.overlapsReplyPill, false, 'single-channel search chrome never overlaps 11 replies');
+      await openPageSearch();
+      await clickCenter(cdp, '#imp-wb-page-search [data-action="clear-page-query"]');
+      await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === null', 'single-channel clear removes q');
+      await pressEscape();
+      await waitFor(cdp, '!document.querySelector("#imp-wb-page-search") && document.querySelector(".swarm-feed-bar")?.hidden === true', 'single-channel bar stays collapsed after clear');
 
       assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
       assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
@@ -1752,7 +1795,7 @@ describe(
       await loadPage('/?view=chat&thread=msg-main-1&q=Morning');
       await waitFor(
         cdp,
-        'Boolean(document.querySelector("#pane-thread .swarm-thread[data-open=\\"true\\"]")) && document.querySelector(".swarm-filter-pill-text")?.textContent === "Morning"',
+        'Boolean(document.querySelector("#pane-thread .swarm-thread[data-open=\\"true\\"]")) && document.querySelector(".swarm-feed-filter")?.value === "Morning"',
         'desktop thread + filter ready',
       );
       const initialOverflow = await cdp.eval<string>('document.documentElement.style.overflow');
@@ -2083,32 +2126,39 @@ describe(
       );
       assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().channel'), '', 'swipe dismiss must not select the swiped row');
 
-      // 6. Long active channel name in topbar breadcrumb + active q= filter on 375x812 truncates with 0 overflow; clearing q= collapses bar.
+      // 6. Long active channel name in topbar breadcrumb + active q= filter on 375x812 truncates with 0 overflow; docked bar stays hidden.
       await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'imp::extra-01', q: 'long filter query text' })`);
       await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-current"]')?.textContent === ${JSON.stringify(longLabel)}`, 'long channel active in breadcrumb');
       await waitFrames(cdp, 3);
-      const longBar = await cdp.eval<{topOv: number; barOv: number; docOv: number; crumbEllipsis: boolean; overlap: boolean; trigW: number; trigH: number; pillW: number}>(`(() => {
+      const longBar = await cdp.eval<{topOv: number; docOv: number; barHidden: boolean; indicatorLit: boolean; crumbEllipsis: boolean; overlap: boolean; trigW: number; trigH: number; searchW: number; searchH: number}>(`(() => {
         const top = document.querySelector('.imp-wb-topbar');
         const cur = document.querySelector('#pane-topbar [data-part="breadcrumb-current"]');
         const bar = document.querySelector('.swarm-feed-bar');
+        const searchBtn = document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]');
         const tr = document.querySelector(${JSON.stringify(trigSel)}).getBoundingClientRect();
         const cr = cur.getBoundingClientRect();
-        const pr = document.querySelector('.swarm-filter-pill').getBoundingClientRect();
+        const sr = searchBtn.getBoundingClientRect();
         const cs = getComputedStyle(cur);
         return {
           topOv: top.scrollWidth - top.clientWidth,
-          barOv: bar.scrollWidth - bar.clientWidth,
           docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          barHidden: Boolean(bar?.hidden) && bar.getBoundingClientRect().height === 0,
+          indicatorLit: searchBtn.querySelector('[data-part="action-indicator"]')?.hidden === false,
           crumbEllipsis: cs.textOverflow === 'ellipsis' && cur.scrollWidth > cur.clientWidth,
-          overlap: tr.right > cr.left + 0.5 || tr.bottom > pr.top + 0.5,
+          overlap: tr.right > cr.left + 0.5 || cr.right > sr.left + 0.5,
           trigW: tr.width,
           trigH: tr.height,
-          pillW: pr.width,
+          searchW: sr.width,
+          searchH: sr.height,
         };
       })()`);
-      assert.ok(longBar.topOv <= 0 && longBar.barOv <= 0 && longBar.docOv <= 0 && longBar.crumbEllipsis && !longBar.overlap && longBar.trigW >= 44 && longBar.trigH >= 44 && longBar.pillW >= 44, `long channel + filter on 375px: ${JSON.stringify(longBar)}`);
-      await clickCenter(cdp, '.swarm-filter-pill');
-      await waitFor(cdp, 'document.querySelector(".swarm-feed-bar")?.hidden === true && document.querySelector(".swarm-feed-bar")?.getBoundingClientRect().height === 0', 'clearing filter on non-main channel collapses feed bar to 0px');
+      assert.ok(longBar.topOv <= 0 && longBar.docOv <= 0 && longBar.barHidden && longBar.indicatorLit && longBar.crumbEllipsis && !longBar.overlap && longBar.trigW >= 44 && longBar.trigH >= 44 && longBar.searchW >= 44 && longBar.searchH >= 44, `long channel + filter on 375px: ${JSON.stringify(longBar)}`);
+      await clickCenter(cdp, '#pane-topbar [data-action="toggle-chat-filter"]');
+      await waitFor(cdp, '(() => { const p = document.querySelector("#imp-wb-page-search[open] [data-part=\\"popup\\"]"); return Boolean(p && p.dataset.state === "open" && p.getAnimations().length === 0 && p.querySelector("[data-action=\\"clear-page-query\\"]")); })()', 'page search query chip ready');
+      await clickCenter(cdp, '#imp-wb-page-search [data-action="clear-page-query"]');
+      await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === null', 'clearing filter on non-main channel removes q');
+      await pressKey('Escape', 'Escape', 27);
+      await waitFor(cdp, '!document.querySelector("#imp-wb-page-search") && document.querySelector(".swarm-feed-bar")?.hidden === true && document.querySelector(".swarm-feed-bar")?.getBoundingClientRect().height === 0', 'closing search on non-main channel keeps feed bar at 0px');
 
       // 7. Leaving chat view closes drawer, releases scroll lock, and renders a plain non-button title on non-Chat views;
       //    switching back via desktop rail Chat switches to Chat first without popping the drawer, then top-left Chat opens it.
@@ -2335,7 +2385,7 @@ describe(
             }
 
             assert.equal(closed.navAriaLabel, 'Breadcrumb', tag);
-            assert.equal(closed.channelTag, 'SPAN', tag);
+            assert.equal(closed.channelTag, 'BUTTON', tag);
             assert.equal(closed.channelAriaCurrent, 'page', tag);
             assert.equal(open.channelTag, 'BUTTON', tag);
             assert.equal(open.channelAriaCurrent, null, tag);
@@ -2541,7 +2591,7 @@ describe(
           ops: [{ PutNode: { id: 'msg-t29-u1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Unread one (replay)', seq: 61, created_at: now, channel: 'main' } } }],
         }, new AbortController().signal);
       })()`);
-      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '2'`, 'Chat badge increments to 2');
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '3'`, 'Chat badge increments to 3 across main + visible other channel');
       await waitFrames(cdp, 2);
 
       const measureBadges = () => cdp!.eval<{
@@ -2583,7 +2633,7 @@ describe(
       })()`);
 
       const desk = await measureBadges();
-      assert.equal(desk.chatAria, 'Chat \u00b7 2 unread messages');
+      assert.equal(desk.chatAria, 'Chat \u00b7 3 unread messages');
       assert.match(desk.petAria, /\(3 online\)/);
       assert.ok(desk.chatSame && desk.petSame && desk.chatCount === 1 && desk.petCount === 1, `preserveDom/single badge: ${JSON.stringify(desk)}`);
       assert.ok(desk.chatTopRight && desk.petTopRight && desk.dTop <= 0.5 && desk.dRight <= 0.5 && desk.dW <= 0.5 && desk.dH <= 0.5, `1440x900 matching upper-right placement: ${JSON.stringify(desk)}`);
@@ -2598,10 +2648,127 @@ describe(
       assert.ok(mob.chatBtn.w >= 44 && mob.chatBtn.h >= 44 && mob.petBtn.w >= 44 && mob.petBtn.h >= 44, `443x862 >=44px touch targets: ${JSON.stringify(mob)}`);
       await maybeShot(cdp, 'task29_badges_443x862');
 
-      // Return to Chat (pinned at bottom) -> clears promptly to 0.
+      // Return to Chat (main) -> preserves unread badge (3 = 2 main + 1 imp::flywheel) and renders New divider until scrolled past (task-154).
+      const scrollPastNew = () => cdp!.eval(`(() => {
+        const f = document.querySelector('imp-feed.swarm-feed-stream');
+        const sc = f?.scrollerElement;
+        if (!sc) return;
+        if (sc.scrollHeight - sc.clientHeight - sc.scrollTop > 24) f.jumpToLatest();
+        else sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+      })()`);
       await setViewport(cdp, 1440, 900, false);
       await clickCenter(cdp, '#imp-wb-btn-chat');
-      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true && document.getElementById('imp-wb-btn-chat')?.getAttribute('aria-label') === 'Chat'`, 'returning to pinned Chat clears badge');
+      await waitFor(cdp, `Boolean(document.querySelector('imp-feed.swarm-feed-stream .imp-feed-unread'))`, 'returning to main renders New divider');
+      await waitFrames(cdp, 3);
+      assert.equal(await cdp.eval<string>(`document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent || ''`), '3', 'returning to main keeps aggregate unread badge until scrolling past New bar');
+      assert.equal(await cdp.eval<string>(`document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]')?.textContent || ''`), '2', 'main topbar badge shows 2 unread roots before scrolling');
+      assert.equal(await cdp.eval<string>(`document.querySelector('.swarm-channel-row[data-channel="main"]')?.dataset.unread || ''`), '2', 'main drawer row shows 2 unread roots before scrolling');
+      assert.equal(await cdp.eval<boolean>(`document.querySelector('.swarm-feed-bar')?.hidden === true`), true, 'closed filter bar stays collapsed on unread entry');
+      await maybeShot(cdp, 'task154_new_bar_1440x900');
+      await setViewport(cdp, 443, 862, true);
+      await waitFrames(cdp, 3);
+      assert.equal(await cdp.eval<string>(`document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]')?.textContent || ''`), '2', 'viewport resize keeps unread roots intact');
+      assert.ok(await cdp.eval<number>(`document.documentElement.scrollWidth - document.documentElement.clientWidth`) <= 0, '443x862 New bar has 0 horizontal overflow');
+      await maybeShot(cdp, 'task154_new_bar_443x862');
+      await setViewport(cdp, 1440, 900, false);
+      await waitFrames(cdp, 3);
+      await scrollPastNew();
+      await waitFor(
+        cdp,
+        `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '1' && document.getElementById('imp-wb-btn-chat')?.getAttribute('aria-label') === 'Chat \u00b7 1 unread message' && document.querySelector('#pane-topbar button[data-view-action="true"]')?.dataset.indicatorCount === '1' && !document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]:not([hidden])')`,
+        'scrolling past New bar on main decrements Chat badge to 1 for unread imp::flywheel message',
+      );
+      // Visit imp::flywheel -> preserves its 1 unread + New divider on entry; scrolling/overscrolling clears to 0; return to main.
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'imp::flywheel', thread: '' })`);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().channel === 'imp::flywheel' && Boolean(document.querySelector('imp-feed.swarm-feed-stream .imp-feed-unread'))`, 'visiting imp::flywheel renders New divider');
+      await waitFrames(cdp, 3);
+      assert.equal(await cdp.eval<string>(`document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent || ''`), '1', 'visiting imp::flywheel preserves unread until scroll interaction');
+      assert.equal(await cdp.eval<string>(`document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]')?.textContent || ''`), '1', 'imp::flywheel topbar badge shows 1 unread before scroll');
+      await scrollPastNew();
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true && document.getElementById('imp-wb-btn-chat')?.getAttribute('aria-label') === 'Chat'`, 'scrolling past New bar on imp::flywheel clears Chat badge');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: '', thread: '' })`);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().channel === '' && document.querySelector('#pane-topbar button[data-view-action="true"]')?.dataset.indicatorCount === '0'`, 'back on main with 0 unread');
+      await waitFrames(cdp, 3);
+
+      // Unread thread reply on main while pinned at bottom increments badge once; opening thread clears it and suppresses pinned replies.
+      await cdp.eval(`(async () => {
+        const now = Date.now();
+        await window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 't68-thread-r1', preconditions: [],
+          ops: [
+            { PutNode: { id: 'msg-t68-r1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Thread reply 1', reply_to: 'msg-t29-pin', seq: 65, created_at: now, channel: 'main' } } },
+            { PutNode: { id: 'msg-t68-r-self', tags: ['message', 'channel:main'], body: { author: 'human:owner', text: 'Own reply', reply_to: 'msg-t29-pin', seq: 66, created_at: now + 1, channel: 'main' } } },
+          ],
+        }, new AbortController().signal);
+      })()`);
+      await waitFor(
+        cdp,
+        `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '1' && document.querySelector('#pane-topbar button[data-view-action="true"]')?.dataset.indicatorCount === '0'`,
+        'unread thread reply on active main shows badge 1 without flagging other-channel dot',
+      );
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: 'msg-t29-pin' })`);
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true`, 'opening thread at bottom clears Chat badge');
+      await cdp.eval(`(async () => {
+        await window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 't68-thread-r2', preconditions: [],
+          ops: [{ PutNode: { id: 'msg-t68-r2', tags: ['message', 'channel:main'], body: { author: 'agent:w1', text: 'Live pinned reply', reply_to: 'msg-t29-pin', seq: 67, created_at: Date.now(), channel: 'main' } } }],
+        }, new AbortController().signal);
+      })()`);
+      await waitFrames(cdp, 4);
+      assert.equal(await cdp.eval<boolean>(`document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true`), true, 'reply while thread is open & pinned stays read');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '' })`);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().thread === ''`, 'closed thread');
+      await waitFrames(cdp, 3);
+
+      // task-98: Unread thread replies on active `main` roll up into topbar channel badge, active drawer row, and Chat nav badge;
+      // own replies are excluded, scrolling the main feed never zeroes them, and opening/reading each thread decrements accurately.
+      await cdp.eval(`(async () => {
+        const now = Date.now();
+        await window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 't98-replies-1', preconditions: [],
+          ops: [
+            { PutNode: { id: 'msg-t98-r1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Thread A reply 1', reply_to: 'msg-t29-pin', seq: 68, created_at: now, channel: 'main' } } },
+            { PutNode: { id: 'msg-t98-r-self', tags: ['message', 'channel:main'], body: { author: 'human:alex', text: 'Own reply', reply_to: 'msg-t29-pin', seq: 69, created_at: now + 1, channel: 'main' } } },
+            { PutNode: { id: 'msg-t98-r2', tags: ['message', 'channel:main'], body: { author: 'agent:w1', text: 'Thread B reply 1', reply_to: 'msg-t29-u2', seq: 70, created_at: now + 2, channel: 'main' } } },
+          ],
+        }, new AbortController().signal);
+      })()`);
+      await waitFor(
+        cdp,
+        `document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]')?.textContent === '2' && document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '2' && document.querySelector('.swarm-channel-row[data-channel="main"]')?.dataset.unread === '2' && document.querySelector('#pane-topbar button[data-view-action="true"]')?.dataset.indicatorCount === '0'`,
+        'active main rolls up 2 unread thread replies across topbar, drawer row, and Chat nav badge',
+      );
+      await cdp.eval(`window.__t98CrumbBadge = document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]');`);
+      await cdp.eval(`window.__t6346.transport.commit({ storeId: 'default', clientOpId: 't98-replies-2', preconditions: [], ops: [{ PutNode: { id: 'msg-t98-r3', tags: ['message', 'channel:main'], body: { author: 'agent:w1', text: 'Thread B reply 2', reply_to: 'msg-t29-u2', seq: 71, created_at: Date.now(), channel: 'main' } } }] }, new AbortController().signal)`);
+      await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]')?.textContent === '3'`, 'live SSE reply bumps topbar badge to 3');
+      assert.equal(await cdp.eval<boolean>(`document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]') === window.__t98CrumbBadge`), true, 'topbar badge preserves DOM identity');
+      await setViewport(cdp, 443, 862, true);
+      await waitFrames(cdp, 2);
+      const t98Mob = await cdp.eval<{ topOv: number; docOv: number; clipped: boolean; fvn: string }>(`(() => {
+        const top = document.querySelector('.imp-wb-topbar');
+        const b = document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]');
+        const nav = document.querySelector('#pane-topbar [data-part="context-title"]').getBoundingClientRect();
+        const br = b.getBoundingClientRect();
+        return { topOv: top.scrollWidth - top.clientWidth, docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth, clipped: br.right > nav.right + 0.5 || br.width === 0, fvn: getComputedStyle(b).fontVariantNumeric };
+      })()`);
+      assert.ok(t98Mob.topOv <= 0 && t98Mob.docOv <= 0 && !t98Mob.clipped && t98Mob.fvn.includes('tabular-nums'), `443x862 topbar badge layout: ${JSON.stringify(t98Mob)}`);
+      await maybeShot(cdp, 'task98_rollup_443x862');
+      await setViewport(cdp, 1440, 900, false);
+      await waitFrames(cdp, 2);
+      await maybeShot(cdp, 'task98_rollup_1440x900');
+      // Open & read Thread B (2 unread) -> decrements 3 -> 1; live reply while pinned stays read; closing keeps topbar badge at 1.
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: 'msg-t29-u2' })`);
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '1' && document.querySelector('.swarm-channel-row[data-channel="main"]')?.dataset.unread === '1'`, 'reading Thread B decrements rollup 3 -> 1');
+      await cdp.eval(`window.__t6346.transport.commit({ storeId: 'default', clientOpId: 't98-pinned-r', preconditions: [], ops: [{ PutNode: { id: 'msg-t98-r4', tags: ['message', 'channel:main'], body: { author: 'agent:w1', text: 'Pinned reply', reply_to: 'msg-t29-u2', seq: 72, created_at: Date.now(), channel: 'main' } } }] }, new AbortController().signal)`);
+      await waitFrames(cdp, 3);
+      assert.equal(await cdp.eval<string>(`document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent || ''`), '1', 'reply in pinned open thread stays read');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '' })`);
+      await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]')?.textContent === '1'`, 'closing Thread B preserves topbar badge 1 for Thread A');
+      // Open & read Thread A (1 unread) -> clears to 0 and hides badges.
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: 'msg-t29-pin' })`);
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true && document.querySelector('.swarm-channel-row[data-channel="main"] [data-slot="trailing"]')?.hidden === true`, 'reading Thread A clears rollup to 0');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '' })`);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().thread === '' && !document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]:not([hidden])')`, 'topbar badge hidden at 0');
       await waitFrames(cdp, 3);
 
       // Scroll up on Chat -> incoming message increments badge (and 99+ cap stays unclipped); jumping to bottom clears it.
@@ -2619,7 +2786,7 @@ describe(
         const now = Date.now();
         await window.__t6346.transport.commit({
           storeId: 'default', clientOpId: 't29-scroll-1', preconditions: [],
-          ops: [{ PutNode: { id: 'msg-t29-s1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Arrived while scrolled up', seq: 70, created_at: now, channel: 'main' } } }],
+          ops: [{ PutNode: { id: 'msg-t29-s1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Arrived while scrolled up', seq: 73, created_at: now, channel: 'main' } } }],
         }, new AbortController().signal);
       })()`);
       await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '1'`, 'scrolled-up arrival shows badge 1');
@@ -2627,7 +2794,7 @@ describe(
       await cdp.eval(`(async () => {
         const now = Date.now();
         const ops = Array.from({ length: 100 }, (_, i) => ({
-          PutNode: { id: 'msg-t29-cap-' + i, tags: ['message', 'channel:main'], body: { author: 'agent:w1', text: 'Burst ' + i, seq: 71 + i, created_at: now + i, channel: 'main' } },
+          PutNode: { id: 'msg-t29-cap-' + i, tags: ['message', 'channel:main'], body: { author: 'agent:w1', text: 'Burst ' + i, seq: 74 + i, created_at: now + i, channel: 'main' } },
         }));
         await window.__t6346.transport.commit({ storeId: 'default', clientOpId: 't29-cap', preconditions: [], ops }, new AbortController().signal);
       })()`);
@@ -2638,6 +2805,156 @@ describe(
 
       await cdp.eval(`document.querySelector('imp-feed.swarm-feed-stream').jumpToLatest()`);
       await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true`, 'reaching bottom clears Chat badge');
+
+      // task-197: distinct @mention vs unread/new cues, rollup, WCAG AA, 0px clip (375/443/1440), and mark-read clear.
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'settings' })`);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().view === 'settings'`, 'away before mention arrivals');
+      await cdp.eval(`(async () => {
+        const now = Date.now();
+        await window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 't197-mentions', preconditions: [],
+          ops: [
+            { PutNode: { id: 'msg-t197-r1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Ping @alex please review', reply_to: 'msg-t29-cap-99', seq: 200, created_at: now, channel: 'main' } } },
+            { PutNode: { id: 'msg-t197-r2', tags: ['message', 'channel:main'], body: { author: 'agent:w1', text: 'Routine follow-up', reply_to: 'msg-t29-cap-99', seq: 201, created_at: now + 1, channel: 'main' } } },
+            { PutNode: { id: 'msg-t197-r3', tags: ['message', 'channel:main'], body: { author: 'agent:w2', text: 'Unread only reply', reply_to: 'msg-t29-cap-98', seq: 202, created_at: now + 2, channel: 'main' } } },
+            { PutNode: { id: 'msg-t197-m1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Hey @alex, @w1 shipped the build.', seq: 203, created_at: now + 3, channel: 'main' } } },
+            { PutNode: { id: 'msg-t197-u1', tags: ['message', 'channel:main'], body: { author: 'agent:w1', text: 'Routine note with \`@alex\` and a@alex', seq: 204, created_at: now + 4, channel: 'main' } } },
+            { PutNode: { id: 'msg-t197-fw1', tags: ['message', 'channel:imp::flywheel'], body: { author: 'agent:lead', text: 'Ops ping @alex', seq: 205, created_at: now + 5, channel: 'imp::flywheel' } } },
+            { PutNode: { id: 'msg-t197-fw2', tags: ['message', 'channel:imp::flywheel'], body: { author: 'agent:w2', text: 'Ops status', seq: 206, created_at: now + 6, channel: 'imp::flywheel' } } },
+          ],
+        }, new AbortController().signal);
+      })()`);
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '@3'`, 'nav badge rolls up 3 direct mentions');
+      await clickCenter(cdp, '#imp-wb-btn-chat');
+      await waitFor(cdp, `Boolean(document.querySelector('[data-message-id="msg-t197-m1"] .swarm-mention-chip[data-mention-self="true"]'))`, 'self-mention chip rendered');
+      await waitFrames(cdp, 3);
+      const checkT197 = () => cdp!.eval<{
+        navText: string; navKind: string; navTone: string; navVar: string; navAria: string; navSame: boolean; navClip: boolean;
+        dotText: string; dotKind: string; dotClip: boolean; crumbM: string; crumbU: string; crumbClip: boolean;
+        replyM: string; replyU: string; replyOnlyU: string; replyClip: boolean;
+        m1Unread: boolean; u1Self: boolean; otherChipSelf: boolean; docOv: number; topOv: number;
+      }>(`(() => {
+        const nav = document.querySelector('[data-widget="workbench.nav"]').getBoundingClientRect();
+        const cb = document.getElementById('imp-wb-btn-chat');
+        const nb = cb.querySelector('[data-part="count"]');
+        const nr = nb.getBoundingClientRect();
+        const trig = document.querySelector('#pane-topbar button[data-view-action="true"]');
+        const dot = trig.querySelector('[data-part="breadcrumb-indicator"]');
+        const dr = dot.getBoundingClientRect(), tr = trig.getBoundingClientRect();
+        const titleR = document.querySelector('#pane-topbar [data-part="context-title"]').getBoundingClientRect();
+        const cm = document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]:not([hidden])');
+        const cu = document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]:not([hidden])');
+        const top = document.querySelector('.imp-wb-topbar');
+        const bar99 = document.querySelector('[data-message-id="msg-t29-cap-99"] .swarm-reply-bar');
+        const art99 = bar99?.closest('article.swarm-entry');
+        const b99r = bar99?.getBoundingClientRect(), a99r = art99?.getBoundingClientRect();
+        const m1 = document.querySelector('[data-message-id="msg-t197-m1"]');
+        const u1 = document.querySelector('[data-message-id="msg-t197-u1"]');
+        return {
+          navText: nb.textContent || '', navKind: nb.dataset.kind || '', navTone: nb.dataset.tone || '', navVar: nb.dataset.variant || '',
+          navAria: cb.getAttribute('aria-label') || '', navSame: nb === window.__t29ChatBadge,
+          navClip: nr.left < nav.left - 0.5 || nr.right > nav.right + 0.5 || nr.top < nav.top - 0.5 || nr.bottom > nav.bottom + 0.5,
+          dotText: dot.textContent || '', dotKind: dot.getAttribute('data-kind') || '',
+          dotClip: dr.right > tr.right + 0.5 || dr.left < tr.left - 0.5 || dr.top < tr.top - 0.5,
+          crumbM: cm?.textContent || '', crumbU: cu?.textContent || '',
+          crumbClip: !cm || !cu || cu.getBoundingClientRect().right > titleR.right + 0.5,
+          replyM: bar99?.querySelector('.swarm-reply-mention:not([hidden])')?.textContent || '',
+          replyU: bar99?.querySelector('.swarm-reply-unread:not([hidden])')?.textContent || '',
+          replyOnlyU: document.querySelector('[data-message-id="msg-t29-cap-98"] .swarm-reply-unread:not([hidden])')?.textContent || '',
+          replyClip: Boolean(b99r && a99r && (b99r.right > a99r.right + 1 || bar99.scrollWidth > bar99.clientWidth + 1)),
+          m1Unread: m1?.dataset.unreadMention === 'true', u1Self: u1?.dataset.mentionsSelf === 'true',
+          otherChipSelf: Boolean(m1?.querySelector('.swarm-mention-chip[data-mention="w1"][data-mention-self]')),
+          docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          topOv: top.scrollWidth - top.clientWidth,
+        };
+      })()`);
+      const t197d = await checkT197();
+      assert.deepEqual(
+        [t197d.navText, t197d.navKind, t197d.navTone, t197d.navVar, t197d.dotText, t197d.dotKind, t197d.crumbM, t197d.crumbU, t197d.replyM, t197d.replyU, t197d.replyOnlyU],
+        ['@3', 'mention', 'warn', 'solid', '@', 'mention', '@2', '3', '@1', '1 new', '1 new'],
+      );
+      assert.equal(t197d.navAria, 'Chat \u00b7 3 unread mentions, 4 other unread messages');
+      assert.ok(t197d.navSame && t197d.m1Unread && !t197d.u1Self && !t197d.otherChipSelf, `t197 state: ${JSON.stringify(t197d)}`);
+      assert.ok(!t197d.navClip && !t197d.dotClip && !t197d.crumbClip && !t197d.replyClip && t197d.docOv <= 0 && t197d.topOv <= 0, `t197 1440 clip: ${JSON.stringify(t197d)}`);
+      // Verify WCAG AA contrast across dark, light, and high-contrast, then restore default theme.
+      const t197Contrast = await cdp.eval<Array<{ mode: string; min: number; distinct: boolean }>>(`(() => {
+        const html = document.documentElement;
+        const prev = [html.dataset.theme, html.dataset.scheme, html.dataset.contrast];
+        const ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d');
+        const lum = (c) => {
+          ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+          const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+          return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+        };
+        const cr = (el) => { const s = getComputedStyle(el); const a = lum(s.color), b = lum(s.backgroundColor); return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); };
+        const els = [
+          document.querySelector('#imp-wb-btn-chat [data-part="count"]'),
+          document.querySelector('#pane-topbar [data-part="breadcrumb-indicator"]'),
+          document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]'),
+          document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]'),
+          document.querySelector('[data-message-id="msg-t197-m1"] .swarm-mention-chip[data-mention-self="true"]'),
+          document.querySelector('[data-message-id="msg-t197-m1"] .swarm-mention-chip[data-mention="w1"]'),
+        ];
+        const out = [];
+        for (const [th, sc, ct] of [['terminal-one-dark', 'dark', 'normal'], ['warm-paper', 'light', 'normal'], ['terminal-one-dark', 'dark', 'more'], ['warm-paper', 'light', 'more']]) {
+          html.dataset.theme = th; html.dataset.scheme = sc; html.dataset.contrast = ct;
+          const bg = (i) => getComputedStyle(els[i]).backgroundColor;
+          out.push({ mode: th + '/' + sc + '/' + ct, min: Math.min(...els.map(cr)), distinct: bg(2) !== bg(3) && bg(4) !== bg(3) && bg(5) !== bg(3) });
+        }
+        const restore = (k, v) => { if (v === undefined) delete html.dataset[k]; else html.dataset[k] = v; };
+        restore('theme', prev[0]); restore('scheme', prev[1]); restore('contrast', prev[2]);
+        return out;
+      })()`);
+      for (const c of t197Contrast) assert.ok(c.min >= 4.5 && c.distinct, `t197 contrast/distinct: ${JSON.stringify(c)}`);
+      await maybeShot(cdp, 'task197_mentions_1440x900');
+      for (const [w, h] of [[443, 862], [375, 812]] as const) {
+        await setViewport(cdp, w, h, true);
+        await waitFrames(cdp, 3);
+        const m = await checkT197();
+        assert.ok(!m.navClip && !m.dotClip && !m.crumbClip && !m.replyClip && m.docOv <= 0 && m.topOv <= 0, `t197 ${w}x${h} clip: ${JSON.stringify(m)}`);
+        if (w === 443) await maybeShot(cdp, 'task197_mentions_443x862');
+      }
+      await setViewport(cdp, 443, 862, true);
+      await cdp.eval(`document.documentElement.dataset.theme = 'terminal-one-dark'; document.documentElement.dataset.scheme = 'dark';`);
+      await waitFrames(cdp, 3);
+      const t197Dark = await checkT197();
+      assert.ok(!t197Dark.navClip && !t197Dark.dotClip && !t197Dark.crumbClip && !t197Dark.replyClip && t197Dark.docOv <= 0 && t197Dark.topOv <= 0, `t197 dark 443 clip: ${JSON.stringify(t197Dark)}`);
+      await maybeShot(cdp, 'task197_mentions_dark_443x862');
+      await clickCenter(cdp, '#pane-topbar button[data-view-action="true"]');
+      await waitFor(cdp, `Boolean(document.querySelector('.swarm-channel-drawer[open] .swarm-channel-row[data-channel="imp::flywheel"] .swarm-channel-mention:not([hidden])'))`, 'drawer mention badge visible');
+      await waitFrames(cdp, 8);
+      await maybeShot(cdp, 'task197_drawer_443x862');
+      // Muting a channel with an unread mention (task-188) drops it from the nav/topbar rollup and softens its row badge.
+      await clickCenter(cdp, '[data-channel-menu="imp::flywheel"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open] [data-item-id=\\"toggle-mute\\"]"))', 't197 flywheel menu open');
+      await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="toggle-mute"]');
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '@2' && document.querySelector('#pane-topbar button[data-view-action="true"]')?.dataset.indicatorCount === '0'`, 'muting imp::flywheel drops mention badge to @2');
+      const mutedMent = await cdp.eval<{ mTone: string; mVar: string; mTxt: string; uTone: string; uVar: string; uTxt: string; icoVis: boolean; trOv: number; drwOv: number; indMent: number }>(`(() => {
+        const d = document.querySelector('.swarm-channel-drawer');
+        const r = d.querySelector('.swarm-channel-row[data-channel="imp::flywheel"]');
+        const tr = r.querySelector('[data-slot="trailing"]');
+        const ico = r.querySelector('.swarm-channel-muted');
+        const mb = r.querySelector('.swarm-channel-mention');
+        const ub = r.querySelector('.swarm-channel-badge');
+        const trig = document.querySelector('#pane-topbar button[data-view-action="true"]');
+        return {
+          mTone: mb.tone, mVar: mb.variant, mTxt: mb.textContent || '',
+          uTone: ub.tone, uVar: ub.variant, uTxt: ub.textContent || '',
+          icoVis: !ico.hidden && ico.getBoundingClientRect().width > 0,
+          trOv: tr.scrollWidth - tr.clientWidth,
+          drwOv: d.scrollWidth - d.clientWidth,
+          indMent: Number(trig?.dataset.indicatorMentions || 0),
+        };
+      })()`);
+      assert.deepEqual(mutedMent, { mTone: 'warn', mVar: 'soft', mTxt: '@1', uTone: 'neutral', uVar: 'soft', uTxt: '1', icoVis: true, trOv: 0, drwOv: 0, indMent: 0 });
+      await maybeShot(cdp, 'task197_muted_drawer_443x862');
+      await clickCenter(cdp, '[data-channel-menu="imp::flywheel"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open] [data-item-id=\\"toggle-mute\\"]"))', 't197 flywheel unmute menu open');
+      await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="toggle-mute"]');
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '@3' && document.querySelector('.swarm-channel-row[data-channel="imp::flywheel"] .swarm-channel-mention')?.variant === 'solid'`, 'unmuting imp::flywheel restores @3 and solid mention badge');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.chat.mark_read')`);
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true && !document.querySelector('[data-message-id="msg-t197-m1"]')?.dataset.unreadMention && document.querySelector('[data-message-id="msg-t197-m1"]')?.dataset.mentionsSelf === 'true'`, 'mark-read clears mention badges while keeping self-mention tint');
 
       assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
       assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
@@ -2741,7 +3058,20 @@ describe(
       assert.equal(await cdp.eval<boolean>('Boolean(document.querySelector(".swarm-channel-drawer"))'), false);
       await clickCenter(cdp, trigSel);
       await waitFor(cdp, 'Boolean(document.querySelector(".swarm-channel-drawer[open] [data-action=\\"new-channel\\"]"))', 'single-channel drawer opens with + button');
-      assert.equal(await cdp.eval<number>('document.querySelectorAll(".swarm-channel-more").length'), 0, 'main has no edit/delete menu');
+      assert.deepEqual(
+        await cdp.eval<string[]>('[...document.querySelectorAll(".swarm-channel-more")].map((b) => b.dataset.channelMenu)'),
+        ['main'],
+        'main renders unified actions trigger',
+      );
+      await clickCenter(cdp, '[data-channel-menu="main"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open]"))', 'main row menu open');
+      assert.deepEqual(
+        await cdp.eval<string[]>('[...document.querySelectorAll("imp-menu[data-part=\\"channel-row-menu\\"] [role=\\"menuitem\\"]")].map((e) => e.dataset.itemId)'),
+        ['mark-read', 'toggle-mute', 'copy-link'],
+        'main menu exposes only non-destructive actions',
+      );
+      await clickCenter(cdp, '[data-channel-menu="main"]');
+      await waitFor(cdp, '!document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open]")', 'main row menu closed');
 
       // 2. Open Create dialog, check inline validation with zero HTTP writes, then create #design.
       await clickCenter(cdp, '.swarm-channel-drawer [data-action="new-channel"]');
@@ -2777,18 +3107,33 @@ describe(
       })()`);
       await waitFor(cdp, 'Boolean(document.querySelector(".swarm-feed article.swarm-entry[data-message-id=\\"msg-design-1\\"]"))', 'design message visible');
 
-      // 4. Open drawer -> verify only user channel has options menu -> duplicate check -> rename design -> ux.
+      // 4. Open drawer -> verify unified options menu scoped per channel type -> duplicate check -> rename design -> ux.
       await clickCenter(cdp, trigSel);
       await waitFor(cdp, 'document.querySelectorAll(".swarm-channel-drawer[open] .swarm-channel-row").length === 3', '3 channels listed');
       assert.deepEqual(
         await cdp.eval<string[]>('[...document.querySelectorAll(".swarm-channel-more")].map((b) => b.dataset.channelMenu)'),
-        ['design'],
-        'only user channel exposes edit/delete menu',
+        ['main', 'design', 'imp::flywheel'],
+        'all channel types render unified options trigger',
       );
+      await clickCenter(cdp, '[data-channel-menu="imp::flywheel"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open]"))', 'plugin row menu open');
+      assert.deepEqual(
+        await cdp.eval<string[]>('[...document.querySelectorAll("imp-menu[data-part=\\"channel-row-menu\\"] [role=\\"menuitem\\"]")].map((e) => e.dataset.itemId)'),
+        ['mark-read', 'toggle-mute', 'copy-link'],
+        'plugin channel menu omits edit/delete',
+      );
+      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().channel'), 'design', 'opening plugin row menu does not switch channels');
+      await clickCenter(cdp, '[data-channel-menu="imp::flywheel"]');
+      await waitFor(cdp, '!document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open]")', 'plugin row menu closed');
       assert.equal(await cdp.eval<number>('document.documentElement.scrollWidth - document.documentElement.clientWidth'), 0);
       await maybeShot(cdp, 'task24_desktop_drawer');
       await clickCenter(cdp, '[data-channel-menu="design"]');
       await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open]"))', 'row menu open');
+      assert.deepEqual(
+        await cdp.eval<string[]>('[...document.querySelectorAll("imp-menu[data-part=\\"channel-row-menu\\"] [role=\\"menuitem\\"]")].map((e) => e.dataset.itemId)'),
+        ['mark-read', 'toggle-mute', 'copy-link', 'edit', 'delete'],
+        'user channel menu includes edit/delete',
+      );
       await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="edit"]');
       await waitFor(cdp, 'Boolean(document.querySelector("imp-dialog[data-part=\\"channel-form-dialog\\"][open]"))', 'edit dialog open');
       await setField('[data-field="channel-name"]', 'ux');
@@ -2875,6 +3220,600 @@ describe(
         'window.__t6346.wb.params.peek().channel === "" && !new URLSearchParams(location.search).has("channel") && !document.querySelector("imp-dialog[data-part=\\"channel-delete-dialog\\"][open]") && !document.querySelector(".swarm-channel-drawer[open]") && Boolean(document.querySelector(".swarm-feed article.swarm-entry[data-message-id=\\"msg-design-1\\"]"))',
         'deleting active channel resets to main and preserves moved message',
       );
+
+      assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
+      assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    });
+
+    it('aligns unread badges and three-dot triggers across main, user & plugin channels with preserveDom and mark-read (task-54)', async () => {
+      assert.ok(cdp);
+      errors.length = 0;
+      const trigSel = '#pane-topbar button[data-view-action="true"]';
+      await setViewport(cdp, 1440, 900, false);
+      await loadPage('/');
+      await cdp.eval(`(async () => {
+        document.documentElement.dataset.theme = 'terminal-one-dark';
+        document.documentElement.dataset.scheme = 'dark';
+        const now = Date.now();
+        await window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 't54-channels', preconditions: [],
+          ops: [
+            { PutNode: { id: 'channel:alpha', tags: ['channel', 'user_channel', 'channel:alpha'], body: { name: 'alpha', label: 'alpha', description: 'Active', source: 'user', created_at: now, updated_at: now } } },
+            { PutNode: { id: 'channel:notes', tags: ['channel', 'user_channel', 'channel:notes'], body: { name: 'notes', label: 'notes', description: 'Notes', source: 'user', created_at: now, updated_at: now } } },
+            { PutNode: { id: 'channel:imp::very-long-plugin-channel', tags: ['channel', 'plugin_channel', 'channel:imp::very-long-plugin-channel'], body: { name: 'imp::very-long-plugin-channel', label: 'imp::very-long-plugin-channel', plugin: 'very-long-plugin-channel', source: 'plugin', enabled: true, show_in_chat: true, visible: true, order: 20 } } },
+          ],
+        }, new AbortController().signal);
+      })()`);
+      await waitFor(cdp, 'document.querySelectorAll(".swarm-channel-row").length === 5', '5 channels projected');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'alpha', thread: '' })`);
+      await waitFor(cdp, 'window.__t6346.wb.params.peek().channel === "alpha"', 'switched to alpha');
+
+      // Seed unread counts: main=3, notes=12, imp::flywheel=105 (99+), imp::very-long-plugin-channel=5, alpha=0 (active).
+      await cdp.eval(`(async () => {
+        const base = Date.now() + 10000;
+        const ops = [];
+        const add = (ch, n) => {
+          for (let i = 0; i < n; i++) {
+            ops.push({ PutNode: { id: 't54-' + ch + '-' + i, tags: ['message', 'channel:' + ch], body: { author: 'agent:peer', body: 'm' + i, channel: ch, created_at: base + i } } });
+          }
+        };
+        add('main', 3); add('notes', 12); add('imp::flywheel', 105); add('imp::very-long-plugin-channel', 5);
+        await window.__t6346.transport.commit({ storeId: 'default', clientOpId: 't54-msgs', preconditions: [], ops }, new AbortController().signal);
+      })()`);
+      await waitFor(cdp, 'document.querySelector(\'.swarm-channel-row[data-channel="imp::flywheel"] .swarm-channel-badge\')?.textContent === "99+"', '99+ unread badge projected');
+
+      await clickCenter(cdp, trigSel);
+      await waitFor(cdp, 'Boolean(document.querySelector(".swarm-channel-drawer[open]"))', 'drawer open');
+      const measure = async () => cdp!.eval<{
+        docOv: number; drwOv: number; navOv: number; longTrunc: boolean;
+        rows: Array<{ id: string; text: string; hidden: boolean; bRight: number; mLeft: number; mRight: number; mW: number; mH: number; rY: number; rX: number }>;
+      }>(`(() => {
+        const d = document.querySelector('.swarm-channel-drawer');
+        const nav = d.querySelector('.swarm-channel-list');
+        const lt = d.querySelector('.swarm-channel-row[data-channel="imp::very-long-plugin-channel"] [data-part="title"]');
+        const rows = [...d.querySelectorAll('.swarm-channel-item')].map((it) => {
+          const row = it.querySelector('.swarm-channel-row');
+          const tr = row.querySelector('[data-slot="trailing"]');
+          const b = row.querySelector('.swarm-channel-badge').getBoundingClientRect();
+          const m = it.querySelector('.swarm-channel-more').getBoundingClientRect();
+          const rr = row.getBoundingClientRect();
+          return { id: row.dataset.channel, text: row.querySelector('.swarm-channel-badge').textContent, hidden: tr.hidden, bRight: b.right, mLeft: m.left, mRight: m.right, mW: m.width, mH: m.height, rX: rr.left + rr.width / 2, rY: rr.top + rr.height / 2 };
+        });
+        return {
+          docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          drwOv: d.scrollWidth - d.clientWidth,
+          navOv: nav.scrollWidth - nav.clientWidth,
+          longTrunc: lt.scrollWidth > lt.clientWidth,
+          rows,
+        };
+      })()`);
+
+      for (const vp of [{ w: 1440, h: 900, mobile: false, tag: '1440x900' }, { w: 443, h: 862, mobile: true, tag: '443x862' }]) {
+        await setViewport(cdp, vp.w, vp.h, vp.mobile);
+        await waitFrames(cdp, 3);
+        const m = await measure();
+        assert.equal(m.docOv, 0, `${vp.tag} doc overflow`);
+        assert.equal(m.drwOv, 0, `${vp.tag} drawer overflow`);
+        assert.equal(m.navOv, 0, `${vp.tag} nav overflow`);
+        assert.equal(m.longTrunc, true, `${vp.tag} long plugin channel truncates`);
+        assert.equal(m.rows.find((r) => r.id === 'alpha')?.hidden, true, `${vp.tag} 0-unread badge hidden`);
+        const vis = m.rows.filter((r) => !r.hidden);
+        assert.deepEqual(vis.map((r) => [r.id, r.text]), [['main', '3'], ['notes', '12'], ['imp::flywheel', '99+'], ['imp::very-long-plugin-channel', '5']]);
+        const bRights = vis.map((r) => r.bRight);
+        const mLefts = m.rows.map((r) => r.mLeft);
+        const mRights = m.rows.map((r) => r.mRight);
+        assert.ok(Math.max(...bRights) - Math.min(...bRights) <= 1, `${vp.tag} badge right edges align: ${bRights}`);
+        assert.ok(Math.max(...mLefts) - Math.min(...mLefts) <= 1, `${vp.tag} more left edges align: ${mLefts}`);
+        assert.ok(Math.max(...mRights) - Math.min(...mRights) <= 1, `${vp.tag} more right edges align: ${mRights}`);
+        for (const r of vis) assert.ok(r.bRight <= r.mLeft, `${vp.tag} ${r.id} badge does not overlap more button`);
+        if (vp.mobile) {
+          for (const r of m.rows) assert.ok(r.mW >= 44 && r.mH >= 44, `${vp.tag} ${r.id} more target ${r.mW}x${r.mH} < 44px`);
+        } else {
+          const notes = vis.find((r) => r.id === 'notes')!;
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: notes.rX, y: notes.rY });
+          await waitFrames(cdp, 2);
+          const afterHover = (await measure()).rows.find((r) => r.id === 'notes')!;
+          assert.ok(Math.abs(afterHover.bRight - notes.bRight) <= 0.5, 'hover does not shift unread badge');
+        }
+        await maybeShot(cdp, `task54_${vp.tag}_drawer`);
+      }
+
+      // Open `main` menu on mobile 443x862, verify preserveDom across live SSE unread bump, then Mark as read.
+      await clickCenter(cdp, '[data-channel-menu="main"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open]"))', 'main menu open');
+      await cdp.eval(`(() => { window.__t54Btn = document.querySelector('[data-channel-menu="main"]'); window.__t54Menu = document.querySelector('imp-menu[data-part="channel-row-menu"]'); })()`);
+      await cdp.eval(`window.__t6346.transport.commit({ storeId: 'default', clientOpId: 't54-sse-bump', preconditions: [], ops: [{ PutNode: { id: 't54-main-3', tags: ['message', 'channel:main'], body: { author: 'agent:peer', body: 'live', channel: 'main', created_at: Date.now() + 20000 } } }] }, new AbortController().signal)`);
+      await waitFor(cdp, 'document.querySelector(\'.swarm-channel-row[data-channel="main"] .swarm-channel-badge\')?.textContent === "4"', 'live SSE bumps main badge to 4');
+      const preserved = await cdp.eval<{ sameBtn: boolean; open: boolean; expanded: string | null; anchored: boolean; inBounds: boolean; ch: string }>(`(() => {
+        const btn = document.querySelector('[data-channel-menu="main"]');
+        const menu = document.querySelector('imp-menu[data-part="channel-row-menu"]');
+        const mr = menu.getBoundingClientRect();
+        return { sameBtn: btn === window.__t54Btn, open: menu === window.__t54Menu && menu.open, expanded: btn.getAttribute('aria-expanded'), anchored: menu.anchor === btn, inBounds: mr.left >= 0 && mr.right <= window.innerWidth && mr.bottom <= window.innerHeight, ch: window.__t6346.wb.params.peek().channel };
+      })()`);
+      assert.deepEqual(preserved, { sameBtn: true, open: true, expanded: 'true', anchored: true, inBounds: true, ch: 'alpha' });
+      await maybeShot(cdp, 'task54_443x862_menu');
+
+      await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="mark-read"]');
+      await waitFor(cdp, '!document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open]") && document.querySelector(\'.swarm-channel-row[data-channel="main"] [data-slot="trailing"]\')?.hidden === true', 'mark-read clears main unread badge');
+      assert.equal(await cdp.eval<boolean>('Boolean(document.activeElement?.closest("imp-omnibox, imp-composer"))'), false, 'closing menu does not focus composer');
+      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().channel'), 'alpha', 'mark-read keeps active channel');
+
+      // Mute/Unmute (task-188): remaining unreads are notes(12) + imp::flywheel(99+) + long(5).
+      await clickCenter(cdp, '[data-channel-menu="imp::flywheel"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open] [data-item-id=\\"toggle-mute\\"]"))', 'flywheel menu open');
+      const muteBtnInfo = await cdp.eval<{ text: string; h: number }>(`(() => {
+        const el = document.querySelector('imp-menu[data-part="channel-row-menu"] [data-item-id="toggle-mute"]');
+        return { text: (el?.textContent || '').trim(), h: el?.getBoundingClientRect().height || 0 };
+      })()`);
+      assert.equal(muteBtnInfo.text, 'Mute channel');
+      assert.ok(muteBtnInfo.h >= 44, `mobile mute menuitem height ${muteBtnInfo.h} < 44px`);
+      await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="toggle-mute"]');
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '17' && document.querySelector('${trigSel}')?.dataset.indicatorCount === '17'`, 'muting imp::flywheel drops badge and topbar indicator to 17');
+      const mutedRow = await cdp.eval<{ muted: boolean; iconVis: boolean; iconMissing: boolean; tone: string; variant: string; badge: string; aria: string; ch: string; drwOv: number; docOv: number }>(`(() => {
+        const d = document.querySelector('.swarm-channel-drawer');
+        const r = d.querySelector('.swarm-channel-row[data-channel="imp::flywheel"]');
+        const ico = r.querySelector('.swarm-channel-muted');
+        const b = r.querySelector('.swarm-channel-badge');
+        return {
+          muted: r.hasAttribute('data-muted'),
+          iconVis: !ico.hidden && ico.getBoundingClientRect().width > 0,
+          iconMissing: ico.hasAttribute('data-missing'),
+          tone: b.tone, variant: b.variant, badge: b.textContent || '',
+          aria: r.getAttribute('aria-label') || '',
+          ch: window.__t6346.wb.params.peek().channel,
+          drwOv: d.scrollWidth - d.clientWidth,
+          docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      })()`);
+      assert.equal(mutedRow.muted, true);
+      assert.equal(mutedRow.iconVis, true);
+      assert.equal(mutedRow.iconMissing, false, 'bell-off glyph renders cleanly');
+      assert.equal(mutedRow.tone, 'neutral');
+      assert.equal(mutedRow.variant, 'soft');
+      assert.equal(mutedRow.badge, '99+');
+      assert.match(mutedRow.aria, /imp::flywheel, muted, \d+ unread/);
+      assert.equal(mutedRow.ch, 'alpha', 'muting does not switch channels');
+      assert.equal(mutedRow.drwOv, 0);
+      assert.equal(mutedRow.docOv, 0);
+      await maybeShot(cdp, 'task188_443x862_muted_drawer');
+
+      // Mute remaining unread channels -> bottom badge & topbar dot hide cleanly; verify desktop rail too.
+      for (const id of ['notes', 'imp::very-long-plugin-channel']) {
+        await clickCenter(cdp, `[data-channel-menu="${id}"]`);
+        await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open] [data-item-id=\\"toggle-mute\\"]"))', `${id} menu open`);
+        await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="toggle-mute"]');
+      }
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true && document.querySelector('${trigSel}')?.dataset.indicatorCount === '0' && !document.querySelector('${trigSel}')?.hasAttribute('data-has-indicator')`, 'all-muted hides Chat badge and topbar dot');
+      await clickCenter(cdp, '[data-channel-menu="imp::flywheel"]');
+      await waitFor(cdp, `document.querySelector('imp-menu[data-part="channel-row-menu"][open] [data-item-id="toggle-mute"]')?.textContent?.trim() === 'Unmute channel'`, 'Unmute channel shown');
+      await maybeShot(cdp, 'task188_443x862_unmute_menu');
+      await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="toggle-mute"]');
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '99+' && document.querySelector('.swarm-channel-row[data-channel="imp::flywheel"]')?.hasAttribute('data-muted') === false`, 'unmuting restores 99+ badge');
+      await setViewport(cdp, 1440, 900, false);
+      await waitFrames(cdp, 2);
+      assert.equal(await cdp.eval<string>('document.querySelector("#pane-rail #imp-wb-btn-chat [data-part=\\"count\\"]")?.textContent || ""'), '99+', 'desktop rail mirrors unmuted badge');
+      assert.equal(await cdp.eval<number>('document.documentElement.scrollWidth - document.documentElement.clientWidth'), 0);
+      await maybeShot(cdp, 'task188_1440x900_muted_drawer');
+
+      assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
+      assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    });
+
+    it('prevents channel three-dot menu click-through after anchor-ID overlap and on outside dismiss (task-135)', async () => {
+      assert.ok(cdp);
+      errors.length = 0;
+      const trigSel = '#pane-topbar button[data-view-action="true"]';
+      const menuSel = 'imp-menu[data-part="channel-row-menu"]';
+      const tapCenter = async (selector: string, xFrac = 0.5, yFrac = 0.5): Promise<{ x: number; y: number }> => {
+        const pt = await cdp!.eval<{ x: number; y: number } | null>(`(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 ? { x: r.left + r.width * ${xFrac}, y: r.top + r.height * ${yFrac} } : null;
+        })()`);
+        assert.ok(pt, `tappable element not found/visible: ${selector}`);
+        await cdp!.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pt.x, y: pt.y }] });
+        await new Promise((r) => setTimeout(r, 30));
+        await cdp!.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        return pt;
+      };
+      const pressKey = async (key: string, code: string, vk: number): Promise<void> => {
+        const text = key === 'Enter' ? '\r' : key === ' ' ? ' ' : undefined;
+        await cdp!.send('Input.dispatchKeyEvent', {
+          type: 'keyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+          ...(text ? { text, unmodifiedText: text } : {}),
+        });
+        await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+      };
+
+      await setViewport(cdp, 443, 862, true);
+      await loadPage('/');
+      await cdp.eval(`(async () => {
+        document.documentElement.dataset.theme = 'terminal-one-dark';
+        document.documentElement.dataset.scheme = 'dark';
+        await Promise.all([
+          import('@imp/components/popover.js'),
+          import('@imp/components/tooltip.js'),
+          import('@imp/components/menu.js'),
+        ]);
+        // Reproduce prior outside popover/tooltip/menu usage that previously minted colliding imp-anc-N IDs.
+        const holder = document.createElement('div');
+        holder.style.cssText = 'position:fixed;inset:0 auto auto 0;inline-size:1px;block-size:1px;overflow:hidden;opacity:0;pointer-events:none;';
+        for (let i = 0; i < 4; i++) {
+          const pb = document.createElement('button');
+          const pop = document.createElement('imp-popover');
+          pop.textContent = 'p' + i;
+          holder.append(pb, pop);
+          const tb = document.createElement('button');
+          const tip = document.createElement('imp-tooltip');
+          tip.text = 't' + i;
+          holder.append(tb, tip);
+        }
+        const priorMenu = document.createElement('imp-menu');
+        holder.append(priorMenu);
+        document.body.prepend(holder);
+        for (const pop of holder.querySelectorAll('imp-popover')) { pop.anchor = pop.previousElementSibling; pop.show(); pop.hide(); }
+        for (const tip of holder.querySelectorAll('imp-tooltip')) { tip.anchor = tip.previousElementSibling; tip.show(); tip.hide(); }
+
+        const now = Date.now();
+        const ops = [
+          { PutNode: { id: 'channel:alpha', tags: ['channel', 'user_channel', 'channel:alpha'], body: { name: 'alpha', label: 'alpha', description: 'Below main', source: 'user', created_at: now, updated_at: now } } },
+          { PutNode: { id: 'channel:beta', tags: ['channel', 'user_channel', 'channel:beta'], body: { name: 'beta', label: 'beta', description: 'Below alpha', source: 'user', created_at: now, updated_at: now } } },
+          { PutNode: { id: 'channel:gamma', tags: ['channel', 'user_channel', 'channel:gamma'], body: { name: 'gamma', label: 'gamma', description: 'Active', source: 'user', created_at: now, updated_at: now } } },
+        ];
+        await window.__t6346.transport.commit({ storeId: 'default', clientOpId: 't135-chs', preconditions: [], ops }, new AbortController().signal);
+      })()`);
+      await waitFor(cdp, 'document.querySelectorAll(".swarm-channel-row").length === 5', '5 channels projected');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'gamma', thread: '' })`);
+      await waitFor(cdp, 'window.__t6346.wb.params.peek().channel === "gamma"', 'switched to gamma');
+      await cdp.eval(`(async () => {
+        const base = Date.now() + 10000;
+        const ops = ['main', 'alpha', 'beta', 'imp::flywheel'].map((ch, i) => ({
+          PutNode: { id: 't135-msg-' + ch, tags: ['message', 'channel:' + ch], body: { author: 'agent:peer', body: 'hi ' + ch, channel: ch, created_at: base + i } },
+        }));
+        await window.__t6346.transport.commit({ storeId: 'default', clientOpId: 't135-msgs', preconditions: [], ops }, new AbortController().signal);
+      })()`);
+      await waitFor(cdp, 'document.querySelector(\'.swarm-channel-row[data-channel="main"]\')?.dataset.unread === "1"', 'unread seeded');
+
+      // 1. Mobile 443x862: open drawer & tap main `⋯`; verify non-inert, unique IDs, Top-Layer hit-test above alpha row.
+      await tapCenter(trigSel);
+      await waitFor(cdp, 'Boolean(document.querySelector(".swarm-channel-drawer[open][data-state=\\"open\\"]"))', 'drawer open');
+      await waitFrames(cdp, 2);
+      await tapCenter('[data-channel-menu="main"]');
+      await waitFor(cdp, `Boolean(document.querySelector('${menuSel}[open]'))`, 'main menu open');
+      await waitFrames(cdp, 3);
+      const hitState = await cdp.eval<{
+        inert: boolean; popOpen: boolean; hitInMenu: boolean; overlapsRow: string | null;
+        ownerMatches: boolean; dups: string[]; overflow: number; ch: string;
+      }>(`(() => {
+        const m = document.querySelector('${menuSel}');
+        const btn = document.querySelector('[data-channel-menu="main"]');
+        const mk = m.querySelector('[data-item-id="mark-read"]');
+        const r = mk.getBoundingClientRect();
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        const hit = document.elementFromPoint(cx, cy);
+        const under = [...document.querySelectorAll('.swarm-channel-row')].find((row) => {
+          const rr = row.getBoundingClientRect();
+          return cx >= rr.left && cx <= rr.right && cy >= rr.top && cy <= rr.bottom;
+        });
+        const counts = new Map();
+        for (const el of document.querySelectorAll('[id]')) counts.set(el.id, (counts.get(el.id) || 0) + 1);
+        return {
+          inert: m.inert,
+          popOpen: m.matches(':popover-open'),
+          hitInMenu: Boolean(hit && m.contains(hit)),
+          overlapsRow: under?.dataset.channel ?? null,
+          ownerMatches: document.getElementById(m.getAttribute('data-anchor-owner') || '') === btn,
+          dups: [...counts.entries()].filter(([, n]) => n > 1).map(([id]) => id),
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          ch: window.__t6346.wb.params.peek().channel,
+        };
+      })()`);
+      assert.equal(hitState.inert, false, 'menu must not be inerted by modal drawer');
+      assert.equal(hitState.popOpen, true, 'menu sits in Top Layer');
+      assert.equal(hitState.hitInMenu, true, 'Mark as read receives hit-test instead of channel underneath');
+      assert.ok(hitState.overlapsRow && hitState.overlapsRow !== 'gamma', `expected Mark as read to overlap another channel row, got ${hitState.overlapsRow}`);
+      assert.equal(hitState.ownerMatches, true, 'data-anchor-owner resolves to exact row button');
+      assert.deepEqual(hitState.dups, [], 'zero duplicate element IDs');
+      assert.equal(hitState.overflow, 0);
+      assert.equal(hitState.ch, 'gamma', 'opening main menu does not switch channels');
+      await maybeShot(cdp, 'task135_443x862_menu');
+
+      // 2. Touch-tap Mark as read -> clears main unread, closes menu, keeps drawer open & stays on gamma.
+      await tapCenter(`${menuSel} [data-item-id="mark-read"]`);
+      await waitFor(cdp, `!document.querySelector('${menuSel}[open]') && document.querySelector('.swarm-channel-row[data-channel="main"] [data-slot="trailing"]')?.hidden === true`, 'touch mark-read clears main');
+      await waitFrames(cdp, 4);
+      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().channel'), 'gamma', 'no click-through to underlying channel');
+      assert.equal(await cdp.eval<boolean>('Boolean(document.querySelector(".swarm-channel-drawer[open]"))'), true, 'drawer stays open');
+
+      // 3. Reopen main menu: disabled Mark as read absorbs touch tap without closing or clicking through.
+      await tapCenter('[data-channel-menu="main"]');
+      await waitFor(cdp, `Boolean(document.querySelector('${menuSel}[open] [data-item-id="mark-read"][disabled]'))`, 'disabled mark-read shown');
+      await tapCenter(`${menuSel} [data-item-id="mark-read"]`);
+      await waitFrames(cdp, 4);
+      assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('${menuSel}[open]'))`), true, 'disabled item keeps menu open');
+      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().channel'), 'gamma', 'disabled item does not click through');
+
+      // 4. Outside touch tap on another channel row dismisses ONLY the menu (no channel switch, drawer stays open).
+      await tapCenter('.swarm-channel-row[data-channel="imp::flywheel"]', 0.25, 0.5);
+      await waitFor(cdp, `!document.querySelector('${menuSel}[open]')`, 'outside row tap closes menu');
+      await waitFrames(cdp, 4);
+      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().channel'), 'gamma', 'outside row tap does not switch channel');
+      assert.equal(await cdp.eval<boolean>('Boolean(document.querySelector(".swarm-channel-drawer[open]"))'), true, 'outside row tap keeps drawer open');
+
+      // 5. Outside touch tap on another row's `⋯` dismisses ONLY the menu; next tap immediately opens it.
+      await tapCenter('[data-channel-menu="main"]');
+      await waitFor(cdp, `Boolean(document.querySelector('${menuSel}[open]'))`, 'main menu reopened');
+      await tapCenter('[data-channel-menu="imp::flywheel"]');
+      await waitFor(cdp, `!document.querySelector('${menuSel}[open]')`, 'outside trigger tap closes menu');
+      await waitFrames(cdp, 4);
+      assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('${menuSel}[open]'))`), false, 'other row menu stayed closed');
+      await tapCenter('[data-channel-menu="imp::flywheel"]');
+      await waitFor(cdp, `document.querySelector('${menuSel}[open]')?.getAttribute('aria-label')?.includes('imp::flywheel') === true`, 'second tap opens other row menu');
+
+      // 6. Outside touch tap on drawer scrim dismisses ONLY the menu (drawer stays open).
+      await tapCenter('.imp-drawer-scrim', 0.9, 0.5);
+      await waitFor(cdp, `!document.querySelector('${menuSel}[open]')`, 'scrim tap closes menu');
+      await waitFrames(cdp, 4);
+      assert.equal(await cdp.eval<boolean>('Boolean(document.querySelector(".swarm-channel-drawer[open]"))'), true, 'scrim tap keeps drawer open');
+
+      // 7. Confirm action (Delete channel…) opens delete dialog with zero click-through; Escape closes only dialog.
+      await tapCenter('[data-channel-menu="alpha"]');
+      await waitFor(cdp, `Boolean(document.querySelector('${menuSel}[open] [data-item-id="delete"]'))`, 'alpha menu open');
+      await tapCenter(`${menuSel} [data-item-id="delete"]`);
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-dialog[data-part=\\"channel-delete-dialog\\"][open]"))', 'delete dialog open');
+      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().channel'), 'gamma', 'delete action does not click through');
+      await pressKey('Escape', 'Escape', 27);
+      await waitFor(cdp, '!document.querySelector("imp-dialog[data-part=\\"channel-delete-dialog\\"][open]")', 'delete dialog closed');
+
+      // 8. Keyboard Escape, Enter, and Space on Mark as read (alpha via Enter, beta via Space).
+      await tapCenter('[data-channel-menu="alpha"]');
+      await waitFor(cdp, `document.activeElement?.getAttribute('data-item-id') === 'mark-read'`, 'alpha mark-read focused');
+      await pressKey('Escape', 'Escape', 27);
+      await waitFor(cdp, `!document.querySelector('${menuSel}[open]')`, 'Escape closes menu');
+      assert.equal(await cdp.eval<boolean>('Boolean(document.querySelector(".swarm-channel-drawer[open]"))'), true, 'Escape keeps drawer open');
+      await cdp.eval('document.querySelector(\'[data-channel-menu="alpha"]\').focus()');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFor(cdp, `document.activeElement?.getAttribute('data-item-id') === 'mark-read'`, 'Enter opens alpha menu');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFor(cdp, `!document.querySelector('${menuSel}[open]') && document.querySelector('.swarm-channel-row[data-channel="alpha"] [data-slot="trailing"]')?.hidden === true`, 'Enter marks alpha read');
+      await cdp.eval('document.querySelector(\'[data-channel-menu="beta"]\').focus()');
+      await pressKey(' ', 'Space', 32);
+      await waitFor(cdp, `document.activeElement?.getAttribute('data-item-id') === 'mark-read'`, 'Space opens beta menu');
+      await pressKey(' ', 'Space', 32);
+      await waitFor(cdp, `!document.querySelector('${menuSel}[open]') && document.querySelector('.swarm-channel-row[data-channel="beta"] [data-slot="trailing"]')?.hidden === true`, 'Space marks beta read');
+      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().channel'), 'gamma');
+      assert.equal(await cdp.eval<boolean>('Boolean(document.activeElement?.closest("imp-omnibox, imp-composer"))'), false);
+
+      // 9. Desktop 1440x900: mouse outside click dismisses only menu; mouse click on Mark as read clears imp::flywheel.
+      await setViewport(cdp, 1440, 900, false);
+      await clickCenter(cdp, '[data-channel-menu="imp::flywheel"]');
+      await waitFor(cdp, `Boolean(document.querySelector('${menuSel}[open]'))`, 'desktop menu open');
+      assert.equal(await cdp.eval<number>('document.documentElement.scrollWidth - document.documentElement.clientWidth'), 0);
+      await maybeShot(cdp, 'task135_1440x900_menu');
+      await clickCenter(cdp, '.swarm-channel-row[data-channel="main"]');
+      await waitFor(cdp, `!document.querySelector('${menuSel}[open]')`, 'desktop outside click closes menu');
+      await waitFrames(cdp, 3);
+      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().channel'), 'gamma', 'desktop outside click does not switch channel');
+      assert.equal(await cdp.eval<boolean>('Boolean(document.querySelector(".swarm-channel-drawer[open]"))'), true);
+      await clickCenter(cdp, '[data-channel-menu="imp::flywheel"]');
+      await waitFor(cdp, `Boolean(document.querySelector('${menuSel}[open]'))`, 'desktop menu reopened');
+      await clickCenter(cdp, `${menuSel} [data-item-id="mark-read"]`);
+      await waitFor(cdp, `!document.querySelector('${menuSel}[open]') && document.querySelector('.swarm-channel-row[data-channel="imp::flywheel"] [data-slot="trailing"]')?.hidden === true`, 'desktop mark-read clears flywheel');
+      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().channel'), 'gamma');
+
+      // 10. [data-imp-preserve-overlays] stays clickable & keeps menu open (e.g. feedback button).
+      const preserved = await cdp.eval<boolean>(`(() => {
+        const d = document.querySelector('.swarm-channel-drawer');
+        const keep = document.createElement('button');
+        keep.setAttribute('data-imp-preserve-overlays', '');
+        let clicks = 0;
+        keep.addEventListener('click', () => { clicks++; });
+        d.append(keep);
+        document.querySelector('[data-channel-menu="main"]').click();
+        const m = document.querySelector('${menuSel}');
+        keep.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 7 }));
+        keep.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, isPrimary: true, pointerId: 7 }));
+        keep.click();
+        const ok = Boolean(m?.open) && clicks === 1;
+        m?.hide();
+        keep.remove();
+        return ok;
+      })()`);
+      assert.equal(preserved, true, '[data-imp-preserve-overlays] click preserved while menu stays open');
+
+      assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
+      assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    });
+
+    it('toggles channel unread filter from the topbar channel-name leaf and stays synced (task-233)', async () => {
+      assert.ok(cdp);
+      errors.length = 0;
+      const curSel = '#pane-topbar [data-part="breadcrumb-current"]';
+      const searchSel = '#pane-topbar [data-action="toggle-chat-filter"]';
+      const pressKey = async (key: string, code: string, vk: number, text?: string): Promise<void> => {
+        await cdp!.send('Input.dispatchKeyEvent', {
+          type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, ...(text ? {text} : {}),
+        });
+        if (text) {
+          await cdp!.send('Input.dispatchKeyEvent', {
+            type: 'char', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, text,
+          });
+        }
+        await cdp!.send('Input.dispatchKeyEvent', {
+          type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+        });
+      };
+      const snap = () => cdp!.eval<{
+        tag: string; type: string | null; text: string; ariaCurrent: string | null; pressed: string | null;
+        ariaLabel: string | null; same: boolean; focused: boolean; focusVis: boolean; outlineW: number;
+        w: number; h: number; pillBg: string; pillBorder: string; color: string;
+        filter: string; q: string; urlFilter: string | null; urlQ: string | null;
+        barHidden: boolean; boxOpen: boolean; searchOpen: boolean; indicator: boolean;
+        topOv: number; docOv: number; topbarH: number;
+      }>(`(() => {
+        const el = document.querySelector(${JSON.stringify(curSel)});
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        const before = getComputedStyle(el, '::before');
+        const p = window.__t6346.wb.params.peek();
+        const sp = new URLSearchParams(window.location.search);
+        const bar = document.querySelector('.swarm-feed-bar');
+        const box = document.querySelector('.swarm-feed-filter');
+        const pip = document.querySelector('${searchSel} [data-part="action-indicator"]');
+        const top = document.querySelector('#pane-topbar .imp-wb-topbar');
+        return {
+          tag: el.tagName, type: el.getAttribute('type'), text: el.textContent || '',
+          ariaCurrent: el.getAttribute('aria-current'), pressed: el.getAttribute('aria-pressed'),
+          ariaLabel: el.getAttribute('aria-label'), same: el === window.__t233Btn,
+          focused: document.activeElement === el, focusVis: el.matches(':focus-visible'),
+          outlineW: parseFloat(cs.outlineWidth) || 0, w: r.width, h: r.height,
+          pillBg: before.backgroundColor, pillBorder: before.borderTopColor, color: cs.color,
+          filter: p.filter || '', q: p.q || '', urlFilter: sp.get('filter'), urlQ: sp.get('q'),
+          barHidden: Boolean(bar?.hidden), boxOpen: Boolean(box?.open),
+          searchOpen: Boolean(document.getElementById('imp-wb-page-search')),
+          indicator: Boolean(pip && !pip.hidden),
+          topOv: top.scrollWidth - top.clientWidth,
+          docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          topbarH: top.getBoundingClientRect().height,
+        };
+      })()`);
+
+      await setViewport(cdp, 443, 862, true);
+      await loadPage('/');
+      await waitFor(cdp, `document.querySelector('${curSel}')?.textContent === 'main' && document.querySelector('${curSel}')?.tagName === 'BUTTON'`, 'interactive main leaf ready');
+      await cdp.eval(`window.__t233Btn = document.querySelector('${curSel}');`);
+      const off = await snap();
+      assert.equal(off.type, 'button');
+      assert.equal(off.ariaCurrent, 'page');
+      assert.equal(off.pressed, 'false');
+      assert.equal(off.ariaLabel, 'main, filter unread');
+      assert.ok(off.w >= 44 && off.h >= 44, `443x862 hit area ${off.w}x${off.h}`);
+
+      // Tap toggles unread on without opening search overlay or docked <imp-filter-box>, preserving DOM identity.
+      await clickCenter(cdp, curSel);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'true'`, 'tap enables unread filter');
+      await waitFrames(cdp, 2);
+      const on = await snap();
+      assert.equal(on.urlFilter, 'unread');
+      assert.equal(on.same, true, 'leaf button preserves DOM identity on toggle');
+      assert.equal(on.barHidden, true, 'docked feed filter bar stays hidden');
+      assert.equal(on.boxOpen, false, 'docked imp-filter-box stays closed');
+      assert.equal(on.searchOpen, false, 'page search overlay stays closed');
+      assert.equal(on.indicator, true, 'topbar search active indicator turns on');
+      assert.ok(on.pillBg !== off.pillBg && on.pillBorder !== off.pillBorder, `active pill style distinct: off=${off.pillBg}/${off.pillBorder} on=${on.pillBg}/${on.pillBorder}`);
+      await maybeShot(cdp, 'task233_443x862_unread_on');
+
+      // Hit area & 0px overflow across 375x812, 443x862, and 1440x900 (plus imp::flywheel + per-channel/view persistence).
+      for (const [w, h, coarse] of [[375, 812, true], [443, 862, true], [1440, 900, false]] as const) {
+        await setViewport(cdp, w, h, coarse);
+        await waitFrames(cdp, 2);
+        const m = await snap();
+        assert.ok(m.topOv <= 0 && m.docOv <= 0 && m.topbarH <= 52.5, `${w}x${h} overflow/height: ${JSON.stringify(m)}`);
+        if (coarse) assert.ok(m.w >= 44 && m.h >= 44, `${w}x${h} hit area ${m.w}x${m.h}`);
+      }
+      await setViewport(cdp, 443, 862, true);
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'imp::flywheel' })`);
+      await waitFor(cdp, `document.querySelector('${curSel}')?.textContent === 'imp::flywheel' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false'`, 'imp::flywheel starts unfiltered');
+      await clickCenter(cdp, curSel);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'true'`, 'imp::flywheel toggles unread on');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'settings' })`);
+      await waitFor(cdp, `document.querySelector('${curSel}')?.textContent === 'Settings' && document.querySelector('${curSel}')?.tagName === 'SPAN'`, 'Settings leaf stays plain SPAN');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: '' })`);
+      await waitFor(cdp, `document.querySelector('${curSel}')?.textContent === 'main' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'true'`, 'main restores persisted unread filter');
+
+      // Tap again toggles unread off.
+      await clickCenter(cdp, curSel);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false'`, 'second tap disables unread filter');
+      const off2 = await snap();
+      assert.equal(off2.urlFilter, null);
+      assert.equal(off2.indicator, false);
+      assert.equal(off2.barHidden, true);
+      assert.equal(off2.searchOpen, false);
+
+      // Keyboard activation (Tab -> :focus-visible, Enter on, Space off) keeps focus on the leaf button.
+      await cdp.eval(`document.querySelector('#pane-topbar button[data-view-action="true"]').focus()`);
+      await pressKey('Tab', 'Tab', 9);
+      await waitFrames(cdp, 1);
+      const focused = await snap();
+      assert.ok(focused.focused && focused.focusVis && focused.outlineW >= 2, `keyboard focus-visible: ${JSON.stringify(focused)}`);
+      await pressKey('Enter', 'Enter', 13, '\r');
+      await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'true'`, 'Enter toggles unread on');
+      assert.equal((await snap()).focused, true, 'Enter keeps focus on channel leaf');
+      await pressKey(' ', 'Space', 32, ' ');
+      await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false'`, 'Space toggles unread off');
+      assert.equal((await snap()).focused, true, 'Space keeps focus on channel leaf');
+
+      // Preserves working, waiting, and ?q= while keeping docked filter box & search overlay closed.
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: '', filter: 'working,waiting', q: 'Morning' })`);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'working,waiting' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false'`, 'working,waiting + q active');
+      await clickCenter(cdp, curSel);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread,working,waiting' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'true'`, 'adds unread preserving working,waiting');
+      const combo = await snap();
+      assert.equal(combo.q, 'Morning');
+      assert.equal(combo.urlQ, 'Morning');
+      assert.equal(combo.barHidden, true);
+      assert.equal(combo.searchOpen, false);
+      await clickCenter(cdp, curSel);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'working,waiting' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false'`, 'removes unread preserving working,waiting');
+      assert.equal((await snap()).q, 'Morning');
+
+      // Bidirectional sync with page-scoped search omnibox Unread shortcut + Clear.
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: '', filter: '', q: '' })`);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && window.__t6346.wb.params.peek().q === ''`, 'filters reset');
+      await clickCenter(cdp, curSel);
+      await waitFor(cdp, `document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'true'`, 'unread on before opening search');
+      await clickCenter(cdp, searchSel);
+      await waitFor(cdp, `document.querySelector('#imp-wb-page-search [data-shortcut-id="unread"]')?.getAttribute('aria-pressed') === 'true'`, 'search omnibox Unread chip reflects active state');
+      await clickCenter(cdp, '#imp-wb-page-search [data-shortcut-id="unread"]');
+      await waitFor(cdp, `!document.getElementById('imp-wb-page-search') && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false' && window.__t6346.wb.params.peek().filter === ''`, 'omnibox Unread toggles leaf off');
+      await clickCenter(cdp, searchSel);
+      await waitFor(cdp, `document.querySelector('#imp-wb-page-search [data-shortcut-id="unread"]')?.getAttribute('aria-pressed') === 'false'`, 'search omnibox reopened');
+      await clickCenter(cdp, '#imp-wb-page-search [data-shortcut-id="unread"]');
+      await waitFor(cdp, `document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'true' && window.__t6346.wb.params.peek().filter === 'unread'`, 'omnibox Unread toggles leaf on');
+      await clickCenter(cdp, searchSel);
+      await waitFor(cdp, `Boolean(document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]'))`, 'omnibox Clear chip visible');
+      await clickCenter(cdp, '#imp-wb-page-search [data-action="clear-page-filters"]');
+      await waitFor(cdp, `document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false' && window.__t6346.wb.params.peek().filter === ''`, 'omnibox Clear syncs leaf off');
+      if (await cdp.eval<boolean>(`Boolean(document.getElementById('imp-wb-page-search'))`)) {
+        await pressKey('Escape', 'Escape', 27);
+        await waitFor(cdp, `!document.getElementById('imp-wb-page-search')`, 'search overlay closed');
+      }
+
+      // Filtered empty-state Clear syncs leaf off.
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('swarm.feed.mark_read')`);
+      await clickCenter(cdp, curSel);
+      await waitFor(cdp, `document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'true' && Boolean(document.querySelector('.swarm-feed [data-action="reset-filter"]:not([hidden])'))`, 'empty-state Clear visible');
+      await clickCenter(cdp, '.swarm-feed [data-action="reset-filter"]');
+      await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false'`, 'empty-state Clear syncs leaf off');
+      assert.equal((await snap()).indicator, false);
+
+      // Inside a thread: thread leaf is SPAN, middle channel segment closes thread without toggling unread,
+      // and closing restores the interactive channel leaf button; Chat root still opens the drawer.
+      await clickCenter(cdp, curSel);
+      await waitFor(cdp, `document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'true'`, 'unread on before thread');
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('swarm.thread.open', { threadId: 'msg-main-1' })`);
+      await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '3' && document.querySelector('#pane-thread .swarm-thread[data-open="true"]')`, 'thread open');
+      const inThread = await cdp.eval<{leafTag: string; leafPressed: string | null; ancPressed: string | null}>(`(() => {
+        const leaf = document.querySelector('${curSel}');
+        const anc = document.querySelector('#pane-topbar [data-part="breadcrumb-ancestor"]');
+        return { leafTag: leaf.tagName, leafPressed: leaf.getAttribute('aria-pressed'), ancPressed: anc.getAttribute('aria-pressed') };
+      })()`);
+      assert.deepEqual(inThread, {leafTag: 'SPAN', leafPressed: null, ancPressed: null});
+      await clickCenter(cdp, '#pane-topbar [data-part="breadcrumb-ancestor"]');
+      await waitFor(cdp, `window.__t6346.wb.params.peek().thread === '' && document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '2'`, 'thread closed via ancestor');
+      await waitFrames(cdp, 2);
+      const afterThread = await snap();
+      assert.equal(afterThread.filter, 'unread', 'closing thread via middle channel crumb must not toggle unread');
+      assert.equal(afterThread.tag, 'BUTTON', 'closing thread preserves interactive channel leaf button');
+      assert.equal(afterThread.pressed, 'true');
+      await clickCenter(cdp, '#pane-topbar button[data-view-action="true"]');
+      await waitFor(cdp, `Boolean(document.querySelector('.swarm-channel-drawer[open]'))`, 'Chat root still opens channel drawer');
+      assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().filter'), 'unread');
+      await pressKey('Escape', 'Escape', 27);
+      await waitFor(cdp, `!document.querySelector('.swarm-channel-drawer[open]')`, 'drawer closed');
+      await clickCenter(cdp, curSel);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false'`, 'restored leaf toggles unread off');
 
       assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
       assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);

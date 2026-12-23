@@ -13,17 +13,17 @@
       --_drw-is: var(--imp-inset-left);
       --_drw-ie: var(--imp-inset-right);
       position: fixed;
-      inset-block-start: 0;
-      inset-block-end: var(--imp-inset-kb, 0px);
+      inset-block-start: var(--_drw-vv-top, 0px);
+      inset-block-end: var(--_drw-vv-bottom, var(--imp-inset-kb, 0px));
       z-index: var(--imp-z-sheet);
       display: flex;
       flex-direction: column;
       gap: var(--imp-space-3);
       inline-size: min(var(--_drawer-w, 22rem), calc(100vi - var(--imp-space-8)));
-      max-block-size: calc(100vh - var(--imp-inset-kb, 0px));
-      max-block-size: calc(100dvb - var(--imp-inset-kb, 0px));
+      max-block-size: var(--_drw-vv-h, calc(100vh - var(--imp-inset-kb, 0px)));
+      max-block-size: var(--_drw-vv-h, calc(100dvb - var(--imp-inset-kb, 0px)));
       padding-block-start: calc(var(--imp-space-4) + var(--imp-inset-top));
-      padding-block-end: calc(var(--imp-space-4) + max(0px, var(--imp-inset-bottom) - var(--imp-inset-kb, 0px)));
+      padding-block-end: calc(var(--imp-space-4) + max(0px, var(--imp-inset-bottom) - var(--_drw-vv-bottom, var(--imp-inset-kb, 0px))));
       padding-inline: var(--imp-space-4);
       background-color: var(--imp-surface-overlay);
       color: var(--imp-fg);
@@ -39,6 +39,10 @@
       contain: layout style;
       scrollbar-gutter: stable;
       transform: translate3d(var(--_drawer-x, 0px), 0, 0);
+    }
+
+    :scope[data-kb-open] {
+      padding-block-end: var(--imp-space-4);
     }
 
     :scope > :not(.imp-drawer-edge) {

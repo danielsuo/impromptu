@@ -4,18 +4,17 @@
 use agent_test_common::{reply_calls, reply_text, run_turn, tc, MockModel};
 use async_trait::async_trait;
 use impromptu_core::{Context, Event, Input, Output, Plugin};
-use impromptu_turn::{ContextTurnExt, FuncToolExt, ToolCall};
 use impromptu_swarm::{
     parse_agent_uri, AgentListArgs, AgentReloadArgs, AgentSendArgs, AgentSpawnArgs, AgentStartArgs,
     AgentStopArgs, ChildSpec, EscalationAction, RemoteHandle, RemoteTransport, Spawn, SpawnConfig,
     SpawnFileConfig, SpawnLimits, SpawnWorkspace, ENV_PARENT_AGENT_ID, ENV_SPAWN_DEPTH,
-    INPROC_SCHEME, PROC_SCHEME,
     ENV_STORE_ADMIN_TOKEN, ENV_STORE_AUTH_TOKEN, EVENT_AGENT_MESSAGE, EVENT_LOOP_BREAKER_ESCALATE,
     EVENT_SPAWN_BEFORE, EVENT_SPAWN_EXITED, EVENT_SPAWN_STARTED, EVENT_TRACE_ESCALATION,
-    EVENT_TRACE_SPAWN_CIRCUIT_OPEN, EVENT_TURN_ERROR, SPAWN_LIMITS_NAME, SPAWN_NAME,
-    STATE_SPAWN_COUNTS,
+    EVENT_TRACE_SPAWN_CIRCUIT_OPEN, EVENT_TURN_ERROR, INPROC_SCHEME, PROC_SCHEME,
+    SPAWN_LIMITS_NAME, SPAWN_NAME, STATE_SPAWN_COUNTS,
 };
 use impromptu_turn::Turn;
+use impromptu_turn::{ContextTurnExt, FuncToolExt, ToolCall};
 use impromptu_workspace::{
     resolve_input_cwd, MergeStrategy, Workspace, WorkspaceConfig, WorkspaceGcReq, WorkspaceListReq,
     WorkspaceMergeReq,
@@ -63,10 +62,7 @@ impl RemoteTransport for FakeRemote {
         handle: &RemoteHandle,
         event: Event,
     ) -> Result<(), String> {
-        self.sent
-            .lock()
-            .unwrap()
-            .push((handle.endpoint.clone(), event.kind, event.payload));
+        self.sent.lock().unwrap().push((handle.endpoint.clone(), event.kind, event.payload));
         Ok(())
     }
 
@@ -128,11 +124,7 @@ async fn store_free_subagent_fork_and_agent_scheme_roundtrip() {
                 "agent_spawn",
                 json!({"principal": "sub1", "mode": "subagent", "keep_alive": true}),
             ),
-            tc(
-                "sd",
-                "agent_send",
-                json!({"principal": "sub1", "text": "ping-sub"}),
-            ),
+            tc("sd", "agent_send", json!({"principal": "sub1", "text": "ping-sub"})),
             tc("ls", "agent_list", json!({})),
             tc("st", "agent_stop", json!({"principal": "sub1", "delete": true})),
         ]),
@@ -177,9 +169,12 @@ async fn store_free_subagent_fork_and_agent_scheme_roundtrip() {
         })
         .await
         .unwrap();
-    ctx.emit(Event::new(EVENT_AGENT_MESSAGE, json!({"text": "via-uri"})), Some(&["agent://direct"]))
-        .await
-        .unwrap();
+    ctx.emit(
+        Event::new(EVENT_AGENT_MESSAGE, json!({"text": "via-uri"})),
+        Some(&["agent://direct"]),
+    )
+    .await
+    .unwrap();
     assert!(
         wait_until(Duration::from_secs(2), || {
             child_seen.lock().unwrap().iter().any(|s| s == "direct-reply")
@@ -419,15 +414,13 @@ async fn spawn_limits_enforces_children_depth_backoff_and_circuit_breaker() {
     fire(Event::new(EVENT_SPAWN_STARTED, json!({"child_id": "c1", "now_ms": 1_000})))
         .await
         .unwrap();
-    assert!(
-        fire(Event::new(
-            EVENT_SPAWN_BEFORE,
-            json!({"child_id": "c2", "parent_depth": 0, "child_depth": 1, "now_ms": 1_010}),
-        ))
-        .await
-        .unwrap_err()
-        .contains("max child")
-    );
+    assert!(fire(Event::new(
+        EVENT_SPAWN_BEFORE,
+        json!({"child_id": "c2", "parent_depth": 0, "child_depth": 1, "now_ms": 1_010}),
+    ))
+    .await
+    .unwrap_err()
+    .contains("max child"));
     fire(Event::new(
         EVENT_SPAWN_BEFORE,
         json!({"child_id": "c1", "parent_depth": 0, "child_depth": 1, "is_reload": true, "now_ms": 1_010}),
@@ -443,15 +436,13 @@ async fn spawn_limits_enforces_children_depth_backoff_and_circuit_breaker() {
     .await
     .unwrap();
     assert!(state.lock().unwrap().contains_key(STATE_SPAWN_COUNTS));
-    assert!(
-        fire(Event::new(
-            EVENT_SPAWN_BEFORE,
-            json!({"child_id": "c1", "parent_depth": 0, "child_depth": 1, "now_ms": 1_150}),
-        ))
-        .await
-        .unwrap_err()
-        .contains("backoff")
-    );
+    assert!(fire(Event::new(
+        EVENT_SPAWN_BEFORE,
+        json!({"child_id": "c1", "parent_depth": 0, "child_depth": 1, "now_ms": 1_150}),
+    ))
+    .await
+    .unwrap_err()
+    .contains("backoff"));
     fire(Event::new(
         EVENT_SPAWN_BEFORE,
         json!({"child_id": "c1", "parent_depth": 0, "child_depth": 1, "now_ms": 1_350}),
@@ -475,15 +466,13 @@ async fn spawn_limits_enforces_children_depth_backoff_and_circuit_breaker() {
         "expected trace.spawn_circuit_open emit, got {:?}",
         out2.emit
     );
-    assert!(
-        fire(Event::new(
-            EVENT_SPAWN_BEFORE,
-            json!({"child_id": "c1", "parent_depth": 0, "child_depth": 1, "now_ms": 99_000}),
-        ))
-        .await
-        .unwrap_err()
-        .contains("circuit")
-    );
+    assert!(fire(Event::new(
+        EVENT_SPAWN_BEFORE,
+        json!({"child_id": "c1", "parent_depth": 0, "child_depth": 1, "now_ms": 99_000}),
+    ))
+    .await
+    .unwrap_err()
+    .contains("circuit"));
     fire(Event::new(
         EVENT_SPAWN_BEFORE,
         json!({"child_id": "c1", "parent_depth": 0, "child_depth": 1, "reset_circuit": true, "now_ms": 99_000}),
@@ -514,10 +503,7 @@ async fn loop_breaker_escalate_and_turn_error_emit_trace_escalation() {
             EVENT_LOOP_BREAKER_ESCALATE,
             json!({"reason": "stuck repeating tool", "iterations": 6}),
         ));
-        sink.push(Event::new(
-            EVENT_TURN_ERROR,
-            json!({"error": "rate limit exhausted"}),
-        ));
+        sink.push(Event::new(EVENT_TURN_ERROR, json!({"error": "rate limit exhausted"})));
         tokio::time::sleep(Duration::from_millis(40)).await;
         sink.push(Event::new("shutdown", json!({})));
     });
@@ -531,10 +517,7 @@ async fn loop_breaker_escalate_and_turn_error_emit_trace_escalation() {
 }
 
 fn has_git_binary() -> bool {
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
+    if std::process::Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success())
     {
         return true;
     }
@@ -572,7 +555,8 @@ fn find_workspace_oop_bin() -> std::path::PathBuf {
         if p.is_file() {
             return std::fs::canonicalize(p).unwrap();
         }
-        if let (Ok(srcdir), Ok(ws)) = (std::env::var("TEST_SRCDIR"), std::env::var("TEST_WORKSPACE"))
+        if let (Ok(srcdir), Ok(ws)) =
+            (std::env::var("TEST_SRCDIR"), std::env::var("TEST_WORKSPACE"))
         {
             let runfile = std::path::PathBuf::from(srcdir).join(ws).join(&rel);
             if runfile.is_file() {
@@ -739,10 +723,7 @@ async fn t28_spawn_workspace_decoupled_default_explicit_cwd_git_worktree_reload_
             wt_log.display()
         )
     } else {
-        format!(
-            "pwd >> '{}' && printf 'from-child\\n' > feature.txt && sleep 15",
-            wt_log.display()
-        )
+        format!("pwd >> '{}' && printf 'from-child\\n' > feature.txt && sleep 15", wt_log.display())
     };
     let wt_reply = h
         .tool_spawn(AgentSpawnArgs {
@@ -789,11 +770,7 @@ async fn t28_spawn_workspace_decoupled_default_explicit_cwd_git_worktree_reload_
     // Restart from saved spec reuses `wt_path` without provisioning a second workspace.
     h.tool_start(AgentStartArgs {
         principal: "wt_w".into(),
-        cmd: Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            format!("pwd >> '{}'", wt_log.display()),
-        ]),
+        cmd: Some(vec!["/bin/sh".into(), "-c".into(), format!("pwd >> '{}'", wt_log.display())]),
         ..Default::default()
     })
     .await
@@ -844,7 +821,8 @@ async fn t28_spawn_workspace_decoupled_default_explicit_cwd_git_worktree_reload_
             _: &'a impromptu_turn::TurnState,
             call: &'a ToolCall,
             _: impromptu_turn::DoorClass,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
             let denied = call.name == "workspace_create";
             Box::pin(async move {
                 if denied {
@@ -879,8 +857,8 @@ async fn t28_spawn_workspace_decoupled_default_explicit_cwd_git_worktree_reload_
 
 #[tokio::test]
 async fn t28_subagents_and_oop_impromptu_workspace_isolate_cwd_without_global_race() {
-    use impromptu_core::Func;
     use impromptu_core::plugin::{plugin_spec_from_manifest_toml, PluginPolicyConfig};
+    use impromptu_core::Func;
     use impromptu_turn::plugin::ExecPlugins;
     use impromptu_turn::ContextToolExt;
 
@@ -984,11 +962,8 @@ async fn t28_subagents_and_oop_impromptu_workspace_isolate_cwd_without_global_ra
     let oop_bin = find_workspace_oop_bin();
     let oop_root = tmp.path().join("oop_ws");
     let cfg_path = tmp.path().join("oop.toml");
-    std::fs::write(
-        &cfg_path,
-        format!("[workspace]\nroot_dir = '{}'\n", oop_root.display()),
-    )
-    .unwrap();
+    std::fs::write(&cfg_path, format!("[workspace]\nroot_dir = '{}'\n", oop_root.display()))
+        .unwrap();
     let policy = PluginPolicyConfig { grant_manifest: true, ..Default::default() };
     let mut spec = plugin_spec_from_manifest_toml(
         "workspace",
@@ -1189,7 +1164,10 @@ async fn uri_inferred_topology_boundary_validation_and_multi_scheme_routing() {
     // Fail-closed unregistered scheme, `agent://` spawn target, non-inproc `inproc` options,
     // and conflicting query vs struct `inproc` options.
     for bad_args in [
-        AgentSpawnArgs { target: Some("ftp://unregistered.example/a".into()), ..Default::default() },
+        AgentSpawnArgs {
+            target: Some("ftp://unregistered.example/a".into()),
+            ..Default::default()
+        },
         AgentSpawnArgs { target: Some("agent://w1".into()), ..Default::default() },
         AgentSpawnArgs {
             target: Some("proc://p_bad".into()),
@@ -1228,10 +1206,7 @@ async fn uri_inferred_topology_boundary_validation_and_multi_scheme_routing() {
         .unwrap();
     assert_eq!(
         https_hits.lock().unwrap().as_slice(),
-        &[(
-            "https://hooks.example.com/agents/ext_hook".to_string(),
-            json!({"text": "wake-https"})
-        )]
+        &[("https://hooks.example.com/agents/ext_hook".to_string(), json!({"text": "wake-https"}))]
     );
 
     // External `unix:///path.sock` actor registration: real UnixListener, zero local subprocess.
@@ -1285,9 +1260,7 @@ async fn uri_inferred_topology_boundary_validation_and_multi_scheme_routing() {
         .unwrap();
     assert!(
         wait_until(Duration::from_secs(3), || {
-            std::fs::read_to_string(&stdio_out)
-                .ok()
-                .is_some_and(|s| s.contains("over-stdio"))
+            std::fs::read_to_string(&stdio_out).ok().is_some_and(|s| s.contains("over-stdio"))
         })
         .await
     );
@@ -1326,17 +1299,11 @@ async fn uri_inferred_topology_boundary_validation_and_multi_scheme_routing() {
 #[tokio::test]
 async fn inproc_lifetimes_warm_vs_cold_fork_mid_turn_trim_workspace_and_role_stripping() {
     use impromptu_core::{state_get, CancellationToken, EventQueue, Func};
-    use impromptu_turn::{
-        ContextToolExt,
-        Message,
-        Model,
-        ModelReply,
-        StatePatch,
-        StreamChunk,
-        ToolCall,
-    };
     use impromptu_swarm::{
         InprocForkMode, InprocLifetime, InprocOptions, InprocStateMode, InprocWorkspaceMode,
+    };
+    use impromptu_turn::{
+        ContextToolExt, Message, Model, ModelReply, StatePatch, StreamChunk, ToolCall,
     };
     use impromptu_workspace::{Workspace, WorkspaceConfig};
 
@@ -1363,6 +1330,53 @@ async fn inproc_lifetimes_warm_vs_cold_fork_mid_turn_trim_workspace_and_role_str
                 .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
                 .collect();
             self.seen.lock().unwrap().push((last_txt.clone(), msgs.to_vec(), tool_names));
+            if let Some(last) = msgs.last() {
+                if !last.results.is_empty() {
+                    let summary: Vec<(String, bool, String)> = last
+                        .results
+                        .iter()
+                        .map(|r| match &r.output {
+                            Ok(v) => (r.id.clone(), true, v.clone()),
+                            Err(e) => (r.id.clone(), false, e.clone()),
+                        })
+                        .collect();
+                    return Ok(ModelReply {
+                        text: format!("results:{}", serde_json::to_string(&summary).unwrap()),
+                        ..Default::default()
+                    });
+                }
+            }
+            if last_txt.starts_with("probe restricted tools") {
+                return Ok(ModelReply {
+                    calls: vec![
+                        ToolCall {
+                            id: "call-read".into(),
+                            name: "read_file".into(),
+                            args: json!({}),
+                            signature: None,
+                        },
+                        ToolCall {
+                            id: "call-edit".into(),
+                            name: "edit_file".into(),
+                            args: json!({}),
+                            signature: None,
+                        },
+                        ToolCall {
+                            id: "call-shell".into(),
+                            name: "run_shell_command".into(),
+                            args: json!({}),
+                            signature: None,
+                        },
+                        ToolCall {
+                            id: "call-spawn".into(),
+                            name: "agent_spawn".into(),
+                            args: json!({ "target": "inproc://nested" }),
+                            signature: None,
+                        },
+                    ],
+                    ..Default::default()
+                });
+            }
             Ok(ModelReply { text: format!("ack:{last_txt}"), ..Default::default() })
         }
     }
@@ -1394,11 +1408,8 @@ deny = ["edit_file", "run_shell_command"]
             &["add", "hello.txt"],
             &["commit", "-m", "init"],
         ] {
-            let st = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap();
+            let st =
+                std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
             assert!(st.status.success(), "git {args:?} failed");
         }
     }
@@ -1422,26 +1433,16 @@ deny = ["edit_file", "run_shell_command"]
             let Some(ref c) = inp.ctx else {
                 return Ok(Output::default());
             };
-            let id = c
-                .trusted()
-                .get("spawn_id")
-                .and_then(Value::as_str)
-                .unwrap_or("parent")
-                .to_string();
+            let id =
+                c.trusted().get("spawn_id").and_then(Value::as_str).unwrap_or("parent").to_string();
             let rs = state_get(&state, "fs.read_set").await.ok().flatten();
             let tainted = c.turn_state().tainted;
-            let wcwd = c
-                .trusted()
-                .get("workspace_cwd")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let wcwd = c.trusted().get("workspace_cwd").and_then(Value::as_str).map(str::to_string);
             sp.lock().unwrap().insert(id.clone(), (rs, tainted, wcwd));
             // Child mutates its own `fs.read_set` to verify zero leak into parent!
             let mut out = Output::default();
-            out.state_patch.insert(
-                "fs.read_set".into(),
-                Some(json!([format!("/child-only/{id}.rs")])),
-            );
+            out.state_patch
+                .insert("fs.read_set".into(), Some(json!([format!("/child-only/{id}.rs")])));
             Ok(out)
         }
     });
@@ -1550,7 +1551,7 @@ deny = ["edit_file", "run_shell_command"]
     assert!(wait_until(Duration::from_secs(3), || seen.lock().unwrap().len() >= 2).await);
 
     // Verify warm child inherited prior messages WITH dangling ToolCall trimmed, inherited
-    // `fs.read_set`, and had `edit_file` / `run_shell_command` / `agent_spawn` stripped!
+    // `fs.read_set`, and preserved parent wire `tool_specs` for KV-cache prefix parity!
     {
         let probes = state_probes.lock().unwrap();
         let (warm_rs, warm_taint, _) = probes.get("warm_rev").unwrap();
@@ -1560,6 +1561,13 @@ deny = ["edit_file", "run_shell_command"]
         assert!(cold_rs.is_none(), "cold fork must clear inherited fs.read_set, got {cold_rs:?}");
         assert!(*cold_taint, "cold fork must preserve sticky parent taint");
     }
+    let mut parent_wire_tool_names: Vec<String> = parent_ctx
+        .funcs
+        .iter()
+        .filter_map(|f| f.tool_schema().and_then(|s| s.get("name")).and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    parent_wire_tool_names.sort();
     {
         fn strip_now(s: &str) -> &str {
             s.rsplit_once('\n')
@@ -1576,17 +1584,110 @@ deny = ["edit_file", "run_shell_command"]
             warm_msgs.iter().all(|m| m.calls.is_empty()),
             "dangling mid-turn ToolCall must be trimmed on warm fork"
         );
-        assert!(warm_tools.contains(&"read_file".to_string()));
-        assert!(!warm_tools.contains(&"edit_file".to_string()), "reviewer must strip edit_file");
-        assert!(
-            !warm_tools.contains(&"run_shell_command".to_string()),
-            "reviewer must strip run_shell_command"
+        assert_eq!(
+            warm_tools, &parent_wire_tool_names,
+            "warm inproc fork must preserve parent wire tool_specs for KV-cache prefix parity"
         );
-        assert!(!warm_tools.contains(&"agent_spawn".to_string()), "non-lead must strip agent_spawn");
 
         let (_, cold_msgs, _) = calls.iter().find(|c| strip_now(&c.0) == "cold boot").unwrap();
         assert_eq!(cold_msgs.len(), 1, "cold fork must start with empty history");
         assert_eq!(strip_now(&cold_msgs[0].content), "cold boot");
+    }
+
+    // 1c. Verify call-time enforcement blocks restricted tools on the warm reviewer fork even
+    // when untainted while allowing `read_file`, and verify a Cold reviewer fork still physically
+    // strips wire tools.
+    {
+        let mut ts = parent_ctx.turn_state();
+        ts.tainted = false;
+        parent_ctx.set_turn_state(ts);
+    }
+    handle
+        .tool_spawn_with_ctx(
+            AgentSpawnArgs {
+                target: Some("inproc://warm_rev_guard".into()),
+                role: Some("reviewer".into()),
+                prompt: Some("probe restricted tools".into()),
+                keep_alive: Some(false),
+                ..Default::default()
+            },
+            Some(&parent_ctx),
+        )
+        .await
+        .unwrap();
+    {
+        let mut ts = parent_ctx.turn_state();
+        ts.tainted = true;
+        parent_ctx.set_turn_state(ts);
+    }
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            !handle.is_running("warm_rev_guard")
+                && seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| !c.1.last().map(|m| m.results.is_empty()).unwrap_or(true))
+        })
+        .await
+    );
+    {
+        let calls = seen.lock().unwrap();
+        let (_, probe_msgs, _) = calls
+            .iter()
+            .find(|c| !c.1.last().map(|m| m.results.is_empty()).unwrap_or(true))
+            .unwrap();
+        let results = &probe_msgs.last().unwrap().results;
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].id, "call-read");
+        assert_eq!(results[0].output, Ok("ok".into()));
+        for r in &results[1..] {
+            let err = r.output.as_ref().expect_err("restricted tool must be blocked at call time");
+            assert!(
+                err.contains("restricted for role 'reviewer' in warm inproc fork 'warm_rev_guard'"),
+                "unexpected denial for {}: {err}",
+                r.id
+            );
+        }
+    }
+
+    handle
+        .tool_spawn_with_ctx(
+            AgentSpawnArgs {
+                target: Some("inproc://cold_rev?fork_mode=cold".into()),
+                role: Some("reviewer".into()),
+                prompt: Some("cold reviewer wire check".into()),
+                keep_alive: Some(false),
+                ..Default::default()
+            },
+            Some(&parent_ctx),
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            !handle.is_running("cold_rev")
+                && seen.lock().unwrap().iter().any(|c| c.0.starts_with("cold reviewer wire check"))
+        })
+        .await
+    );
+    {
+        let calls = seen.lock().unwrap();
+        let (_, _, cold_rev_tools) =
+            calls.iter().find(|c| c.0.starts_with("cold reviewer wire check")).unwrap();
+        assert!(cold_rev_tools.contains(&"read_file".to_string()));
+        assert!(
+            !cold_rev_tools.contains(&"edit_file".to_string()),
+            "cold reviewer strips edit_file"
+        );
+        assert!(
+            !cold_rev_tools.contains(&"run_shell_command".to_string()),
+            "cold reviewer strips run_shell_command"
+        );
+        assert!(
+            !cold_rev_tools.contains(&"agent_spawn".to_string()),
+            "cold reviewer strips agent_spawn"
+        );
     }
 
     // Verify parent `Context` was NOT mutated by child state writes, child messages, or tool stripping!
@@ -1656,20 +1757,18 @@ deny = ["edit_file", "run_shell_command"]
     } else {
         // Hermetic sandbox without `git` on PATH: verify `workspace = worktree` surfaces a clean
         // backend error instead of silently falling back to `inherit`.
-        assert!(
-            handle
-                .tool_spawn_with_ctx(
-                    AgentSpawnArgs {
-                        target: Some("inproc://wt_child?workspace=worktree".into()),
-                        prompt: Some("in worktree".into()),
-                        keep_alive: Some(false),
-                        ..Default::default()
-                    },
-                    Some(&parent_ctx),
-                )
-                .await
-                .is_err()
-        );
+        assert!(handle
+            .tool_spawn_with_ctx(
+                AgentSpawnArgs {
+                    target: Some("inproc://wt_child?workspace=worktree".into()),
+                    prompt: Some("in worktree".into()),
+                    keep_alive: Some(false),
+                    ..Default::default()
+                },
+                Some(&parent_ctx),
+            )
+            .await
+            .is_err());
     }
     assert_eq!(std::env::current_dir().unwrap(), host_cwd_before);
 
@@ -1712,8 +1811,8 @@ deny = ["edit_file", "run_shell_command"]
 async fn jailed_inproc_spawn_blocks_cwd_and_source_cwd_escape_and_rebinds_worktree_strictly() {
     use impromptu_core::{EventQueue, Func};
     use impromptu_fs::{Fs, SafeFs};
-    use impromptu_turn::{ContextToolExt, ContextTurnExt, ToolCall};
     use impromptu_shell::{SafeShell, Shell};
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, ToolCall};
     use impromptu_workspace::RuntimeCwd;
 
     let use_git = has_git_binary();
@@ -2013,17 +2112,14 @@ async fn jailed_inproc_spawn_blocks_cwd_and_source_cwd_escape_and_rebinds_worktr
     )
     .await
     .unwrap();
-    assert!(wait_until(Duration::from_secs(3), || {
-        results.lock().unwrap().contains_key("sub_ok")
-    })
-    .await);
+    assert!(
+        wait_until(Duration::from_secs(3), || { results.lock().unwrap().contains_key("sub_ok") })
+            .await
+    );
     let sub_rec = results.lock().unwrap()["sub_ok"].clone();
     assert_eq!(sub_rec["outside_fs_denied"], json!(true), "{sub_rec}");
     assert_eq!(sub_rec["outside_sh_denied"], json!(true), "{sub_rec}");
-    assert!(
-        sub_rec["extra"]["rel_read"].as_str().unwrap().contains("inside-sub"),
-        "{sub_rec}"
-    );
+    assert!(sub_rec["extra"]["rel_read"].as_str().unwrap().contains("inside-sub"), "{sub_rec}");
     let sub_canon = std::fs::canonicalize(&sub).unwrap();
     assert_eq!(
         std::fs::canonicalize(sub_rec["resolved_cwd"].as_str().unwrap()).unwrap(),
@@ -2072,10 +2168,10 @@ async fn jailed_inproc_spawn_blocks_cwd_and_source_cwd_escape_and_rebinds_worktr
     )
     .await
     .unwrap();
-    assert!(wait_until(Duration::from_secs(3), || {
-        results.lock().unwrap().contains_key("wt_ok")
-    })
-    .await);
+    assert!(
+        wait_until(Duration::from_secs(3), || { results.lock().unwrap().contains_key("wt_ok") })
+            .await
+    );
     let wt_rec = results.lock().unwrap()["wt_ok"].clone();
     assert_eq!(wt_rec["outside_fs_denied"], json!(true), "{wt_rec}");
     assert_eq!(wt_rec["outside_sh_denied"], json!(true), "{wt_rec}");
@@ -2150,14 +2246,11 @@ deny = ["agent_stop"]
                     .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
                     .unwrap_or_default()
             };
-            let max_door = tp
-                .get("max_door")
-                .and_then(Value::as_str)
-                .map(|s| match s {
-                    "read" => impromptu_turn::DoorClass::Read,
-                    "two_way" => impromptu_turn::DoorClass::TwoWay,
-                    _ => impromptu_turn::DoorClass::OneWay,
-                });
+            let max_door = tp.get("max_door").and_then(Value::as_str).map(|s| match s {
+                "read" => impromptu_turn::DoorClass::Read,
+                "two_way" => impromptu_turn::DoorClass::TwoWay,
+                _ => impromptu_turn::DoorClass::OneWay,
+            });
             struct MockDoorAuth(Option<impromptu_turn::DoorClass>);
             impl impromptu_turn::ToolAuthorizer for MockDoorAuth {
                 fn filter_tool_names(
@@ -2172,7 +2265,9 @@ deny = ["agent_stop"]
                     _: &'a impromptu_turn::TurnState,
                     call: &'a ToolCall,
                     door: impromptu_turn::DoorClass,
-                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+                ) -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
+                > {
                     let max = self.0;
                     let name = call.name.clone();
                     Box::pin(async move {
@@ -2340,10 +2435,10 @@ deny = ["agent_stop"]
     )
     .await
     .unwrap();
-    assert!(wait_until(Duration::from_secs(3), || {
-        report.lock().unwrap().contains_key("w_wild")
-    })
-    .await);
+    assert!(
+        wait_until(Duration::from_secs(3), || { report.lock().unwrap().contains_key("w_wild") })
+            .await
+    );
     let w_rec = report.lock().unwrap()["w_wild"].clone();
     let w_tools: Vec<String> = serde_json::from_value(w_rec["tools"].clone()).unwrap();
     for sup in ["agent_spawn", "agent_start", "agent_stop", "agent_reload", "danger_op"] {
@@ -2376,11 +2471,13 @@ deny = ["agent_stop"]
     )
     .await
     .unwrap();
-    assert!(wait_until(Duration::from_secs(3), || {
-        let g = report.lock().unwrap();
-        g.contains_key("d1") && g.contains_key("d2")
-    })
-    .await);
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let g = report.lock().unwrap();
+            g.contains_key("d1") && g.contains_key("d2")
+        })
+        .await
+    );
     let d1 = report.lock().unwrap()["d1"].clone();
     let d2 = report.lock().unwrap()["d2"].clone();
     let d1_tools: Vec<String> = serde_json::from_value(d1["tools"].clone()).unwrap();
@@ -2392,10 +2489,7 @@ deny = ["agent_stop"]
     assert_eq!(d1["nested_resp"]["depth"], json!(2), "{d1}");
     assert_eq!(d2["depth"], json!(2));
     assert_eq!(d2["nested_ok"], json!(false), "depth=3 must be blocked: {d2}");
-    assert!(
-        d2["nested_err"].as_str().unwrap_or("").contains("max spawn depth"),
-        "{d2}"
-    );
+    assert!(d2["nested_err"].as_str().unwrap_or("").contains("max spawn depth"), "{d2}");
 }
 
 #[tokio::test]
@@ -2483,10 +2577,7 @@ fn recorded_tape_log() -> &'static Mutex<Vec<RecordedTapeInstance>> {
 
 fn ensure_test_rpc_builtins_registered() {
     use impromptu_core::plugin::{
-        register_builtin_plugins,
-        BuiltinEntry,
-        CallbackDecl,
-        CallbackMode,
+        register_builtin_plugins, BuiltinEntry, CallbackDecl, CallbackMode,
     };
     use impromptu_turn::plugin::{EventHandleResult, PluginBuilder};
     static INIT: std::sync::Once = std::sync::Once::new();
@@ -2547,8 +2638,8 @@ fn ensure_test_rpc_builtins_registered() {
 
 #[tokio::test]
 async fn inproc_concurrent_workers_isolate_rpc_shell_fs_cwd_role_prompt_env_and_tape() {
-    use impromptu_core::EventQueue;
     use impromptu_core::plugin::{plugin_spec_from_manifest_toml, PluginPolicyConfig};
+    use impromptu_core::EventQueue;
     use impromptu_turn::plugin::ExecPlugins;
     use impromptu_turn::{Message, Model, ModelReply, StreamChunk};
 
@@ -2628,10 +2719,8 @@ pattern = "app.shutdown"
 mode = "blocking"
 priority = 2147483646
 "#;
-    let tape_policy = PluginPolicyConfig {
-        allow: Some(vec!["events.blocking".into()]),
-        ..Default::default()
-    };
+    let tape_policy =
+        PluginPolicyConfig { allow: Some(vec!["events.blocking".into()]), ..Default::default() };
     let mut tape_spec =
         plugin_spec_from_manifest_toml("tape", tape_toml, tmp.path().to_path_buf(), &tape_policy)
             .expect("tape spec");
@@ -2649,8 +2738,8 @@ priority = 2147483646
     tape_spec.env.insert("IMP_PRINCIPAL".into(), "lead".into());
     tape_spec.env.insert("IMP_AGENT_ID".into(), "lead".into());
 
-    let mut exec = ExecPlugins::from_specs(vec![shell_spec, fs_spec, tape_spec])
-        .with_agent_id("lead");
+    let mut exec =
+        ExecPlugins::from_specs(vec![shell_spec, fs_spec, tape_spec]).with_agent_id("lead");
     exec.prepare().await.unwrap();
     let parent_reloader = exec.reload_handle();
 
@@ -2681,9 +2770,7 @@ priority = 2147483646
                 .iter()
                 .find(|m| m.role == "user")
                 .and_then(|m| {
-                    ["w_alpha", "w_beta", "w_inherit"]
-                        .into_iter()
-                        .find(|t| m.content.contains(t))
+                    ["w_alpha", "w_beta", "w_inherit"].into_iter().find(|t| m.content.contains(t))
                 })
                 .ok_or_else(|| format!("missing worker tag in {msgs:?}"))?
                 .to_string();
@@ -2814,10 +2901,7 @@ priority = 2147483646
         a.shell_out
     );
     assert!(a.fs_out.contains("seed-alpha"), "w_alpha fs_out={}", a.fs_out);
-    assert_eq!(
-        std::fs::read_to_string(dir_a.join("who.txt")).unwrap(),
-        "w_alpha:task-a:dev:none"
-    );
+    assert_eq!(std::fs::read_to_string(dir_a.join("who.txt")).unwrap(), "w_alpha:task-a:dev:none");
 
     let b = map.get("w_beta").unwrap();
     assert_eq!(b.system_prompt, expected_worker_sys);
@@ -2828,10 +2912,7 @@ priority = 2147483646
         b.shell_out
     );
     assert!(b.fs_out.contains("seed-beta"), "w_beta fs_out={}", b.fs_out);
-    assert_eq!(
-        std::fs::read_to_string(dir_b.join("who.txt")).unwrap(),
-        "w_beta:task-b:dev:none"
-    );
+    assert_eq!(std::fs::read_to_string(dir_b.join("who.txt")).unwrap(), "w_beta:task-b:dev:none");
 
     let inh = map.get("w_inherit").unwrap();
     assert_eq!(inh.system_prompt, "Base contract.\n\nRole: auditor.");
@@ -2843,10 +2924,7 @@ priority = 2147483646
         inh.shell_out
     );
     assert!(inh.fs_out.contains("seed-lead"), "w_inherit fs_out={}", inh.fs_out);
-    assert_eq!(
-        std::fs::read_to_string(lead_dir.join("who.txt")).unwrap(),
-        "w_inherit:::none"
-    );
+    assert_eq!(std::fs::read_to_string(lead_dir.join("who.txt")).unwrap(), "w_inherit:::none");
 
     // Parent context and host process cwd remain untouched.
     assert_eq!(parent_ctx.system_prompt(), lead_prompt);
@@ -2868,9 +2946,10 @@ priority = 2147483646
         lead_tape.events
     );
     for wid in ["w_alpha", "w_beta", "w_inherit"] {
-        let wt = tapes.iter().find(|t| t.agent_id == wid).unwrap_or_else(|| {
-            panic!("missing rebound tape instance for {wid}; saw {tapes:?}")
-        });
+        let wt = tapes
+            .iter()
+            .find(|t| t.agent_id == wid)
+            .unwrap_or_else(|| panic!("missing rebound tape instance for {wid}; saw {tapes:?}"));
         assert_eq!(wt.host_principal.as_deref(), Some(wid));
         assert_eq!(wt.config.get("session"), Some(&json!(wid)));
         assert_eq!(wt.config.get("prune"), Some(&json!(false)));
@@ -2904,9 +2983,8 @@ async fn rpc_fs_plugin_rebinds_safe_fs_jail_for_provisioned_workspace_cwd() {
     std::fs::write(lead_dir.join("lead_only.txt"), "lead-secret").unwrap();
     std::fs::write(ws_a.join("note.txt"), "hello-ws").unwrap();
 
-    let mut fs_spec =
-        impromptu_fs::builtin_plugin_spec(&impromptu_fs::Fs::in_dir(&lead_dir), None)
-            .expect("jailed fs spec");
+    let mut fs_spec = impromptu_fs::builtin_plugin_spec(&impromptu_fs::Fs::in_dir(&lead_dir), None)
+        .expect("jailed fs spec");
     fs_spec.cwd = lead_dir.clone();
     let mut exec = ExecPlugins::from_specs(vec![fs_spec]);
     exec.prepare().await.unwrap();
@@ -2978,16 +3056,401 @@ fn swarm_embedded_ui_assets_include_plugin_toml_omnibox_manifest() {
         impromptu_core::config::parse_toml_str(text).expect("parse embedded swarm plugin.toml");
     assert_eq!(parsed["ui"]["omnibox"]["enabled"], json!(true));
     assert!(
-        parsed["ui"]["omnibox"]["node_tags"]
-            .as_array()
-            .is_some_and(|xs| xs.len() >= 4),
+        parsed["ui"]["omnibox"]["node_tags"].as_array().is_some_and(|xs| xs.len() >= 4),
         "swarm plugin.toml must declare curated node_tags"
     );
     assert!(
-        parsed["ui"]["omnibox"]["exclude_tags"]
-            .as_array()
-            .is_some_and(|xs| !xs.is_empty()),
+        parsed["ui"]["omnibox"]["exclude_tags"].as_array().is_some_and(|xs| !xs.is_empty()),
         "swarm plugin.toml must declare exclude_tags"
     );
 }
 
+#[tokio::test]
+async fn inproc_and_proc_spawn_applies_effort_token_job_and_allowed_peers_with_monotonic_clamping()
+{
+    use impromptu_core::{CancellationToken, Output};
+    use impromptu_turn::{ChunkSink, Message, Model, ModelReply, ReasoningEffort, Turn};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("economy_spawn.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[agents.worker]
+effort = "medium"
+token_job = "coding"
+allowed_peers = ["lead", "peer_a"]
+[agents.worker.config]
+system_prompt = "Role: worker."
+"#,
+    )
+    .unwrap();
+
+    #[derive(Debug, Default)]
+    struct Obs {
+        trusted_effort: Option<String>,
+        trusted_token_job: Option<String>,
+        trusted_peers: Option<Vec<String>>,
+    }
+
+    struct CaptureModel(Arc<Mutex<BTreeMap<String, Option<ReasoningEffort>>>>);
+    #[async_trait::async_trait]
+    impl Model for CaptureModel {
+        async fn complete(
+            &self,
+            _msgs: &[Message],
+            _tools: &[Value],
+            _on_chunk: ChunkSink<'_>,
+        ) -> Result<ModelReply, String> {
+            unreachable!("complete_with_effort should be called")
+        }
+        async fn complete_with_effort(
+            &self,
+            msgs: &[Message],
+            _tools: &[Value],
+            effort: Option<ReasoningEffort>,
+            _cancel: CancellationToken,
+            _on_chunk: ChunkSink<'_>,
+        ) -> Result<ModelReply, String> {
+            let key = msgs
+                .iter()
+                .rev()
+                .find_map(|m| {
+                    if m.content.contains("tag:w_narrow") {
+                        Some("w_narrow".to_string())
+                    } else if m.content.contains("tag:w_widen") {
+                        Some("w_widen".to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "unknown".into());
+            self.0.lock().unwrap().insert(key, effort);
+            reply_text("done")
+        }
+    }
+
+    let model_obs = Arc::new(Mutex::new(BTreeMap::<String, Option<ReasoningEffort>>::new()));
+    let ctx_obs = Arc::new(Mutex::new(BTreeMap::<String, Obs>::new()));
+    let mut parent_ctx = Context::with_model(Arc::new(CaptureModel(Arc::clone(&model_obs))));
+    parent_ctx.set_trusted("role", json!("lead"));
+    parent_ctx.set_trusted("principal", json!("lead"));
+    parent_ctx.set_trusted("agent_id", json!("lead"));
+    parent_ctx.set_trusted("effort", json!("medium"));
+    parent_ctx.set_trusted("allowed_peers", json!(["lead", "peer_a", "w_narrow", "w_widen"]));
+    let co = Arc::clone(&ctx_obs);
+    parent_ctx.on("probe", ["step.done"], move |inp, _| {
+        let co = Arc::clone(&co);
+        async move {
+            if let Some(c) = inp.ctx() {
+                let t = c.trusted();
+                let pid = t.get("principal").and_then(Value::as_str).unwrap_or("?").to_string();
+                let trusted_effort = t.get("effort").and_then(Value::as_str).map(str::to_string);
+                let trusted_token_job =
+                    t.get("token_job").and_then(Value::as_str).map(str::to_string);
+                let trusted_peers = t.get("allowed_peers").and_then(Value::as_array).map(|xs| {
+                    xs.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()
+                });
+                co.lock()
+                    .unwrap()
+                    .insert(pid, Obs { trusted_effort, trusted_token_job, trusted_peers });
+            }
+            Ok(Output::default())
+        }
+    });
+    parent_ctx.install(&Turn::default()).unwrap();
+
+    let spawn = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        cwd: tmp.path().to_path_buf(),
+        config_path: Some(cfg_path.clone()),
+        ..SpawnConfig::default()
+    });
+    let handle = spawn.handle();
+    parent_ctx.install(&spawn).unwrap();
+    handle.sync_context(&parent_ctx);
+
+    // 1. Spawn `w_narrow` with narrower `effort = "low"`, `token_job = "scouting"`, `allowed_peers = ["lead"]`.
+    let out_narrow = handle
+        .tool_spawn_with_ctx(
+            AgentSpawnArgs {
+                target: Some("inproc://w_narrow".into()),
+                role: Some("worker".into()),
+                effort: Some(ReasoningEffort::Low),
+                token_job: Some(impromptu_turn::TokenJob::Scouting),
+                allowed_peers: Some(vec!["lead".into(), "not_in_parent".into()]),
+                prompt: Some("tag:w_narrow".into()),
+                keep_alive: Some(true),
+                ..Default::default()
+            },
+            Some(&parent_ctx),
+        )
+        .await
+        .expect("spawn w_narrow");
+    assert_eq!(out_narrow["effort"], json!("low"));
+    assert_eq!(out_narrow["token_job"], json!("scouting"));
+    assert_eq!(out_narrow["allowed_peers"], json!(["lead"]));
+
+    // 2. Spawn `w_widen` requesting `effort = "high"` & `allowed_peers = ["peer_a", "rogue"]` ->
+    //    clamped to parent/role ceiling `medium` and intersection `["peer_a"]`.
+    let out_widen = handle
+        .tool_spawn_with_ctx(
+            AgentSpawnArgs {
+                target: Some("inproc://w_widen".into()),
+                role: Some("worker".into()),
+                effort: Some(ReasoningEffort::High),
+                allowed_peers: Some(vec!["peer_a".into(), "rogue".into()]),
+                prompt: Some("tag:w_widen".into()),
+                keep_alive: Some(false),
+                ..Default::default()
+            },
+            Some(&parent_ctx),
+        )
+        .await
+        .expect("spawn w_widen");
+    assert_eq!(out_widen["effort"], json!("medium"));
+    assert_eq!(out_widen["token_job"], json!("coding"));
+    assert_eq!(out_widen["allowed_peers"], json!(["peer_a"]));
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let g = ctx_obs.lock().unwrap();
+            let m = model_obs.lock().unwrap();
+            g.contains_key("w_narrow")
+                && g.contains_key("w_widen")
+                && m.contains_key("w_narrow")
+                && m.contains_key("w_widen")
+        })
+        .await,
+        "timed out waiting for inproc workers: ctx_obs={:?} model_obs={:?}",
+        *ctx_obs.lock().unwrap(),
+        *model_obs.lock().unwrap()
+    );
+
+    {
+        let m = model_obs.lock().unwrap();
+        assert_eq!(m["w_narrow"], Some(ReasoningEffort::Low));
+        assert_eq!(m["w_widen"], Some(ReasoningEffort::Medium));
+    }
+
+    {
+        let map = ctx_obs.lock().unwrap();
+        let n = &map["w_narrow"];
+        assert_eq!(n.trusted_effort.as_deref(), Some("low"));
+        assert_eq!(n.trusted_token_job.as_deref(), Some("scouting"));
+        assert_eq!(n.trusted_peers.as_deref(), Some(&["lead".to_string()][..]));
+
+        let w = &map["w_widen"];
+        assert_eq!(w.trusted_effort.as_deref(), Some("medium"));
+        assert_eq!(w.trusted_token_job.as_deref(), Some("coding"));
+        assert_eq!(w.trusted_peers.as_deref(), Some(&["peer_a".to_string()][..]));
+    }
+
+    // 3. `allowed_peers` enforcement on `deliver_uri_event_with_ctx` from child context:
+    //    `w_narrow` can message `agent://lead` (in `allowed_peers`) and fails closed on `agent://peer_a`.
+    let mut narrow_ctx = Context::default();
+    narrow_ctx.set_trusted("principal", json!("w_narrow"));
+    narrow_ctx.set_trusted("allowed_peers", json!(["lead"]));
+    let err = handle
+        .deliver_uri_event_with_ctx(
+            Some(&narrow_ctx),
+            "agent://peer_a",
+            impromptu_core::Event::new("agent.message", json!({ "text": "hi" })),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("allowed_peers") || err.contains("denied") || err.contains("not allowed"),
+        "expected peer ACL error, got: {err}"
+    );
+
+    // 4. `proc://` spawn writes `effort`, `token_job`, and `allowed_peers` into `--config` overlay.
+    let proc_dir = tmp.path().join("proc_overlay_ws");
+    std::fs::create_dir_all(&proc_dir).unwrap();
+    let argv_dump = proc_dir.join("argv.txt");
+    let overlay_copy = proc_dir.join("overlay_copy.toml");
+    let fake_imp = proc_dir.join("fake_imp.sh");
+    std::fs::write(
+        &fake_imp,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--config" ]; then
+    cp "$a" "{}"
+  fi
+  prev="$a"
+done
+"#,
+            argv_dump.display(),
+            overlay_copy.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_imp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut proc_spawn_cfg = SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        cwd: proc_dir.clone(),
+        config_path: Some(cfg_path.clone()),
+        imp_binary: fake_imp,
+        ..SpawnConfig::default()
+    };
+    proc_spawn_cfg.state_dir = Some(proc_dir.join("state"));
+    let proc_spawn = Spawn::new(proc_spawn_cfg);
+    let proc_handle = proc_spawn.handle();
+    let _ = proc_handle
+        .tool_spawn_with_ctx(
+            AgentSpawnArgs {
+                target: Some("proc://p_overlay".into()),
+                role: Some("worker".into()),
+                cwd: Some(proc_dir.to_string_lossy().into_owned()),
+                effort: Some(ReasoningEffort::Low),
+                token_job: Some(impromptu_turn::TokenJob::Scouting),
+                allowed_peers: Some(vec!["lead".into()]),
+                keep_alive: Some(false),
+                ..Default::default()
+            },
+            Some(&parent_ctx),
+        )
+        .await
+        .expect("spawn proc://p_overlay");
+    assert!(
+        wait_until(Duration::from_secs(5), || overlay_copy.is_file()).await,
+        "timed out waiting for proc:// overlay copy"
+    );
+    let overlay_txt = std::fs::read_to_string(&overlay_copy).unwrap();
+    let overlay_val: Value = impromptu_core::config::parse_toml_str(&overlay_txt).unwrap();
+    assert_eq!(overlay_val["turn"]["effort"], json!("low"));
+    assert_eq!(overlay_val["turn"]["token_job"], json!("scouting"));
+    assert_eq!(overlay_val["spawn"]["allowed_peers"], json!(["lead"]));
+    proc_handle.shutdown_all().await;
+
+    // 5. P1-1: spoofable trailing segment on unregistered `unix://` / `https://` URIs must fail
+    //    closed when caller has `allowed_peers = ["lead"]` (only registered endpoints match).
+    for spoofed_uri in ["unix:///tmp/untrusted/lead.sock", "https://example.invalid/hooks/lead"] {
+        let err = handle
+            .deliver_uri_event_with_ctx(
+                Some(&narrow_ctx),
+                spoofed_uri,
+                impromptu_core::Event::new("agent.message", json!({ "text": "hi" })),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("allowed_peers") || err.contains("unregistered endpoint"),
+            "expected unregistered URI ACL denial for {spoofed_uri}, got: {err}"
+        );
+    }
+
+    // 6. P1-4: `agent://` canonicalization & multi-role ACL checks.
+    assert_eq!(
+        impromptu_swarm::normalize_allowed_peers_list(
+            &["agent://lead".into(), "Role:Reviewer".into()],
+            "test.allowed_peers",
+        )
+        .unwrap(),
+        vec!["lead", "role:reviewer"]
+    );
+    assert!(impromptu_swarm::is_peer_allowed_roles(&["lead".into()], "agent://lead", &[],));
+    assert!(impromptu_swarm::is_peer_allowed_roles(
+        &["role:reviewer".into()],
+        "worker2",
+        &["worker".into(), "reviewer".into()],
+    ));
+
+    // 7. P1-3: `[plugins.turn] effort` participates in monotonic ceiling clamping on both
+    //    `resolve_role_spawn_bounds` and `TurnRuntime::from_config_path` + `proc://` overlay.
+    let pt_dir = tmp.path().join("plugins_turn_ceiling");
+    std::fs::create_dir_all(&pt_dir).unwrap();
+    let pt_cfg = pt_dir.join("config.toml");
+    std::fs::write(
+        &pt_cfg,
+        r#"
+[turn]
+effort = "high"
+
+[plugins.turn]
+effort = "low"
+token_job = "scouting"
+"#,
+    )
+    .unwrap();
+    let pt_root: Value = impromptu_core::config::load_config_json(&pt_cfg).unwrap();
+    let pt_bounds = impromptu_swarm::resolve_role_spawn_bounds(&pt_root, &pt_cfg, None).unwrap();
+    assert_eq!(pt_bounds.effort, Some(ReasoningEffort::Low));
+    assert_eq!(pt_bounds.token_job, Some(impromptu_turn::TokenJob::Scouting));
+    let pt_rt = impromptu_turn::TurnRuntime::from_config_path(Some(&pt_cfg));
+    assert_eq!(pt_rt.config.effort, Some(ReasoningEffort::Low));
+
+    let pt_overlay_copy = pt_dir.join("overlay_copy.toml");
+    let pt_fake_imp = pt_dir.join("fake_imp.sh");
+    std::fs::write(
+        &pt_fake_imp,
+        format!(
+            r#"#!/bin/sh
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--config" ]; then
+    cp "$a" "{}"
+  fi
+  prev="$a"
+done
+"#,
+            pt_overlay_copy.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pt_fake_imp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let pt_high_base = pt_dir.join("high_base.toml");
+    std::fs::write(
+        &pt_high_base,
+        r#"
+[plugins.turn]
+effort = "high"
+"#,
+    )
+    .unwrap();
+    let mut pt_spawn_cfg = SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        cwd: pt_dir.clone(),
+        config_path: Some(pt_high_base.clone()),
+        imp_binary: pt_fake_imp,
+        ..SpawnConfig::default()
+    };
+    pt_spawn_cfg.state_dir = Some(pt_dir.join("state"));
+    let pt_spawn = Spawn::new(pt_spawn_cfg);
+    let pt_handle = pt_spawn.handle();
+    let _ = pt_handle
+        .tool_spawn(AgentSpawnArgs {
+            target: Some("proc://p_pt_low".into()),
+            cwd: Some(pt_dir.to_string_lossy().into_owned()),
+            effort: Some(ReasoningEffort::Low),
+            keep_alive: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn proc://p_pt_low");
+    assert!(
+        wait_until(Duration::from_secs(5), || pt_overlay_copy.is_file()).await,
+        "timed out waiting for proc://p_pt_low overlay copy"
+    );
+    let pt_child_rt = impromptu_turn::TurnRuntime::from_config_path(Some(&pt_overlay_copy));
+    assert_eq!(pt_child_rt.config.effort, Some(ReasoningEffort::Low));
+    pt_handle.shutdown_all().await;
+
+    handle.shutdown_all().await;
+}

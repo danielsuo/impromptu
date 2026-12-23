@@ -87,6 +87,14 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       const ts = readFileSync(join(COMP_DIR, `${name}.ts`), 'utf8');
       assert.match(ts, new RegExp(`customElements\\.define\\('imp-${name}'`), `${name}.ts must define <imp-${name}>`);
     }
+    const helperPath = join(COMP_DIR, 'scroll_helpers.ts');
+    const helperRaw = readFileSync(helperPath, 'utf8');
+    const helperCode = stripComments(helperRaw);
+    for (const [re, label] of forbidden) {
+      assert.equal(re.test(helperCode), false, `${helperPath}: forbidden ${label}`);
+    }
+    assert.equal(/@ts-(?:ignore|expect-error|nocheck)/.test(helperRaw), false, `${helperPath}: forbidden @ts-* comment`);
+    assert.equal(/passive\s*:\s*false|preventDefault\s*\(|translate3d|willChange/.test(helperCode), false, 'scroll_helpers.ts must stay passive with zero scroll/transform hijack');
   });
 
   it('enforces @layer components + @scope (imp-<name>), 100% resolved --imp-* tokens, logical CSS, and zero raw colors', () => {
@@ -128,6 +136,11 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
         `manifest ${name}.js gzip_bytes exceeds 12 KiB`,
       );
     }
+    assert.ok(manifest.assets['ui/components/scroll_helpers.js'], 'manifest missing ui/components/scroll_helpers.js');
+    assert.ok(
+      manifest.assets['ui/components/scroll_helpers.js']!.gzip_bytes <= MAX_MODULE_GZ,
+      'manifest scroll_helpers.js gzip_bytes exceeds 12 KiB',
+    );
     const galleryEntries = keys.filter((k) => k.includes('gallery') || k.includes('fixture'));
     assert.deepEqual(galleryEntries, [], 'dev-only gallery fixtures must never enter prod asset_manifest.json');
 
@@ -136,6 +149,7 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       assert.ok(embedded.includes(`"ui/components/${name}.js"`), `embedded_assets.in missing ${name}.js`);
       assert.ok(embedded.includes(`"ui/components/${name}.css"`), `embedded_assets.in missing ${name}.css`);
     }
+    assert.ok(embedded.includes('"ui/components/scroll_helpers.js"'), 'embedded_assets.in missing scroll_helpers.js');
     assert.equal(embedded.includes('gallery'), false);
   });
 
@@ -180,10 +194,11 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       }
 
       // Verify compiled dist/*.js emits valid relative ES2022 .js specifiers (no bare or .ts imports).
-      for (const name of M4A) {
+      for (const name of [...M4A, 'scroll_helpers'] as const) {
         const js = readFileSync(join(COMP_DIR, 'dist', `${name}.js`), 'utf8');
+        const allowed = name === 'scroll' ? /^(?:\.\.\/core\/[a-z_]+|\.\/scroll_helpers)\.js$/ : /^\.\.\/core\/[a-z_]+\.js$/;
         for (const m of js.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)) {
-          assert.match(m[1]!, /^\.\.\/core\/[a-z_]+\.js$/, `${name}.js unexpected import specifier ${m[1]}`);
+          assert.match(m[1]!, allowed, `${name}.js unexpected import specifier ${m[1]}`);
         }
       }
     } finally {
@@ -258,5 +273,343 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
     assert.match(scrollCss, /:scope\[bounce='false'\]\s*\{\s*overscroll-behavior\s*:\s*none\s*;\s*\}/);
     assert.match(scrollCss, /:root:not\(\[data-motion='full'\]\)\s+:scope\s*\{\s*overscroll-behavior\s*:\s*none\s*;\s*\}/);
     assert.match(scrollCss, /:root:is\(\[data-motion='reduce'\],\s*\[data-motion='reduced'\]\)\s+:scope\s*\{\s*overscroll-behavior\s*:\s*none\s*;\s*\}/);
+  });
+
+  it('task-58: KeyboardScrollAnchor, readVisualViewportInsets & attachKeyboardScrollAnchor preserve scroll place across mobile keyboard transitions', async () => {
+    const { registerHooks } = await import('node:module');
+    const hook = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier.startsWith('../core/') && specifier.endsWith('.js') && context.parentURL?.includes('/ui/components/dist/')) {
+          return nextResolve(specifier.replace('../core/', '../../core/dist/'), context);
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+    const g = globalThis as Record<string, unknown>;
+    const prevRo = g['ResizeObserver'];
+    try {
+      const mod = await import('../components/dist/scroll_helpers.js') as typeof import('../components/scroll_helpers');
+      const { KeyboardScrollAnchor, attachKeyboardScrollAnchor, readVisualViewportInsets, syncKeyboardScroll } = mod;
+
+      type Sample = import('../components/scroll_helpers').KeyboardScrollSample;
+      const base = (over: Partial<Sample> = {}): Sample => ({
+        clientHeight: 700,
+        clientWidth: 443,
+        scrollHeight: 2000,
+        scrollTop: 500,
+        viewportWidth: 443,
+        viewportHeight: 862,
+        mobile: true,
+        editableFocused: false,
+        keyboardOpen: false,
+        keyboardInset: 0,
+        ...over,
+      });
+
+      // 1. Mid-history multi-step open -> suggestion bar -> multiline composer -> blur & multi-step dismiss.
+      {
+        const a = new KeyboardScrollAnchor();
+        let top = 500;
+        const apply = (over: Partial<Sample>): number | null => {
+          const ch = over.clientHeight ?? 700;
+          const sh = over.scrollHeight ?? 2000;
+          top = Math.max(0, Math.min(Math.max(0, sh - ch), over.scrollTop ?? top));
+          const next = a.step(base({ ...over, scrollTop: top }));
+          if (next !== null) {
+            top = next;
+            a.commitApplied(top);
+            assert.equal(a.onScroll(top), true, 'programmatic keyboard scroll must be consumed');
+          }
+          return next;
+        };
+        assert.equal(apply({ clientHeight: 700 }), null);
+        for (const [ch, kb, ed] of [
+          [660, 40, true],   // first animated frame (< 80px threshold, editable focused)
+          [520, 180, true],  // mid-rise
+          [400, 300, true],  // full keyboard
+          [356, 344, true],  // predictive-text bar appears
+          [316, 344, true],  // multiline composer grows 40px
+          [356, 344, true],  // composer shrinks back 40px
+          [480, 220, false], // blur + animated dismiss
+          [640, 60, false],  // sub-threshold tail of dismiss
+          [700, 0, false],   // fully dismissed
+        ] as const) {
+          apply({ clientHeight: ch, keyboardInset: kb, keyboardOpen: kb >= 80, editableFocused: ed });
+          assert.equal(top + ch, 1200, `bottom-visible line must stay anchored at 1200 (ch=${ch}, top=${top})`);
+        }
+        assert.equal(top, 500);
+        assert.equal(a.active, false);
+      }
+
+      // 2. Near-bottom mid-history recovers browser pre-clamped scrollTop on dismiss without pinning.
+      {
+        const a = new KeyboardScrollAnchor();
+        assert.equal(a.step(base({ clientHeight: 700, scrollTop: 1200 })), null);
+        const opened = a.step(base({ clientHeight: 400, scrollTop: 1200, viewportHeight: 562, editableFocused: true, keyboardOpen: true }));
+        assert.equal(opened, 1500);
+        a.commitApplied(1500);
+        // Browser clamps scrollTop 1500 -> maxTop 1300 as clientHeight restores 400 -> 700.
+        const closed = a.step(base({ clientHeight: 700, scrollTop: 1300, viewportHeight: 862 }));
+        assert.equal(closed, 1200);
+        a.commitApplied(1200);
+        assert.equal(a.onScroll(1200), true);
+      }
+
+      // 3. Near-top (scrollTop < dh) and short content (scrollable only while keyboard is up) round-trip cleanly.
+      {
+        const a = new KeyboardScrollAnchor();
+        assert.equal(a.step(base({ clientHeight: 700, scrollTop: 40 })), null);
+        assert.equal(a.step(base({ clientHeight: 400, scrollTop: 40, editableFocused: true, keyboardOpen: true, keyboardInset: 300 })), 340);
+        a.commitApplied(340);
+        assert.equal(a.step(base({ clientHeight: 700, scrollTop: 340 })), 40);
+        a.commitApplied(40);
+        assert.equal(a.onScroll(40), true, 'returning near top must suppress load-more via consumed scroll');
+
+        const short = new KeyboardScrollAnchor();
+        assert.equal(short.step(base({ clientHeight: 700, scrollHeight: 550, scrollTop: 0 })), null);
+        assert.equal(short.step(base({ clientHeight: 400, scrollHeight: 550, scrollTop: 0, editableFocused: true, keyboardOpen: true, keyboardInset: 300 })), 150);
+        short.commitApplied(150);
+        // Partial grow 400 -> 450 (maxTop=100, browser pre-clamps 150 -> 100) keeps remainder 150.
+        assert.equal(short.step(base({ clientHeight: 450, scrollHeight: 550, scrollTop: 100, editableFocused: true, keyboardOpen: true, keyboardInset: 250 })), null);
+        assert.equal(short.onScroll(100), true);
+        // Full dismiss 450 -> 700 (maxTop=0) returns to 0 with zero leftover shrink/deficit.
+        assert.equal(short.step(base({ clientHeight: 700, scrollHeight: 550, scrollTop: 0 })), null);
+        assert.equal(short.active, false);
+      }
+
+      // 4. Bottom-pinned stays pinned; unpinning via manual scroll while open anchors the new reading place on dismiss.
+      {
+        const a = new KeyboardScrollAnchor();
+        assert.equal(a.step(base({ clientHeight: 700, scrollTop: 1300, pinned: true })), null);
+        assert.equal(a.step(base({ clientHeight: 400, scrollTop: 1300, pinned: true, editableFocused: true, keyboardOpen: true, keyboardInset: 300 })), null);
+        a.noteScroll(1600, true);
+        assert.equal(a.onScroll(1000), false, 'manual user scroll must not be consumed');
+        assert.equal(a.step(base({ clientHeight: 700, scrollTop: 1000, pinned: false })), 700);
+      }
+
+      // 5. Mounted while keyboard is already open + suggestion-bar resize still restores full dismiss delta.
+      {
+        const a = new KeyboardScrollAnchor();
+        assert.equal(a.step(base({ clientHeight: 400, scrollTop: 800, editableFocused: true, keyboardOpen: true, keyboardInset: 300 })), null);
+        assert.equal(a.step(base({ clientHeight: 360, scrollTop: 800, editableFocused: true, keyboardOpen: true, keyboardInset: 340 })), 840);
+        a.commitApplied(840);
+        assert.equal(a.step(base({ clientHeight: 700, scrollTop: 840 })), 500);
+      }
+
+      // 6. Clamp remainder preserved across open -> dismiss, cleared if user manually scrolls while open.
+      {
+        const a = new KeyboardScrollAnchor();
+        assert.equal(a.step(base({ clientHeight: 700, scrollTop: 200 })), null);
+        const clamped = a.step(
+          base({ clientHeight: 400, scrollTop: 200, editableFocused: true, keyboardOpen: true, keyboardInset: 300 }),
+          () => 220,
+        );
+        assert.equal(clamped, 220);
+        a.commitApplied(220);
+        assert.equal(a.step(base({ clientHeight: 700, scrollTop: 220 })), 200);
+
+        const b = new KeyboardScrollAnchor();
+        assert.equal(b.step(base({ clientHeight: 700, scrollTop: 200 })), null);
+        assert.equal(b.step(base({ clientHeight: 400, scrollTop: 200, editableFocused: true, keyboardOpen: true, keyboardInset: 300 }), () => 220), 220);
+        b.commitApplied(220);
+        assert.equal(b.onScroll(450), false);
+        assert.equal(b.step(base({ clientHeight: 700, scrollTop: 450 })), 150);
+      }
+
+      // 7. Desktop resize, orientation change, hidden tab switch, address-bar micro-resize & active touch drag are ignored.
+      {
+        const desk = new KeyboardScrollAnchor();
+        assert.equal(desk.step(base({ mobile: false, clientWidth: 1200, viewportWidth: 1440, viewportHeight: 900, clientHeight: 800, editableFocused: true })), null);
+        assert.equal(desk.step(base({ mobile: false, clientWidth: 1200, viewportWidth: 1440, viewportHeight: 550, clientHeight: 450, editableFocused: true })), null);
+
+        const mob = new KeyboardScrollAnchor();
+        assert.equal(mob.step(base({ clientHeight: 700, viewportHeight: 862 })), null);
+        // Address-bar micro-resize (56px, unfocused)
+        assert.equal(mob.step(base({ clientHeight: 644, viewportHeight: 806 })), null);
+        // Orientation change
+        assert.equal(mob.step(base({ clientWidth: 862, viewportWidth: 862, clientHeight: 320, viewportHeight: 443, editableFocused: true })), null);
+        // Hidden tab -> visible
+        assert.equal(mob.step(base({ clientWidth: 862, viewportWidth: 862, clientHeight: 0, viewportHeight: 443 })), null);
+        assert.equal(mob.step(base({ clientWidth: 862, viewportWidth: 862, clientHeight: 200, viewportHeight: 443, editableFocused: true })), null);
+        // Active touch scrolling is never fought
+        assert.equal(mob.step(base({ clientWidth: 862, viewportWidth: 862, clientHeight: 140, viewportHeight: 383, editableFocused: true, keyboardOpen: true, touchScrolling: true })), null);
+      }
+
+      // 8. readVisualViewportInsets deduplicates iOS visualViewport vs Android layout resize & ignores micro-resizes / pinch-zoom.
+      {
+        const mkEnv = (innerHeight: number, vv: { height: number; offsetTop: number; scale: number }, rootKb = '', activeTag = 'BODY', shellKb = false) => {
+          const docEl = { nodeType: 1 };
+          const doc = {
+            documentElement: docEl,
+            activeElement: { nodeType: 1, tagName: activeTag, getAttribute: () => null },
+            querySelector: (sel: string) => (shellKb && sel === 'imp-shell[data-kb-open]' ? {} : null),
+          } as unknown as Document;
+          const win = {
+            innerWidth: 443,
+            innerHeight,
+            visualViewport: vv,
+            getComputedStyle: () => ({ getPropertyValue: (k: string) => (k === '--imp-inset-kb' ? rootKb : '') }),
+            matchMedia: () => ({ matches: true }),
+          } as unknown as Window;
+          return { doc, win };
+        };
+        // iOS Safari visualViewport shrink + offsetTop
+        const ios = mkEnv(862, { height: 520, offsetTop: 28, scale: 1 });
+        assert.deepEqual(readVisualViewportInsets(ios.doc, ios.win), { top: 28, bottom: 314, height: 520, layoutHeight: 862, keyboardOpen: true });
+        // Android Chrome layout + visualViewport both shrink (zero double-count)
+        const andr = mkEnv(562, { height: 562, offsetTop: 0, scale: 1 }, '', 'TEXTAREA', true);
+        assert.deepEqual(readVisualViewportInsets(andr.doc, andr.win), { top: 0, bottom: 0, height: 562, layoutHeight: 562, keyboardOpen: true });
+        // Address-bar micro-resize ignored while unfocused, honored while editable focused or already open
+        const micro = mkEnv(862, { height: 820, offsetTop: 0, scale: 1 });
+        assert.deepEqual(readVisualViewportInsets(micro.doc, micro.win, false), { top: 0, bottom: 0, height: 862, layoutHeight: 862, keyboardOpen: false });
+        assert.equal(readVisualViewportInsets(micro.doc, micro.win, true).bottom, 42);
+        const microEd = mkEnv(862, { height: 820, offsetTop: 0, scale: 1 }, '', 'INPUT');
+        assert.equal(readVisualViewportInsets(microEd.doc, microEd.win, false).bottom, 42);
+        // Pinch-zoom ignored
+        const zoom = mkEnv(862, { height: 431, offsetTop: 100, scale: 2 });
+        assert.equal(readVisualViewportInsets(zoom.doc, zoom.win).bottom, 0);
+      }
+
+      // 9. attachKeyboardScrollAnchor: focused editable descendant stays below sticky header, pinned callback fires, 0 leaked listeners/ROs.
+      {
+        const mkTarget = () => {
+          const map = new Map<string, Set<(ev: unknown) => void>>();
+          return {
+            addEventListener(type: string, fn: (ev: unknown) => void, opts?: { signal?: AbortSignal }) {
+              let set = map.get(type);
+              if (!set) { set = new Set(); map.set(type, set); }
+              set.add(fn);
+              opts?.signal?.addEventListener('abort', () => { set!.delete(fn); }, { once: true });
+            },
+            emit(type: string, ev: unknown = {}) {
+              for (const fn of [...(map.get(type) ?? [])]) fn(ev);
+            },
+            count() {
+              let n = 0;
+              for (const s of map.values()) n += s.size;
+              return n;
+            },
+          };
+        };
+        const ros: { cb: () => void; disconnected: boolean }[] = [];
+        g['ResizeObserver'] = class {
+          readonly rec: { cb: () => void; disconnected: boolean };
+          constructor(cb: () => void) { this.rec = { cb, disconnected: false }; ros.push(this.rec); }
+          observe(): void {}
+          disconnect(): void { this.rec.disconnected = true; }
+        };
+        const vv = Object.assign(mkTarget(), { height: 862, offsetTop: 0, scale: 1 });
+        const sticky = {
+          nodeType: 1,
+          contains: () => false,
+          getBoundingClientRect: () => ({ top: 0, bottom: 48, height: 48 }),
+        };
+        let inputTop = 260;
+        const input = {
+          nodeType: 1,
+          tagName: 'INPUT',
+          parentElement: null as unknown,
+          getAttribute: () => null,
+          closest: () => null,
+          getBoundingClientRect: () => ({ top: inputTop - el.scrollTop, bottom: inputTop + 40 - el.scrollTop, height: 40 }),
+        };
+        const doc = Object.assign(mkTarget(), {
+          hidden: false,
+          documentElement: { nodeType: 1, clientWidth: 443, clientHeight: 862 },
+          activeElement: input as unknown,
+          querySelector: () => null,
+          defaultView: null as unknown,
+        });
+        const win = Object.assign(mkTarget(), {
+          innerWidth: 443,
+          innerHeight: 862,
+          document: doc,
+          visualViewport: vv,
+          matchMedia: () => ({ matches: true }),
+          getComputedStyle: (node: unknown) => ({
+            position: node === sticky ? 'sticky' : 'static',
+            getPropertyValue: () => '',
+          }),
+        });
+        doc.defaultView = win;
+        const el = Object.assign(mkTarget(), {
+          ownerDocument: doc,
+          clientHeight: 700,
+          clientWidth: 443,
+          scrollHeight: 2000,
+          scrollTop: 200,
+          children: [sticky, input],
+          contains: (n: unknown) => n === input || n === sticky,
+          closest: () => null,
+          getBoundingClientRect: () => ({ top: 0, bottom: el.clientHeight, height: el.clientHeight }),
+        });
+        input.parentElement = el;
+
+        const ac = new AbortController();
+        let pinned = false;
+        let pinnedResizes = 0;
+        const handle = attachKeyboardScrollAnchor(el as unknown as HTMLElement, {
+          signal: ac.signal,
+          isPinned: () => pinned,
+          onPinnedResize: () => {
+            pinnedResizes++;
+            el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          },
+        });
+        assert.ok(vv.count() === 2 && ros.length === 1);
+        assert.equal(el.count(), 1, 'only scroll listener belongs on el (zero touch* listeners)');
+
+        // Active touch drag inside el suppresses keyboard compensation until touchend.
+        doc.emit('touchstart', { touches: [{ clientY: 300 }], target: input });
+        doc.emit('touchmove', { touches: [{ clientY: 260 }], target: input });
+        vv.height = 800;
+        el.clientHeight = 638;
+        assert.equal(syncKeyboardScroll(el as unknown as HTMLElement), false);
+        assert.equal(el.scrollTop, 200);
+        doc.emit('touchend', { touches: [] });
+        vv.height = 862;
+        el.clientHeight = 700;
+        handle.reset();
+        syncKeyboardScroll(el as unknown as HTMLElement);
+
+        // Shrink 700 -> 400 with focused input at doc-y 260..300: kept 8px below 48px sticky header (scrollTop=204).
+        vv.height = 562;
+        el.clientHeight = 400;
+        assert.equal(syncKeyboardScroll(el as unknown as HTMLElement), true);
+        assert.equal(el.scrollTop, 204);
+        assert.equal(handle.consumeScroll(), true);
+
+        // Dismiss 400 -> 700 restores exact pre-keyboard scrollTop=200 using preserved clamp remainder.
+        doc.activeElement = null;
+        vv.height = 862;
+        el.clientHeight = 700;
+        ros[0]!.cb();
+        assert.equal(el.scrollTop, 200);
+
+        // Pinned resize delegates to onPinnedResize and stays flush at bottom.
+        pinned = true;
+        inputTop = 1900;
+        el.scrollTop = 1300;
+        handle.noteScroll(1300, true);
+        vv.height = 562;
+        el.clientHeight = 400;
+        vv.emit('resize');
+        assert.equal(pinnedResizes, 1);
+        assert.equal(el.scrollTop, 1600);
+
+        // Teardown leaves 0 listeners and disconnects ResizeObserver.
+        ac.abort();
+        assert.equal(el.count(), 0);
+        assert.equal(win.count(), 0);
+        assert.equal(doc.count(), 0);
+        assert.equal(vv.count(), 0);
+        assert.equal(ros[0]!.disconnected, true);
+        assert.equal(syncKeyboardScroll(el as unknown as HTMLElement), false);
+      }
+    } finally {
+      hook.deregister();
+      if (prevRo === undefined) delete g['ResizeObserver'];
+      else g['ResizeObserver'] = prevRo;
+    }
   });
 });

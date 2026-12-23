@@ -286,12 +286,12 @@ fn pick_default_model_honors_healthy_preferred_even_when_metered() {
 
 #[tokio::test]
 async fn model_router_strategies_pre_chunk_failover_hedged_stream_cancellation_and_live_swap() {
-    use impromptu_turn::{ChunkSink, Message, Model as HostModel, ModelReply, StreamChunk};
     use impromptu_models::{
         deterministic_quota_jitter_ms, parse_model_slash_command, quota_mark_key, HedgeConfig,
         ModelRoute, ModelRouter, RouteStrategy, EVENT_MODEL_SWAP,
     };
     use impromptu_store::in_memory_store;
+    use impromptu_turn::{ChunkSink, Message, Model as HostModel, ModelReply, StreamChunk};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -585,13 +585,13 @@ async fn model_router_strategies_pre_chunk_failover_hedged_stream_cancellation_a
 #[tokio::test]
 async fn quota_guard_and_models_park_share_store_marks_across_siblings_and_hot_swap_mid_turn() {
     use impromptu_core::{Context, Event, EventQueue, Output};
-    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model as HostModel, ModelReply};
     use impromptu_models::{
         parse_model_slash_command, quota_mark_key, ModelRoute, ModelRouter, Models, QuotaGuard,
         EVENT_QUOTA_CLEARED, STATE_MODELS_ACTIVE,
     };
     use impromptu_store::in_memory_store;
     use impromptu_turn::{run_turn_loop, Turn, TURN_PARKED_EVENT, TURN_RESUMED_EVENT};
+    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model as HostModel, ModelReply};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -943,9 +943,9 @@ async fn quota_guard_and_models_park_share_store_marks_across_siblings_and_hot_s
 #[tokio::test]
 async fn model_router_context_fork_isolates_child_model_swap_and_preserves_message_models() {
     use impromptu_core::{Context, Event, EventQueue};
-    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model as HostModel, ModelReply};
     use impromptu_models::{parse_model_slash_command, ModelRoute, ModelRouter, Models};
     use impromptu_turn::{run_turn_loop, Turn};
+    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model as HostModel, ModelReply};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1028,12 +1028,12 @@ async fn model_router_context_fork_isolates_child_model_swap_and_preserves_messa
 async fn r1_router_selector_bounds_dedup_hedged_non_throttle_zero_cooldown_and_non_turn() {
     use async_trait::async_trait;
     use impromptu_core::{CancellationToken, Context, Event, EventQueue};
-    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model as RuntimeModel, ModelReply};
     use impromptu_models::{
         model_swap_event, quota_cleared_event, quota_mark_key, HedgeConfig, ModelRoute,
         ModelRouter, Models, QuotaGuard, RouteContext, RouteSelector,
     };
     use impromptu_store::in_memory_store;
+    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model as RuntimeModel, ModelReply};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1188,30 +1188,12 @@ async fn r1_router_selector_bounds_dedup_hedged_non_throttle_zero_cooldown_and_n
 
 mod virtual_and_advisor_tests {
     use async_trait::async_trait;
-    use impromptu_core::{Context, Event, EventQueue, Func, Output};
     use impromptu_core::plugin::{
-        EventParams,
-        HelloParams,
-        HelloReply,
-        HostContext,
-        ToolCallParams,
-        METHOD_EVENT_HANDLE,
-        METHOD_PLUGIN_HELLO,
-        METHOD_STATE_GET,
-        METHOD_TOOLS_CALL,
+        EventParams, HelloParams, HelloReply, HostContext, ToolCallParams, METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO, METHOD_STATE_GET, METHOD_TOOLS_CALL,
     };
-    use impromptu_turn::plugin::{EventHandleResult, ToolCallResult};
     use impromptu_core::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_turn::{
-        ChunkSink,
-        ContextToolExt,
-        ContextTurnExt,
-        FuncToolExt,
-        Message,
-        Model as HostModel,
-        ModelReply,
-        ToolCall,
-    };
+    use impromptu_core::{Context, Event, EventQueue, Func, Output};
     use impromptu_models::{
         build_models_plugin, last_cross_model_boundary_index, model_fork_event, model_swap_event,
         parse_fork_slash_command, parse_virtual_model_state_key, quota_mark_key,
@@ -1221,6 +1203,11 @@ mod virtual_and_advisor_tests {
     };
     use impromptu_store::in_memory_store;
     use impromptu_tape::{read_tape_log, reconstruct_branch_from_path, Tape, TAPE_STATE_KEY};
+    use impromptu_turn::plugin::{EventHandleResult, ToolCallResult};
+    use impromptu_turn::{
+        ChunkSink, ContextToolExt, ContextTurnExt, FuncToolExt, Message, Model as HostModel,
+        ModelReply, ToolCall,
+    };
     use impromptu_turn::{Turn, TurnConfig};
     use serde_json::{json, Value};
     use std::collections::{BTreeMap, VecDeque};
@@ -2979,6 +2966,7 @@ max_calls_per_turn = 4
                         json!({ "name": "advisor" }),
                     ],
                     stream: false,
+                    effort: None,
                 })
                 .unwrap(),
                 None,
@@ -3578,7 +3566,10 @@ done
         ctx.tool(Func::tool_typed::<Value, _, _>("grep_repo", "Search repo", |_, _| async {
             Ok(Output::text("ok"))
         }));
-        Models::new().with_advisor(AdvisorConfig::new("adv:advisor-pro")).register(&mut ctx).unwrap();
+        Models::new()
+            .with_advisor(AdvisorConfig::new("adv:advisor-pro"))
+            .register(&mut ctx)
+            .unwrap();
         ctx.source(|s, _| async move {
             s.push(Event::new("external", json!({ "text": "audit the router boundary" })));
             s.push(Event::new("shutdown", Value::Null));
@@ -3619,8 +3610,8 @@ done
 
     #[tokio::test]
     async fn branch_model_swap_isolated_from_parent_and_physical_fork_inherits() {
-        use impromptu_turn::{Model, StreamChunk};
         use impromptu_models::EVENT_MODEL_FORK;
+        use impromptu_turn::{Model, StreamChunk};
 
         let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let mk = |name: &'static str| -> Arc<dyn Model> {
@@ -3817,11 +3808,11 @@ done
     #[tokio::test]
     async fn r2_tape_fork_after_in_session_model_fork_and_key_parity_and_override_and_shared_store()
     {
-        use impromptu_turn::{Model, StreamChunk};
         use impromptu_models::EVENT_MODEL_FORK;
         use impromptu_tape::{
             read_tape_log, reconstruct_branch_from_path, Tape, TapeBranchScope, TAPE_STATE_KEY,
         };
+        use impromptu_turn::{Model, StreamChunk};
 
         // 1. [P2 #2] Cross-crate encoding parity: `BranchScope::state_key` MUST equal
         //    `TapeBranchScope::scoped_key("models.virtual")` across delimiter, escape, & UTF-8 cases.
@@ -4289,9 +4280,10 @@ max_calls_per_turn = 4
             call1_str.contains("USER_PROMPT_FROM_STEP1"),
             "step-1 OOP advisor under real PluginHost+Turn lost user prompt: {call1_str}"
         );
+        let tools_tail =
+            call1_str.split_once("Executor available tools: ").map(|(_, tail)| tail).unwrap_or("");
         assert!(
-            call1_str.contains("Executor available tools: read_note")
-                && !call1_str.contains("read_note, advisor"),
+            tools_tail.contains("read_note") && !tools_tail.contains("advisor"),
             "step-1 OOP advisor must see executor tool read_note excluding advisor: {call1_str}"
         );
 
@@ -4328,7 +4320,14 @@ max_calls_per_turn = 4
         assert_eq!(ui["route"], "?view=quota");
         assert_eq!(
             ui["capabilities"]["reads"],
-            serde_json::json!(["models", "quota_buckets", "quota_samples", "usage", "agents", "config"]),
+            serde_json::json!([
+                "models",
+                "quota_buckets",
+                "quota_samples",
+                "usage",
+                "agents",
+                "config"
+            ]),
         );
         assert!(ui["capabilities"].get("writes").is_none());
 
@@ -4336,7 +4335,7 @@ max_calls_per_turn = 4
         assert_eq!(chrome.len(), 1);
         assert_eq!(chrome[0]["id"], "quota");
         assert_eq!(chrome[0]["region"], "bottom-nav");
-        assert_eq!(chrome[0]["order"], 10);
+        assert_eq!(chrome[0]["order"], 50);
         assert_eq!(chrome[0]["widget"], "models.quota_pill");
         assert_eq!(chrome[0]["view"], "quota");
 
@@ -4378,7 +4377,10 @@ max_calls_per_turn = 4
         assert_eq!(gemini_schema["x-order"], 45);
         assert_eq!(gemini_schema["properties"]["api_key"]["x-secret"], true);
         assert_eq!(gemini_schema["properties"]["api_key"]["x-door"], "one-way");
-        assert_eq!(gemini_schema["properties"]["headers"]["additionalProperties"]["x-secret"], true);
+        assert_eq!(
+            gemini_schema["properties"]["headers"]["additionalProperties"]["x-secret"],
+            true
+        );
 
         let guard = spec.groups.iter().find(|g| g.name == "quota_guard").unwrap();
         let guard_schema = guard.config_schema.as_ref().unwrap();
@@ -4398,10 +4400,15 @@ max_calls_per_turn = 4
             ("plugins/models/ui/quota.ts", include_str!("../ui/dist/quota.js")),
         ] {
             assert!(
-                js.starts_with(&format!("// Code generated by tsc from {rel}. DO NOT EDIT.\n// @generated\n")),
+                js.starts_with(&format!(
+                    "// Code generated by tsc from {rel}. DO NOT EDIT.\n// @generated\n"
+                )),
                 "missing generated banner for {rel}",
             );
-            assert!(!js.contains("innerHTML") && !js.contains("attachShadow"), "unsafe DOM in {rel}");
+            assert!(
+                !js.contains("innerHTML") && !js.contains("attachShadow"),
+                "unsafe DOM in {rel}"
+            );
             assert!(!js.contains("../../../ui/"), "use @imp/* specifiers in {rel}");
         }
     }
@@ -4409,7 +4416,7 @@ max_calls_per_turn = 4
     #[test]
     fn quota_metric_5m_normalizes_fractional_burst_blocked_idle_and_meta_overlay() {
         use impromptu_models::{
-            QuotaBucketMeta, QuotaMetric5m, SlotWindowKey, SlotWindowSummary, TRAILING_5M_WINDOW_MS,
+            QuotaBucketMeta, QuotaMetric5m, QuotaWindow, SlotWindowSummary, TRAILING_5M_WINDOW_MS,
         };
 
         assert_eq!(TRAILING_5M_WINDOW_MS, 300_000);
@@ -4527,7 +4534,7 @@ max_calls_per_turn = 4
         assert!(QuotaMetric5m { id: "  ".into(), ..m10.clone() }.normalized().is_err());
         assert!(QuotaMetric5m { usage: Some(f64::NAN), ..m10.clone() }.normalized().is_err());
         assert_eq!(
-            serde_json::to_string(&SlotWindowKey::W5m).unwrap(),
+            serde_json::to_string(&QuotaWindow::W5m).unwrap(),
             "\"w5m\""
         );
         let w5 = SlotWindowSummary {
@@ -4539,13 +4546,64 @@ max_calls_per_turn = 4
         };
         let v = serde_json::to_value(&w5).unwrap();
         assert_eq!(v["requestSharePct"], 2.5);
+        assert!(v.get("mineTokensCached").is_none());
+        assert!(v.get("mineUncachedIn").is_none());
+        assert!(v.get("poolUncachedIn").is_none());
 
-        let mut base = QuotaBucketMeta {
-            metrics_5m: vec![m10.clone()],
+        let w_unc = SlotWindowSummary {
+            mine_tokens_in: 1_000.0,
+            pool_tokens_in: 100_000.0,
+            mine_tokens_cached: Some(1_000.0),
+            mine_uncached_in: Some(0.0),
+            pool_uncached_in: Some(20_000.0),
             ..Default::default()
         }
         .normalized()
         .unwrap();
+        let vu = serde_json::to_value(&w_unc).unwrap();
+        assert_eq!(vu["mineTokensCached"], 1_000.0);
+        assert_eq!(vu["mineUncachedIn"], 0.0);
+        assert_eq!(vu["poolUncachedIn"], 20_000.0);
+        assert_eq!(serde_json::from_value::<SlotWindowSummary>(vu).unwrap(), w_unc);
+        assert!(SlotWindowSummary { mine_uncached_in: Some(-1.0), ..Default::default() }
+            .normalized()
+            .is_err());
+
+        let sp = impromptu_models::GuardrailSeriesPoint {
+            ts_ms: 1_800_000_000_000,
+            mine_uncached_in_tps: Some(0.0),
+            pool_uncached_in_tps: Some(50_000.0),
+            ..Default::default()
+        }
+        .normalized()
+        .unwrap();
+        let sp_v = serde_json::to_value(&sp).unwrap();
+        assert_eq!(sp_v["mineUncachedInTps"], 0.0);
+        assert_eq!(sp_v["poolUncachedInTps"], 50_000.0);
+        assert_eq!(
+            serde_json::from_value::<impromptu_models::GuardrailSeriesPoint>(sp_v).unwrap(),
+            sp
+        );
+        let sp_legacy: impromptu_models::GuardrailSeriesPoint =
+            serde_json::from_value(serde_json::json!({
+                "tsMs": 1_800_000_000_000_i64,
+                "mineQps": 0.0, "poolQps": 1.0,
+                "mineInTps": 0.0, "poolInTps": 100.0,
+                "mineOutTps": 0.0, "poolOutTps": 10.0
+            }))
+            .unwrap();
+        assert_eq!(sp_legacy.mine_uncached_in_tps, None);
+        assert_eq!(sp_legacy.pool_uncached_in_tps, None);
+        assert!(impromptu_models::GuardrailSeriesPoint {
+            mine_uncached_in_tps: Some(f64::NAN),
+            ..Default::default()
+        }
+        .normalized()
+        .is_err());
+
+        let mut base = QuotaBucketMeta { metrics_5m: vec![m10.clone()], ..Default::default() }
+            .normalized()
+            .unwrap();
         let raw = serde_json::to_value(&base).unwrap();
         assert_eq!(raw["metrics5m"][0]["shareLimit"], 0.25);
         assert_eq!(raw["metrics5m"][0]["shareUsage"], 0.025);
@@ -4564,8 +4622,124 @@ max_calls_per_turn = 4
             .find(|(k, _)| *k == "plugin.toml")
             .expect("plugins/models must embed plugin.toml for standalone imp binaries");
         let text = std::str::from_utf8(raw).expect("plugin.toml utf8");
-        let parsed: serde_json::Value =
-            impromptu_core::config::parse_toml_str(text).expect("parse embedded models plugin.toml");
+        let parsed: serde_json::Value = impromptu_core::config::parse_toml_str(text)
+            .expect("parse embedded models plugin.toml");
         assert_eq!(parsed["ui"]["omnibox"]["enabled"], serde_json::json!(true));
+    }
+
+    #[tokio::test]
+    async fn oss_router_safety_block_fails_over_without_throttle_mark() {
+        use impromptu_models::{quota_mark_key, ModelRoute, ModelRouter};
+        use impromptu_store::in_memory_store;
+        use impromptu_turn::{ChunkSink, Message, Model, ModelReply, StreamChunk};
+        use std::sync::{Arc, Mutex};
+
+        struct RouteStub {
+            id: &'static str,
+            mode: Arc<std::sync::atomic::AtomicUsize>,
+            calls: Arc<Mutex<Vec<&'static str>>>,
+        }
+        #[async_trait::async_trait]
+        impl Model for RouteStub {
+            async fn complete(
+                &self,
+                _: &[Message],
+                _: &[serde_json::Value],
+                sink: ChunkSink<'_>,
+            ) -> Result<ModelReply, String> {
+                self.calls.lock().unwrap().push(self.id);
+                match (self.mode.load(std::sync::atomic::Ordering::SeqCst), self.id) {
+                    (0, "primary") => {
+                        sink(StreamChunk::Thought("thought".into()));
+                        Err("HTTP 400: The response was blocked by content safety filters.".into())
+                    }
+                    (0, "fallback") => {
+                        Ok(ModelReply { text: "ok-fb".into(), ..Default::default() })
+                    }
+                    (1, _) => Err("finishReason=PROHIBITED_CONTENT".into()),
+                    _ => Err("HTTP 400: INVALID_ARGUMENT: bad schema".into()),
+                }
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = in_memory_store();
+        let router = ModelRouter::new(vec![
+            ModelRoute::new(
+                "primary",
+                Arc::new(RouteStub {
+                    id: "primary",
+                    mode: Arc::clone(&mode),
+                    calls: Arc::clone(&calls),
+                }),
+            )
+            .with_priority(0),
+            ModelRoute::new(
+                "fallback",
+                Arc::new(RouteStub {
+                    id: "fallback",
+                    mode: Arc::clone(&mode),
+                    calls: Arc::clone(&calls),
+                }),
+            )
+            .with_priority(1),
+        ])
+        .with_store(store.clone(), "agent-router");
+
+        let r1 = router.complete(&[Message::user("hi")], &[], &mut |_| {}).await.unwrap();
+        assert_eq!(r1.text, "ok-fb");
+        assert_eq!(*calls.lock().unwrap(), vec!["primary", "fallback"]);
+        let mark = store
+            .node_get(&format!("state:agent:agent-router:{}", quota_mark_key("primary")))
+            .unwrap();
+        assert!(mark.is_none(), "safety block must not write quota.mark.* cooldowns");
+
+        // All blocked -> bounded terminal error.
+        calls.lock().unwrap().clear();
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(router.complete(&[Message::user("hi")], &[], &mut |_| {}).await.is_err());
+        assert_eq!(*calls.lock().unwrap(), vec!["primary", "fallback"]);
+
+        // Malformed 400 -> fail fast without failover.
+        calls.lock().unwrap().clear();
+        mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(router.complete(&[Message::user("hi")], &[], &mut |_| {}).await.is_err());
+        assert_eq!(*calls.lock().unwrap(), vec!["primary"]);
+    }
+
+    #[test]
+    fn declarative_virtual_model_defaults_branch_sticky_and_shards_peer_slots() {
+        use impromptu_models::virtual_model::{
+            shard_candidates_for_scope, BranchScope, DeclarativeVirtualModel, StickyPolicy,
+        };
+        use std::collections::BTreeSet;
+
+        let vm: DeclarativeVirtualModel = serde_json::from_value(json!({
+            "id": "pool-worker",
+            "candidates": ["slot-alpha", "slot-beta", "emergency-lite"],
+            "sharded": true,
+            "shard_count": 2
+        }))
+        .unwrap();
+        assert_eq!(vm.sticky, StickyPolicy::BranchSticky);
+        assert!(vm.sharded);
+        assert_eq!(vm.shard_count, Some(2));
+
+        let mut primaries = BTreeSet::new();
+        for i in 0..24 {
+            let scope = BranchScope::root(format!("worker-task-{i}"));
+            let ordered = vm.ordered_candidates_for_scope(&scope);
+            assert_eq!(ordered.len(), 3);
+            assert_eq!(ordered[2], "emergency-lite", "tail fallback must stay last");
+            assert!(
+                ordered[0] == "slot-alpha" || ordered[0] == "slot-beta",
+                "step-0 primary must never land on lower-tier tail fallback: {ordered:?}"
+            );
+            primaries.insert(ordered[0].clone());
+            // Same scope stays pinned identically across turns/retries.
+            assert_eq!(ordered, shard_candidates_for_scope(&vm.candidates, &scope, vm.shard_count));
+        }
+        assert_eq!(primaries.len(), 2, "expected both peer slots to receive tapes: {primaries:?}");
     }
 }

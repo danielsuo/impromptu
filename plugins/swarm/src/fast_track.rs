@@ -8,6 +8,19 @@
 //! Defaults to `enabled = false` (safe/off for OSS) and fails closed on every
 //! ambiguity, inspection error, denied path, or snapshot mismatch.
 //!
+//! ## Strict exclusions
+//!
+//! In addition to Rust, build/config/script files, `verifiers/`, `systemd/`,
+//! `scripts/`, and protected roots (`core/`, `imp/`), fast-track always denies:
+//! - instruction/skill/spec markdown and directories: `AGENTS.md`, `AGENT.md`,
+//!   `SKILL.md` (case-insensitive, root or nested), and any `skills/`,
+//!   `agents/`, or `specs/` directory segment,
+//! - newly created, renamed/copied, or unknown-status zero-deletion `.md` files
+//!   (existing allowed `.md` edits remain eligible when `is_new == Some(false)`
+//!   or when `is_new == None` with `deleted > 0` and no `old_path`),
+//! - all paths under `ui/core/**` (including generated `ui/core/**/dist/**`),
+//! - write-protected UI invariant suites (`ui/tests/invariants*.test.ts`).
+//!
 //! ## Generated `dist/` and `asset_manifest.json` rule
 //!
 //! Generated frontend artifacts under `<ui-path>/dist/**/*.{js,css,map}` and
@@ -29,13 +42,18 @@
 //! generated and fail closed to normal `1/1` review.
 
 use async_trait::async_trait;
+use crate::actors::canonical_actor_id;
+use crate::store_util::sanitize_state_segment;
 use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
 use impromptu_core::config::try_load_config;
-use impromptu_store::opt_trimmed_str;
+use impromptu_store::{
+    format_state_node_id, opt_trimmed_str, Caller, CommitError, CommitOp, Precondition, Store,
+    StoreEvent,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::process::Command;
@@ -51,6 +69,19 @@ pub const DEFAULT_FAST_TRACK_MAX_TOTAL_LINES: usize = 500;
 /// Default subprocess timeout for `diff_cmd` (kept well below the 30s Store RPC timeout).
 pub const DEFAULT_FAST_TRACK_TIMEOUT_SECS: u64 = 15;
 
+/// Default minimum Store review sample size before empirical widening may trigger.
+pub const DEFAULT_CALIBRATION_MIN_SAMPLES: usize = 10;
+/// Default rolling telemetry window (14 days in ms) for empirical review calibration.
+pub const DEFAULT_CALIBRATION_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+/// Default minimum R1 pass rate (%) required before widening fast-track line caps.
+pub const DEFAULT_CALIBRATION_MIN_R1_PASS_PCT: u8 = 90;
+/// Default maximum fast-track escape rate (%) permitted for widening.
+pub const DEFAULT_CALIBRATION_MAX_ESCAPE_PCT: u8 = 5;
+/// Default widened `max_non_test_lines` applied only when all empirical calibration gates pass.
+pub const DEFAULT_CALIBRATION_WIDENED_NON_TEST_LINES: usize = 250;
+/// Default widened `max_total_lines` applied only when all empirical calibration gates pass.
+pub const DEFAULT_CALIBRATION_WIDENED_TOTAL_LINES: usize = 1000;
+
 /// Task-node `body` field storing a server-verified [`FastTrackReceipt`].
 pub const BODY_FAST_TRACK_APPROVAL: &str = "fast_track_approval";
 /// Task-node `body` field recording a revoked fast-track approval so the same change falls back to
@@ -62,6 +93,14 @@ pub const ENV_FAST_TRACK_SNAPSHOT_HASH: &str = "IMP_FAST_TRACK_SNAPSHOT_HASH";
 pub const EVENT_REVIEW_FAST_TRACK_APPROVED: &str = "review.fast_track_approved";
 /// Store event emitted when a fast-track approval is revoked due to a pre-submit snapshot change.
 pub const EVENT_REVIEW_FAST_TRACK_INVALIDATED: &str = "review.fast_track_invalidated";
+/// Actor-scoped `ProtectedWrites` state key prefix storing pre-verified
+/// [`FastTrackStateReceipt`] nodes (`state:<dispatcher_principal>:swarm.fast_track_receipt.<task>`).
+pub const STATE_FAST_TRACK_RECEIPT_KEY_PREFIX: &str = "swarm.fast_track_receipt.";
+/// Marker substring identifying any actor-scoped fast-track receipt state node ID.
+const STATE_FAST_TRACK_RECEIPT_ID_MARKER: &str = ":swarm.fast_track_receipt.";
+/// Current schema version for [`FastTrackStateReceipt`].
+pub const FAST_TRACK_STATE_RECEIPT_VERSION: u32 = 1;
+const MAX_STATE_RECEIPT_CAS_ATTEMPTS: usize = 8;
 
 const MAX_CHANGE_ID_LEN: usize = 128;
 const SHA256_PREFIX: &str = "sha256:";
@@ -85,7 +124,11 @@ const DENIED_EXTENSIONS_LOWER: &[&str] = &[
     "service", "timer", "socket", "in",
 ];
 
+const DENIED_INSTRUCTION_FILENAMES_LOWER: &[&str] =
+    &["agents.md", "agent.md", "claude.md", "gemini.md", "skill.md", "spec.md"];
+
 const DENIED_ANYWHERE_DIRS_LOWER: &[&str] = &["verifiers", "systemd", "scripts"];
+const DENIED_INSTRUCTION_DIRS_LOWER: &[&str] = &["skills", "agents", "specs"];
 const DENIED_PRE_UI_DIRS_LOWER: &[&str] = &["core", "imp"];
 const GENERATED_ASSET_MANIFEST: &str = "asset_manifest.json";
 const ALLOWED_UI_EXTENSIONS: &[&str] = &["css", "ts", "tsx", "html", "svg", "webmanifest"];
@@ -101,6 +144,109 @@ fn default_max_total_lines() -> usize {
 
 fn default_timeout_secs() -> u64 {
     DEFAULT_FAST_TRACK_TIMEOUT_SECS
+}
+
+fn default_cal_min_samples() -> usize {
+    DEFAULT_CALIBRATION_MIN_SAMPLES
+}
+
+fn default_cal_window_ms() -> i64 {
+    DEFAULT_CALIBRATION_WINDOW_MS
+}
+
+fn default_cal_min_r1_pass_pct() -> u8 {
+    DEFAULT_CALIBRATION_MIN_R1_PASS_PCT
+}
+
+fn default_cal_max_escape_pct() -> u8 {
+    DEFAULT_CALIBRATION_MAX_ESCAPE_PCT
+}
+
+fn default_cal_widened_non_test_lines() -> usize {
+    DEFAULT_CALIBRATION_WIDENED_NON_TEST_LINES
+}
+
+fn default_cal_widened_total_lines() -> usize {
+    DEFAULT_CALIBRATION_WIDENED_TOTAL_LINES
+}
+
+/// Opt-in empirical calibration config under `[swarm.review_fast_track.calibration]`.
+///
+/// Measures historical R1 pass rate and post-approval escape rates from Store review events over
+/// `window_ms`; widens only line-count thresholds when all empirical gates pass (and never bypasses
+/// protected-path exclusions).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FastTrackCalibrationConfig {
+    /// Master switch for empirical threshold widening (defaults to `false`).
+    pub enabled: bool,
+    /// Minimum R1 reviewed sample count required inside `window_ms` before widening applies.
+    #[serde(default = "default_cal_min_samples")]
+    pub min_samples: usize,
+    /// Rolling lookback window (ms) over Store review events (default 14 days).
+    #[serde(default = "default_cal_window_ms")]
+    pub window_ms: i64,
+    /// Minimum R1 pass rate (%) required to widen thresholds (default 90%).
+    #[serde(default = "default_cal_min_r1_pass_pct")]
+    pub min_r1_pass_rate_pct: u8,
+    /// Maximum post-approval fast-track escape rate (%) allowed for widening (default 5%).
+    #[serde(default = "default_cal_max_escape_pct")]
+    pub max_escape_rate_pct: u8,
+    /// Widened `max_non_test_lines` cap when all empirical gates pass.
+    #[serde(default = "default_cal_widened_non_test_lines")]
+    pub widened_max_non_test_lines: usize,
+    /// Widened `max_total_lines` cap (`0` = unlimited test lines) when all empirical gates pass.
+    #[serde(default = "default_cal_widened_total_lines")]
+    pub widened_max_total_lines: usize,
+}
+
+impl Default for FastTrackCalibrationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_samples: DEFAULT_CALIBRATION_MIN_SAMPLES,
+            window_ms: DEFAULT_CALIBRATION_WINDOW_MS,
+            min_r1_pass_rate_pct: DEFAULT_CALIBRATION_MIN_R1_PASS_PCT,
+            max_escape_rate_pct: DEFAULT_CALIBRATION_MAX_ESCAPE_PCT,
+            widened_max_non_test_lines: DEFAULT_CALIBRATION_WIDENED_NON_TEST_LINES,
+            widened_max_total_lines: DEFAULT_CALIBRATION_WIDENED_TOTAL_LINES,
+        }
+    }
+}
+
+impl FastTrackCalibrationConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.min_samples == 0 {
+            return Err("swarm.review_fast_track.calibration.min_samples must be >= 1".into());
+        }
+        if self.window_ms <= 0 {
+            return Err("swarm.review_fast_track.calibration.window_ms must be >= 1".into());
+        }
+        if self.min_r1_pass_rate_pct > 100 {
+            return Err(
+                "swarm.review_fast_track.calibration.min_r1_pass_rate_pct must be <= 100".into(),
+            );
+        }
+        if self.max_escape_rate_pct > 100 {
+            return Err(
+                "swarm.review_fast_track.calibration.max_escape_rate_pct must be <= 100".into(),
+            );
+        }
+        if self.widened_max_non_test_lines == 0 {
+            return Err(
+                "swarm.review_fast_track.calibration.widened_max_non_test_lines must be >= 1".into(),
+            );
+        }
+        if self.widened_max_total_lines != 0
+            && self.widened_max_non_test_lines > self.widened_max_total_lines
+        {
+            return Err(format!(
+                "swarm.review_fast_track.calibration.widened_max_non_test_lines ({}) must be <= widened_max_total_lines ({})",
+                self.widened_max_non_test_lines, self.widened_max_total_lines
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Configuration for `[swarm.review_fast_track]` (opt-in; `enabled` defaults to `false`).
@@ -128,6 +274,9 @@ pub struct ReviewFastTrackConfig {
     /// Hard wall-clock timeout (seconds) for `diff_cmd`.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// Empirical R1 pass/escape calibration settings (`[swarm.review_fast_track.calibration]`).
+    #[serde(default)]
+    pub calibration: FastTrackCalibrationConfig,
 }
 
 impl Default for ReviewFastTrackConfig {
@@ -138,6 +287,7 @@ impl Default for ReviewFastTrackConfig {
             max_total_lines: DEFAULT_FAST_TRACK_MAX_TOTAL_LINES,
             diff_cmd: None,
             timeout_secs: DEFAULT_FAST_TRACK_TIMEOUT_SECS,
+            calibration: FastTrackCalibrationConfig::default(),
         }
     }
 }
@@ -170,6 +320,7 @@ impl ReviewFastTrackConfig {
                 return Err("swarm.review_fast_track.diff_cmd must not contain NUL bytes".into());
             }
         }
+        self.calibration.validate()?;
         Ok(())
     }
 
@@ -218,6 +369,11 @@ pub struct DiffFileStat {
     /// True for symlinks, submodules, executables, or any non-`100644` file mode.
     #[serde(default)]
     pub special_mode: bool,
+    /// Explicit creation status when known from the VCS diff (`Some(true)` for newly added, copied,
+    /// or untracked files; `Some(false)` for existing-file edits, deletions, or renames; `None`
+    /// when omitted/unknown by the provider).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_new: Option<bool>,
 }
 
 /// Verified VCS diff summary for a single pending change snapshot.
@@ -417,6 +573,382 @@ impl FastTrackReceipt {
             .map(Some)
             .map_err(|e| format!("invalid body.{BODY_FAST_TRACK_APPROVAL}: {e}"))
     }
+
+    /// Validates pure structural invariants of this receipt in memory (zero subprocesses, zero
+    /// external I/O) against `(max_non_test_lines, max_total_lines)`.
+    pub fn verify_structural_limits(
+        &self,
+        expected_change_id: &str,
+        max_non_test_lines: usize,
+        max_total_lines: usize,
+    ) -> Result<(), String> {
+        let expected = normalize_change_id(expected_change_id)?;
+        let actual = normalize_change_id(&self.change_id)?;
+        if actual != expected || self.change_id != expected {
+            return Err(format!(
+                "receipt change_id '{}' does not match expected '{expected}'",
+                self.change_id
+            ));
+        }
+        validate_snapshot_hash(&self.snapshot_hash)?;
+        if self.files.is_empty() || self.file_count != self.files.len() {
+            return Err(format!(
+                "receipt file_count ({}) does not match non-empty files ({})",
+                self.file_count,
+                self.files.len()
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        let mut scopes = BTreeSet::new();
+        let mut has_generated = self.dist_lines > 0;
+        let mut has_non_ui = false;
+        let mut has_ui_source = false;
+        for path in &self.files {
+            let segs = validate_rel_path(path)?;
+            if !seen.insert(path.as_str()) {
+                return Err(format!("duplicate file path '{path}' in receipt"));
+            }
+            let cls = classify_path(path, &segs)?;
+            match cls {
+                FileClass::UiSource => has_ui_source = true,
+                FileClass::Doc => has_non_ui = true,
+                FileClass::UiDist | FileClass::UiAssetManifest => has_generated = true,
+                FileClass::UiDoc | FileClass::UiTest => {}
+            }
+            let is_shared_manifest = cls == FileClass::UiAssetManifest
+                && match segs.as_slice() {
+                    ["ui", ..] => true,
+                    [layer, "ui", ..] => *layer != "plugins",
+                    _ => false,
+                };
+            if !is_shared_manifest {
+                scopes.insert(logical_scope(&segs));
+            }
+        }
+        if has_generated && has_non_ui {
+            return Err(
+                "generated UI artifacts require all changed files to be under UI paths".into(),
+            );
+        }
+        if has_generated && (!has_ui_source || self.non_test_lines == 0) {
+            return Err(
+                "generated UI artifacts require at least one changed non-test UI source file"
+                    .into(),
+            );
+        }
+        if scopes.len() != 1 || scopes.iter().next().map(String::as_str) != Some(self.scope.as_str())
+        {
+            return Err(format!("receipt scope '{}' does not match single-scope files", self.scope));
+        }
+        let total = self
+            .non_test_lines
+            .checked_add(self.test_lines)
+            .ok_or_else(|| "receipt total_lines overflow".to_string())?;
+        if total == 0 || self.total_lines != total {
+            return Err(format!(
+                "receipt total_lines ({}) does not match non-empty non_test + test ({total})",
+                self.total_lines
+            ));
+        }
+        if self.non_test_lines > max_non_test_lines {
+            return Err(format!(
+                "receipt non_test_lines ({}) exceeds max_non_test_lines ({max_non_test_lines})",
+                self.non_test_lines
+            ));
+        }
+        if max_total_lines > 0 && self.total_lines > max_total_lines {
+            return Err(format!(
+                "receipt total_lines ({}) exceeds max_total_lines ({max_total_lines})",
+                self.total_lines
+            ));
+        }
+        let expected_summary = format_fast_track_summary(self.non_test_lines, self.file_count);
+        if self.summary != expected_summary {
+            return Err("receipt summary does not match canonical fast-track summary".into());
+        }
+        Ok(())
+    }
+}
+
+/// Returns the `ProtectedWrites`-guarded state node ID holding the pre-verified
+/// [`FastTrackStateReceipt`] for `(dispatcher_principal, task_id)`.
+pub fn fast_track_receipt_state_id(
+    dispatcher_principal: &str,
+    task_id: &str,
+) -> Result<String, String> {
+    let tid = opt_trimmed_str(Some(task_id))
+        .ok_or_else(|| "fast-track receipt task_id must not be empty".to_string())?;
+    let canon = canonical_actor_id(dispatcher_principal)?;
+    let key = format!("{STATE_FAST_TRACK_RECEIPT_KEY_PREFIX}{}", sanitize_state_segment(tid));
+    format_state_node_id(&canon, &key)
+}
+
+/// Returns `true` when `node_id` addresses a `swarm.fast_track_receipt.*` state node.
+pub fn is_fast_track_receipt_state_id(node_id: &str) -> bool {
+    let trimmed = node_id.trim();
+    trimmed.starts_with("state:")
+        && (trimmed.contains(STATE_FAST_TRACK_RECEIPT_ID_MARKER)
+            || trimmed
+                .strip_prefix("state:")
+                .is_some_and(|rest| rest.starts_with(STATE_FAST_TRACK_RECEIPT_KEY_PREFIX)))
+}
+
+/// Out-of-band supervisor attestation persisted in a `ProtectedWrites`-guarded `state:*` node so
+/// `ReviewGate::on_before` verifies fast-track transitions in pure O(1) Store reads with zero
+/// subprocess spawns and zero event-log scans.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FastTrackStateReceipt {
+    pub schema_version: u32,
+    pub task_id: String,
+    pub task_version: u64,
+    pub revision: String,
+    pub within_limits: bool,
+    pub max_non_test_lines: usize,
+    pub max_total_lines: usize,
+    pub verified_by: String,
+    pub verified_at_ms: i64,
+    pub receipt: FastTrackReceipt,
+}
+
+/// Expected task/caller binding checked in pure O(1) against a [`FastTrackStateReceipt`].
+#[derive(Clone, Copy, Debug)]
+pub struct FastTrackStateCheck<'a> {
+    pub base_cfg: &'a ReviewFastTrackConfig,
+    pub task_id: &'a str,
+    pub expected_task_version: u64,
+    pub expected_revision: &'a str,
+    pub expected_verifier: &'a str,
+}
+
+impl FastTrackStateReceipt {
+    /// Builds a validated supervisor state receipt from an out-of-band-evaluated [`FastTrackReceipt`]
+    /// and the effective (calibrated) [`ReviewFastTrackConfig`].
+    pub fn build(
+        task_id: &str,
+        task_version: u64,
+        effective_cfg: &ReviewFastTrackConfig,
+        verified_by: &str,
+        receipt: FastTrackReceipt,
+    ) -> Result<Self, String> {
+        if !effective_cfg.enabled {
+            return Err("review fast-track is disabled".into());
+        }
+        effective_cfg.validate()?;
+        let tid = opt_trimmed_str(Some(task_id))
+            .ok_or_else(|| "fast-track state receipt task_id must not be empty".to_string())?
+            .to_string();
+        if task_version == 0 {
+            return Err("fast-track state receipt task_version must be >= 1".into());
+        }
+        let verifier = canonical_actor_id(verified_by)?;
+        let revision = normalize_change_id(&receipt.change_id)?;
+        receipt.verify_structural_limits(
+            &revision,
+            effective_cfg.max_non_test_lines,
+            effective_cfg.max_total_lines,
+        )?;
+        let verified_at_ms = receipt.approved_at_ms;
+        Ok(Self {
+            schema_version: FAST_TRACK_STATE_RECEIPT_VERSION,
+            task_id: tid,
+            task_version,
+            revision,
+            within_limits: true,
+            max_non_test_lines: effective_cfg.max_non_test_lines,
+            max_total_lines: effective_cfg.max_total_lines,
+            verified_by: verifier,
+            verified_at_ms,
+            receipt,
+        })
+    }
+
+    /// Strictly parses a [`FastTrackStateReceipt`] from a `state:*` node body.
+    pub fn from_state_body(body: &Value) -> Result<Self, String> {
+        serde_json::from_value::<Self>(body.clone())
+            .map_err(|e| format!("invalid fast-track state receipt: {e}"))
+    }
+
+    /// Verifies `self` in pure O(1) against `check` (both when committing the state node and when
+    /// validating an `in_review -> approved` transition).
+    pub fn verify_binding(&self, check: &FastTrackStateCheck<'_>) -> Result<(), String> {
+        if !check.base_cfg.enabled {
+            return Err("review fast-track is disabled".into());
+        }
+        check.base_cfg.validate()?;
+        if self.schema_version != FAST_TRACK_STATE_RECEIPT_VERSION {
+            return Err(format!(
+                "unsupported fast-track state receipt schema_version {} (expected {FAST_TRACK_STATE_RECEIPT_VERSION})",
+                self.schema_version
+            ));
+        }
+        if !self.within_limits {
+            return Err("fast-track state receipt has within_limits=false".into());
+        }
+        if self.task_id != check.task_id {
+            return Err(format!(
+                "fast-track state receipt task_id '{}' does not match '{}'",
+                self.task_id, check.task_id
+            ));
+        }
+        if self.task_version == 0 || self.task_version != check.expected_task_version {
+            return Err(format!(
+                "stale fast-track state receipt for '{}': receipt task_version {} != current {}",
+                check.task_id, self.task_version, check.expected_task_version
+            ));
+        }
+        let expected_rev = normalize_change_id(check.expected_revision)?;
+        if self.revision != expected_rev {
+            return Err(format!(
+                "fast-track state receipt revision '{}' does not match pending_cl '{expected_rev}'",
+                self.revision
+            ));
+        }
+        let expected_actor = canonical_actor_id(check.expected_verifier)?;
+        if canonical_actor_id(&self.verified_by)? != expected_actor {
+            return Err(format!(
+                "fast-track state receipt verified_by '{}' does not match authorized dispatcher '{expected_actor}'",
+                self.verified_by
+            ));
+        }
+        self.verify_effective_limits_allowed(check.base_cfg)?;
+        self.receipt.verify_structural_limits(
+            &expected_rev,
+            self.max_non_test_lines,
+            self.max_total_lines,
+        )
+    }
+
+    /// Verifies `self` AND an incoming `body.fast_track_approval` in pure O(1).
+    pub fn verify_entry(
+        &self,
+        check: &FastTrackStateCheck<'_>,
+        claimed: &FastTrackReceipt,
+    ) -> Result<(), String> {
+        self.verify_binding(check)?;
+        if !claimed.matches_verified(&self.receipt) {
+            return Err(format!(
+                "body.{BODY_FAST_TRACK_APPROVAL} does not match pre-committed supervisor FastTrackReceipt (claimed snapshot {}, verified {})",
+                claimed.snapshot_hash, self.receipt.snapshot_hash
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verifies in pure O(1) that a retained `body.fast_track_approval` on an already `approved` or
+    /// `done` task matches this pre-committed supervisor state receipt (independent of subsequent
+    /// `task_version` increments or live `[swarm.review_fast_track].enabled` toggles).
+    pub fn verify_retained(
+        &self,
+        task_id: &str,
+        expected_verifier: &str,
+        retained: &FastTrackReceipt,
+    ) -> Result<(), String> {
+        if self.schema_version != FAST_TRACK_STATE_RECEIPT_VERSION {
+            return Err(format!(
+                "unsupported fast-track state receipt schema_version {}",
+                self.schema_version
+            ));
+        }
+        if !self.within_limits {
+            return Err("fast-track state receipt has within_limits=false".into());
+        }
+        if self.task_id != task_id {
+            return Err(format!(
+                "fast-track state receipt task_id '{}' does not match '{task_id}'",
+                self.task_id
+            ));
+        }
+        let expected_actor = canonical_actor_id(expected_verifier)?;
+        if canonical_actor_id(&self.verified_by)? != expected_actor {
+            return Err(format!(
+                "fast-track state receipt verified_by '{}' does not match authorized dispatcher '{expected_actor}'",
+                self.verified_by
+            ));
+        }
+        if self.revision != retained.change_id || !retained.matches_verified(&self.receipt) {
+            return Err(format!(
+                "retained body.{BODY_FAST_TRACK_APPROVAL} on '{task_id}' does not match supervisor FastTrackReceipt"
+            ));
+        }
+        self.receipt.verify_structural_limits(
+            &self.revision,
+            self.max_non_test_lines,
+            self.max_total_lines,
+        )
+    }
+
+    fn verify_effective_limits_allowed(&self, base: &ReviewFastTrackConfig) -> Result<(), String> {
+        if self.max_non_test_lines == 0 {
+            return Err("fast-track state receipt max_non_test_lines must be >= 1".into());
+        }
+        let allowed_non_test = if base.calibration.enabled {
+            base.max_non_test_lines.max(base.calibration.widened_max_non_test_lines)
+        } else {
+            base.max_non_test_lines
+        };
+        if self.max_non_test_lines > allowed_non_test {
+            return Err(format!(
+                "fast-track state receipt max_non_test_lines ({}) exceeds allowed ceiling ({allowed_non_test})",
+                self.max_non_test_lines
+            ));
+        }
+        let allowed_total = if !base.calibration.enabled {
+            base.max_total_lines
+        } else if base.max_total_lines == 0 || base.calibration.widened_max_total_lines == 0 {
+            0
+        } else {
+            base.max_total_lines.max(base.calibration.widened_max_total_lines)
+        };
+        if allowed_total > 0 && (self.max_total_lines == 0 || self.max_total_lines > allowed_total)
+        {
+            return Err(format!(
+                "fast-track state receipt max_total_lines ({}) exceeds allowed ceiling ({allowed_total})",
+                self.max_total_lines
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Persists a `ProtectedWrites`-guarded [`FastTrackStateReceipt`] for `caller` before transitioning
+/// `state_receipt.task_id` from `status:in_review` to `status:approved`.
+pub fn commit_fast_track_state_receipt(
+    store: &Store,
+    caller: &Caller,
+    state_receipt: &FastTrackStateReceipt,
+) -> Result<String, String> {
+    let sid = fast_track_receipt_state_id(&caller.principal, &state_receipt.task_id)?;
+    let body = serde_json::to_value(state_receipt)
+        .map_err(|e| format!("serialize fast-track state receipt: {e}"))?;
+    for _ in 0..MAX_STATE_RECEIPT_CAS_ATTEMPTS {
+        let existing = store
+            .node_get(&sid)
+            .map_err(|e| format!("read fast-track state receipt '{sid}': {e}"))?;
+        if let Some(ref cur) = existing {
+            if !cur.deleted && cur.body == body {
+                return Ok(sid);
+            }
+        }
+        let pre = [Precondition::NodeVersion {
+            id: sid.clone(),
+            expected: existing.as_ref().map_or(0, |n| n.version),
+        }];
+        let ops = [CommitOp::PutNode {
+            id: Some(sid.clone()),
+            tags: vec!["state".to_string()],
+            owner: caller.principal.clone(),
+            body: body.clone(),
+        }];
+        match store.commit_as(caller, &pre, &ops) {
+            Ok(_) => return Ok(sid),
+            Err(CommitError::PreconditionFailed(_)) => continue,
+            Err(e) => return Err(format!("commit fast-track state receipt '{sid}': {e}")),
+        }
+    }
+    Err(format!(
+        "commit fast-track state receipt '{sid}': CAS exhausted after {MAX_STATE_RECEIPT_CAS_ATTEMPTS} attempts"
+    ))
 }
 
 /// Outcome of evaluating a [`DiffStatReport`] against [`ReviewFastTrackConfig`].
@@ -527,6 +1059,10 @@ impl FileClass {
     fn is_generated(self) -> bool {
         matches!(self, Self::UiDist | Self::UiAssetManifest)
     }
+
+    fn is_doc(self) -> bool {
+        matches!(self, Self::UiDoc | Self::Doc)
+    }
 }
 
 fn validate_rel_path(path: &str) -> Result<Vec<&str>, String> {
@@ -569,12 +1105,27 @@ fn classify_path(path: &str, segs: &[&str]) -> Result<FileClass, String> {
     if DENIED_FILENAMES_LOWER.contains(&file_lower.as_str()) || file_lower.starts_with("cargo.") {
         return Err(format!("denied build/config file '{path}'"));
     }
+    if DENIED_INSTRUCTION_FILENAMES_LOWER.contains(&file_lower.as_str()) {
+        return Err(format!("denied instruction/skill file '{path}' requires 1/1 review"));
+    }
 
     let ui_idx = dirs.iter().position(|d| *d == "ui");
     for (idx, dir) in dirs.iter().enumerate() {
         let dl = dir.to_ascii_lowercase();
         if DENIED_ANYWHERE_DIRS_LOWER.contains(&dl.as_str()) {
             return Err(format!("denied directory '{dir}/' in '{path}'"));
+        }
+        if DENIED_INSTRUCTION_DIRS_LOWER.contains(&dl.as_str()) {
+            return Err(format!(
+                "denied instruction/skill/spec directory '{dir}/' in '{path}' requires 1/1 review"
+            ));
+        }
+        if dl == "docs"
+            && dirs
+                .get(idx + 1)
+                .is_some_and(|next| matches!(next.to_ascii_lowercase().as_str(), "specs" | "adr"))
+        {
+            return Err(format!("denied spec/ADR directory under 'docs/' in '{path}'"));
         }
         let before_ui = ui_idx.is_none_or(|u| idx < u);
         if before_ui && DENIED_PRE_UI_DIRS_LOWER.contains(&dl.as_str()) {
@@ -593,7 +1144,22 @@ fn classify_path(path: &str, segs: &[&str]) -> Result<FileClass, String> {
 
     if let Some(u) = ui_idx {
         let after_ui_dirs = &dirs[u + 1..];
+        let is_plugin_ui = u >= 2 && dirs[u - 2].eq_ignore_ascii_case("plugins");
+        if !is_plugin_ui && after_ui_dirs.first().is_some_and(|d| d.eq_ignore_ascii_case("core")) {
+            return Err(format!("denied ui/core path '{path}' requires 1/1 review"));
+        }
         let in_test_dir = after_ui_dirs.iter().any(|d| matches!(*d, "tests" | "__tests__"));
+        if !is_plugin_ui
+            && in_test_dir
+            && (file_lower.starts_with("invariants")
+                || after_ui_dirs
+                    .iter()
+                    .any(|d| d.to_ascii_lowercase().starts_with("invariants")))
+        {
+            return Err(format!(
+                "denied write-protected UI invariant test '{path}' requires 1/1 review"
+            ));
+        }
         if let Some(rel_dist_idx) = after_ui_dirs.iter().position(|d| *d == "dist") {
             if in_test_dir {
                 return Err(format!(
@@ -644,15 +1210,32 @@ fn classify_path(path: &str, segs: &[&str]) -> Result<FileClass, String> {
     Err(format!("file '{path}' is outside allowlisted UI/doc paths"))
 }
 
+fn check_markdown_file_status(file: &DiffFileStat) -> Result<(), String> {
+    if file.is_new == Some(true) {
+        return Err(format!("newly created markdown file '{}' requires 1/1 review", file.path));
+    }
+    if let Some(ref old) = file.old_path {
+        return Err(format!(
+            "renamed/copied markdown file '{old}' -> '{}' requires 1/1 review",
+            file.path
+        ));
+    }
+    if file.is_new.is_none() && file.deleted == 0 {
+        return Err(format!(
+            "markdown file '{}' has unknown creation status with zero deleted lines and requires 1/1 review (set is_new=false for existing-file edits)",
+            file.path
+        ));
+    }
+    Ok(())
+}
+
 fn logical_scope(segs: &[&str]) -> String {
     match segs {
         [_file] => "root-docs".to_string(),
         ["ui", ..] => "ui".to_string(),
         ["docs", ..] => "docs".to_string(),
         ["plugins", name, _, ..] => format!("plugins/{name}"),
-        ["skills", name, _, ..] => format!("skills/{name}"),
         [layer, "plugins", name, _, ..] => format!("{layer}/plugins/{name}"),
-        [layer, "skills", name, _, ..] => format!("{layer}/skills/{name}"),
         [layer, "ui", _, ..] => format!("{layer}/ui"),
         [layer, "docs", _, ..] => format!("{layer}/docs"),
         [dir, _file] => (*dir).to_string(),
@@ -733,7 +1316,7 @@ pub fn evaluate_fast_track(
         let is_shared_manifest = cls == FileClass::UiAssetManifest
             && match segs.as_slice() {
                 ["ui", ..] => true,
-                [layer, "ui", ..] => !matches!(*layer, "plugins" | "skills"),
+                [layer, "ui", ..] => *layer != "plugins",
                 _ => false,
             };
         if !is_shared_manifest {
@@ -759,6 +1342,12 @@ pub fn evaluate_fast_track(
                 has_non_ui_file = true;
             }
             scopes.insert(logical_scope(&old_segs));
+        }
+
+        if cls.is_doc() {
+            if let Err(e) = check_markdown_file_status(file) {
+                return FastTrackDecision::Ineligible(e);
+            }
         }
 
         let Some(changed) = file.added.checked_add(file.deleted) else {
@@ -886,3 +1475,440 @@ pub async fn inspect_and_evaluate(
         FastTrackDecision::Ineligible(reason) => Err(reason),
     }
 }
+
+/// Per-scope fast-track sample and escape metrics computed from Store review events.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScopeCalibrationStats {
+    pub fast_track_tasks: usize,
+    pub fast_track_escapes: usize,
+    pub fast_track_escape_rate: f64,
+}
+
+/// Empirical R1 pass and post-approval escape telemetry computed over a rolling window of Store
+/// review & promotion events.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewCalibrationReport {
+    pub window_ms: i64,
+    pub evaluated_at_ms: i64,
+    pub events_scanned: usize,
+    pub r1_passed_tasks: usize,
+    pub r1_rejected_tasks: usize,
+    pub r1_total_tasks: usize,
+    pub r1_pass_rate: f64,
+    pub fast_track_tasks: usize,
+    pub fast_track_escapes: usize,
+    pub fast_track_escape_rate: f64,
+    pub human_reviewed_tasks: usize,
+    pub human_escapes: usize,
+    pub human_escape_rate: f64,
+    #[serde(default)]
+    pub per_scope: BTreeMap<String, ScopeCalibrationStats>,
+}
+
+/// Result of applying [`calibrate_fast_track_config`] to a base [`ReviewFastTrackConfig`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibratedFastTrackPolicy {
+    pub effective: ReviewFastTrackConfig,
+    pub widened: bool,
+    pub reason: String,
+    pub report: ReviewCalibrationReport,
+}
+
+#[derive(Default)]
+struct TaskCalibrationAcc {
+    had_r1_rejection: bool,
+    approved: bool,
+    fast_tracked: bool,
+    fast_track_escaped: bool,
+    human_escaped: bool,
+    scope: Option<String>,
+}
+
+fn norm_task_id(raw: Option<&str>) -> Option<String> {
+    let s = opt_trimmed_str(raw)?;
+    Some(s.strip_prefix("node:").unwrap_or(s).to_string())
+}
+
+fn is_rollback_trace(payload: &Value) -> bool {
+    if payload.get("rollback").and_then(Value::as_bool) == Some(true)
+        || payload.get("canary_failed").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    let outcome = opt_trimmed_str(payload.get("outcome").and_then(Value::as_str))
+        .or_else(|| opt_trimmed_str(payload.get("event").and_then(Value::as_str)))
+        .or_else(|| opt_trimmed_str(payload.get("status").and_then(Value::as_str)))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        outcome.as_str(),
+        "rollback" | "canary_failed" | "bisect_culprit" | "promote_failed" | "lkg_rollback"
+    ) || outcome.contains("rollback")
+        || outcome.contains("canary_fail")
+}
+
+fn norm_cal_ts_ms(ts: i64) -> i64 {
+    if ts > 0 && ts < 100_000_000_000 {
+        ts.saturating_mul(1000)
+    } else {
+        ts
+    }
+}
+
+/// Computes empirical R1 pass & escape rates from Store events inside `[now_ms - window_ms, now_ms]`.
+pub fn measure_review_calibration(
+    events: &[StoreEvent],
+    window_ms: i64,
+    now_ms: i64,
+) -> ReviewCalibrationReport {
+    let w_ms = window_ms.max(1);
+    let cutoff = now_ms.saturating_sub(w_ms);
+    let mut per_task: BTreeMap<String, TaskCalibrationAcc> = BTreeMap::new();
+    let mut scanned = 0usize;
+
+    for ev in events {
+        let ev_ts = norm_cal_ts_ms(ev.created_at);
+        if ev_ts > 0 && ev_ts < cutoff {
+            continue;
+        }
+        scanned += 1;
+        let p = &ev.payload;
+        match ev.kind.as_str() {
+            "review.changes_requested" => {
+                if let Some(tid) = norm_task_id(
+                    p.get("task_id")
+                        .and_then(Value::as_str)
+                        .or(Some(ev.target.as_str())),
+                ) {
+                    per_task.entry(tid).or_default().had_r1_rejection = true;
+                }
+            }
+            "review.defect_recorded" => {
+                let is_dup = p.get("duplicate").and_then(Value::as_bool) == Some(true);
+                let is_changes = opt_trimmed_str(p.get("verdict").and_then(Value::as_str))
+                    .is_none_or(|v| v.eq_ignore_ascii_case("changes"));
+                if !is_dup && is_changes {
+                    if let Some(tid) = norm_task_id(
+                        p.get("task_id")
+                            .and_then(Value::as_str)
+                            .or(Some(ev.target.as_str())),
+                    ) {
+                        per_task.entry(tid).or_default().had_r1_rejection = true;
+                    }
+                }
+            }
+            EVENT_REVIEW_FAST_TRACK_APPROVED => {
+                if let Some(tid) = norm_task_id(
+                    p.get("task_id")
+                        .and_then(Value::as_str)
+                        .or(Some(ev.target.as_str())),
+                ) {
+                    let acc = per_task.entry(tid).or_default();
+                    acc.approved = true;
+                    acc.fast_tracked = true;
+                    if let Some(sc) = p
+                        .get("receipt")
+                        .and_then(|r| r.get("scope"))
+                        .and_then(Value::as_str)
+                        .or_else(|| p.get("scope").and_then(Value::as_str))
+                    {
+                        if let Some(clean) = opt_trimmed_str(Some(sc)) {
+                            acc.scope = Some(clean.to_string());
+                        }
+                    }
+                }
+            }
+            "task.approved" => {
+                if let Some(tid) = norm_task_id(
+                    p.get("task_id")
+                        .and_then(Value::as_str)
+                        .or(Some(ev.target.as_str())),
+                ) {
+                    let acc = per_task.entry(tid).or_default();
+                    acc.approved = true;
+                    if p.get("fast_track").and_then(Value::as_bool) == Some(true) {
+                        acc.fast_tracked = true;
+                    }
+                }
+            }
+            EVENT_REVIEW_FAST_TRACK_INVALIDATED => {
+                if let Some(tid) = norm_task_id(
+                    p.get("task_id")
+                        .and_then(Value::as_str)
+                        .or(Some(ev.target.as_str())),
+                ) {
+                    let acc = per_task.entry(tid).or_default();
+                    acc.fast_tracked = true;
+                    acc.fast_track_escaped = true;
+                    if let Some(sc) = opt_trimmed_str(p.get("scope").and_then(Value::as_str)) {
+                        acc.scope.get_or_insert_with(|| sc.to_string());
+                    }
+                }
+            }
+            "trace.flywheel_promote_train" if is_rollback_trace(p) => {
+                let mut culprit_ids = Vec::new();
+                if let Some(tid) = norm_task_id(
+                    p.get("culprit_task_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| p.get("task_id").and_then(Value::as_str)),
+                ) {
+                    culprit_ids.push(tid);
+                }
+                if let Some(arr) = p.get("task_ids").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(tid) = norm_task_id(item.as_str()) {
+                            if !culprit_ids.contains(&tid) {
+                                culprit_ids.push(tid);
+                            }
+                        }
+                    }
+                }
+                let mut ft_ids: HashSet<String> = p
+                    .get("fast_track_task_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| norm_task_id(v.as_str()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if p.get("fast_track").and_then(Value::as_bool) == Some(true) {
+                    for tid in &culprit_ids {
+                        ft_ids.insert(tid.clone());
+                    }
+                }
+                for tid in culprit_ids {
+                    let is_ft = ft_ids.contains(&tid);
+                    let acc = per_task.entry(tid).or_default();
+                    if is_ft {
+                        acc.fast_tracked = true;
+                    }
+                    if acc.fast_tracked {
+                        acc.fast_track_escaped = true;
+                    } else {
+                        acc.human_escaped = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut r1_passed_tasks = 0usize;
+    let mut r1_rejected_tasks = 0usize;
+    let mut fast_track_tasks = 0usize;
+    let mut fast_track_escapes = 0usize;
+    let mut human_reviewed_tasks = 0usize;
+    let mut human_escapes = 0usize;
+    let mut per_scope: BTreeMap<String, ScopeCalibrationStats> = BTreeMap::new();
+
+    for acc in per_task.values() {
+        if acc.had_r1_rejection {
+            r1_rejected_tasks += 1;
+        } else if acc.approved && !acc.fast_tracked {
+            // Fast-tracked approvals bypassed R1 human/agent review and must never self-inflate R1 pass rate.
+            r1_passed_tasks += 1;
+        }
+        if acc.fast_tracked {
+            fast_track_tasks += 1;
+            if acc.fast_track_escaped {
+                fast_track_escapes += 1;
+            }
+            if let Some(ref sc) = acc.scope {
+                let entry = per_scope.entry(sc.clone()).or_default();
+                entry.fast_track_tasks += 1;
+                if acc.fast_track_escaped {
+                    entry.fast_track_escapes += 1;
+                }
+            }
+        } else if acc.approved || acc.human_escaped {
+            human_reviewed_tasks += 1;
+            if acc.human_escaped {
+                human_escapes += 1;
+            }
+        }
+    }
+
+    for entry in per_scope.values_mut() {
+        entry.fast_track_escape_rate = if entry.fast_track_tasks == 0 {
+            0.0
+        } else {
+            entry.fast_track_escapes as f64 / entry.fast_track_tasks as f64
+        };
+    }
+
+    let r1_total_tasks = r1_passed_tasks + r1_rejected_tasks;
+    let r1_pass_rate =
+        if r1_total_tasks == 0 { 0.0 } else { r1_passed_tasks as f64 / r1_total_tasks as f64 };
+    let fast_track_escape_rate = if fast_track_tasks == 0 {
+        0.0
+    } else {
+        fast_track_escapes as f64 / fast_track_tasks as f64
+    };
+    let human_escape_rate = if human_reviewed_tasks == 0 {
+        0.0
+    } else {
+        human_escapes as f64 / human_reviewed_tasks as f64
+    };
+
+    ReviewCalibrationReport {
+        window_ms: w_ms,
+        evaluated_at_ms: now_ms,
+        events_scanned: scanned,
+        r1_passed_tasks,
+        r1_rejected_tasks,
+        r1_total_tasks,
+        r1_pass_rate,
+        fast_track_tasks,
+        fast_track_escapes,
+        fast_track_escape_rate,
+        human_reviewed_tasks,
+        human_escapes,
+        human_escape_rate,
+        per_scope,
+    }
+}
+
+const CALIBRATION_EVENT_PAGE: u64 = 500;
+
+/// Pages backwards from `store.head_seq()` to collect all events inside `[now_ms - window_ms, now_ms]`
+/// and runs [`measure_review_calibration`].
+pub fn measure_review_calibration_from_store(
+    store: &Store,
+    window_ms: i64,
+    now_ms: i64,
+) -> Result<ReviewCalibrationReport, String> {
+    let head = store
+        .head_seq()
+        .map_err(|e| format!("read Store head_seq for calibration: {e}"))?;
+    let w_ms = window_ms.max(1);
+    let cutoff = now_ms.saturating_sub(w_ms);
+    let mut pages_desc: Vec<Vec<StoreEvent>> = Vec::new();
+    let mut high = head;
+    while high > 0 {
+        let low = high.saturating_sub(CALIBRATION_EVENT_PAGE);
+        let limit = (high - low) as usize;
+        let mut slice = store
+            .events_since(low, Some(limit))
+            .map_err(|e| format!("read Store review events for calibration: {e}"))?;
+        slice.retain(|ev| ev.seq <= high);
+        if slice.is_empty() {
+            high = low;
+            continue;
+        }
+        let oldest_before_cutoff = slice
+            .first()
+            .is_some_and(|ev| {
+                let ts = norm_cal_ts_ms(ev.created_at);
+                ts > 0 && ts < cutoff
+            });
+        pages_desc.push(slice);
+        if low == 0 || oldest_before_cutoff {
+            break;
+        }
+        high = low;
+    }
+    let events: Vec<StoreEvent> = pages_desc.into_iter().rev().flatten().collect();
+    Ok(measure_review_calibration(&events, window_ms, now_ms))
+}
+
+/// Computes an empirically calibrated [`ReviewFastTrackConfig`] from `base` and `report`.
+///
+/// Widening (`max_non_test_lines` / `max_total_lines`) activates **only** when:
+/// - `base.enabled && base.calibration.enabled`,
+/// - `report.r1_total_tasks >= calibration.min_samples`,
+/// - `report.r1_pass_rate * 100.0 >= calibration.min_r1_pass_rate_pct`,
+/// - `report.fast_track_escape_rate * 100.0 <= calibration.max_escape_rate_pct`, and
+/// - when `report.human_reviewed_tasks > 0`, `report.fast_track_escape_rate <= report.human_escape_rate`.
+///
+/// Never alters protected-path exclusions (`classify_path`).
+pub fn calibrate_fast_track_config(
+    base: &ReviewFastTrackConfig,
+    report: ReviewCalibrationReport,
+) -> CalibratedFastTrackPolicy {
+    let mut effective = base.clone();
+    if !base.enabled || !base.calibration.enabled {
+        return CalibratedFastTrackPolicy {
+            effective,
+            widened: false,
+            reason: "calibration disabled".to_string(),
+            report,
+        };
+    }
+    let cal = &base.calibration;
+    if report.r1_total_tasks < cal.min_samples {
+        return CalibratedFastTrackPolicy {
+            effective,
+            widened: false,
+            reason: format!(
+                "insufficient samples ({} < min_samples {})",
+                report.r1_total_tasks, cal.min_samples
+            ),
+            report,
+        };
+    }
+    let r1_pct = report.r1_pass_rate * 100.0;
+    if r1_pct + f64::EPSILON < cal.min_r1_pass_rate_pct as f64 {
+        return CalibratedFastTrackPolicy {
+            effective,
+            widened: false,
+            reason: format!(
+                "r1_pass_rate {:.1}% below min_r1_pass_rate_pct {}%",
+                r1_pct, cal.min_r1_pass_rate_pct
+            ),
+            report,
+        };
+    }
+    let ft_esc_pct = report.fast_track_escape_rate * 100.0;
+    if report.fast_track_tasks > 0 && ft_esc_pct - f64::EPSILON > cal.max_escape_rate_pct as f64 {
+        return CalibratedFastTrackPolicy {
+            effective,
+            widened: false,
+            reason: format!(
+                "fast_track_escape_rate {:.1}% exceeds max_escape_rate_pct {}%",
+                ft_esc_pct, cal.max_escape_rate_pct
+            ),
+            report,
+        };
+    }
+    if report.human_reviewed_tasks > 0 && report.fast_track_escape_rate > report.human_escape_rate {
+        return CalibratedFastTrackPolicy {
+            effective,
+            widened: false,
+            reason: format!(
+                "fast_track_escape_rate {:.3} exceeds human_escape_rate {:.3}",
+                report.fast_track_escape_rate, report.human_escape_rate
+            ),
+            report,
+        };
+    }
+
+    effective.max_non_test_lines = base.max_non_test_lines.max(cal.widened_max_non_test_lines);
+    effective.max_total_lines = if base.max_total_lines == 0 || cal.widened_max_total_lines == 0 {
+        0
+    } else {
+        base.max_total_lines.max(cal.widened_max_total_lines)
+    };
+    let widened = effective.max_non_test_lines != base.max_non_test_lines
+        || effective.max_total_lines != base.max_total_lines;
+    let reason = if widened {
+        format!(
+            "widened to {}/{} lines (samples={}, r1_pass={:.1}%, ft_escape={:.1}%, human_escape={:.1}%)",
+            effective.max_non_test_lines,
+            effective.max_total_lines,
+            report.r1_total_tasks,
+            r1_pct,
+            ft_esc_pct,
+            report.human_escape_rate * 100.0
+        )
+    } else {
+        "calibration gates passed (base thresholds already >= widened)".to_string()
+    };
+    CalibratedFastTrackPolicy {
+        effective,
+        widened,
+        reason,
+        report,
+    }
+}
+

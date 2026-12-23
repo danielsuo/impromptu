@@ -183,6 +183,17 @@ pub fn ensure_store_daemon_with_roots(
     socket_path: &Path,
     store_plugin_roots: &[PathBuf],
 ) -> Result<StorePeerEndpoint, String> {
+    ensure_store_daemon_for_target(store_bin, cfg_path, socket_path, None, store_plugin_roots)
+}
+
+#[cfg(unix)]
+pub fn ensure_store_daemon_for_target(
+    store_bin: Option<&Path>,
+    cfg_path: Option<&Path>,
+    socket_path: &Path,
+    store_target: Option<&Path>,
+    store_plugin_roots: &[PathBuf],
+) -> Result<StorePeerEndpoint, String> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -231,6 +242,22 @@ pub fn ensure_store_daemon_with_roots(
         .stdin(Stdio::null());
     if let Some(cp) = cfg_path.filter(|p| p.is_file()) {
         cmd.env("IMP_CONFIG_PATH", cp);
+    }
+    if std::env::var_os("IMP_STORE_TARGET").is_none()
+        && std::env::var_os("IMP_STORE_PATH").is_none()
+    {
+        let implied = store_target
+            .map(canonical_store_path_str)
+            .or_else(|| {
+                socket_path
+                    .to_string_lossy()
+                    .strip_suffix(".sock")
+                    .filter(|s| s.ends_with(".db"))
+                    .map(str::to_string)
+            });
+        if let Some(t) = implied {
+            cmd.env("IMP_STORE_TARGET", t);
+        }
     }
     if !store_plugin_roots.is_empty() {
         if let Ok(joined) = std::env::join_paths(store_plugin_roots) {
@@ -296,6 +323,17 @@ pub fn ensure_store_daemon_with_roots(
 }
 
 #[cfg(not(unix))]
+pub fn ensure_store_daemon_for_target(
+    _store_bin: Option<&Path>,
+    _cfg_path: Option<&Path>,
+    _socket_path: &Path,
+    _store_target: Option<&Path>,
+    _store_plugin_roots: &[PathBuf],
+) -> Result<StorePeerEndpoint, String> {
+    Err("detached store socket daemon is only supported on unix platforms".into())
+}
+
+#[cfg(not(unix))]
 pub fn ensure_store_daemon(
     _store_bin: Option<&Path>,
     _cfg_path: Option<&Path>,
@@ -338,6 +376,17 @@ impl SharedStoreServer {
             .stdin(Stdio::null());
         if let Some(cp) = cfg_path.filter(|p| p.is_file()) {
             cmd.env("IMP_CONFIG_PATH", cp);
+        }
+        if std::env::var_os("IMP_STORE_TARGET").is_none()
+            && std::env::var_os("IMP_STORE_PATH").is_none()
+        {
+            if let Some(t) = socket_path
+                .to_string_lossy()
+                .strip_suffix(".sock")
+                .filter(|s| s.ends_with(".db"))
+            {
+                cmd.env("IMP_STORE_TARGET", t);
+            }
         }
         cmd.stdout(Stdio::null()).stderr(Stdio::inherit());
         if let Some(cfg) = cfg_path {

@@ -42,15 +42,8 @@ bearer_token = "secret"
 -   Library target: `:impromptu_net` (depends only on `:impromptu_core`,
     `impromptu_core::config`, `serde_json`, `tokio`, `tokio_util`)
 -   Binary target: `:impromptu-net` (`src/bin/net.rs`)
--   **Multi-Host Placement & Workspace Guard Locks (`src/placement.rs`):**
-    `HostPool`, `HostEndpoint`, `HostRoutingPolicy` (`tag_preferred_hosts`,
-    `when_preferred_unavailable: Refuse | LeastLoaded`, `stale_window_secs`),
-    deterministic `select_host_target` with credential redaction
-    (`redact_target_string`), TTL-bounded `WorkspaceLeaseLock` /
-    `WorkspaceLockTable` (with lexical + local symlink path normalization),
-    and RAII `PlacementRegistry` / `place_and_emit` integration with
-    `core::emit::EmitRouter`. Exposed via OOP RPCs `net/host_heartbeat`,
-    `net/placement_policy`, `net/placement_snapshot`, `net/place_emit`,
-    `net/workspace_lock`, and `net/workspace_unlock`.
--   **Behavioral & `ExecPlugins` E2E tests**: `:net_test` (`tests/net_test.rs` +
-    `tests/placement_test.rs`)
+-   **Workspace Lease Locks (`src/workspace_lock.rs`):** TTL-bounded
+    `WorkspaceLeaseLock` / `WorkspaceLockTable` (with lexical + local symlink
+    path normalization), exposed via OOP RPCs `net/workspace_lock` and
+    `net/workspace_unlock`.
+-   **Behavioral & `ExecPlugins` E2E tests**: `:net_test` (`tests/net_test.rs`)

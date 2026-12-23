@@ -7,19 +7,23 @@ use crate::actors::{
     eval_actor_liveness, strip_agent_prefix, Actor, META_LIFECYCLE, META_MANUALLY_STOPPED,
     META_RETIRED, TAG_OFFLINE, TAG_RETIRED,
 };
-use crate::edges::{watcher_cursor_get, watcher_cursor_set, EDGE_KIND_CLAIMS};
+use crate::edges::{
+    watcher_cursor_get, watcher_cursor_set, EDGE_KIND_ASSIGNED_TO, EDGE_KIND_CLAIMS,
+    EDGE_KIND_WORKING_ON,
+};
 use crate::path_locks::{LockIndex, STATE_LOCKS_INDEX};
 use crate::spawn::{
     parse_target_uri, AgentStartArgs, AgentStopArgs, ChildSpec, ParsedTargetUri, SpawnHandle,
 };
 use crate::store_util::{has_tag, status_of, statuses_of};
-use crate::task_dispatch::{TAG_LOCK, TAG_TASK};
+use crate::task_dispatch::{is_task_user_stopped, TAG_LOCK, TAG_TASK};
+use crate::edges::workflow::read_task_actor_edges;
 use impromptu_core::{Context, EventQueue};
 use impromptu_core::config::try_load_config;
 use impromptu_turn::{ContextToolExt, FuncToolExt, ToolCall};
 use impromptu_store::{
     epoch_now_ms, format_state_node_id, opt_trimmed_str, parse_actor_state_node_id, Caller,
-    CommitError, CommitOp, Node, NodeQuery, Store, StoreEvent, STORE_PRINCIPAL,
+    CommitError, CommitOp, Handle, Node, NodeQuery, Store, StoreEvent, STORE_PRINCIPAL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -67,7 +71,7 @@ const TAG_SANDBOX_DEV: &str = "sandbox:dev";
 const TAG_PREFIX_EPHEMERAL_FOR: &str = "ephemeral_for:";
 const TOOL_WORKSPACE_DIFF: &str = "workspace_diff";
 const TOOL_WORKSPACE_GC: &str = "workspace_gc";
-pub(super) const REASON_IDLE_PAGE_OUT: &str = "idle_page_out";
+pub(crate) const REASON_IDLE_PAGE_OUT: &str = "idle_page_out";
 const REASON_CLOSED_CARD_RETIRED: &str = "ephemeral_closed_card_retired";
 const REASON_IDLE_RETIRED: &str = "ephemeral_idle_retired";
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -389,7 +393,7 @@ impl ActorBridge {
             error: err,
             escalation_override,
         } = failure;
-        let target = self.resolve_escalation_target(escalation_override);
+        let fallback_target = self.resolve_escalation_target(escalation_override);
         let max_attempts = self.page_in_max_attempts;
         let mut payload = json!({
             "actor_id": canonical,
@@ -405,17 +409,32 @@ impl ActorBridge {
                 ev.seq
             ),
         });
-        if let Some(node_id) = ["node_id", "thread_id"]
+        let hint_node_id = ["node_id", "thread_id"]
             .into_iter()
             .find_map(|k| opt_trimmed_str(ev.payload.get(k).and_then(Value::as_str)))
-        {
+            .map(str::to_string);
+        if let Some(ref node_id) = hint_node_id {
             payload["node_id"] = json!(node_id);
         }
         let st = self.cfg.store.clone();
         let caller = Caller::new(&self.cfg.spawn.config().self_principal);
-        let target_log = target.clone();
+        let target_log = fallback_target.clone();
         let bare_log = bare.to_string();
+        let bare_for_route = bare.to_string();
         let res = tokio::task::spawn_blocking(move || {
+            let target = if crate::goal_pm::is_lead_target_sync(&st, &fallback_target) {
+                let actor = actor_get(&st, &bare_for_route).ok().flatten();
+                crate::goal_pm::resolve_active_pm_for_actor_sync(
+                    &st,
+                    &bare_for_route,
+                    actor.as_ref(),
+                    hint_node_id.as_deref(),
+                )
+                .map(|(s, _)| s.pm_id)
+                .unwrap_or(fallback_target)
+            } else {
+                fallback_target
+            };
             st.emit_event(&caller, EVENT_AGENT_PAGE_IN_FAILED, &target, Some(payload))
         })
         .await;
@@ -795,6 +814,37 @@ impl ActorBridge {
         }
         if !is_ephemeral_agent(&actor) {
             return;
+        }
+        if crate::role_fork::is_fork_actor(&actor) {
+            let st_f = self.cfg.store.clone();
+            let actor_f = actor.clone();
+            let bare_f = bare.clone();
+            let pending_fork = tokio::task::spawn_blocking(move || {
+                let trunk = crate::role_fork::fork_parent_of_actor(&actor_f);
+                let live_pid = actor_f
+                    .meta
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u32::try_from(p).ok())
+                    .is_some_and(|pid| {
+                        crate::role_fork::is_live_detached_fork_pid(
+                            pid,
+                            Some(&bare_f),
+                            trunk.as_deref(),
+                        )
+                    });
+                live_pid || crate::role_fork::has_fork_inflight(&st_f, &actor_f)
+            })
+            .await
+            .unwrap_or(true);
+            if pending_fork {
+                out.skipped.push(WatchdogSkip::new(
+                    &bare,
+                    WatchdogActionKind::Retire,
+                    WatchdogSkipReason::Busy,
+                ));
+                return;
+            }
         }
         if !delete_retired && crate::actors::is_retired_actor(&actor) {
             return;
@@ -1552,15 +1602,15 @@ pub fn is_paged_out_wakeable_actor(row: &Actor) -> bool {
 }
 
 /// Returns `true` when a Store actor [`Node`] is eligible to receive wakes and reviewer
-/// assignments: either online (not tagged `offline` and not retired) or an idle-paged-out agent
-/// satisfying [`is_paged_out_wakeable_actor`].
+/// assignments: either online (not tagged `offline`, not retired, and not manually stopped) or an
+/// idle-paged-out agent satisfying [`is_paged_out_wakeable_actor`].
 pub fn is_actor_node_wakeable(node: &Node) -> bool {
     if node.deleted || !has_tag(&node.tags, TAG_ACTOR) {
         return false;
     }
     let actor = Actor::from_node(node, None);
     if !has_tag(&node.tags, TAG_OFFLINE) {
-        return !has_retired_marker(&actor);
+        return !has_retired_marker(&actor) && !is_manually_stopped_actor(&actor);
     }
     is_paged_out_wakeable_actor(&actor)
 }
@@ -1650,7 +1700,7 @@ pub(crate) fn remove_actor_tags_host(
     }
 }
 
-pub(super) fn clear_paged_out_meta(store: &Store, bare: &str) -> Result<(), String> {
+pub(crate) fn clear_paged_out_meta(store: &Store, bare: &str) -> Result<(), String> {
     let existing = actor_get(store, bare)?;
     let mut patch: Vec<(String, Option<Value>)> = vec![
         (META_PAGED_OUT.into(), None),
@@ -1933,84 +1983,7 @@ pub(crate) fn live_store_parents(agents: &[Actor]) -> HashSet<String> {
     parents
 }
 
-#[cfg(target_os = "linux")]
-struct ProcStat {
-    state: char,
-    ppid: u32,
-    pgrp: u32,
-}
-
-#[cfg(target_os = "linux")]
-fn read_proc_stat(pid: u32) -> Option<ProcStat> {
-    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rparen = raw.rfind(')')?;
-    let mut fields = raw.get(rparen + 1..)?.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let ppid = fields.next()?.parse::<u32>().ok()?;
-    let pgrp = fields.next()?.parse::<u32>().ok()?;
-    Some(ProcStat { state, ppid, pgrp })
-}
-
-#[cfg(target_os = "linux")]
-fn is_alive_state(state: char) -> bool {
-    !matches!(state, 'Z' | 'X' | 'x')
-}
-
-/// Returns `true` if `pid` currently has any live (non-zombie) OS child process or, when `pid` is
-/// its own process-group leader, any other live member in process group `pid`.
-pub fn has_live_child_processes(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if pid == 0 {
-            return false;
-        }
-        let self_pid = std::process::id();
-        let self_pgrp = read_proc_stat(self_pid).map(|s| s.pgrp);
-        if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
-            for task in tasks.flatten() {
-                let children_path = task.path().join("children");
-                if let Ok(raw) = std::fs::read_to_string(children_path) {
-                    for tok in raw.split_whitespace() {
-                        if let Ok(cpid) = tok.parse::<u32>() {
-                            if cpid != pid
-                                && read_proc_stat(cpid).is_some_and(|s| is_alive_state(s.state))
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(entries) = std::fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                let Ok(ep) = name.parse::<u32>() else {
-                    continue;
-                };
-                if ep == pid || ep == self_pid {
-                    continue;
-                }
-                if let Some(st) = read_proc_stat(ep) {
-                    if !is_alive_state(st.state) {
-                        continue;
-                    }
-                    if st.ppid == pid || (st.pgrp == pid && self_pgrp != Some(pid)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        false
-    }
-}
+pub use crate::process::has_live_child_processes;
 
 fn node_status_str(node: &Node) -> Option<&str> {
     node.body
@@ -2031,9 +2004,12 @@ pub(crate) fn is_bound_task_retirable(
     };
     let statuses = statuses_of(&node.tags, &node.body);
     if statuses.len() == 1
-        && statuses
-            .iter()
-            .all(|s| matches!(s.as_str(), "done" | "closed" | "archived" | "cancelled" | "canceled"))
+        && statuses.iter().all(|s| {
+            matches!(
+                s.as_str(),
+                "done" | "shipped" | "closed" | "archived" | "cancelled" | "canceled"
+            )
+        })
     {
         return true;
     }
@@ -2047,6 +2023,9 @@ pub(crate) fn is_bound_task_retirable(
         .map(strip_agent_prefix)
         .filter(|dw| !dw.is_empty());
     let dispatched_other = dispatched.is_some_and(|dw| dw != worker_bare);
+    if !dispatched_other && is_task_user_stopped(node) {
+        return false;
+    }
     let is_todo = statuses.len() == 1 && statuses.contains("todo");
     let is_blocked = statuses.len() == 1 && statuses.contains("blocked");
     dispatched_other || is_todo || is_blocked
@@ -2063,8 +2042,43 @@ pub(crate) fn is_infra_node(node: &Node) -> bool {
 
 pub(crate) fn is_terminal_node(node: &Node) -> bool {
     status_of(&node.tags, &node.body).is_some_and(|s| {
-        matches!(s.as_str(), "done" | "closed" | "archived" | "cancelled" | "canceled")
+        matches!(
+            s.as_str(),
+            "done" | "shipped" | "closed" | "archived" | "cancelled" | "canceled"
+        )
     })
+}
+
+/// Resolves the active worker agent assigned to `node` (`assigned_to` -> `body.dispatched_worker`
+/// -> `working_on`), ignoring creator `node.owner`/`body.owner`, `human:*`, and retired/offline actors.
+fn resolve_active_stall_assignee(
+    store: &Store,
+    node: &Node,
+    inactive: &HashSet<String>,
+) -> Result<Option<String>, String> {
+    let active = |raw: &str| match Handle::parse(&canonical_actor_id(raw.trim().trim_start_matches('@').trim()).ok()?).ok()? {
+        Handle::Agent(bare) if !bare.is_empty() && !inactive.contains(&bare) => Some(bare),
+        _ => None,
+    };
+    let edge_hit = |kind: &str| -> Result<Option<String>, String> {
+        Ok(read_task_actor_edges(store, &node.id, kind).map_err(|e| e.to_string())?.actors.iter().find_map(|a| active(a)))
+    };
+    if let Some(b) = edge_hit(EDGE_KIND_ASSIGNED_TO)? {
+        return Ok(Some(b));
+    }
+    if let Some(b) = node.body.get("dispatched_worker").and_then(Value::as_str).and_then(active) {
+        return Ok(Some(b));
+    }
+    edge_hit(EDGE_KIND_WORKING_ON)
+}
+
+fn collect_inactive_agents(agents: &[Actor]) -> HashSet<String> {
+    agents
+        .iter()
+        .filter(|r| crate::actors::is_retired_actor(r) || (r.offline && !is_paged_out_actor(r)))
+        .map(|r| strip_agent_prefix(&r.id).to_string())
+        .filter(|b| !b.is_empty())
+        .collect()
 }
 
 fn is_parked_or_waiting_node(node: &Node) -> bool {
@@ -2321,9 +2335,10 @@ impl SwarmCapacityWatchdog {
         store: &Store,
         caller: &Caller,
         node: &Node,
+        inactive_agents: &HashSet<String>,
         now_ms: i64,
     ) -> Result<Option<NudgeAction>, String> {
-        if node.deleted || is_parked_or_waiting_node(node) {
+        if node.deleted || is_infra_node(node) || is_parked_or_waiting_node(node) {
             return Ok(None);
         }
         if !node_status_str(node).is_some_and(|s| s.eq_ignore_ascii_case("in_progress")) {
@@ -2342,16 +2357,23 @@ impl SwarmCapacityWatchdog {
                 return Ok(None);
             }
         }
-        let owner = strip_agent_prefix(&node.owner).to_string();
+        let Some(assignee) = resolve_active_stall_assignee(store, node, inactive_agents)? else {
+            return Ok(None);
+        };
         let desired_kind = if age_secs >= escalate_secs {
             NudgeKind::Escalate
         } else {
             NudgeKind::Checkpoint
         };
-        let target = match desired_kind {
-            NudgeKind::Checkpoint if !owner.is_empty() => format!("agent:{owner}"),
-            _ => self.cfg.escalation_target.clone(),
+        let raw_target = match desired_kind {
+            NudgeKind::Checkpoint => format!("agent:{assignee}"),
+            NudgeKind::Escalate => self.cfg.escalation_target.clone(),
         };
+        let target = crate::goal_pm::resolve_active_pm_for_node_sync(store, &node.id, true)
+            .ok()
+            .flatten()
+            .map(|s| s.pm_id)
+            .unwrap_or(raw_target);
         let title = node
             .body
             .get("title")
@@ -2359,12 +2381,12 @@ impl SwarmCapacityWatchdog {
             .unwrap_or(node.id.as_str());
         let message = match desired_kind {
             NudgeKind::Checkpoint => format!(
-                "[checkpoint] Node '{}' ({title}) owned by @{owner} has been in_progress for {age_secs}s without updates; post progress or flag a blocker.",
+                "[checkpoint] Node '{}' ({title}) assigned to @{assignee} has been in_progress for {age_secs}s without updates; post progress or flag a blocker.",
                 node.id
             ),
             NudgeKind::Escalate => format!(
-                "[escalate] Node '{}' ({title}) owned by @{owner} stalled for {age_secs}s (>={escalate_secs}s); escalating to {}.",
-                node.id, self.cfg.escalation_target
+                "[escalate] Node '{}' ({title}) assigned to @{assignee} stalled for {age_secs}s (>={escalate_secs}s); escalating to {target}.",
+                node.id
             ),
         };
         store.emit_event(
@@ -2373,7 +2395,7 @@ impl SwarmCapacityWatchdog {
             &target,
             Some(json!({
                 "node_id": node.id,
-                "owner": owner,
+                "owner": assignee,
                 "age_secs": age_secs,
                 "swept_at_ms": now_ms,
                 "kind": desired_kind,
@@ -2383,7 +2405,7 @@ impl SwarmCapacityWatchdog {
         self.last_nudges.insert(node.id.clone(), (desired_kind, now_ms));
         Ok(Some(NudgeAction {
             node_id: node.id.clone(),
-            owner,
+            owner: assignee,
             kind: desired_kind,
             age_secs,
             target,
@@ -2457,8 +2479,11 @@ impl SwarmCapacityWatchdog {
         self.idle_since.retain(|principal, _| active_idle_ephemeral.contains(principal));
         self.page_idle_since.retain(|principal, _| active_idle_pageable.contains(principal));
 
+        let inactive_agents = collect_inactive_agents(&agents);
         for node in &nodes {
-            if let Some(nudge) = self.maybe_emit_stall_nudge(store, caller, node, now_ms)? {
+            if let Some(nudge) =
+                self.maybe_emit_stall_nudge(store, caller, node, &inactive_agents, now_ms)?
+            {
                 report.nudges.push(nudge);
             }
         }

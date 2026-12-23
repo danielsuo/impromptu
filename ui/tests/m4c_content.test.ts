@@ -419,7 +419,7 @@ describe('M4-C pure behavioral contracts (markdown, code-block, icon, avatar, kb
       'settings', 'alert-triangle', 'gauge', 'bot', 'cat', 'search', 'plus', 'x', 'check', 'copy',
       'chevron-left', 'chevron-right', 'chevron-up', 'chevron-down', 'more-horizontal', 'external-link',
       'info', 'alert-circle', 'refresh-cw', 'eye', 'eye-off', 'sun', 'moon', 'terminal', 'file', 'folder',
-      'trash', 'edit', 'send', 'slash',
+      'trash', 'edit', 'send', 'slash', 'check-square',
     ] as const;
     for (const name of required) {
       assert.equal(hasIcon(name), true, `missing required icon: ${name}`);
@@ -427,7 +427,7 @@ describe('M4-C pure behavioral contracts (markdown, code-block, icon, avatar, kb
     }
     assert.ok(listIcons().length >= required.length);
     for (const dir of ['arrow-left', 'arrow-right', 'chevron-left', 'chevron-right']) assert.ok(RTL_FLIP_ICONS.has(dir));
-    for (const sym of ['settings', 'message-circle', 'message-square-warning', 'cat', 'bot', 'gauge', 'alert-triangle']) {
+    for (const sym of ['settings', 'message-circle', 'message-square-warning', 'cat', 'bot', 'gauge', 'alert-triangle', 'check-square']) {
       assert.equal(RTL_FLIP_ICONS.has(sym), false, `${sym} must stay upright in RTL`);
     }
 

@@ -62,6 +62,37 @@ emit_allow = [
 ]
 allow_in_subagent = true
 
+[[groups]]
+name = "mcp"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Stateless MCP stdio and Streamable-HTTP client tools and server notifications."
+tools = [
+  "mcp_servers",
+  "mcp_refresh",
+  "mcp_list_resources",
+  "mcp_read_resource",
+  "mcp_subscribe",
+  "mcp_unsubscribe",
+  "mcp_list_prompts",
+  "mcp_get_prompt",
+]
+emits = [
+  "mcp.tools_changed",
+  "mcp.resources_changed",
+  "mcp.prompts_changed",
+  "mcp.resource_updated",
+  "mcp.notification",
+]
+lifecycle_emits = [
+  "mcp.tools_changed",
+  "mcp.resources_changed",
+  "mcp.prompts_changed",
+  "mcp.resource_updated",
+  "mcp.notification",
+]
+
 [[tools]]
 name = "mcp_servers"
 description = "List configured MCP servers, connection status, discovered tools, and redacted errors."

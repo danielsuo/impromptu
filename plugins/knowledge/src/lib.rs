@@ -1,29 +1,41 @@
 //! Self-contained, Store-backed versioned `Knowledge` store and hybrid fuzzy search engine
 //! (`BM25 + Damerau-Levenshtein + character trigrams`) for Impromptu.
 
+pub mod dream;
 pub mod index;
 pub mod memory;
 pub mod tools;
 
+pub use dream::{
+    dream_lesson_node_id, dream_observations_digest, normalize_dream_fingerprint,
+    plan_dream_consolidation, DreamConsolidateReport, DreamConsolidateReq, DreamObservation,
+    DreamObservationKind, DREAM_LESSON_ID_PREFIX, KB_INDEX_NODE_ID,
+    METHOD_KNOWLEDGE_DREAM_CONSOLIDATE,
+};
 pub use index::{
     is_node_owner_only, KnowledgeIndex, KnowledgeSearchHit, SearchFilter, SearchResultPage,
     ARTIFACT_NODE_KIND, ARTIFACT_VERSION_NODE_KIND, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT,
     MAX_SNIPPET_CHARS, VISIBILITY_BOARD_TAG, VISIBILITY_OWNER_ONLY_TAG,
 };
 pub use memory::{
-    kb_budget_for_role, ProvenanceMode, StartupMemoryState, DECISIONS_DELTA_CLOSE,
-    DECISIONS_DELTA_OPEN, KB_BUDGET_DEFAULT_BYTES, KB_BUDGET_LEAD_BYTES, KB_FENCE_CLOSE,
-    KB_FENCE_OPEN, KB_PAGE_TAGS, KB_PROVENANCE_BANNER, MAX_DECISIONS_BUDGET_BYTES,
-    MAX_DECISIONS_INJECTED, MAX_DECISION_CHARS_INJECTED, MAX_NOTES_BUDGET_BYTES,
-    MAX_NOTES_INJECTED, MAX_NOTE_CHARS_INJECTED, OWNER_APPROVED_PROVENANCE_PREFIX,
+    effective_expires_at_ms, has_generalized_lesson_evidence, independent_evidence_ids,
+    is_expired_at, is_lesson_generalized, kb_budget_for_role, render_kb_index_markdown,
+    resolve_kb_budget_bytes, resolve_kb_budget_for_profile, uses_default_provisional_ttl,
+    HydrationProfile, ProvenanceMode, StartupMemoryState, StoredExpiry, APPLIES_WHEN_TAG_PREFIX,
+    DECISIONS_DELTA_CLOSE, DECISIONS_DELTA_OPEN, DEFAULT_PROVISIONAL_TTL_MS,
+    DREAM_DISMISSED_TAG_PREFIX, DREAM_FP_TAG_PREFIX, EVIDENCE_TAG_PREFIX, KB_BUDGET_DEFAULT_BYTES,
+    KB_BUDGET_LEAD_BYTES, KB_CANDIDATE_TAG, KB_FENCE_CLOSE, KB_FENCE_OPEN, KB_INDEX_MAX_BYTES,
+    KB_PAGE_TAGS, KB_PROVENANCE_BANNER, MAX_DECISIONS_BUDGET_BYTES, MAX_DECISIONS_INJECTED,
+    MAX_DECISION_CHARS_INJECTED, MAX_KB_BUDGET_BYTES, MAX_NOTES_BUDGET_BYTES, MAX_NOTES_INJECTED,
+    MAX_NOTE_CHARS_INJECTED, MIN_LESSON_EVIDENCE_SESSIONS, OWNER_APPROVED_PROVENANCE_PREFIX,
     STATE_INJECTED_DECISIONS, STATE_STARTUP_MEMORY,
 };
 pub use tools::{
-    CreateKnowledgeReq, DeleteKnowledgeReq, KnowledgeConfig, KnowledgeEngine, KnowledgeFormat,
-    KnowledgeHeader, KnowledgeId, KnowledgeKind, KnowledgeLinks, KnowledgeReadResult,
-    KnowledgeRecord, KnowledgeRevisionMeta, KnowledgeScope, ReadKnowledgeReq, SearchKnowledgeReq,
-    UpdateKnowledgeReq, DEFAULT_READ_MAX_CHARS, MAX_BODY_BYTES, MAX_READ_MAX_CHARS, MAX_REVISIONS,
-    MAX_SUMMARY_CHARS, MAX_TITLE_CHARS,
+    enforce_lesson_generalization_gate, CreateKnowledgeReq, DeleteKnowledgeReq, KnowledgeConfig,
+    KnowledgeEngine, KnowledgeFormat, KnowledgeHeader, KnowledgeId, KnowledgeKind,
+    KnowledgeLinks, KnowledgeReadResult, KnowledgeRecord, KnowledgeRevisionMeta, KnowledgeScope,
+    ReadKnowledgeReq, SearchKnowledgeReq, UpdateKnowledgeReq, DEFAULT_READ_MAX_CHARS,
+    MAX_BODY_BYTES, MAX_READ_MAX_CHARS, MAX_REVISIONS, MAX_SUMMARY_CHARS, MAX_TITLE_CHARS,
 };
 
 use impromptu_core::{lock_or_recover, Context, Func, Input, Output, Plugin};
@@ -60,8 +72,6 @@ use impromptu_core::rpc::{
 use impromptu_turn::{
     ContextToolExt,
     ContextTurnExt,
-    DoorClass,
-    FuncToolExt,
     InputTurnExt,
     JsonSchema,
     OutputTurnExt,
@@ -469,15 +479,13 @@ fn build_plugin_from_slot(slot: EngineSlot) -> PluginBuilder {
     let slot_hello = slot.clone();
     let slot_reload = slot.clone();
     let slot_ev = slot.clone();
-    let slot_create_tool = slot.clone();
-    let slot_update_tool = slot.clone();
-    let slot_read_tool = slot.clone();
-    let slot_search_tool = slot.clone();
+    let slot_tools = slot.clone();
     let slot_rpc_create = slot.clone();
     let slot_rpc_update = slot.clone();
     let slot_rpc_read = slot.clone();
     let slot_rpc_search = slot.clone();
     let slot_rpc_delete = slot.clone();
+    let slot_rpc_dream = slot.clone();
 
     let enabled_slot = Arc::new(Mutex::new(true));
     let enabled_hello = Arc::clone(&enabled_slot);
@@ -503,79 +511,13 @@ fn build_plugin_from_slot(slot: EngineSlot) -> PluginBuilder {
         ..CallbackDecl::default()
     };
 
-    let t_create = Func::tool_typed_with_door(
-        "knowledge_create",
-        "Create a versioned Knowledge artifact (doc, report, plot, dataset, snapshot, decision, runbook, note, or artifact) in Store.",
-        DoorClass::TwoWay,
-        move |req: CreateKnowledgeReq, _inp: Input| {
-            let slot = slot_create_tool.clone();
-            async move {
-                let eng = slot.require_engine()?;
-                let rec = eng.create(req)?;
-                Ok(Output {
-                    value: serde_json::to_value(&rec).map_err(|e| format!("encode record: {e}"))?,
-                    ..Output::default()
-                })
-            }
-        },
-    );
-
-    let t_update = Func::tool_typed_with_door(
-        "knowledge_update",
-        "Update an existing Knowledge item (`kn-NNNNNN` or `aux://kn-NNNNNN`) with a new revision (retains last 20) and optional CAS `expected_version`.",
-        DoorClass::TwoWay,
-        move |req: UpdateKnowledgeReq, _inp: Input| {
-            let slot = slot_update_tool.clone();
-            async move {
-                let eng = slot.require_engine()?;
-                let rec = eng.update(req)?;
-                Ok(Output {
-                    value: serde_json::to_value(&rec).map_err(|e| format!("encode record: {e}"))?,
-                    ..Output::default()
-                })
-            }
-        },
-    );
-
-    let t_read = Func::tool_typed_with_door(
-        "knowledge_read",
-        "Read a Knowledge item (`kn-NNNNNN` or `aux://kn-NNNNNN`) by ID and optional revision with char-offset pagination.",
-        DoorClass::Read,
-        move |req: ReadKnowledgeReq, _inp: Input| {
-            let slot = slot_read_tool.clone();
-            async move {
-                let eng = slot.require_engine()?;
-                let res = eng.read(req)?;
-                Ok(Output {
-                    value: serde_json::to_value(&res).map_err(|e| format!("encode read: {e}"))?,
-                    ..Output::default()
-                })
-            }
-        },
-    );
-
-    let t_search = Func::tool_typed_with_door(
-        "knowledge_search",
-        "Search and filter Knowledge items using hybrid BM25 + Damerau-Levenshtein + character-trigram ranking with highlighted <=160-char snippets.",
-        DoorClass::Read,
-        move |req: SearchKnowledgeReq, _inp: Input| {
-            let slot = slot_search_tool.clone();
-            async move {
-                let eng = slot.require_engine()?;
-                let page = eng.search(req)?;
-                Ok(Output {
-                    value: serde_json::to_value(&page).map_err(|e| format!("encode search: {e}"))?,
-                    ..Output::default()
-                })
-            }
-        },
-    );
+    let tools = KnowledgeEngine::tools_with(move || slot_tools.require_engine());
 
     PluginBuilder::new(PLUGIN_NAME)
         .version(PLUGIN_VERSION)
         .config::<KnowledgeConfig>()
         .callbacks([turn_start_cb, compaction_done_cb])
-        .tool_funcs([t_create, t_update, t_read, t_search])
+        .tool_funcs(tools)
         .on_hello(move |params, reply, _| {
             let enabled = params
                 .group_configs
@@ -701,6 +643,16 @@ fn build_plugin_from_slot(slot: EngineSlot) -> PluginBuilder {
                 Ok(DeleteKnowledgeResp { ok: true, id })
             }
         })
+        .rpc_method(METHOD_KNOWLEDGE_DREAM_CONSOLIDATE, move |req: DreamConsolidateReq| {
+            let slot = slot_rpc_dream.clone();
+            async move {
+                let eng = slot
+                    .require_engine()
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                eng.consolidate_dream(req)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
+            }
+        })
 }
 
 fn is_empty_patch(p: &StatePatch) -> bool {
@@ -734,6 +686,9 @@ pub fn knowledge_plugin_methods() -> Vec<MethodSpec> {
         MethodSpec::rpc::<ReadKnowledgeReq, KnowledgeReadResult>(METHOD_KNOWLEDGE_READ),
         MethodSpec::rpc::<SearchKnowledgeReq, SearchResultPage>(METHOD_KNOWLEDGE_SEARCH),
         MethodSpec::rpc::<DeleteKnowledgeReq, DeleteKnowledgeResp>(METHOD_KNOWLEDGE_DELETE),
+        MethodSpec::rpc::<DreamConsolidateReq, DreamConsolidateReport>(
+            METHOD_KNOWLEDGE_DREAM_CONSOLIDATE,
+        ),
     ]);
     specs.sort_by(|a, b| a.method.cmp(&b.method));
     specs

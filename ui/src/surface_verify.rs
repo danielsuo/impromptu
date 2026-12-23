@@ -34,7 +34,7 @@ fn is_allowed_sdk_import(spec: &str) -> bool {
         let stem = rest.strip_suffix(".js").unwrap_or(rest);
         if matches!(
             stem,
-            "sw" | "transports/sse_worker" | "transports/store" | "webmcp/server"
+            "client" | "platform" | "sw" | "transports/sse_worker" | "transports/store" | "webmcp/server"
         ) {
             return false;
         }

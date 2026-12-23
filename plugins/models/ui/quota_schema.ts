@@ -1,4 +1,4 @@
-// Boundary-safe types, quota_buckets.meta / guardrail / URL sanitizers & 1h burn-rate math (todo/WORKBENCH.md §§4.2-4.4).
+// Boundary-safe types, quota_buckets.meta / guardrail / URL sanitizers & 1h burn-rate math (specs/workbench.md §§4.2-4.4).
 
 import {
   MISSING_VALUE,
@@ -6,7 +6,7 @@ import {
   formatRelativeTime,
   formatSI,
 } from '@imp/core/format';
-import type { SlotMetricEval, SlotTelemetryDetail } from './quota_slots';
+import type { SlotTelemetryDetail } from './quota_slots';
 
 export const DEFAULT_QUOTA_STALE_AFTER_MS = 900_000;
 export const COARSE_QUOTA_STALE_AFTER_MS = 2_700_000;
@@ -40,8 +40,9 @@ export type QuotaTone = 'neutral' | 'ok' | 'warn' | 'danger';
 /** Active scope tab in the simplified two-tab Quota view (`Slots` or `Models`). */
 export type QuotaScopeFilter = 'shared-slot' | 'models';
 export type QuotaWindowId = '5m' | '1h' | '6h' | '24h' | '7d';
+export const DEFAULT_QUOTA_WINDOW: QuotaWindowId = '5m';
 export type GuardrailDimKey = 'qps' | 'input_tps' | 'output_tps';
-export type SlotWindowKey = 'w5m' | 'w1h' | 'w6h' | 'w24h' | 'w7d' | 'peak_hour';
+export type QuotaWindowKey = 'w5m' | 'w15m' | 'w1h' | 'w6h' | 'w24h' | 'w7d' | 'w30d' | 'all' | 'peak_hour';
 export type Metric5mState = 'ok' | 'warn' | 'danger' | 'blocked' | 'stale' | 'unknown';
 export type QuotaDialMode = 'default' | 'plugin';
 
@@ -60,6 +61,8 @@ export interface GuardrailSeriesPoint {
   readonly poolQps: number;
   readonly mineInTps: number;
   readonly poolInTps: number;
+  readonly mineUncachedInTps?: number;
+  readonly poolUncachedInTps?: number;
   readonly mineOutTps: number;
   readonly poolOutTps: number;
 }
@@ -74,6 +77,9 @@ export interface SlotWindowSummary {
   readonly poolErrors429?: number;
   readonly mineTokensIn: number;
   readonly poolTokensIn: number;
+  readonly mineTokensCached?: number;
+  readonly mineUncachedIn?: number;
+  readonly poolUncachedIn?: number;
   readonly mineTokensOut: number;
   readonly poolTokensOut: number;
   readonly mineTokensThought?: number;
@@ -107,7 +113,7 @@ export interface QuotaGuardrail {
   readonly clampHours?: number | null;
   readonly dims: Readonly<Record<GuardrailDimKey, GuardrailDim>>;
   readonly series24h?: readonly GuardrailSeriesPoint[];
-  readonly windows?: Readonly<Partial<Record<SlotWindowKey, SlotWindowSummary>>>;
+  readonly windows?: Readonly<Partial<Record<QuotaWindowKey, SlotWindowSummary>>>;
   readonly health?: GuardrailHealth | null;
   readonly sourceLinks: readonly QuotaSourceLink[];
 }
@@ -396,6 +402,7 @@ export interface ProjectedBucket {
   readonly meta: QuotaBucketMeta;
   readonly models: readonly ProjectedModel[];
   readonly activeAgentsCount: number;
+  readonly workingAgentsCount?: number;
   readonly assignedAgentsCount: number;
   readonly mineRequests15m: number;
   readonly mineRequests1h: number;
@@ -525,7 +532,7 @@ export const DIM_LABELS: Readonly<Record<GuardrailDimKey, string>> = {
   input_tps: 'in tok/s',
   output_tps: 'out tok/s',
 };
-const SLOT_WINDOW_KEYS: readonly SlotWindowKey[] = ['w5m', 'w1h', 'w6h', 'w24h', 'w7d', 'peak_hour'];
+const QUOTA_WINDOW_KEYS: readonly QuotaWindowKey[] = ['w5m', 'w15m', 'w1h', 'w6h', 'w24h', 'w7d', 'w30d', 'all', 'peak_hour'];
 export const HEALTH_RANK: Readonly<Record<QuotaHealth, number>> = {
   blocked: 0,
   exhausted: 1,
@@ -699,12 +706,16 @@ function parseGuardrailSeries(raw: unknown): readonly GuardrailSeriesPoint[] {
     if (!isRecord(p)) continue;
     const tsMs = posTimestamp(p['tsMs']);
     if (tsMs === null) continue;
+    const mUnc = nonNegNum(p['mineUncachedInTps']);
+    const pUnc = nonNegNum(p['poolUncachedInTps']);
     out.push({
       tsMs,
       mineQps: nonNegNum(p['mineQps']) ?? 0,
       poolQps: nonNegNum(p['poolQps']) ?? 0,
       mineInTps: nonNegNum(p['mineInTps']) ?? 0,
       poolInTps: nonNegNum(p['poolInTps']) ?? 0,
+      ...(mUnc !== null ? { mineUncachedInTps: mUnc } : {}),
+      ...(pUnc !== null ? { poolUncachedInTps: pUnc } : {}),
       mineOutTps: nonNegNum(p['mineOutTps']) ?? 0,
       poolOutTps: nonNegNum(p['poolOutTps']) ?? 0,
     });
@@ -713,45 +724,31 @@ function parseGuardrailSeries(raw: unknown): readonly GuardrailSeriesPoint[] {
   return out;
 }
 
-function parseSlotWindows(raw: unknown): Readonly<Partial<Record<SlotWindowKey, SlotWindowSummary>>> | undefined {
+function parseQuotaWindows(raw: unknown): Readonly<Partial<Record<QuotaWindowKey, SlotWindowSummary>>> | undefined {
   if (!isRecord(raw)) return undefined;
-  const out: Partial<Record<SlotWindowKey, SlotWindowSummary>> = {};
+  const out: Partial<Record<QuotaWindowKey, SlotWindowSummary>> = {};
   let count = 0;
-  for (const key of SLOT_WINDOW_KEYS) {
+  for (const key of QUOTA_WINDOW_KEYS) {
     const w = raw[key];
     if (!isRecord(w)) continue;
-    const tsMs = posTimestamp(w['tsMs']);
-    const obs = cleanNonNegCount(w['observedHours']);
-    const tot = cleanNonNegCount(w['totalHours']);
-    const m429 = nonNegNum(w['mineErrors429']);
-    const p429 = nonNegNum(w['poolErrors429']);
-    const mTh = nonNegNum(w['mineTokensThought']);
-    const pTh = nonNegNum(w['poolTokensThought']);
-    const rSh = cleanPercent(w['requestSharePct']);
-    const tSh = cleanPercent(w['tokenSharePct']);
-    const ch = cleanPercent(w['cacheHitPct']);
-    const ttft = nonNegNum(w['ttftP50Ms']);
-    const dec = cleanPercent(w['decodeUtilPct']);
-    out[key] = {
-      ...(tsMs !== null ? { tsMs } : {}),
-      ...(obs !== null ? { observedHours: obs } : {}),
-      ...(tot !== null ? { totalHours: tot } : {}),
+    const rec: Record<string, number> = {
       mineRequests: nonNegNum(w['mineRequests']) ?? 0,
       poolRequests: nonNegNum(w['poolRequests']) ?? 0,
-      ...(m429 !== null ? { mineErrors429: m429 } : {}),
-      ...(p429 !== null ? { poolErrors429: p429 } : {}),
       mineTokensIn: nonNegNum(w['mineTokensIn']) ?? 0,
       poolTokensIn: nonNegNum(w['poolTokensIn']) ?? 0,
       mineTokensOut: nonNegNum(w['mineTokensOut']) ?? 0,
       poolTokensOut: nonNegNum(w['poolTokensOut']) ?? 0,
-      ...(mTh !== null ? { mineTokensThought: mTh } : {}),
-      ...(pTh !== null ? { poolTokensThought: pTh } : {}),
-      ...(rSh !== null ? { requestSharePct: rSh } : {}),
-      ...(tSh !== null ? { tokenSharePct: tSh } : {}),
-      ...(ch !== null ? { cacheHitPct: ch } : {}),
-      ...(ttft !== null ? { ttftP50Ms: ttft } : {}),
-      ...(dec !== null ? { decodeUtilPct: dec } : {}),
     };
+    const put = (k: string, v: number | null): void => {
+      if (v !== null) rec[k] = v;
+    };
+    put('tsMs', posTimestamp(w['tsMs']));
+    for (const k of ['observedHours', 'totalHours']) put(k, cleanNonNegCount(w[k]));
+    for (const k of ['mineErrors429', 'poolErrors429', 'mineTokensCached', 'mineUncachedIn', 'poolUncachedIn', 'mineTokensThought', 'poolTokensThought', 'ttftP50Ms']) {
+      put(k, nonNegNum(w[k]));
+    }
+    for (const k of ['requestSharePct', 'tokenSharePct', 'cacheHitPct', 'decodeUtilPct']) put(k, cleanPercent(w[k]));
+    out[key] = rec as unknown as SlotWindowSummary;
     count++;
   }
   return count > 0 ? out : undefined;
@@ -767,7 +764,7 @@ export function parseGuardrail(raw: unknown): QuotaGuardrail | null {
   const outputTps = parseGuardrailDim(dimsObj['output_tps']);
   if (!qps || !inputTps || !outputTps) return null;
   const series = parseGuardrailSeries(raw['series24h']);
-  const windows = parseSlotWindows(raw['windows']);
+  const windows = parseQuotaWindows(raw['windows']);
   const healthRaw = raw['health'];
   let health: GuardrailHealth | undefined;
   if (isRecord(healthRaw)) {
@@ -914,7 +911,7 @@ export function computeBurnPctPerHr1h(samples: readonly QuotaSampleInput[], nowM
 
 export function normalizeWindowId(raw: unknown): QuotaWindowId {
   const s = strOf(raw).toLowerCase();
-  return s === '5m' || s === '1h' || s === '6h' || s === '24h' || s === '7d' ? s : '24h';
+  return s === '5m' || s === '1h' || s === '6h' || s === '24h' || s === '7d' ? s : DEFAULT_QUOTA_WINDOW;
 }
 
 const LEGACY_QUOTA_TABS = new Set([
@@ -1648,7 +1645,7 @@ export function projectBucketCapProximity(args: {
       return fromPct(maxMetric5m.pctOfLevel, maxMetric5m.rawPairText, maxMetric5m.label, '5m', maxMetric5m.summaryText);
     }
     if (!args.isStale && !args.hasStale5m && args.maxProximity !== null) {
-      return fromPct(args.maxProximity * 100, null, args.dominantDim ? DIM_DISPLAY_LABELS[args.dominantDim] : null, winLabel);
+      return fromPct(args.maxProximity * 100, null, args.dominantDim ? DIM_DISPLAY_LABELS[args.dominantDim] : null, winLabel || '5m');
     }
   } else if (regime === 'windowed_pool') {
     if (!args.windowExpired && !args.isStale) {
@@ -1906,7 +1903,7 @@ export function buildPluginWiredPill(
 
   const primary = ordered[0] ?? null;
   const sig = primary?.dial ?? null;
-  const label = primary ? primary.displayName : source;
+  const label = `${primary ? primary.displayName : source}${sig?.window ? ` (${sig.window})` : ''}`;
   return makePillState({
     dialMode: 'plugin',
     dialSource: sig?.source ?? source,
@@ -1939,70 +1936,6 @@ export function compareBucketsByRisk(a: ProjectedBucket, b: ProjectedBucket): nu
   if (pr !== 0) return pr;
   if (a.isStale !== b.isStale) return a.isStale ? -1 : 1;
   return a.displayName.localeCompare(b.displayName) || a.bucketKey.localeCompare(b.bucketKey);
-}
-
-const isZeroBlockedEval = (e: SlotMetricEval): boolean =>
-  e.mineRate !== null && e.shareFraction === 0 && (e.minFloor ?? 0) <= 0;
-
-/** Aligns shared-slot dial/cap projections to the active non-5m window's peak displayed metric. */
-export function alignBucketsToSlotWindow(
-  buckets: readonly ProjectedBucket[],
-  windowId: QuotaWindowId,
-  nowMs: number,
-  evalSlot: (b: ProjectedBucket, w: QuotaWindowId) => readonly SlotMetricEval[],
-): readonly ProjectedBucket[] {
-  if (windowId === '5m') return buckets;
-  const peaks = new Map<string, SlotMetricEval | null>();
-  const sources = new Set<string>();
-  const rank = (e: SlotMetricEval): number => (e.state === 'available' ? 2 : 0) + (isZeroBlockedEval(e) ? 1 : 0);
-  let any = false;
-  for (const b of buckets) {
-    if (b.hidden || !b.providerEnabled || b.regime === 'unmetered' || b.regime === 'unknown') continue;
-    if (b.poolKind !== 'slot' && b.regime !== 'shared_guardrail' && !b.guardrail && !b.slotDetail) continue;
-    let best: SlotMetricEval | null = null;
-    for (const e of evalSlot(b, windowId)) {
-      if (e.state === 'unavailable' || e.pctOfLevel === null || !Number.isFinite(e.pctOfLevel)) continue;
-      if (!best || rank(e) > rank(best) || (rank(e) === rank(best) && e.pctOfLevel > best.pctOfLevel!)) best = e;
-    }
-    peaks.set(b.bucketKey, best);
-    if (best) {
-      any = true;
-      if (b.dial) sources.add(b.dial.source.toLowerCase());
-    }
-  }
-  if (!any) return buckets;
-  const targetRoute = windowId === '24h' ? null : `?view=quota&tab=slots&window=${windowId}`;
-  return buckets.map((b) => {
-    const peak = peaks.get(b.bucketKey);
-    if (peak === undefined) return b;
-    const d = b.dial;
-    const setDial = d !== null && d.window !== windowId && (peak !== null || sources.has(d.source.toLowerCase()));
-    const setCap = b.regime === 'shared_guardrail' && b.capWindowLabel !== windowId;
-    if (!setDial && !setCap) return b;
-    const blk = peak !== null && peak.state === 'available' && isZeroBlockedEval(peak);
-    const sig = projectQuotaDialSignal({
-      source: setDial ? d.source : '',
-      value: peak?.mineRate ?? null,
-      cap: blk ? 0 : (peak?.effectiveCeiling ?? null),
-      ratio: peak && !blk ? peak.pctOfLevel! / 100 : null,
-      unit: peak?.unit ?? null,
-      label: peak?.label ?? null,
-      window: windowId,
-      targetPool: setDial ? d.targetPool : null,
-      targetRoute,
-      warnPct: setDial ? d.warnPct : null,
-      dangerPct: setDial ? d.dangerPct : null,
-    }, { ...b, window: windowId, nowMs })!;
-    const dial = setDial ? sig : d;
-    if (!setCap) return { ...b, dial };
-    return {
-      ...b, dial,
-      capProximityPct: sig.proximityPct, capProximityFraction: sig.clampedFraction,
-      capUsagePairText: sig.usagePairText, capSummaryText: sig.proximityPct !== null ? sig.summaryText : null,
-      capMetricLabel: sig.label, capWindowLabel: sig.window,
-      ...(blk ? { health: 'blocked' as const, severity: 'danger' as const, tone: 'danger' as const } : {}),
-    };
-  });
 }
 
 export function resolveConfiguredPillOverride(

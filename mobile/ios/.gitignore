@@ -1,0 +1,16 @@
+# Local signing overrides and secrets (never commit)
+Config/Local.xcconfig
+*.p8
+*.p12
+*.mobileprovision
+
+# SwiftPM and Xcode build outputs
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+*.dSYM.zip
+xcuserdata/
+*.xcuserstate

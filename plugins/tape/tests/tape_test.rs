@@ -5,8 +5,10 @@ use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, 
 mod common;
 mod friction_test;
 mod oop_tape_test;
+mod perf_bench_test;
 mod replay_events_test;
 mod retention_test;
+mod skill_telemetry_test;
 mod spawn_replay_test;
 mod trace_db_test;
 mod trace_test;

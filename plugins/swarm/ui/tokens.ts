@@ -1,5 +1,4 @@
-// Code-fence-safe inline/rich message token parsing, aux/artifact resolution & strict-CSP frame payload builder
-// (WORKBENCH.md §§5.2.3, 5.2.4, 5.3). Pure ES2022, zero DOM dependencies, zero cross-plugin imports.
+// Code-fence-safe message token parsing, aux/artifact resolution & strict-CSP frame payloads.
 const GENERIC_HUMAN_HANDLES = new Set(['', 'human', 'owner', 'local', 'user', 'you']);
 const NON_HUMAN_PREFIX_RE = /^(?:agent|role|system|store|node):/i;
 
@@ -21,8 +20,7 @@ export function normalizeUserHandle(raw: string): string {
 export function formatAuthorDisplay(raw: string, viewerName?: string): string {
   const trimmed = (typeof raw === 'string' ? raw : '').trim();
   if (!trimmed || /\s/.test(trimmed)) return trimmed;
-  const viewerClean = normalizeUserHandle(viewerName ?? '');
-  const effectiveViewer = viewerClean && !isGenericHumanHandle(viewerClean) ? viewerClean : 'user';
+  const effectiveViewer = resolveViewerHandle(viewerName);
   if (/^human:/i.test(trimmed)) {
     const h = normalizeUserHandle(trimmed);
     return !h || isGenericHumanHandle(h) ? effectiveViewer : h;
@@ -39,7 +37,13 @@ export const MIN_INLINE_FRAME_PX = 48;
 export const MAX_INLINE_FRAME_PX = 720;
 export const MAX_INLINE_HTML_BYTES = 196_608;
 export const SWARM_MENTIONS_PROVIDER_ID = 'swarm.omnibox.mentions' as const;
-export const MENTION_TRIGGER_RE = /(?:^|[\s(])@([a-z0-9_:-]*)$/i;
+export const MENTION_TRIGGER_RE = /(?:^|[\s(])@([a-z0-9._:-]*)$/i;
+const MENTION_LEAD_SRC = '(^|[^a-zA-Z0-9._%+/=:&?#@\\\\-])';
+const MENTION_BODY_SRC = '(role:[a-z0-9][a-z0-9._-]{0,90}|[a-z0-9][a-z0-9._-]{0,95})';
+const MENTION_TAIL_SRC = '(?![a-zA-Z0-9._@-])';
+const MENTION_RE_SRC = `${MENTION_LEAD_SRC}@${MENTION_BODY_SRC}${MENTION_TAIL_SRC}`;
+const URL_PREFIX_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|mailto:|www\.)/i;
+const TRAILING_MENTION_PUNCT_RE = /[.,;:!?)]+$/;
 
 export type KnowledgeKind =
   | 'doc' | 'report' | 'plot' | 'dataset' | 'snapshot' | 'decision' | 'runbook' | 'note' | 'artifact';
@@ -109,9 +113,8 @@ export function formatHumanPrincipal(raw?: string, fallbackViewer?: string): str
   if (trimmed && /^(?:agent|system|store):/i.test(trimmed)) return trimmed;
   const clean = normalizeUserHandle(trimmed);
   if (clean && !isGenericHumanHandle(clean)) return `human:${clean}`;
-  const viewer = normalizeUserHandle(fallbackViewer ?? '');
-  if (viewer && !isGenericHumanHandle(viewer)) return `human:${viewer}`;
-  return 'human:owner';
+  const viewer = resolveViewerHandle(fallbackViewer);
+  return viewer !== 'user' ? `human:${viewer}` : 'human:owner';
 }
 
 /** Normalizes a Store actor/author principal into `{ id, kind }`, substituting `viewerName` for generic human handles. */
@@ -126,7 +129,6 @@ export function normalizePrincipal(
   }
   if (s.startsWith('agent:')) return { id: s.slice(6) || 'agent', kind: 'agent' };
   const viewer = resolveViewerHandle(viewerName);
-  const viewerExplicit = normalizeUserHandle(viewerName ?? '');
   if (/^human:/i.test(s)) {
     const handle = normalizeUserHandle(s);
     return { id: !handle || isGenericHumanHandle(handle) ? viewer : handle, kind: 'human' };
@@ -139,10 +141,135 @@ export function normalizePrincipal(
     const handle = normalizeUserHandle(s);
     if (handle) return { id: isGenericHumanHandle(handle) ? viewer : handle, kind: 'human' };
   }
-  if (viewerExplicit && !isGenericHumanHandle(viewerExplicit) && lower === viewerExplicit) {
-    return { id: viewerExplicit, kind: 'human' };
+  if (viewer !== 'user' && lower === viewer) {
+    return { id: viewer, kind: 'human' };
   }
   return { id: s, kind: 'agent' };
+}
+
+const SYNTHETIC_PRINCIPAL_RE = /^(?:system|store|unknown)$/i;
+const NON_PROFILE_PREFIX_RE = /^(?:system|store|role|node):/i;
+const SKIP_MENTION_TAGS: ReadonlySet<string> = new Set([
+  'a', 'button', 'code', 'pre', 'kbd', 'samp', 'script', 'style', 'textarea',
+  'input', 'select', 'imp-code-block', 'imp-frame', 'imp-button',
+]);
+
+const stripAt = (raw: string): string => (typeof raw === 'string' ? raw : '').trim().replace(/^@+/, '').trim();
+
+/** Strips leading `@` and `agent:` prefixes while preserving the exact principal ID and casing. */
+export function stripAgentPrincipal(raw: string): string {
+  const s = stripAt(raw);
+  return /^agent:/i.test(s) ? stripAt(s.slice(6)) : s;
+}
+
+/** Formats an exact agent principal as `@<exact-id>` (never collapsing fork/scoped/UUID suffixes). */
+export function formatAgentHandle(raw: string): string {
+  const id = stripAgentPrincipal(raw);
+  return id ? `@${id}` : '';
+}
+
+/** Builds the canonical deep-link URL for an exact agent profile. */
+export function agentProfileHref(raw: string): string {
+  const id = stripAgentPrincipal(raw);
+  return id ? `/?view=agents&agent=${encodeURIComponent(id)}` : '/?view=agents';
+}
+
+/** Returns true for synthetic/non-profile handles (`system`, `store`, `unknown`, `role:*`, `node:*`). */
+export function isSyntheticPrincipal(raw: string): boolean {
+  const s = stripAt(raw);
+  if (!s || NON_PROFILE_PREFIX_RE.test(s)) return true;
+  const bare = stripAgentPrincipal(s);
+  return !bare || SYNTHETIC_PRINCIPAL_RE.test(bare) || NON_PROFILE_PREFIX_RE.test(bare);
+}
+
+/** Resolved profile destination for an agent or human principal. */
+export interface ProfileTarget {
+  readonly kind: 'agent' | 'human';
+  readonly id: string;
+}
+
+/** Minimal context used to classify bare `@mention` handles into agent vs human profiles. */
+export interface ProfileResolveContext {
+  readonly selfId?: string;
+  readonly messages?: Iterable<{ readonly author: string; readonly authorKind?: 'human' | 'agent' | 'system' | string }>;
+  readonly actors?: Iterable<{ readonly id: string; readonly tags?: readonly string[]; readonly deleted?: boolean }>;
+  readonly knownAgents?: ReadonlySet<string>;
+  readonly knownHumans?: ReadonlySet<string>;
+}
+
+/** Collects lowercase known agent/human handle sets (actors take precedence over messages). */
+export function collectProfileContext(
+  actors?: ProfileResolveContext['actors'],
+  messages?: ProfileResolveContext['messages'],
+  selfId?: string,
+): ProfileResolveContext {
+  const knownAgents = new Set<string>();
+  const knownHumans = new Set<string>();
+  for (const a of actors ?? []) {
+    if (a.deleted) continue;
+    const isH = Boolean(a.tags?.includes('human')) || /^human:/i.test(a.id);
+    if (!isH && !a.tags?.includes('agent') && !/^agent:/i.test(a.id)) continue;
+    const id = stripAt(a.id.replace(/^(?:agent|human):/i, '')).toLowerCase();
+    if (id) (isH ? knownHumans : knownAgents).add(id);
+  }
+  const actorHumans = knownHumans.size > 0 ? new Set(knownHumans) : null;
+  for (const m of messages ?? []) {
+    const id = m.author.trim().toLowerCase();
+    if (!id || actorHumans?.has(id)) continue;
+    if (m.authorKind === 'agent') knownAgents.add(id);
+    else if (m.authorKind === 'human') knownHumans.add(id);
+  }
+  return selfId !== undefined ? { selfId, knownAgents, knownHumans } : { knownAgents, knownHumans };
+}
+
+/** Resolves an author principal or bare `@mention` into a canonical agent/human profile target, or `null` when synthetic. */
+export function resolveProfileTarget(
+  raw: string,
+  kindHint?: 'human' | 'agent' | 'system',
+  ctx?: ProfileResolveContext,
+): ProfileTarget | null {
+  if (kindHint === 'system') return null;
+  const s = stripAt(raw);
+  if (!s || NON_PROFILE_PREFIX_RE.test(s)) return null;
+  const vc = resolveViewerHandle(ctx?.selfId);
+  const ev = vc === 'user' ? '' : vc;
+  const toHuman = (input: string): ProfileTarget | null => {
+    const h = normalizeUserHandle(input);
+    if (!h) return input.replace(/^human:/i, '').trim() ? null : { kind: 'human', id: ev || 'owner' };
+    return { kind: 'human', id: isGenericHumanHandle(h) ? (ev || h) : h };
+  };
+  if (kindHint === 'human' || /^human:/i.test(s)) return toHuman(s);
+  if (kindHint === 'agent' || /^agent:/i.test(s)) {
+    const id = stripAgentPrincipal(s);
+    return !id || isSyntheticPrincipal(id) || /^human:/i.test(id) ? null : { kind: 'agent', id };
+  }
+  if (SYNTHETIC_PRINCIPAL_RE.test(s) || /\s/.test(s)) return null;
+  const lower = s.toLowerCase();
+  if (isGenericHumanHandle(lower)) return { kind: 'human', id: ev || lower };
+  if (ev && lower === ev) return { kind: 'human', id: ev };
+  const sets = withProfileSets(ctx);
+  if (sets?.knownAgents?.has(lower)) return { kind: 'agent', id: s };
+  if (sets?.knownHumans?.has(lower)) return { kind: 'human', id: lower };
+  return s.includes('@') ? toHuman(s) : { kind: 'agent', id: s };
+}
+
+/** Builds the canonical `swarm.agents` route patch for a resolved agent or human profile, or `null`. */
+export function resolveProfileRoute(
+  raw: string,
+  kindHint?: 'human' | 'agent' | 'system',
+  selfId?: string,
+  messages?: ProfileResolveContext['messages'],
+  actors?: ProfileResolveContext['actors'],
+): { readonly view: 'agents'; readonly agent: string; readonly human: string; readonly focus: '' } | null {
+  const t = resolveProfileTarget(raw, kindHint, {
+    ...(selfId !== undefined ? { selfId } : {}),
+    ...(messages ? { messages } : {}),
+    ...(actors ? { actors } : {}),
+  });
+  if (!t) return null;
+  return t.kind === 'human'
+    ? { view: 'agents', agent: '', human: t.id, focus: '' }
+    : { view: 'agents', agent: t.id, human: '', focus: '' };
 }
 
 /** Formats compact countdown/age (`1m 40s`, `4m`, `2h 5m`, `3d`) for `tabular-nums` readouts. */
@@ -158,11 +285,19 @@ export function formatCompactSpan(ms: number, includeSeconds = false): string {
   return `${Math.floor(totalHr / 24)}d`;
 }
 
-/**
- * Replaces fenced code blocks (`` ``` `` / `~~~`) and inline backtick code spans with same-length
- * spaces (preserving `\n`) so `@mention`, `aux://`, `artifact://`, and `<html-*>` scans are 100%
- * inert inside code while keeping byte/character offsets exact.
- */
+/** Returns true when a mention target or `to` handle directly addresses `selfId`. */
+export function isSelfMentionTarget(raw: string, selfId?: string): boolean {
+  const self = normalizeUserHandle(selfId ?? '');
+  const s = stripAt(raw);
+  if (!self || !s || NON_HUMAN_PREFIX_RE.test(s)) return false;
+  if (/^human:/i.test(s)) {
+    const h = normalizeUserHandle(s);
+    return Boolean(h) && (h === self || isGenericHumanHandle(h));
+  }
+  return !/[@:]/.test(s) && s.toLowerCase() === self;
+}
+
+/** Masks fenced (``` / ~~~) and inline backtick code spans with spaces, preserving `\n` and offsets. */
 export function maskCodeSpans(src: string): string {
   const n = src.length;
   const out: string[] = [];
@@ -248,21 +383,29 @@ function maskCodeAndEmbeds(src: string): string {
   return masked.replace(/<(html-inline|html-widget)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi, (m) => m.replace(/[^\n]/g, ' '));
 }
 
-/** Extracts unique `@agent` and `@role:<name>` targets outside code spans/fences and `<html-*>` blocks. */
+function isInsideUrl(text: string, atStart: number): boolean {
+  let i = atStart - 1;
+  while (i >= 0 && !/[\s<>"'`]/.test(text[i]!)) i--;
+  if (i + 1 >= atStart) return false;
+  return URL_PREFIX_RE.test(text.slice(i + 1, atStart));
+}
+
+function normalizeMentionMatch(raw: string): { readonly target: string; readonly isRole: boolean; readonly trail: string } | null {
+  const clean = raw.replace(TRAILING_MENTION_PUNCT_RE, '');
+  if (!clean || clean.toLowerCase() === 'role:') return null;
+  const isRole = clean.toLowerCase().startsWith('role:');
+  return { target: isRole ? clean.toLowerCase() : clean, isRole, trail: raw.slice(clean.length) };
+}
+
+/** Extracts unique `@agent` and `@role:<name>` targets outside code spans/fences, URLs, and `<html-*>` blocks. */
 export function extractMentions(text: string): readonly string[] {
   if (!text.includes('@')) return [];
-  const masked = maskCodeAndEmbeds(text);
-  const re = /(^|[^a-zA-Z0-9._%+/-])@(role:[a-z0-9][a-z0-9_-]{0,47}|[a-z0-9][a-z0-9_-]{0,47})(?![a-zA-Z0-9_-])/gi;
   const seen = new Set<string>();
   const out: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(masked)) !== null) {
-    const raw = m[2]!;
-    const key = raw.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(key.startsWith('role:') ? key : raw);
-    }
+  for (const sp of splitMentionSpans(maskCodeAndEmbeds(text))) {
+    if (sp.kind !== 'mention') continue;
+    const key = sp.target.toLowerCase();
+    if (!seen.has(key)) { seen.add(key); out.push(sp.target); }
   }
   return out;
 }
@@ -403,7 +546,11 @@ export function tokenizeSwarmInline(text: string): readonly InlineToken[] {
   if (!text.includes('@') && !text.includes('aux://') && !text.includes('artifact://') && !text.includes('node:')) {
     return [{ kind: 'text', text }];
   }
-  const re = /\[([^\]\n]{1,160})\]\((aux|artifact):\/\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,79})\)|\b(aux|artifact):\/\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,79})|(^|[^a-zA-Z0-9._%+/-])@(role:[a-z0-9][a-z0-9_-]{0,47}|[a-z0-9][a-z0-9_-]{0,47})(?![a-zA-Z0-9_-])|\bnode:([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})/gi;
+  const scan = text.includes('`') || text.includes('~~~') ? maskCodeSpans(text) : text;
+  const re = new RegExp(
+    `\\[([^\\]\\n]{1,160})\\]\\((aux|artifact):\\/\\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,79})\\)|\\b(aux|artifact):\\/\\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,79})|${MENTION_RE_SRC}|\\bnode:([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})`,
+    'gi',
+  );
   const out: InlineToken[] = [];
   let cursor = 0;
   const pushText = (s: string): void => {
@@ -414,7 +561,7 @@ export function tokenizeSwarmInline(text: string): readonly InlineToken[] {
   };
 
   let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
+  while ((m = re.exec(scan)) !== null) {
     if (m[2] && m[3]) {
       if (m.index > cursor) pushText(text.slice(cursor, m.index));
       const scheme = m[2].toLowerCase() as 'aux' | 'artifact';
@@ -436,12 +583,12 @@ export function tokenizeSwarmInline(text: string): readonly InlineToken[] {
       cursor = m.index + m[0].length;
     } else if (m[7]) {
       const lead = m[6] ?? '';
-      const rawTarget = m[7];
       const atStart = m.index + lead.length;
+      const norm = isInsideUrl(scan, atStart) ? null : normalizeMentionMatch(m[7]);
+      if (!norm) continue;
       if (atStart > cursor) pushText(text.slice(cursor, atStart));
-      const isRole = rawTarget.toLowerCase().startsWith('role:');
-      const target = isRole ? rawTarget.toLowerCase() : rawTarget;
-      out.push({ kind: 'mention', handle: `@${target}`, target, isRole });
+      out.push({ kind: 'mention', handle: `@${norm.target}`, target: norm.target, isRole: norm.isRole });
+      if (norm.trail) pushText(norm.trail);
       cursor = m.index + m[0].length;
     } else if (m[8]) {
       if (m.index > cursor) pushText(text.slice(cursor, m.index));
@@ -459,6 +606,259 @@ export function tokenizeSwarmInline(text: string): readonly InlineToken[] {
   }
   if (cursor < text.length) pushText(text.slice(cursor));
   return out;
+}
+
+/** Callbacks and resolution options for canonical clickable `@<agent>` / `@<human>` links. */
+export interface AgentLinkOptions {
+  readonly onOpenAgent?: ((handle: string) => void) | undefined;
+  readonly onOpenHuman?: ((handle: string) => void) | undefined;
+  readonly onOpenProfile?: ((raw: string, kind?: 'human' | 'agent' | 'system') => void) | undefined;
+  readonly onFilter?: ((query: string) => void) | undefined;
+  readonly onBeforeNavigate?: (() => void) | undefined;
+  readonly getProfileContext?: (() => ProfileResolveContext | undefined) | undefined;
+  readonly className?: string | undefined;
+  readonly label?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly forceAgent?: boolean | undefined;
+}
+
+const withProfileSets = (c?: ProfileResolveContext): ProfileResolveContext | undefined =>
+  c && !c.knownAgents && !c.knownHumans && (c.actors || c.messages)
+    ? collectProfileContext(c.actors, c.messages, c.selfId)
+    : c;
+
+const isMod = (ev: { readonly metaKey?: boolean; readonly ctrlKey?: boolean; readonly shiftKey?: boolean; readonly altKey?: boolean; readonly button?: number }): boolean =>
+  Boolean(ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || (typeof ev.button === 'number' && ev.button !== 0));
+
+const isActKey = (ev: KeyboardEvent): boolean => ev.key === 'Enter' || ev.key === ' ';
+
+/** Wires a non-`<button>` container as a keyboard-activatable button so nested `<a>` links stay valid HTML. */
+export function bindButtonRole(el: HTMLElement, onActivate: () => void, stop = false, signal?: AbortSignal): void {
+  const lo = signal ? { signal } : undefined;
+  el.setAttribute('role', 'button');
+  el.tabIndex = 0;
+  el.addEventListener('click', (ev) => { if (stop) ev.stopPropagation(); onActivate(); }, lo);
+  el.addEventListener('keydown', (ev) => {
+    if (!isActKey(ev)) return;
+    if (stop) ev.stopPropagation();
+    if (ev.target === el) { ev.preventDefault(); onActivate(); }
+  }, lo);
+}
+
+function buildMentionNode(
+  doc: Document,
+  target: ProfileTarget,
+  text: string,
+  getOpts: () => AgentLinkOptions | undefined,
+  className?: string,
+  signal?: AbortSignal,
+  label?: string,
+): HTMLAnchorElement {
+  const isAgent = target.kind === 'agent';
+  const a = doc.createElement('a');
+  a.className = className ? `swarm-agent-ref ${className}` : 'swarm-agent-ref';
+  a.setAttribute('href', isAgent ? agentProfileHref(target.id) : `/?view=agents&human=${encodeURIComponent(target.id)}`);
+  if (a.dataset) a.dataset[target.kind] = target.id;
+  a.setAttribute('aria-label', label ?? `Open ${isAgent ? 'agent' : 'profile'} @${target.id}`);
+  a.textContent = text;
+  const lo = signal ? { signal } : undefined;
+  const run = (): boolean => {
+    const o = getOpts();
+    if (!target.id) return false;
+    const fn = isAgent ? o?.onOpenAgent : o?.onOpenHuman;
+    if (!fn && !o?.onOpenProfile) return false;
+    o?.onBeforeNavigate?.();
+    if (fn) fn(target.id);
+    else o!.onOpenProfile!(target.id, o!.forceAgent || !isAgent ? target.kind : undefined);
+    return true;
+  };
+  const stop = (ev: Event): void => { ev.stopPropagation(); };
+  a.addEventListener('pointerdown', stop, lo);
+  a.addEventListener('dblclick', stop, lo);
+  a.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (!isMod(ev) && run()) ev.preventDefault();
+  }, lo);
+  a.addEventListener('keydown', (ev) => {
+    if (!isActKey(ev)) return;
+    ev.stopPropagation();
+    if (ev.key === 'Enter' && isMod(ev)) return;
+    if (run()) ev.preventDefault();
+    else if (ev.key === ' ') { ev.preventDefault(); a.click?.(); }
+  }, lo);
+  a.addEventListener('keyup', (ev) => { if (isActKey(ev)) ev.stopPropagation(); }, lo);
+  return a;
+}
+
+/** Creates an accessible, click-isolated `<a href="/?view=agents&agent=<exact-handle>">` link (`Enter`/`Space`). */
+export function createAgentLink(doc: Document, rawHandle: string, opts?: AgentLinkOptions): HTMLAnchorElement {
+  const id = stripAgentPrincipal(rawHandle);
+  const forced = opts ? { ...opts, forceAgent: true } : undefined;
+  return buildMentionNode(doc, { kind: 'agent', id }, `@${id}`, () => forced, opts?.className, opts?.signal, opts?.label);
+}
+
+/** Creates an inline `@mention` chip (agent/human link or filter button). */
+export function createMentionChip(
+  doc: Document,
+  handle: string,
+  target: string,
+  isRole: boolean,
+  opts?: AgentLinkOptions,
+): HTMLElement {
+  const ctx = opts?.getProfileContext?.();
+  const res = isRole ? null : resolveProfileTarget(target, undefined, ctx);
+  const isSelf = !isRole && isSelfMentionTarget(target, ctx?.selfId);
+  const cls = opts?.className ? `swarm-mention-chip ${opts.className}` : 'swarm-mention-chip';
+  const mark = (el: HTMLElement, m: string): HTMLElement => {
+    if (el.dataset) {
+      el.dataset['mention'] = m;
+      if (isSelf) el.dataset['mentionSelf'] = 'true';
+    }
+    return el;
+  };
+  if (res && (res.kind === 'agent' || opts?.onOpenHuman || opts?.onOpenProfile)) {
+    const a = buildMentionNode(doc, res, handle, () => opts, `imp-control ${cls}`, opts?.signal, opts?.label);
+    return mark(a, res.kind === 'agent' ? res.id : target);
+  }
+  const btn = doc.createElement('button');
+  btn.type = 'button';
+  btn.className = cls;
+  if (btn.dataset) {
+    if (isRole) btn.dataset['role'] = 'true';
+    if (res?.kind === 'human') btn.dataset['human'] = res.id;
+  }
+  btn.setAttribute('aria-label', `Filter messages mentioning ${handle}`);
+  btn.textContent = handle;
+  btn.addEventListener('click', (ev) => { ev.stopPropagation(); opts?.onFilter?.(handle); }, opts?.signal ? { signal: opts.signal } : undefined);
+  return mark(btn, target);
+}
+
+type MentionSpan =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'mention'; readonly handle: string; readonly target: string; readonly isRole: boolean };
+
+function splitMentionSpans(text: string): readonly MentionSpan[] {
+  if (!text.includes('@')) return [{ kind: 'text', text }];
+  const scan = text.includes('`') || text.includes('~~~') ? maskCodeSpans(text) : text;
+  const re = new RegExp(MENTION_RE_SRC, 'gi');
+  const out: MentionSpan[] = [];
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(scan)) !== null) {
+    const atStart = m.index + (m[1]?.length ?? 0);
+    const norm = isInsideUrl(scan, atStart) ? null : normalizeMentionMatch(m[2]!);
+    if (!norm) continue;
+    if (atStart > cursor) out.push({ kind: 'text', text: text.slice(cursor, atStart) });
+    out.push({ kind: 'mention', handle: `@${norm.target}`, target: norm.target, isRole: norm.isRole });
+    cursor = m.index + m[0].length - norm.trail.length;
+  }
+  if (cursor < text.length) out.push({ kind: 'text', text: text.slice(cursor) });
+  return out;
+}
+
+const mentionSigCache = new WeakMap<object, string>();
+const mentionOptsCache = new WeakMap<object, AgentLinkOptions | undefined>();
+
+function resolveSpanTarget(sp: MentionSpan, opts?: AgentLinkOptions, ctx?: ProfileResolveContext): ProfileTarget | null {
+  if (sp.kind !== 'mention' || sp.isRole) return null;
+  if (opts?.forceAgent) {
+    const id = stripAgentPrincipal(sp.target);
+    return id && !isSyntheticPrincipal(id) ? { kind: 'agent', id } : null;
+  }
+  const res = resolveProfileTarget(sp.target, undefined, ctx);
+  return res?.kind === 'human' && !opts?.onOpenHuman && !opts?.onOpenProfile ? null : res;
+}
+
+function appendSpans(
+  doc: Document,
+  dst: Node,
+  spans: readonly MentionSpan[],
+  targets: readonly (ProfileTarget | null)[],
+  getOpts: () => AgentLinkOptions | undefined,
+  opts?: AgentLinkOptions,
+): void {
+  spans.forEach((sp, i) => {
+    const t = targets[i];
+    dst.appendChild(
+      sp.kind === 'mention' && t
+        ? buildMentionNode(doc, t, sp.handle, getOpts, opts?.className, opts?.signal)
+        : doc.createTextNode(sp.kind === 'text' ? sp.text : sp.handle),
+    );
+  });
+}
+
+function clearKids(el: HTMLElement): void {
+  while (el.firstChild) el.removeChild(el.firstChild);
+}
+
+/** Sets `el`'s text while linkifying `@<agent>` mentions in place, preserving `<a>` nodes across text-only updates. */
+export function setMentionText(el: HTMLElement, text: string, opts?: AgentLinkOptions): boolean {
+  mentionOptsCache.set(el, opts);
+  const prev = mentionSigCache.get(el);
+  const setPlain = (): boolean => {
+    const sig = `p\0${text}`;
+    if (el.textContent === text && (prev === sig || (!prev?.startsWith('l\0') && !el.firstElementChild))) {
+      mentionSigCache.set(el, sig);
+      return false;
+    }
+    clearKids(el);
+    el.textContent = text;
+    mentionSigCache.set(el, sig);
+    return true;
+  };
+  const doc = el.ownerDocument;
+  if (!text.includes('@') || !doc || typeof doc.createElement !== 'function' || typeof doc.createTextNode !== 'function') {
+    return setPlain();
+  }
+  const spans = splitMentionSpans(text);
+  const ctx = opts?.forceAgent ? undefined : withProfileSets(opts?.getProfileContext?.());
+  const targets = spans.map((sp) => resolveSpanTarget(sp, opts, ctx));
+  let hasLink = false;
+  let sig = `l\0${opts?.className ?? ''}`;
+  for (const t of targets) {
+    if (t) { hasLink = true; sig += `\0${t.kind[0]}:${t.id}`; } else sig += '\0t';
+  }
+  if (!hasLink) return setPlain();
+  const kids = el.childNodes;
+  if (prev === sig && kids?.length === spans.length && targets.every((t, i) => !t || (kids[i] as Element).tagName === 'A')) {
+    let changed = false;
+    spans.forEach((sp, i) => {
+      const want = sp.kind === 'text' ? sp.text : sp.handle;
+      if (kids[i]!.textContent !== want) { kids[i]!.textContent = want; changed = true; }
+    });
+    return changed;
+  }
+  clearKids(el);
+  if (el.textContent) el.textContent = '';
+  appendSpans(doc, el, spans, targets, () => mentionOptsCache.get(el), opts);
+  mentionSigCache.set(el, sig);
+  return true;
+}
+
+/** Linkifies `@<agent>` text nodes inside rendered markdown while skipping code, links, and controls. */
+export function linkifyMarkdownMentions(root: HTMLElement, opts?: AgentLinkOptions): void {
+  const doc = root.ownerDocument;
+  if (!doc || typeof doc.createDocumentFragment !== 'function' || typeof doc.createTextNode !== 'function') return;
+  const ctx = opts?.forceAgent ? undefined : withProfileSets(opts?.getProfileContext?.());
+  const hits: Text[] = [];
+  const walk = (node: Node): void => {
+    for (let c = node.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3) {
+        if (c.nodeValue?.includes('@')) hits.push(c as Text);
+      } else if (c.nodeType === 1 && !SKIP_MENTION_TAGS.has((c as Element).tagName.toLowerCase())) {
+        walk(c);
+      }
+    }
+  };
+  walk(root);
+  for (const tn of hits) {
+    const spans = splitMentionSpans(tn.nodeValue ?? '');
+    const targets = spans.map((sp) => resolveSpanTarget(sp, opts, ctx));
+    if (!targets.some(Boolean)) continue;
+    const frag = doc.createDocumentFragment();
+    appendSpans(doc, frag, spans, targets, () => opts, opts);
+    tn.parentNode?.replaceChild(frag, tn);
+  }
 }
 
 function sanitizeInlineCss(css: string): string {

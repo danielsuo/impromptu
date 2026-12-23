@@ -87,6 +87,42 @@ pub enum InspectCommand {
         #[arg(long = "toggle")]
         toggles: Vec<String>,
     },
+    /// Run static architecture health gates (`G1–G11`) against a monotonic ratchet baseline.
+    Arch {
+        /// Repository root to inspect (defaults to workspace root or current directory).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Exit non-zero if any metric exceeds the baseline in `--ratchet`.
+        #[arg(long)]
+        check: bool,
+        /// Include downstream stack plugins/crates when checking cross-layer symbols and groups.
+        #[arg(long = "with-stack")]
+        with_stack: bool,
+        /// Path to monotonic ratchet TOML (defaults to `<root>/verifiers/arch_ratchet.toml` if present).
+        #[arg(long)]
+        ratchet: Option<PathBuf>,
+    },
+    /// Audit runtime efficiency (KV-cache/tokens, landing time, provider/quota balance) from Store telemetry.
+    Efficiency {
+        /// Rolling lookback window in hours (default: 24).
+        #[arg(long = "window-hours", default_value_t = crate::builtins::DEFAULT_EFFICIENCY_WINDOW_HOURS)]
+        window_hours: u64,
+        /// Minimum model call samples required before emitting call/cache/provider metrics or findings.
+        #[arg(long = "min-samples", default_value_t = crate::builtins::DEFAULT_MIN_CALL_SAMPLES)]
+        min_samples: usize,
+        /// Minimum task/review samples required before emitting lifecycle metrics or findings.
+        #[arg(long = "min-task-samples", default_value_t = crate::builtins::DEFAULT_MIN_TASK_SAMPLES)]
+        min_task_samples: usize,
+        /// Optional monotonic ratchet TOML path to enforce against the efficiency HealthReport.
+        #[arg(long)]
+        ratchet: Option<PathBuf>,
+        /// Exit non-zero if status is `fail` or any `--ratchet` metric regresses.
+        #[arg(long)]
+        check: bool,
+        /// Optional deterministic epoch-millisecond cutoff override (defaults to Store clock).
+        #[arg(long = "now-ms")]
+        now_ms: Option<i64>,
+    },
     /// Inspect Store table ownership, schemas, readers, and writers across plugins.
     Tables {
         /// Optional table name filter.
@@ -192,12 +228,67 @@ pub async fn run_inspect_command(
         return render_stack(&resolved, as_json);
     }
 
+    if let Some(InspectCommand::Arch { ref root, check, with_stack, ref ratchet }) = args.command {
+        let resolved_root = match root {
+            Some(r) => r.clone(),
+            None => resolve_arch_workspace_root(),
+        };
+        let include_stack = with_stack || cli.opts.stack.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let report = impromptu_services::contracts::run_arch_check(
+            &impromptu_services::contracts::ArchCheckOptions {
+                root: resolved_root,
+                check,
+                stack: include_stack,
+                ratchet: ratchet.clone(),
+            },
+        )?;
+        if as_json {
+            let rendered = serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("failed to serialize arch HealthReport: {e}"))?;
+            println!("{rendered}");
+        } else {
+            print!("{}", impromptu_services::contracts::render_arch_text(&report, cli.opts.verbose));
+        }
+        if check && report.has_regression() {
+            return Err("architecture ratchet check failed: one or more metrics exceeded baseline".to_string());
+        }
+        return Ok(());
+    }
+
+    if let Some(InspectCommand::Efficiency {
+        window_hours,
+        min_samples,
+        min_task_samples,
+        ref ratchet,
+        check,
+        now_ms,
+    }) = args.command
+    {
+        return run_inspect_efficiency(
+            cli,
+            cfg,
+            as_json,
+            crate::builtins::InspectEfficiencyArgs {
+                window_hours,
+                min_samples,
+                min_task_samples,
+                now_ms,
+                ratchet: ratchet.as_deref(),
+                check,
+                as_json,
+                verbose: cli.opts.verbose,
+            },
+        );
+    }
+
     let (inspection, services) =
         collect_cli_inspection(cli, cfg, builtin_plugin_roots, args.live).await?;
 
     match &args.command {
         None => render_overview(&inspection, as_json),
-        Some(InspectCommand::Stack) => unreachable!("handled above"),
+        Some(InspectCommand::Stack | InspectCommand::Arch { .. } | InspectCommand::Efficiency { .. }) => {
+            unreachable!("handled above")
+        }
         Some(InspectCommand::Plugins { name }) => {
             render_plugins(&inspection.plugins, name.as_deref(), as_json)
         }
@@ -279,4 +370,63 @@ pub async fn run_inspect_command(
             )
         }
     }
+}
+
+fn run_inspect_efficiency(
+    cli: &AgentCli,
+    cfg: Option<&Path>,
+    _as_json: bool,
+    args: crate::builtins::InspectEfficiencyArgs<'_>,
+) -> Result<(), String> {
+    let resolved_cfg = impromptu_core::config::resolve_config_path(cfg);
+    let cfg_existing = resolved_cfg.as_deref().filter(|p| p.is_file());
+    let store_cfg = impromptu_store::StoreConfig::load_from_path(cfg_existing)?;
+
+    let explicit_store = cli.opts.store.as_deref();
+    let candidate = match explicit_store {
+        Some(p) => {
+            if !p.is_file() {
+                return Err(format!("store path '{}' does not exist", p.display()));
+            }
+            Some(p.to_path_buf())
+        }
+        None => {
+            let p = store_cfg
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| impromptu_core::config::state_dir().join("store.db"));
+            p.is_file().then_some(p)
+        }
+    };
+
+    let store = match candidate {
+        Some(path) => {
+            let sock = std::env::var(impromptu_store::STORE_SOCKET_ENV)
+                .ok()
+                .and_then(|s| impromptu_core::config::opt_trimmed(Some(&s)))
+                .map(PathBuf::from);
+            let opener =
+                impromptu_store::RpcStoreOpener::from_core_config(store_cfg.to_core_config())
+                    .with_config_path(cfg_existing)
+                    .with_optional_store_socket(sock.as_deref());
+            use impromptu_store::StoreOpener;
+            opener.open(&impromptu_store::StoreTarget::Sqlite(path))?
+        }
+        None => impromptu_store::in_memory_store(),
+    };
+
+    crate::builtins::run_inspect_efficiency_report(&store, args)
+}
+
+fn resolve_arch_workspace_root() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    for anc in cwd.ancestors() {
+        if anc.join("Cargo.toml").is_file() && anc.join("plugins").is_dir() {
+            return anc.to_path_buf();
+        }
+    }
+    cwd
 }

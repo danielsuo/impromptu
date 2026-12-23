@@ -12,7 +12,10 @@ use impromptu_store::{
     apply_tags, list_tag_summaries, normalize_tag, query_tags, ApplyTagsReq, CommitOp,
     QueryTagsReq, TagOpError, TagSummary,
 };
-use impromptu_swarm::{find_similar_tags_and_nodes, merge_tags, MergeTagsReq};
+use impromptu_swarm::{
+    find_similar_tags_and_nodes, merge_tags, validate_waiting_before_commit_async,
+    validate_waiting_tag, MergeTagsReq,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -136,7 +139,9 @@ pub(crate) async fn handle_post_tags(
         let now = target.store.now_ms();
         let mut out_tags = Vec::with_capacity(raw_names.len());
         for raw in &raw_names {
-            let clean = normalize_tag(&strip_leading_hash(raw)).map_err(ApiErr::bad)?;
+            let stripped = strip_leading_hash(raw);
+            validate_waiting_tag(&stripped).map_err(ApiErr::bad)?;
+            let clean = normalize_tag(&stripped).map_err(ApiErr::bad)?;
             let summary = existing.get(&clean).cloned().unwrap_or(TagSummary {
                 name: clean,
                 count: 0,
@@ -219,8 +224,9 @@ pub(crate) async fn handle_post_tags_apply(
                 check_ops.push(CommitOp::RemoveTags { id: nid.clone(), tags: remove.clone(), actor: actor.clone() });
             }
         }
-        let sf = target.store.scoped_state_fn(&actor);
-        rbac.validate_commit(&actor, &check_ops, &Value::Null, &Some(sf))
+        let sf = Some(target.store.scoped_state_fn(&actor));
+        validate_waiting_before_commit_async(&actor, &check_ops, &sf).await.map_err(ApiErr::bad)?;
+        rbac.validate_commit(&actor, &check_ops, &Value::Null, &sf)
             .await
             .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
         return run_json_for_store(&s, sid.as_deref(), move |_, target| {
@@ -263,8 +269,9 @@ pub(crate) async fn handle_post_tags_apply(
     if !req.remove.is_empty() {
         check_ops.push(CommitOp::RemoveTags { id: req.node_id.clone(), tags: req.remove.clone(), actor: actor.clone() });
     }
-    let sf = target.store.scoped_state_fn(&actor);
-    rbac.validate_commit(&actor, &check_ops, &Value::Null, &Some(sf))
+    let sf = Some(target.store.scoped_state_fn(&actor));
+    validate_waiting_before_commit_async(&actor, &check_ops, &sf).await.map_err(ApiErr::bad)?;
+    rbac.validate_commit(&actor, &check_ops, &Value::Null, &sf)
         .await
         .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
     run_json_for_store(&s, sid.as_deref(), move |_, target| {

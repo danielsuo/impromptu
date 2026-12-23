@@ -6,16 +6,24 @@
 import { mintClientOpId } from '@imp/core/dispatch.js';
 import { createOmniboxVersionedCache } from '@imp/components/omnibox_helpers.js';
 import { effect } from '@imp/core/reactive.js';
+import '@imp/components/drawer.js';
+import { defineNavStack } from '@imp/components/nav_stack.js';
 import { SWARM_AGENTS_KIND, SWARM_AGENTS_MANIFEST, createSwarmAgentsFactory, mountSwarmAgents, } from './agents.js';
 import { SWARM_AGENTS_PET_KIND, SWARM_AGENTS_PET_MANIFEST, createSwarmAgentsPetFactory, mountSwarmAgentsPet, } from './agents_pet.js';
 import { acquireActivityPreviewStore, recordLiveOptimisticSend } from './activity_preview.js';
-import { acquireSwarmBus, enqueueSwarmMessage, queryNodes } from './bus.js';
-import { mergeChannelNodes } from './channel_crud.js';
-import { lookupHydratedNode, lookupHydratedThreadChannel, } from './history.js';
-import { CHANNEL_QUERY_TAGS, MAIN_CHANNEL, PLUGIN_CHANNEL_TAG, USER_CHANNEL_TAG, buildRoutedAboutIndex, buildVisibleChannels, parsePluginChannelNode, parseUserChannelNode, projectPluginChannels, projectUserChannels, resolveNodeChannel, resolveSendChannel, } from './channels.js';
+import { acquireSwarmBus, collectGraphEdges, enqueueSwarmMessage, queryNodes } from './bus.js';
+import { channelRecordToNode, createChannelsApiClient, mergeChannelNodes } from './channel_crud.js';
+import { canProbeReadHead, notifyChannelMarkedRead, probeChannelReadHead } from './feed_read.js';
+import { getUnreadMentions } from './mentions.js';
+import { acquireThreadReadStore } from './message_status.js';
+import { attachReadMarkerSync, bindSwarmOutboxState, canRecordOptimisticWake, isSwarmOutboxState, registerChannelOutboxExecutors, } from './outbox.js';
+import { FEED_LAST_READ_STORAGE_KEY, acquireChannelReadStore, acquireFeedUnreadOwners, createHttpHistoryApi, lookupHydratedNode, lookupHydratedThreadChannel, } from './history.js';
+import { CHANNEL_QUERY_TAGS, CHAT_MARK_READ_EVENT, CHAT_VIEW_UNREAD_EVENT, MAIN_CHANNEL, PLUGIN_CHANNEL_TAG, USER_CHANNEL_TAG, buildRoutedAboutIndex, buildVisibleChannels, createBusUnreadTracker, parsePluginChannelNode, parseUserChannelNode, projectPluginChannels, projectUserChannels, resolveNodeChannel, resolveRenamedChannelTarget, resolveSendChannel, } from './channels.js';
+import { acquireChannelMuteStore, sumUnmutedUnread } from './channel_mute.js';
 import { SWARM_FEED_KIND, SWARM_FEED_MANIFEST, SWARM_SEND_ARGS_SCHEMA, createSwarmFeedFactory, createSwarmMentionsProvider, mountSwarmFeed, renderMentionCandidate, } from './feed.js';
-import { formatHumanPrincipal, normalizePrincipal } from './graph.js';
-import { SWARM_THREAD_KIND, SWARM_THREAD_MANIFEST, attachResponsiveChatStage, buildThreadOmniboxContext, createSwarmThreadFactory, mountSwarmThread, resolveThreadHeaderTitle, resolveThreadLayout, } from './thread.js';
+import { formatHumanPrincipal, normalizePrincipal, projectStoreGraph, resolveWorkAssignee, stripAgentPrincipal, } from './graph.js';
+import { resolveViewerHandle } from './tokens.js';
+import { SWARM_THREAD_KIND, SWARM_THREAD_MANIFEST, buildThreadOmniboxContext, createSwarmThreadFactory, mountSwarmThread, resolveThreadHeaderTitle, resolveThreadLayout, } from './thread.js';
 export const SWARM_WIDGET_MANIFESTS = Object.freeze([
     SWARM_FEED_MANIFEST,
     SWARM_THREAD_MANIFEST,
@@ -83,7 +91,7 @@ export function createSwarmOmniboxProvider(state, opts) {
         const body = recOf(node.body);
         const updatedMs = typeof node.updated_at === 'number' ? node.updated_at : 0;
         if (tags.includes('agent') && !tags.includes('human') && !node.id.startsWith('human:')) {
-            const name = (strOf(body, 'name') || node.id).replace(/^(?:agent|human):/, '');
+            const name = stripAgentPrincipal(node.id || strOf(body, 'name'));
             if (!name)
                 return null;
             const spec = recOf(body?.['spec']);
@@ -102,14 +110,14 @@ export function createSwarmOmniboxProvider(state, opts) {
                     keywords: [name, role, status, 'agent'],
                     updatedMs,
                     scoreBoost: status === 'online' || status === 'working' ? 40 : 15,
-                    onSelect: () => { opts.navigate?.({ view: 'agents', agent: name }); },
+                    onSelect: () => { opts.navigate?.({ view: 'agents', agent: name, human: '', focus: '' }); },
                 },
             };
         }
         if (tags.includes('task')) {
             const title = strOf(body, 'title') || strOf(body, 'summary') || humanNodeRef(node.id) || 'Task';
             const status = strOf(body, 'status') || tags.find((t) => t.startsWith('status:'))?.slice(7).trim() || 'todo';
-            const rawOwner = strOf(body, 'owner');
+            const rawOwner = resolveWorkAssignee(body, status);
             const owner = rawOwner ? normalizePrincipal(rawOwner, opts.getViewerUserName?.()).id : '';
             const chId = resolveNodeChannel(tags, strOf(body, 'channel') || undefined, registered, userChannels)
                 ?? routedAboutIds.get(node.id)
@@ -141,7 +149,7 @@ export function createSwarmOmniboxProvider(state, opts) {
         if (tags.includes('goal')) {
             const title = strOf(body, 'title') || strOf(body, 'summary') || humanNodeRef(node.id) || 'Goal';
             const status = strOf(body, 'status') || tags.find((t) => t.startsWith('status:'))?.slice(7).trim() || 'active';
-            const rawOwner = strOf(body, 'owner');
+            const rawOwner = resolveWorkAssignee(body, status);
             const owner = rawOwner ? normalizePrincipal(rawOwner, opts.getViewerUserName?.()).id : '';
             const chId = resolveNodeChannel(tags, strOf(body, 'channel') || undefined, registered, userChannels)
                 ?? routedAboutIds.get(node.id)
@@ -305,13 +313,188 @@ export function createSwarmOmniboxProvider(state, opts) {
     };
 }
 /**
+ * Publishes the unified persisted Chat unread count while `swarm.feed` is unmounted (e.g. cold boot
+ * on `Agents`, `Quota`, or `Settings`), yielding cleanly without flicker as soon as `swarm.feed` mounts.
+ */
+function attachBackgroundUnreadPublisher(opts) {
+    const { doc, state, signal: hostSig, client, getEdges, getViewerUserName } = opts;
+    if (hostSig.aborted
+        || typeof doc.dispatchEvent !== 'function'
+        || typeof doc.addEventListener !== 'function'
+        || typeof state.query !== 'function'
+        || typeof state.local !== 'function')
+        return;
+    const bus = acquireSwarmBus(doc, hostSig);
+    const owners = acquireFeedUnreadOwners(bus);
+    const keyPrefix = `widget:${SWARM_FEED_KIND}:`;
+    let runAc = null;
+    let lastPublished = -1;
+    let lastPublishedMentions = -1;
+    let lastSnap = null;
+    let lastVis = [];
+    let lastTruncated = false;
+    let probeAc = null;
+    let activeTracker = null;
+    let activeLastRead = null;
+    const stop = () => {
+        if (runAc) {
+            runAc.abort();
+            runAc = null;
+        }
+        activeTracker = null;
+        activeLastRead = null;
+        lastSnap = null;
+        lastVis = [];
+        lastTruncated = false;
+        probeAc = null;
+        lastPublished = -1;
+        lastPublishedMentions = -1;
+    };
+    const mutes = acquireChannelMuteStore(bus);
+    const publish = (counts) => {
+        if (hostSig.aborted || owners.peek() > 0)
+            return;
+        const muted = mutes.muted.peek();
+        const total = sumUnmutedUnread(counts, muted);
+        const mentions = sumUnmutedUnread(getUnreadMentions(counts), muted);
+        if (total === lastPublished && mentions === lastPublishedMentions)
+            return;
+        lastPublished = total;
+        lastPublishedMentions = mentions;
+        doc.dispatchEvent(new CustomEvent(CHAT_VIEW_UNREAD_EVENT, {
+            detail: { view: 'chat', count: total, mentions, signal: hostSig },
+        }));
+    };
+    const start = () => {
+        if (runAc || hostSig.aborted || owners.peek() > 0)
+            return;
+        const ac = new AbortController();
+        runAc = ac;
+        const sig = ac.signal;
+        const tracker = createBusUnreadTracker(bus, state, sig, { keyPrefix, claimOwner: false });
+        activeTracker = tracker;
+        const lastReadSig = state.local('persisted', `${keyPrefix}${FEED_LAST_READ_STORAGE_KEY}`, -1);
+        activeLastRead = lastReadSig;
+        const msgQ = queryNodes(state, undefined, sig, ['message', 'post']);
+        const chQ = queryNodes(state, undefined, sig, CHANNEL_QUERY_TAGS);
+        const taskQ = queryNodes(state, undefined, sig, ['task']);
+        const recompute = () => {
+            if (sig.aborted || owners.peek() > 0 || !lastSnap)
+                return;
+            publish(tracker.update(lastSnap, lastVis, '', false));
+        };
+        tracker.subscribe?.(recompute, sig);
+        mutes.subscribe(recompute, sig);
+        let prevUsers;
+        effect(() => {
+            const mq = msgQ.value;
+            const cq = chQ.value;
+            const tq = taskQ.value;
+            const overlay = bus.channelOverlay.value;
+            const persistedWm = lastReadSig.value;
+            const overrideWm = bus.readOverride.value;
+            if (sig.aborted || owners.peek() > 0)
+                return;
+            const complete = mq.completeness === 'complete' && cq.completeness === 'complete';
+            const wm = overrideWm ?? (typeof persistedWm === 'number' && Number.isFinite(persistedWm) && persistedWm >= 0 ? persistedWm : null);
+            if (!complete)
+                return;
+            const selfId = resolveViewerHandle(getViewerUserName?.());
+            const chNodes = mergeChannelNodes(cq.items, overlay);
+            const registered = projectPluginChannels(chNodes);
+            const userChannels = projectUserChannels(chNodes);
+            const visible = buildVisibleChannels(registered, userChannels);
+            const routedAboutIds = buildRoutedAboutIndex(tq.items, registered, userChannels);
+            const edges = collectGraphEdges(state, mq.items, [], undefined, getEdges);
+            const graph = projectStoreGraph(mq.items, edges, { selfId });
+            lastVis = visible;
+            lastTruncated = canProbeReadHead(mq);
+            lastSnap = {
+                messagesById: graph.messagesById,
+                headSeq: graph.headSeq,
+                complete,
+                watermark: wm,
+                selfId,
+                registered,
+                userChannels,
+                routedAboutIds,
+            };
+            if (!cq.hasMore)
+                mutes.reconcile(userChannels, (id) => resolveRenamedChannelTarget(id, prevUsers, userChannels), prevUsers);
+            prevUsers = new Map(userChannels.map((u) => [u.id, u]));
+            publish(tracker.update(lastSnap, visible, '', false));
+        }, { signal: sig });
+    };
+    doc.addEventListener(CHAT_MARK_READ_EVENT, (ev) => {
+        if (hostSig.aborted || owners.peek() > 0 || !activeTracker || !lastSnap)
+            return;
+        const d = ev.detail;
+        if (d?.view && d.view !== 'chat')
+            return;
+        const counts = activeTracker.markAllRead ? activeTracker.markAllRead(lastSnap, lastVis) : new Map();
+        notifyChannelMarkedRead(bus, '');
+        const prevWm = activeLastRead?.peek() ?? -1;
+        if (activeLastRead && Number.isFinite(prevWm) && prevWm >= 0 && lastSnap.headSeq > prevWm) {
+            try {
+                activeLastRead.value = lastSnap.headSeq;
+            }
+            catch { /* tainted */ }
+        }
+        publish(counts);
+        const phase = state.sync?.peek().phase ?? 'live';
+        if (lastTruncated && phase !== 'offline' && lastVis.length > 0 && runAc) {
+            probeAc?.abort();
+            const ac = new AbortController();
+            probeAc = ac;
+            const curRun = runAc.signal;
+            const onAbort = () => ac.abort();
+            curRun.addEventListener('abort', onAbort, { once: true });
+            const getSid = () => state.sync?.peek().storeId?.trim() || 'default';
+            const sid = getSid();
+            void probeChannelReadHead({
+                bus,
+                api: createHttpHistoryApi(client ? { client } : undefined),
+                channel: lastVis[0].id,
+                targets: lastVis.map((c) => c.id),
+                ...(sid !== 'default' ? { storeId: sid } : {}),
+                getStoreId: getSid,
+                refSeq: lastSnap.headSeq,
+                signal: ac.signal,
+            }).finally(() => {
+                curRun.removeEventListener('abort', onAbort);
+                if (probeAc === ac)
+                    probeAc = null;
+            });
+        }
+    }, { signal: hostSig });
+    let initial = true;
+    effect(() => {
+        const n = owners.value;
+        if (n > 0) {
+            initial = false;
+            stop();
+            return;
+        }
+        if (initial) {
+            initial = false;
+            // Yield one microtask so an immediately mounting `swarm.feed` on Chat owns the queries without duplicate reads.
+            queueMicrotask(() => { if (!hostSig.aborted && owners.peek() === 0)
+                start(); });
+            return;
+        }
+        start();
+    }, { signal: hostSig });
+    hostSig.addEventListener('abort', stop, { once: true });
+}
+/**
  * Standard domain-free v2 plugin UI entrypoint invoked by any `ui/core/widgets.ts` shell host
- * (zero cross-plugin imports; `todo/WORKBENCH.md` §§1.2, 2.2, 5).
+ * (zero cross-plugin imports; `specs/workbench.md` §§1.2, 2.2, 5).
  */
 export function registerWidgets(registry, host) {
     registerSwarmWidgets(registry, {
         replace: true,
         ...(host?.signal ? { signal: host.signal } : {}),
+        ...(host?.client ? { client: host.client } : {}),
         ...(host?.frameBridge ? { frameBridge: host.frameBridge } : {}),
         ...(host?.getEdges ? { getEdges: host.getEdges } : {}),
         ...(host?.getViewerUserName ? { getViewerUserName: host.getViewerUserName } : {}),
@@ -320,7 +503,7 @@ export function registerWidgets(registry, host) {
         id: 'agents',
         widgetId: SWARM_AGENTS_PET_KIND,
         slot: 'bottom-nav',
-        order: 20,
+        order: 40,
         icon: 'cat',
         ariaLabel: 'Agents',
         viewId: 'agents',
@@ -328,6 +511,53 @@ export function registerWidgets(registry, host) {
     if (host?.state && host.signal) {
         const state = host.state;
         const signal = host.signal;
+        const bgDoc = host.document ?? (typeof document !== 'undefined' ? document : null);
+        if (isSwarmOutboxState(state)) {
+            const obBus = bgDoc ? acquireSwarmBus(bgDoc, signal) : null;
+            if (obBus) {
+                bindSwarmOutboxState(obBus, state, signal);
+                attachReadMarkerSync({
+                    state,
+                    channelRead: acquireChannelReadStore(obBus),
+                    threadRead: acquireThreadReadStore(obBus),
+                    ...(host.getViewerUserName ? { getViewerUserName: host.getViewerUserName } : {}),
+                    signal,
+                });
+            }
+            registerChannelOutboxExecutors({
+                state,
+                api: createChannelsApiClient({
+                    ...(host.client ? { client: host.client } : {}),
+                    getStoreId: () => state.sync.peek().storeId,
+                }),
+                toNode: channelRecordToNode,
+                ...(host.registerActionExecutor ? { registerActionExecutor: host.registerActionExecutor } : {}),
+                ...(obBus ? {
+                    onCommitted: (rec) => {
+                        const node = channelRecordToNode(rec);
+                        if (!node)
+                            return;
+                        const cur = obBus.channelOverlay.peek();
+                        const upserts = new Map(cur.upserts);
+                        const deletes = new Map(cur.deletes);
+                        deletes.delete(node.id);
+                        upserts.set(node.id, node);
+                        obBus.channelOverlay.value = { upserts, deletes };
+                    },
+                } : {}),
+                signal,
+            });
+        }
+        if (bgDoc) {
+            attachBackgroundUnreadPublisher({
+                doc: bgDoc,
+                state,
+                signal,
+                ...(host.client ? { client: host.client } : {}),
+                ...(host.getEdges ? { getEdges: host.getEdges } : {}),
+                ...(host.getViewerUserName ? { getViewerUserName: host.getViewerUserName } : {}),
+            });
+        }
         if (host.registerOmniboxProvider && host.omniboxConfig?.enabled === true) {
             const mentions = createSwarmMentionsProvider(state, {
                 signal,
@@ -459,7 +689,7 @@ export function registerWidgets(registry, host) {
                         }
                     }
                     recordLiveOptimisticSend(previewStore, {
-                        isLive: (state.sync?.peek().phase ?? 'live') === 'live' && !author.startsWith('agent:'),
+                        isLive: canRecordOptimisticWake(state, author, { clientOpId, replyTo, channel: targetChannel, attachments }),
                         actors: sendActorsQuery.peek().items,
                         messageId: msgId,
                         text,
@@ -486,7 +716,7 @@ export function registerWidgets(registry, host) {
                         previewStore?.clearOptimisticSend(msgId);
                         throw err;
                     }
-                    if (entry.status === 'failed' || entry.status === 'conflict') {
+                    if (entry.status !== 'acked') {
                         previewStore?.clearOptimisticSend(msgId);
                     }
                     return { clientOpId: entry.clientOpId, status: entry.status };
@@ -506,6 +736,7 @@ export function registerSwarmWidgets(registry, opts = {}) {
         ...(opts.signal ? { signal: opts.signal } : {}),
     };
     const frameOpts = {
+        ...(opts.client ? { client: opts.client } : {}),
         ...(opts.frameBridge ? { frameBridge: opts.frameBridge } : {}),
         ...(opts.getEdges ? { getEdges: opts.getEdges } : {}),
         ...(opts.onRestoreDraft ? { onRestoreDraft: opts.onRestoreDraft } : {}),
@@ -516,6 +747,7 @@ export function registerSwarmWidgets(registry, opts = {}) {
         ...(opts.offlineTtlMs !== undefined ? { offlineTtlMs: opts.offlineTtlMs } : {}),
         ...(opts.getEdges ? { getEdges: opts.getEdges } : {}),
         ...(opts.getViewerUserName ? { getViewerUserName: opts.getViewerUserName } : {}),
+        ...(opts.client ? { client: opts.client } : {}),
         ...(opts.agentsApi ? { api: opts.agentsApi } : {}),
         ...(opts.getStoreId ? { getStoreId: opts.getStoreId } : {}),
         ...(opts.loadCatalog !== undefined ? { loadCatalog: opts.loadCatalog } : {}),
@@ -544,10 +776,125 @@ export function registerSwarmWidgets(registry, opts = {}) {
     registry.register(SWARM_AGENTS_PET_MANIFEST, { ...common, factory: createSwarmAgentsPetFactory(petOpts) });
     registry.register(SWARM_AGENTS_MANIFEST, { ...common, factory: createSwarmAgentsFactory(agentOpts) });
 }
-export { SWARM_AGENTS_KIND, SWARM_AGENTS_MANIFEST, SWARM_AGENTS_PET_KIND, SWARM_AGENTS_PET_MANIFEST, SWARM_FEED_KIND, SWARM_FEED_MANIFEST, SWARM_THREAD_KIND, SWARM_THREAD_MANIFEST, attachResponsiveChatStage, buildThreadOmniboxContext, createSwarmAgentsFactory, createSwarmAgentsPetFactory, createSwarmFeedFactory, createSwarmMentionsProvider, createSwarmThreadFactory, mountSwarmAgents, mountSwarmAgentsPet, mountSwarmFeed, mountSwarmThread, renderMentionCandidate, resolveThreadHeaderTitle, resolveThreadLayout, };
+export { SWARM_AGENTS_KIND, SWARM_AGENTS_MANIFEST, SWARM_AGENTS_PET_KIND, SWARM_AGENTS_PET_MANIFEST, SWARM_FEED_KIND, SWARM_FEED_MANIFEST, SWARM_THREAD_KIND, SWARM_THREAD_MANIFEST, buildThreadOmniboxContext, createSwarmAgentsFactory, createSwarmAgentsPetFactory, createSwarmFeedFactory, createSwarmMentionsProvider, createSwarmThreadFactory, mountSwarmAgents, mountSwarmAgentsPet, mountSwarmFeed, mountSwarmThread, renderMentionCandidate, resolveThreadHeaderTitle, resolveThreadLayout, };
+export * from './channel_mute.js';
+export * from './outbox.js';
 export * from './channels.js';
 export * from './channel_crud.js';
 export * from './graph.js';
+export * from './provenance.js';
+export { collectUnreadReplyMentionIds, countUnreadThreadMentions, formatMentionCount, formatUnreadSummary, getUnreadMentions, isDirectSelfMention, syncChannelRowBadges, syncEntryMentionState, syncMountedUnreadMentions, } from './mentions.js';
 export * from './history.js';
-export { AGENT_ROLES, EMPTY_MODEL_CATALOG, RESERVED_AGENT_IDS, agentRecordToNode, buildModelSelectEntries, clampModelSelection, createHttpAgentsApi, dedupeModelOptions, extractCustomTags, isAgentActive, isAgentRole, isManagedAgentTag, parseCustomTags, readAgentEditableFields, validateAgentId, } from './agent_crud.js';
+export * from './feed_read.js';
+export * from './waiting.js';
+export * from './search_tags.js';
+export { BUILTIN_AGENT_TYPES, EMPTY_MODEL_CATALOG, RESERVED_AGENT_IDS, agentRecordToNode, buildAgentTypeOptions, buildModelSelectEntries, clampModelSelection, createHttpAgentsApi, dedupeModelOptions, extractCustomTags, isAgentActive, isAgentTypeId, isManagedAgentTag, parseAgentTypesResponse, parseCustomTags, readAgentEditableFields, validateAgentId, } from './agent_crud.js';
 export { agentHandleKey, createCatalogRefresher, isDeletedAgentEdge, mergeActorNodes, reconcileActorOverlay, tableRowsDigest, } from './agent_sync.js';
+export { LIFECYCLE_OPTIMISTIC_TTL_MS, applyLifecycleToRows, collectLiveAgentIds, createAgentLifecycleController, decorateDetailForLifecycle, formatLifecycleToast, parseAgentLifecycle, projectResumableWorkerRows, reconcileLifecycleOverlay, resolveAgentLifecycle, } from './agent_lifecycle.js';
+/** Adapts a `(swarm.feed, swarm.thread)` pair across split, drawer, and stack breakpoints without remounting. */
+export function attachResponsiveChatStage(opts) {
+    defineNavStack();
+    const { container, feedSlot, threadSlot, signal: sig } = opts;
+    const doc = container.ownerDocument;
+    const win = doc.defaultView;
+    container.classList.add('swarm-chat-stage');
+    feedSlot.classList.add('swarm-chat-feed-slot');
+    threadSlot.classList.add('swarm-chat-thread-slot');
+    let drawer = null;
+    let stack = null;
+    let currentMode = null;
+    let currentThread = '';
+    let syncing = false;
+    const ensureDrawer = () => {
+        if (drawer)
+            return drawer;
+        drawer = doc.createElement('imp-drawer');
+        drawer.className = 'swarm-chat-drawer';
+        drawer.side = 'end';
+        drawer.modal = false;
+        drawer.setAttribute('aria-label', 'Thread');
+        drawer.addEventListener('imp-close', () => {
+            if (!syncing && currentMode === 'drawer' && currentThread)
+                opts.onRequestCloseThread();
+        }, { signal: sig });
+        return drawer;
+    };
+    const ensureStack = () => {
+        if (stack)
+            return stack;
+        stack = doc.createElement('imp-nav-stack');
+        stack.className = 'swarm-chat-nav-stack';
+        stack.keepAlive = true;
+        stack.addEventListener('imp-pop', () => {
+            if (!syncing && currentMode === 'stack' && currentThread)
+                opts.onRequestCloseThread();
+        }, { signal: sig });
+        return stack;
+    };
+    const sync = (threadId, viewportWidth = win?.innerWidth ?? 1280) => {
+        const mode = resolveThreadLayout(viewportWidth);
+        const open = threadId.trim().length > 0;
+        const feedEl = feedSlot.querySelector('imp-feed');
+        const prevScroll = feedEl?.saveScroll() ?? null;
+        syncing = true;
+        try {
+            currentThread = threadId.trim();
+            container.dataset['layout'] = mode;
+            container.dataset['threadOpen'] = open ? 'true' : 'false';
+            if (mode !== currentMode) {
+                currentMode = mode;
+                if (drawer)
+                    drawer.open = false;
+                if (mode === 'split') {
+                    container.replaceChildren(feedSlot, threadSlot);
+                }
+                else if (mode === 'drawer') {
+                    const d = ensureDrawer();
+                    d.replaceChildren(threadSlot);
+                    container.replaceChildren(feedSlot, d);
+                }
+                else {
+                    const s = ensureStack();
+                    container.replaceChildren(s);
+                    s.stack = [{ id: 'chat', title: 'Chat', view: feedSlot }];
+                }
+            }
+            if (mode === 'split') {
+                threadSlot.hidden = !open;
+            }
+            else if (mode === 'drawer') {
+                threadSlot.hidden = false;
+                const d = ensureDrawer();
+                if (d.open !== open)
+                    d.open = open;
+            }
+            else {
+                threadSlot.hidden = false;
+                const s = ensureStack();
+                if (open) {
+                    const id = `thread:${currentThread}`;
+                    if (s.activeId !== id) {
+                        s.stack = [
+                            { id: 'chat', title: 'Chat', view: feedSlot },
+                            { id, title: 'Thread', view: threadSlot },
+                        ];
+                    }
+                }
+                else if (s.canPop) {
+                    s.pop();
+                }
+            }
+            if (prevScroll)
+                feedEl?.restoreScroll(prevScroll);
+        }
+        finally {
+            syncing = false;
+        }
+    };
+    win?.addEventListener('resize', () => sync(currentThread), { passive: true, signal: sig });
+    sync('', win?.innerWidth ?? 1280);
+    return {
+        layout: () => currentMode ?? 'split',
+        sync,
+    };
+}

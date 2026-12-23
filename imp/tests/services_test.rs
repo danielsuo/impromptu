@@ -243,3 +243,78 @@ async fn agent_wiring_passes_imp_config_and_store_path_to_oop_plugins() {
     );
     assert!(hello_raw.contains("\"probe_flag\":true"), "hello_raw={hello_raw}");
 }
+
+#[tokio::test]
+async fn auto_mode_telemetry_persists_usage_record_queryable_by_usage_window() {
+    use impromptu_services::policy::{
+        AutoModeConfig, AutoModeJudgeOutput, AutoModeJudgeUsage, PolicyAuditRecord, ToolPolicy,
+    };
+    use impromptu_services::tool_access::ToolAccessRuntime;
+    use impromptu_telemetry::{query_usage_events_filtered, UsageEventQuery};
+    use impromptu_turn::{DoorClass, ToolCall, TurnState};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let store = impromptu_store::in_memory_store();
+    let telemetry_fn = impromptu::builtins::auto_mode_telemetry_sink(Some(&store))
+        .expect("telemetry sink should attach when Store is present");
+    let policy = ToolPolicy::default()
+        .with_auto_mode(AutoModeConfig { enabled: true, ..Default::default() })
+        .with_auto_mode_telemetry(telemetry_fn)
+        .with_auto_mode_judge(Arc::new(|_| {
+            Box::pin(async {
+                Ok(AutoModeJudgeOutput {
+                    text: r#"{"decision":"allow","confidence":0.95,"reason":"safe test"}"#.into(),
+                    usage: AutoModeJudgeUsage {
+                        model_id: "judge-flash".into(),
+                        provider: Some("gemini".into()),
+                        tokens_in: 120,
+                        tokens_cached: 30,
+                        tokens_cache_write: 10,
+                        tokens_out: 24,
+                        tokens_thought: 8,
+                        latency_ms: 42,
+                        http_status: Some(200),
+                        is_429: false,
+                    },
+                })
+            })
+        }));
+    let mut runtime = ToolAccessRuntime::new("worker1");
+    runtime.store = Some(store.clone());
+    runtime.role = Some("worker".into());
+    impromptu_services::policy::evaluate_auto_mode(
+        &policy,
+        &TurnState::default(),
+        &ToolCall {
+            id: "c-tel-1".into(),
+            name: "run_shell_command".into(),
+            args: json!({"command": "cargo check"}),
+            signature: None,
+        },
+        DoorClass::OneWay,
+        Some(&runtime),
+    )
+    .await
+    .unwrap();
+
+    let rows = query_usage_events_filtered(&store, &UsageEventQuery::default()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].provenance.source_id, "auto_mode_judge");
+    assert_eq!(rows[0].target.endpoint, "auto_mode.judge");
+    assert_eq!(rows[0].target.provider, "gemini");
+    assert_eq!(rows[0].target.model, "judge-flash");
+    assert_eq!(rows[0].provenance.agent_id, "worker1");
+    let tok = rows[0].tokens.as_ref().expect("tokens");
+    assert_eq!(tok.total_input(), Some(120));
+    assert_eq!(tok.cache_read, Some(30));
+    assert_eq!(tok.cache_write_other, Some(10));
+    assert_eq!(tok.output_visible, Some(24));
+    assert_eq!(tok.output_thought, Some(8));
+
+    let audits = store
+        .table_query::<PolicyAuditRecord>(impromptu_store::TableQuery::new().limit(10))
+        .unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].decision, "allow");
+}

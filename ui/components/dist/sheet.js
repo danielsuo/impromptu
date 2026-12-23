@@ -7,6 +7,7 @@ import { isElementInert, pushFocusScope } from '../core/focus.js';
 import { attachDrag, projectSnap, rubberBand } from '../core/gesture.js';
 import { hapticTick, isReducedMotion, presence, spring } from '../core/motion.js';
 import { attachPress } from '../core/press.js';
+import { attachKeyboardScrollAnchor } from './scroll_helpers.js';
 const DEFAULTS = Object.freeze([0.5, 0.92]);
 let seq = 0;
 const [LOCK, ESEQ] = [Symbol.for('imp.overlay.scrollLock'), Symbol.for('imp.overlay.escSeq')];
@@ -380,7 +381,9 @@ export class ImpSheet extends HTMLElement {
         const [win, upd] = [this.ownerDocument.defaultView, () => { if (this.open)
                 this._layout('snap'); }];
         win?.addEventListener('resize', upd, { passive: true, signal: sc.signal });
-        win?.visualViewport?.addEventListener('resize', upd, { passive: true, signal: sc.signal });
+        for (const ev of ['resize', 'scroll'])
+            win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: sc.signal });
+        attachKeyboardScrollAnchor(this, { signal: sc.signal });
         if (this.dismissible) {
             const g = globalThis;
             this.dataset['impEsc'] = String((g[ESEQ] = (g[ESEQ] ?? 0) + 1));

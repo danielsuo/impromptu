@@ -1,0 +1,56 @@
+name = "git"
+version = "0.1.0"
+rpc_version = 1
+distribution = "external-only"
+description = "Store-free local Git DiffProvider for working trees, staged/unstaged scopes, commits, ranges, stacked branches, worktrees, patch bundles, snapshots, interdiffs, context, blame, and blobs."
+cmd = ["impromptu-git"]
+handshake = true
+handshake_timeout_ms = 5000
+
+[contracts]
+diff_provider = 1
+
+[capabilities]
+allow = []
+allow_in_subagent = true
+
+[[groups]]
+name = "git"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Local Git DiffProvider (diff_provider/* RPCs, format-patch helpers, and isolated snapshot capture)."
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.git"
+"x-category" = "plugins"
+"x-title" = "Git Diff Provider"
+"x-description" = "Local Git DiffProvider executable, allowed repository roots, timeouts, and diff/blob bounds."
+"x-order" = 48
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+git_bin = { type = "string", minLength = 1, default = "git", title = "Git executable", description = "Git executable name or path used for subprocess calls.", "x-reload" = "hot", "x-advanced" = true }
+allowed_roots = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed repository roots", description = "Canonical directory roots permitted for explicit repo_root overrides (defaults to runtime cwd when empty).", "x-reload" = "hot" }
+state_dir = { type = ["string", "null"], minLength = 1, title = "State directory", description = "Optional override for the state directory holding read-only sidecar snapshots under git/snapshots/.", "x-reload" = "hot", "x-advanced" = true }
+command_timeout_ms = { type = "integer", minimum = 100, default = 15000, title = "Command timeout (ms)", description = "Per-command Git subprocess timeout in milliseconds (default 15000).", "x-reload" = "hot" }
+max_manifest_files = { type = "integer", minimum = 1, default = 10000, title = "Max manifest files", description = "Maximum changed files indexed per ChangeSnapshot before reporting truncation.", "x-reload" = "hot", "x-advanced" = true }
+max_patch_bytes = { type = "integer", minimum = 1024, default = 52428800, title = "Max patch bytes", description = "Maximum raw unified patch bytes indexed per ChangeSnapshot before reporting truncation (default 50 MiB).", "x-reload" = "hot", "x-advanced" = true }
+max_blob_bytes = { type = "integer", minimum = 1, default = 2097152, title = "Max inline blob bytes", description = "Maximum blob payload bytes returned inline with blob:<sha256> (default 2 MiB).", "x-reload" = "hot", "x-advanced" = true }
+plugin_roots = { type = "array", items = { type = "string", minLength = 1 }, default = ["plugins"], title = "Plugin root prefixes", description = "Repository-relative plugin root prefixes used when classifying generated frontend dist outputs.", "x-reload" = "hot", "x-advanced" = true }
+
+[[groups.config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.git.snapshots"
+"x-category" = "plugins"
+"x-title" = "Git Snapshot Retention"
+"x-description" = "Retention bounds for refs/impromptu/snapshots/* and read-only sidecar snapshots."
+"x-order" = 49
+"x-reload" = "hot"
+
+[groups.config_schema."x-sections".properties]
+max_snapshots_per_change = { type = "integer", minimum = 1, default = 50, title = "Max snapshots per change", description = "Maximum retained local snapshots per change_key (default 50).", "x-reload" = "hot" }
+retention_days = { type = "integer", minimum = 0, default = 30, title = "Retention days", description = "Maximum age in days for retained local snapshots (0 disables age-based pruning; default 30).", "x-reload" = "hot" }

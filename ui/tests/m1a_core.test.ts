@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { computeFloatingPosition, type Placement, type RectLike } from '../core/floating.ts';
+import { attachFloating, computeFloatingPosition, type Placement, type RectLike } from '../core/floating.ts';
 import {
   MISSING_VALUE,
   copyText,
@@ -428,6 +428,226 @@ describe('ui/core/floating.ts (pure solver)', () => {
     });
     assert.equal(rtlEndFlip.placement, 'start');
     assert.equal(rtlEndFlip.side, 'right');
+  });
+
+  it('attachFloating ignores inner/sibling scrolls, skips redundant unclamps, and preserves scroll offsets on remeasure', () => {
+    type Listener = (ev: { target: unknown }) => void;
+    const listeners = new Map<string, Set<Listener>>();
+    const rafQueue: Array<() => void> = [];
+    const flushRaf = (): void => {
+      while (rafQueue.length) rafQueue.shift()!();
+    };
+    const win = {
+      addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, (set = new Set()));
+        set.add(fn);
+        opts?.signal?.addEventListener('abort', () => set!.delete(fn), { once: true });
+      },
+      requestAnimationFrame(fn: () => void) {
+        rafQueue.push(fn);
+        return rafQueue.length;
+      },
+      cancelAnimationFrame() {
+        rafQueue.length = 0;
+      },
+      getComputedStyle: () => ({ direction: 'ltr' }),
+    };
+    const doc = { defaultView: win, nodeType: 9 };
+    const fireScroll = (target: unknown): void => {
+      for (const fn of listeners.get('scroll') ?? []) fn({ target });
+      flushRaf();
+    };
+
+    class FakeEl {
+      readonly nodeType = 1;
+      readonly ownerDocument = doc;
+      isConnected = true;
+      children: FakeEl[] = [];
+      dataset: Record<string, string> = {};
+      scrollTop = 0;
+      scrollLeft = 0;
+      bounds: RectLike = rect(0, 0, 0, 0);
+      naturalW = 200;
+      naturalH = 100;
+      headerH = 0;
+      unclampCount = 0;
+      measureCount = 0;
+      private readonly props = new Map<string, string>();
+      private _maxW = '';
+      private _maxH = '';
+      readonly style: Record<string, unknown>;
+      constructor() {
+        const self = this;
+        this.style = {
+          position: '',
+          inset: '',
+          margin: '',
+          left: '',
+          top: '',
+          inlineSize: '',
+          get maxInlineSize() { return self._maxW; },
+          set maxInlineSize(v: string) { self._maxW = v; },
+          get maxBlockSize() { return self._maxH; },
+          set maxBlockSize(v: string) {
+            if (v === '' && self._maxH !== '') self.unclampCount++;
+            self._maxH = v;
+          },
+          getPropertyValue: (k: string) => self.props.get(k) ?? '',
+          setProperty: (k: string, v: string) => { self.props.set(k, v); },
+        };
+      }
+      contains(other: unknown): boolean {
+        if (other === this) return true;
+        return this.children.some((c) => c.contains(other));
+      }
+      querySelectorAll(): FakeEl[] {
+        const out: FakeEl[] = [];
+        for (const c of this.children) out.push(c, ...c.querySelectorAll());
+        return out;
+      }
+      closest(): null { return null; }
+      getBoundingClientRect(): RectLike { return this.bounds; }
+      private clampScrollsOnLayout(): void {
+        // Mirror browser layout: expanding a clamped popover synchronously clamps scrollTop/scrollLeft.
+        const maxH = Number.parseFloat(this._maxH);
+        const effH = Number.isFinite(maxH) ? Math.min(this.naturalH, maxH) : this.naturalH;
+        const maxW = Number.parseFloat(this._maxW);
+        const effW = Number.isFinite(maxW) ? Math.min(this.naturalW, maxW) : this.naturalW;
+        if (this.scrollTop > this.naturalH - effH) this.scrollTop = Math.max(0, this.naturalH - effH);
+        if (this.scrollLeft < -(this.naturalW - effW)) this.scrollLeft = -(this.naturalW - effW);
+        for (const c of this.children) {
+          const bodyH = Math.max(0, effH - this.headerH);
+          const bodyMax = Math.max(0, c.naturalH - bodyH);
+          if (c.scrollTop > bodyMax) c.scrollTop = bodyMax;
+          if (!Number.isFinite(maxW) && c.scrollLeft < 0) c.scrollLeft = 0;
+        }
+      }
+      get offsetWidth(): number {
+        this.measureCount++;
+        this.clampScrollsOnLayout();
+        const maxW = Number.parseFloat(this._maxW);
+        return Number.isFinite(maxW) ? Math.min(this.naturalW, maxW) : this.naturalW;
+      }
+      get offsetHeight(): number {
+        this.clampScrollsOnLayout();
+        const maxH = Number.parseFloat(this._maxH);
+        return Number.isFinite(maxH) ? Math.min(this.naturalH, maxH) : this.naturalH;
+      }
+    }
+
+    const asEl = (e: FakeEl): HTMLElement => e as unknown as HTMLElement;
+    const asSafe = (r: RectLike): DOMRectReadOnly => r as unknown as DOMRectReadOnly;
+    let safe = rect(0, 52, 443, 698); // top=52, bottom=750, minY=60, maxY=742
+
+    const feed = new FakeEl();
+    const anchor = new FakeEl();
+    anchor.bounds = rect(60, 436, 180, 28); // top space=370, bottom space=272
+    feed.children.push(anchor);
+    const sibling = new FakeEl();
+
+    const pop = new FakeEl();
+    pop.naturalW = 420;
+    pop.naturalH = 530;
+    pop.headerH = 60;
+    const body = new FakeEl();
+    body.naturalH = 470;
+    const nestedAnchor = new FakeEl();
+    nestedAnchor.bounds = rect(80, 200, 100, 24);
+    body.children.push(nestedAnchor);
+    pop.children.push(body);
+
+    const nestedPop = new FakeEl();
+    nestedPop.naturalW = 120;
+    nestedPop.naturalH = 60;
+
+    const ac = new AbortController();
+    const ctl = attachFloating(asEl(anchor), asEl(pop), {
+      placement: 'bottom-start',
+      safeRect: () => asSafe(safe),
+      signal: ac.signal,
+    });
+    attachFloating(asEl(nestedAnchor), asEl(nestedPop), {
+      placement: 'bottom-start',
+      safeRect: () => asSafe(safe),
+      signal: ac.signal,
+    });
+
+    assert.equal(pop.dataset['side'], 'top');
+    assert.equal(pop.style['maxBlockSize'], '370px');
+    const baseMeasures = pop.measureCount;
+    const nestedTop0 = nestedPop.style['top'];
+
+    // Scrolling inside body/pop, sibling, or anchor itself must never re-measure pop or reset scrollTop.
+    body.scrollTop = 95;
+    body.scrollLeft = -32; // negative RTL offset
+    pop.scrollTop = 40;
+    nestedAnchor.bounds = rect(80, 150, 100, 24);
+    for (const target of [body, pop, sibling, anchor]) fireScroll(target);
+    assert.equal(pop.measureCount, baseMeasures, 'inner/sibling/self scroll must not re-measure floating');
+    assert.equal(pop.unclampCount, 0);
+    assert.equal(body.scrollTop, 95);
+    assert.equal(body.scrollLeft, -32);
+    assert.equal(pop.scrollTop, 40);
+    // Nested popover anchored inside outer popover's scrolling body DOES reposition.
+    assert.notEqual(nestedPop.style['top'], nestedTop0);
+    assert.equal(nestedPop.style['top'], '180px');
+
+    // Update with no extra room and same side (e.g. anchor pill width change) skips unclamping.
+    anchor.bounds = rect(60, 436, 210, 28);
+    ctl.update();
+    assert.equal(pop.unclampCount, 0, 'redundant unclamp skipped when clamped with no extra room');
+    assert.equal(body.scrollTop, 95);
+
+    // Outer ancestor scroll expanding room (height + width) unclamps to measure natural size AND restores scroll offsets.
+    safe = rect(0, 52, 460, 698);
+    anchor.bounds = rect(60, 476, 210, 28); // top space=410 (> 370)
+    fireScroll(feed);
+    assert.equal(pop.style['maxBlockSize'], '410px');
+    assert.equal(pop.unclampCount, 1);
+    assert.equal(body.scrollTop, 95);
+    assert.equal(body.scrollLeft, -32);
+    assert.equal(pop.scrollTop, 40);
+
+    // Document and window scroll events still reposition.
+    anchor.bounds = rect(60, 496, 210, 28); // top space=430
+    fireScroll(doc);
+    assert.equal(pop.style['maxBlockSize'], '430px');
+    assert.equal(body.scrollTop, 95);
+    anchor.bounds = rect(60, 466, 210, 28); // top space=400 (shrinking skips unclamp)
+    const unclampsBeforeShrink = pop.unclampCount;
+    fireScroll(win);
+    assert.equal(pop.style['maxBlockSize'], '400px');
+    assert.equal(pop.unclampCount, unclampsBeforeShrink);
+    assert.equal(body.scrollTop, 95);
+
+    // Clamped on primary bottom side when opposite top side grows: unclamps, flips, preserves scrollTop.
+    safe = rect(0, 100, 443, 400); // minY=108, maxY=492
+    anchor.bounds = rect(60, 260, 180, 26); // top space=146, bottom space=200
+    ctl.update();
+    assert.equal(pop.dataset['side'], 'bottom');
+    assert.equal(pop.style['maxBlockSize'], '200px');
+    body.scrollTop = 120;
+    safe = rect(0, 0, 443, 500); // minY=8, maxY=492 -> top space=246, bottom space=200
+    ctl.update();
+    assert.equal(pop.dataset['side'], 'top');
+    assert.equal(pop.style['maxBlockSize'], '246px');
+    assert.equal(body.scrollTop, 120);
+
+    // Unclamped popover (smaller than clamp) never clears maxBlockSize on update.
+    const small = new FakeEl();
+    small.naturalW = 140;
+    small.naturalH = 80;
+    const smallCtl = attachFloating(asEl(anchor), asEl(small), {
+      placement: 'bottom-start',
+      safeRect: () => asSafe(safe),
+      signal: ac.signal,
+    });
+    smallCtl.update();
+    assert.equal(small.unclampCount, 0);
+
+    ac.abort();
+    assert.equal(listeners.get('scroll')?.size ?? 0, 0);
   });
 });
 

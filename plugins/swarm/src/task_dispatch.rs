@@ -14,8 +14,10 @@ use super::actor_bridge::{
     prune_agent_state_nodes, ActorBridge, EVENT_AGENT_RETIRED,
 };
 use crate::actors::{
-    actor_delete, agent_list, canonical_actor_id, is_ephemeral_actor, mark_actor_retired_as,
-    strip_agent_prefix, Actor, META_MANUALLY_STOPPED, TAG_OFFLINE, TAG_RETIRED,
+    actor_delete, actor_get, actor_patch_meta, agent_list, canonical_actor_id,
+    eval_actor_liveness, is_ephemeral_actor, is_retired_actor, mark_actor_offline,
+    mark_actor_retired_as, strip_agent_prefix, Actor, META_MANUALLY_STOPPED, TAG_OFFLINE,
+    TAG_RETIRED,
 };
 use crate::checkpoint::{
     checkpoint_path_for_principal, format_rehydration_brief, is_tape_path_within_principal_state,
@@ -25,13 +27,14 @@ use crate::checkpoint::{
 };
 use crate::edges::{
     dependency_pair, is_node_resolved_default, EDGE_KIND_BLOCKS, EDGE_KIND_CLAIMS,
-    EDGE_KIND_DEPENDS_ON,
+    EDGE_KIND_DEPENDS_ON, EDGE_KIND_STEP_OF, EDGE_KIND_SUBTASK_OF,
 };
 use crate::fast_track::{
-    inspect_and_evaluate, is_fast_track_invalidated_for, DiffInspectRequest, DiffStatProvider,
-    FastTrackReceipt, OptionalDiffProvider, ReviewFastTrackConfig, BODY_FAST_TRACK_APPROVAL,
-    BODY_FAST_TRACK_INVALIDATED, ENV_FAST_TRACK_SNAPSHOT_HASH, EVENT_REVIEW_FAST_TRACK_APPROVED,
-    EVENT_REVIEW_FAST_TRACK_INVALIDATED,
+    calibrate_fast_track_config, commit_fast_track_state_receipt, inspect_and_evaluate,
+    is_fast_track_invalidated_for, measure_review_calibration_from_store, DiffInspectRequest,
+    DiffStatProvider, FastTrackReceipt, FastTrackStateReceipt, OptionalDiffProvider,
+    ReviewFastTrackConfig, BODY_FAST_TRACK_APPROVAL, BODY_FAST_TRACK_INVALIDATED,
+    EVENT_REVIEW_FAST_TRACK_APPROVED, EVENT_REVIEW_FAST_TRACK_INVALIDATED,
 };
 use crate::host_placement::HOST_PLACEMENT_NAME;
 use crate::path_locks::{patterns_overlap, LockIndex, LockMode, STATE_LOCKS_INDEX};
@@ -41,23 +44,34 @@ use crate::review_gate::{
     EVENT_REVIEW_CHANGES_REQUESTED, EVENT_TASK_APPROVED,
 };
 use crate::role_pool::{
-    build_pool_child_spec, discover_principal_tape, finalize_receipt, is_context_overflow_error,
-    is_live_pool_child_pid, is_local_tape_scheme, is_non_empty_file, is_scope_terminal_status,
-    next_role_trace_id, normalize_pool_role, parse_role_pools_from_root,
-    parse_role_template_from_root, pool_principal_for_scope, push_bounded_receipt,
-    resolve_resume_target, resolve_role_pools, role_slot_key, terminate_pool_child_pid,
-    PoolBinding, PoolScope,
+    apply_external_pause_snapshot, build_pool_child_spec, discover_principal_tape,
+    emit_role_slot_dispatched, finalize_receipt, finalize_role_slot_run,
+    is_context_overflow_error, is_live_detached_pool_child_pid, is_live_pool_child_pid,
+    is_local_tape_scheme, is_non_empty_file, is_scope_terminal_status,
+    load_role_pool_control_state, next_role_trace_id, normalize_pool_role,
+    parse_role_pools_from_root, parse_role_template_from_root, pool_principal_for_scope,
+    push_bounded_receipt, read_latest_dispatch_ledger, resolve_resume_target, resolve_role_pools,
+    role_pool_control_from_nodes, role_slot_key, terminate_pool_child_pid, PoolBinding, PoolScope,
     PoolSpawnRequest, ResolvedRolePool, RoleDispatchEntry, RoleLifecycle, RolePoolConfig,
-    RoleRunReceipt, RoleSlotState, RunOutcome, ScopeDispatchRecord, WorkspaceMode,
-    EVENT_ROLE_COMPLETED, EVENT_ROLE_DISPATCHED, EVENT_ROLE_ESCALATED, EVENT_ROLE_FAILED,
+    RoleRunReceipt, RoleSlotExit, RoleSlotState, RoleSlotTerminalEvent, RunOutcome,
+    ScopeDispatchRecord, WorkspaceMode, EVENT_ROLE_ESCALATED, EVENT_ROLE_FAILED,
+    EVENT_ROLE_POOL_RESUMED, EVENT_ROLE_POOL_STOPPED, STATE_ROLE_POOL_STOPPED_NODE_ID,
 };
-use crate::spawn::{AgentStopArgs, ChildSpec, SpawnHandle, SpawnWorkspace, INPROC_SCHEME};
+use crate::spare_quota::{
+    classify_admission_class, classify_scope_node_admission, is_interactive_role_name,
+    is_quota_scale_enabled_in_config_root, quota_scale_query_for_node,
+    quota_scale_state_from_nodes, EffectiveQuotaCap, QuotaAdmissionClass, QuotaScaleQuery,
+    QuotaScaleState, EVENT_TRACE_QUOTA_SCALE_CHANGED, STATE_SPARE_QUOTA_SCALE_NODE_ID,
+};
+use crate::spawn::{
+    AgentStopArgs, ChildSpec, SpawnHandle, SpawnWorkspace, INPROC_SCHEME,
+    STOP_REASON_SUPERVISOR_CONTROL,
+};
 use crate::store_util::{has_tag, sanitize_state_segment, status_of};
 use crate::edges::workflow::{append_audit_post_ops, current_task_channel};
-use async_trait::async_trait;
 use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
 use impromptu_core::{lock_or_recover, EventQueue};
-use impromptu_core::config::{resolve_role_and_swarm_models, try_load_config};
+use impromptu_core::config::try_load_config;
 use impromptu_turn::{ContextToolExt, FuncToolExt, ToolCall};
 use impromptu_store::{
     format_state_node_id, next_node_id, normalize_tags, opt_trimmed_str,
@@ -69,17 +83,14 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 static NEXT_BOOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const TASK_DISPATCH_NAME: &str = "task_dispatch";
-pub const GATE_TEMPFAIL_EXIT_CODE: i32 = 75;
 pub const STATE_TASK_DISPATCH_STATE: &str = "swarm.task_dispatch.state";
 pub const STATE_TASK_DISPATCH_PAUSE: &str = "swarm.task_dispatch.pause";
 
@@ -105,11 +116,19 @@ pub const TAG_STATUS_DONE: &str = "status:done";
 pub const TAG_PARKED: &str = "parked";
 pub const TAG_CIRCUIT_OPEN: &str = "circuit-open";
 pub const TAG_MANUAL: &str = "manual";
+pub const TAG_NEEDS_DECISION: &str = "needs_decision";
+const MAX_TASK_DEPTH: usize = 8;
+/// `body.parked_stage` marker recorded when an operator intentionally stops a task worker.
+pub const PARKED_STAGE_STOPPED: &str = "stopped";
+/// `body.parked_stage` marker recorded when a task is parked during canary/promotion.
+pub const PARKED_STAGE_CANARY: &str = "canary";
 /// Resolution marker for approved tasks explicitly verified to need no code change (0-diff).
 pub const RESOLUTION_ALREADY_SHIPPED: &str = "already_shipped";
 const TOOL_WORKSPACE_GC: &str = "workspace_gc";
 const MAX_WORKSPACE_GC_PER_SWEEP: usize = 8;
 const WORKSPACE_GC_COOLDOWN_MS: i64 = 600_000;
+const WORKSPACE_GC_SWEEP_INTERVAL_MS: i64 = 30_000;
+const WORKSPACE_GC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_WORKSPACE_ID_LEN: usize = 64;
 const MAX_WORKSPACE_COLLISION_RETRIES: u32 = 64;
 const MAX_WORKER_EXIT_ERROR_CHARS: usize = 512;
@@ -174,6 +193,9 @@ fn default_escalation_target() -> String {
 }
 fn default_true() -> bool {
     true
+}
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 /// Host-side configuration for [`TaskDispatcher`] (opt-in; `enabled` defaults to `false`).
@@ -245,8 +267,10 @@ pub struct TaskDispatchConfig {
     pub escalation_target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatcher_principal: Option<String>,
-    /// Optional command invoked before `canary_verify_cmd` to submit an approved task's
-    /// `pending_cl` and emit a JSON [`SubmitReceipt`] (`{"submitted_cl": <u64>, ...}`) on stdout.
+    /// Deprecated no-op legacy fields retained only for backwards-compatible startup
+    /// config deserialization; `TaskDispatcher` never executes submit/canary/promote/rollback
+    /// subprocesses — submission and canary promotion live exclusively in
+    /// `plugins/flywheel/src/promote_train.rs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit_cmd: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,6 +288,12 @@ pub struct TaskDispatchConfig {
     pub stage_cleanup_cmd: Vec<String>,
     #[serde(default = "default_true")]
     pub require_review_approval: bool,
+    /// When `true` (default), `TaskDispatcher` auto-completes `status:approved` tasks directly to
+    /// `status:done` (re-verifying any `body.fast_track_approval` snapshot first). Set to `false`
+    /// when an external promoter (`flywheel::promote_train`) owns submission, canary verification,
+    /// and completion of `approved` tasks.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_promote_approved: bool,
     /// When `true`, automatically resets a non-external-pause `circuit_open` breaker and unparks
     /// canary-blocked tasks whenever the supervisor binary or `promotion_rev` upgrades.
     #[serde(default)]
@@ -280,6 +310,168 @@ pub struct TaskDispatchConfig {
     /// binaries keep parsing).
     #[serde(skip)]
     pub review_fast_track: ReviewFastTrackConfig,
+    /// Derived from `[plugins.spare_quota]` / `[plugins.spare_quota.scale_down]` (never serialized
+    /// into `[swarm.task_dispatch]` so older `deny_unknown_fields` rollback binaries keep parsing).
+    #[serde(skip)]
+    pub quota_scale_disabled: bool,
+    /// Optional explicit task dispatch selector loaded from `[swarm.dispatch]` (never serialized
+    /// into `[swarm.task_dispatch]` so older `deny_unknown_fields` rollback binaries keep parsing).
+    #[serde(skip)]
+    pub dispatch: SwarmDispatchSelector,
+}
+
+/// Tag predicate under `[swarm.dispatch.tags]` (`all`, `any`, `none`, `prefix`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwarmDispatchTagSelector {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub any: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub none: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefix: Vec<String>,
+}
+
+impl SwarmDispatchTagSelector {
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
+            && self.any.is_empty()
+            && self.none.is_empty()
+            && self.prefix.is_empty()
+    }
+
+    pub fn has_positive_filter(&self) -> bool {
+        !self.all.is_empty() || !self.any.is_empty() || !self.prefix.is_empty()
+    }
+
+    pub fn matches(&self, tags: &[String]) -> bool {
+        if !self.all.is_empty() && !self.all.iter().all(|w| has_tag(tags, w.trim())) {
+            return false;
+        }
+        if !self.any.is_empty() && !self.any.iter().any(|w| has_tag(tags, w.trim())) {
+            return false;
+        }
+        if self.none.iter().any(|w| has_tag(tags, w.trim())) {
+            return false;
+        }
+        if !self.prefix.is_empty()
+            && !self.prefix.iter().any(|p| {
+                let low = p.trim().to_ascii_lowercase();
+                !low.is_empty() && tags.iter().any(|t| t.to_ascii_lowercase().starts_with(&low))
+            })
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Optional explicit selector under `[swarm.dispatch]` controlling which leaf tasks
+/// [`TaskDispatcher`] claims and reviews.
+///
+/// When unset/empty, non-`manual`, non-`personal`/`cos` coding leaf tasks are eligible.
+/// `personal` / `cos` tasks in a shared Store are ALWAYS excluded unless an explicit positive
+/// selector (`channel` / `channels` / `tags.{all,any,prefix}`) is configured and matches them
+/// (and they lack `manual` / `needs_decision` / `parked` / `circuit-open`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwarmDispatchSelector {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub tags: SwarmDispatchTagSelector,
+}
+
+impl SwarmDispatchSelector {
+    pub fn from_config_root(root: &Value, cp: &Path) -> Result<Self, String> {
+        let Some(swarm) = root.get("swarm") else {
+            return Ok(Self::default());
+        };
+        let swarm_obj = swarm
+            .as_object()
+            .ok_or_else(|| format!("invalid [swarm] in {}: expected table", cp.display()))?;
+        let Some(val) = swarm_obj.get("dispatch") else {
+            return Ok(Self::default());
+        };
+        let parsed: Self = serde_json::from_value(val.clone())
+            .map_err(|e| format!("invalid [swarm.dispatch] in {}: {e}", cp.display()))?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref c) = self.channel {
+            if c.trim().is_empty() {
+                return Err("swarm.dispatch.channel must not be blank".into());
+            }
+        }
+        for c in &self.channels {
+            if c.trim().is_empty() {
+                return Err("swarm.dispatch.channels entries must not be blank".into());
+            }
+        }
+        for list in [&self.tags.all, &self.tags.any, &self.tags.none, &self.tags.prefix] {
+            for item in list {
+                if item.trim().is_empty() {
+                    return Err("swarm.dispatch.tags entries must not be blank".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn allowed_channels(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(ref c) = self.channel {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_ascii_lowercase());
+            }
+        }
+        for c in &self.channels {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() {
+                let low = trimmed.to_ascii_lowercase();
+                if !out.contains(&low) {
+                    out.push(low);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn has_positive_filter(&self) -> bool {
+        !self.allowed_channels().is_empty() || self.tags.has_positive_filter()
+    }
+
+    pub fn matches_node(&self, node: &Node) -> bool {
+        let allowed_channels = self.allowed_channels();
+        if !allowed_channels.is_empty() {
+            let mut node_channels: Vec<String> = Vec::new();
+            if let Some(ch) = node.body.get("channel").and_then(Value::as_str) {
+                let trimmed = ch.trim().to_ascii_lowercase();
+                if !trimmed.is_empty() {
+                    node_channels.push(trimmed);
+                }
+            }
+            for tag in &node.tags {
+                if let Some(rest) = tag.strip_prefix("channel:") {
+                    let trimmed = rest.trim().to_ascii_lowercase();
+                    if !trimmed.is_empty() && !node_channels.contains(&trimmed) {
+                        node_channels.push(trimmed);
+                    }
+                }
+            }
+            if !node_channels.iter().any(|c| allowed_channels.contains(c)) {
+                return false;
+            }
+        }
+        self.tags.matches(&node.tags)
+    }
 }
 
 impl Default for TaskDispatchConfig {
@@ -297,7 +489,7 @@ impl Default for TaskDispatchConfig {
             role_worker_skills: Vec::new(),
             role_worker_stack: Vec::new(),
             role_worker_config: None,
-            default_required_approvals: 0,
+            default_required_approvals: crate::review_gate::DEFAULT_REQUIRED_APPROVALS,
             swarm_model: None,
             models_default_model: None,
             default_worker_role: default_worker_role(),
@@ -314,10 +506,13 @@ impl Default for TaskDispatchConfig {
             rollback_cmd: None,
             stage_cleanup_cmd: Vec::new(),
             require_review_approval: true,
+            auto_promote_approved: true,
             auto_clear_circuit_on_upgrade: false,
             promotion_rev: None,
             pools: BTreeMap::new(),
             review_fast_track: ReviewFastTrackConfig::default(),
+            quota_scale_disabled: false,
+            dispatch: SwarmDispatchSelector::default(),
         }
     }
 }
@@ -428,6 +623,32 @@ impl TaskDispatchConfig {
         Ok(cfg.has_ephemeral_review_pool())
     }
 
+    /// Resolves the canonical supervisor/dispatcher principal authorized to commit
+    /// `ProtectedWrites`-guarded [`FastTrackStateReceipt`] nodes (`[swarm.task_dispatch]`
+    /// `dispatcher_principal` -> `[plugins.spawn].self_principal` -> `"agent:lead"`).
+    pub fn dispatcher_principal_in_config_path(
+        config_path: Option<&Path>,
+    ) -> Result<String, String> {
+        let Some(cp) = config_path.filter(|p| p.exists()) else {
+            return Ok("agent:lead".to_string());
+        };
+        let root: Value = try_load_config(cp)?;
+        let cfg = Self::from_config_root(&root, cp)?;
+        if let Some(p) = opt_trimmed_str(cfg.dispatcher_principal.as_deref()) {
+            return Ok(norm_actor_id(p));
+        }
+        if let Some(sp) = root
+            .get("plugins")
+            .and_then(|p| p.get("spawn"))
+            .and_then(|s| s.get("self_principal"))
+            .and_then(Value::as_str)
+            .and_then(|s| opt_trimmed_str(Some(s)))
+        {
+            return Ok(norm_actor_id(sp));
+        }
+        Ok("agent:lead".to_string())
+    }
+
     /// Loads `[swarm.task_dispatch]`, `[swarm.pools.<role>]`, and `[roles.<role>]` defaults from
     /// `config_path`, failing loudly on unknown fields or invalid values.
     pub fn from_config_path(config_path: Option<&Path>) -> Result<Self, String> {
@@ -460,8 +681,11 @@ impl TaskDispatchConfig {
                 .map_err(|e| format!("invalid [swarm.task_dispatch] in {}: {e}", cp.display()))?,
             None => Self::default(),
         };
-        let (role_m, swarm_m) =
-            resolve_role_and_swarm_models(root, cp, Some(&parsed.default_worker_role))?;
+        let (role_m, swarm_m) = crate::agent_types::resolve_agent_and_swarm_models(
+            root,
+            cp,
+            Some(&parsed.default_worker_role),
+        )?;
         parsed.role_worker_model = role_m;
         let worker_tmpl = parse_role_template_from_root(root, cp, &parsed.default_worker_role)?;
         parsed.role_worker_skills = worker_tmpl.skills;
@@ -473,6 +697,8 @@ impl TaskDispatchConfig {
         parsed.models_default_model = resolve_models_default_from_root(root, cp)?;
         parsed.pools = parse_role_pools_from_root(root, cp)?;
         parsed.review_fast_track = ReviewFastTrackConfig::from_config_root(root, cp)?;
+        parsed.quota_scale_disabled = !is_quota_scale_enabled_in_config_root(root, cp)?;
+        parsed.dispatch = SwarmDispatchSelector::from_config_root(root, cp)?;
         parsed.validate()?;
         Ok(parsed)
     }
@@ -502,13 +728,26 @@ impl TaskDispatchConfig {
     }
 }
 
-fn resolve_models_default_from_root(root: &Value, cp: &Path) -> Result<Option<String>, String> {
+/// Single `plugins/swarm` reader for the optional `[models]` config table, shared by
+/// `resolve_models_default_from_root` and `spare_quota::parse_virtual_model_aliases_from_root`
+/// until a host-injected or `models`-published contract replaces this G6 seam.
+pub(crate) fn models_config_table<'a>(
+    root: &'a Value,
+    cp: &Path,
+) -> Result<Option<&'a serde_json::Map<String, Value>>, String> {
     let Some(models) = root.get("models") else {
         return Ok(None);
     };
-    let models_obj = models
+    models
         .as_object()
-        .ok_or_else(|| format!("invalid [models] in {}: expected table", cp.display()))?;
+        .map(Some)
+        .ok_or_else(|| format!("invalid [models] in {}: expected table", cp.display()))
+}
+
+fn resolve_models_default_from_root(root: &Value, cp: &Path) -> Result<Option<String>, String> {
+    let Some(models_obj) = models_config_table(root, cp)? else {
+        return Ok(None);
+    };
     let Some(default_val) = models_obj.get("default") else {
         return Ok(None);
     };
@@ -519,17 +758,24 @@ fn resolve_models_default_from_root(root: &Value, cp: &Path) -> Result<Option<St
 }
 
 fn resolve_default_required_approvals_from_root(root: &Value, cp: &Path) -> Result<usize, String> {
+    let default_req = crate::review_gate::DEFAULT_REQUIRED_APPROVALS;
     let Some(rg) = root.get("plugins").and_then(|p| p.get("review_gate")) else {
-        return Ok(0);
+        return Ok(default_req);
     };
-    if rg.is_null() || rg.is_boolean() {
-        return Ok(0);
+    if rg.is_null() {
+        return Ok(default_req);
+    }
+    if let Some(enabled) = rg.as_bool() {
+        return Ok(if enabled { default_req } else { 0 });
     }
     let rg_obj = rg.as_object().ok_or_else(|| {
         format!("invalid [plugins.review_gate] in {}: expected table or boolean", cp.display())
     })?;
-    let Some(val) = rg_obj.get("default_required_approvals").filter(|v| !v.is_null()) else {
+    if rg_obj.get("enabled").and_then(Value::as_bool) == Some(false) {
         return Ok(0);
+    }
+    let Some(val) = rg_obj.get("default_required_approvals").filter(|v| !v.is_null()) else {
+        return Ok(default_req);
     };
     val.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| {
         format!(
@@ -537,102 +783,6 @@ fn resolve_default_required_approvals_from_root(root: &Value, cp: &Path) -> Resu
             cp.display()
         )
     })
-}
-
-/// Result of submitting an approved task's `pending_cl` before canary verification.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubmitReceipt {
-    pub submitted_cl: u64,
-    #[serde(default)]
-    pub already_submitted: bool,
-    #[serde(default)]
-    pub summary: String,
-}
-
-/// Result of running `dev` canary verification and LKG promotion for an approved task.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromotionReceipt {
-    pub canary_passed: bool,
-    pub promoted: bool,
-    pub rolled_back: bool,
-    pub summary: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub submitted_cl: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dev_verified_cl: Option<u64>,
-    #[serde(default)]
-    pub details: Value,
-}
-
-/// Outcome error from [`CanaryPromotionGate`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GateError {
-    /// Transient contention / lock-busy deferral (gate command exited `75` / `EX_TEMPFAIL`):
-    /// task remains `status:approved` in retry backoff without incrementing failure budgets.
-    TempFail(String),
-    /// Per-task submit failure (merge conflict, presubmit failure, missing `pending_cl`, etc.):
-    /// returns the task to `status:in_progress` preserving `pending_cl` (or parks it after
-    /// `max_consecutive_failures`) without tripping the global canary circuit breaker.
-    SubmitFailed(String),
-    Fatal(String),
-}
-
-impl GateError {
-    pub fn is_tempfail(&self) -> bool {
-        matches!(self, Self::TempFail(_))
-    }
-}
-
-impl fmt::Display for GateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TempFail(msg) | Self::SubmitFailed(msg) | Self::Fatal(msg) => f.write_str(msg),
-        }
-    }
-}
-
-impl std::error::Error for GateError {}
-
-impl From<String> for GateError {
-    fn from(msg: String) -> Self {
-        Self::Fatal(msg)
-    }
-}
-
-/// Pluggable gate invoked for `status:approved` tasks before advancing them to `status:done`.
-#[async_trait]
-pub trait CanaryPromotionGate: Send + Sync {
-    /// Optional submit stage executed before [`Self::verify_and_promote`]. When it returns
-    /// `Ok(Some(receipt))`, [`TaskDispatcher`] durably persists `submitted_cl` on the task node
-    /// before invoking `verify_and_promote` and requires `dev_verified_cl >= submitted_cl`.
-    async fn submit(&self, _task: &Node) -> Result<Option<SubmitReceipt>, GateError> {
-        Ok(None)
-    }
-
-    async fn verify_and_promote(&self, task: &Node) -> Result<PromotionReceipt, GateError>;
-}
-
-/// Command-backed [`CanaryPromotionGate`] running optional `submit_cmd`, `canary_verify_cmd`,
-/// `lkg_promote_cmd`, and optional `rollback_cmd` on failure.
-#[derive(Clone, Debug, Default)]
-pub struct CmdCanaryPromotionGate {
-    pub submit_cmd: Option<Vec<String>>,
-    pub canary_verify_cmd: Option<Vec<String>>,
-    pub lkg_promote_cmd: Option<Vec<String>>,
-    pub rollback_cmd: Option<Vec<String>>,
-    pub timeout_secs: u64,
-}
-
-impl CmdCanaryPromotionGate {
-    pub fn from_config(cfg: &TaskDispatchConfig) -> Self {
-        Self {
-            submit_cmd: cfg.submit_cmd.clone(),
-            canary_verify_cmd: cfg.canary_verify_cmd.clone(),
-            lkg_promote_cmd: cfg.lkg_promote_cmd.clone(),
-            rollback_cmd: cfg.rollback_cmd.clone(),
-            timeout_secs: cfg.gate_cmd_timeout_secs,
-        }
-    }
 }
 
 fn parse_positive_cl_str(raw: &str) -> Option<u64> {
@@ -657,7 +807,7 @@ fn parse_positive_cl_value(val: &Value) -> Option<u64> {
 }
 
 fn task_pending_cl(body: &Value) -> Option<String> {
-    match body.get("pending_cl")? {
+    match body.get("pending_cl").or_else(|| body.get("pending_change"))? {
         Value::String(s) => opt_trimmed_str(Some(s)).map(str::to_string),
         Value::Number(n) => n.as_u64().filter(|&v| v > 0).map(|v| v.to_string()),
         _ => None,
@@ -665,7 +815,9 @@ fn task_pending_cl(body: &Value) -> Option<String> {
 }
 
 fn task_submitted_cl(body: &Value) -> Option<u64> {
-    body.get("submitted_cl").and_then(parse_positive_cl_value)
+    body.get("submitted_cl")
+        .or_else(|| body.get("submitted_change"))
+        .and_then(parse_positive_cl_value)
 }
 
 fn task_is_already_shipped(body: &Value) -> bool {
@@ -680,147 +832,20 @@ fn task_needs_redispatch(body: &Value) -> bool {
         && opt_trimmed_str(body.get("dispatched_worker").and_then(Value::as_str)).is_none()
 }
 
-fn parse_submit_receipt(stdout: &str) -> Result<SubmitReceipt, String> {
-    let trimmed = stdout.trim();
-    let val: Value = serde_json::from_str(trimmed).or_else(|first_err| {
-        trimmed
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|l| l.starts_with('{') && l.ends_with('}'))
-            .ok_or(first_err)
-            .and_then(serde_json::from_str)
-    }).map_err(|e| format!("expected JSON submit receipt on stdout: {e}"))?;
-    let submitted_cl = val
-        .get("submitted_cl")
-        .and_then(parse_positive_cl_value)
-        .ok_or_else(|| "submit receipt missing positive `submitted_cl`".to_string())?;
-    let already_submitted =
-        val.get("already_submitted").and_then(Value::as_bool).unwrap_or(false);
-    let summary = val
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("submitted {submitted_cl}"));
-    Ok(SubmitReceipt { submitted_cl, already_submitted, summary })
+fn is_clean_shutdown_signal_exit(exit: &crate::spawn::RecordedExit) -> bool {
+    !exit.clean
+        && !exit.stopped_by_parent
+        && (matches!(exit.exit_code, Some(129 | 130 | 143))
+            || (exit.exit_code.is_none()
+                && matches!(exit.summary.as_str(), "signal=1" | "signal=2" | "signal=15")))
 }
 
-fn parse_dev_verified_cl(output: &str) -> Option<u64> {
-    let trimmed = output.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        for cand in [
-            val.get("dev_verified_cl"),
-            val.get("dev_verified_receipt").and_then(|r| r.get("build_cl")),
-            val.get("dev_verified").and_then(|r| r.get("build_cl")),
-            val.get("dev_verified").and_then(|r| r.get("cl")),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Some(cl) = parse_positive_cl_value(cand) {
-                return Some(cl);
-            }
-        }
-    }
-    for marker in ["dev_verified=[cl=", "dev_verified="] {
-        if let Some(idx) = trimmed.rfind(marker) {
-            let rest = &trimmed[idx + marker.len()..];
-            let token_end = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, ']' | ')' | ',' | ';'))
-                .unwrap_or(rest.len());
-            if let Some(cl) = parse_positive_cl_str(&rest[..token_end]) {
-                return Some(cl);
-            }
-        }
-    }
-    None
-}
-
-fn set_or_remove_env(cmd: &mut tokio::process::Command, key: &str, val: Option<&str>) {
-    match val.filter(|s| !s.is_empty()) {
-        Some(v) => {
-            cmd.env(key, v);
-        }
-        None => {
-            cmd.env_remove(key);
-        }
-    }
-}
-
-async fn run_gate_cmd(
-    argv: &[String],
-    task: &Node,
-    stage: &str,
-    timeout_secs: u64,
-) -> Result<String, GateError> {
-    let Some((prog, args)) = argv.split_first() else {
-        return Err(GateError::Fatal(format!("{stage} command cannot be empty")));
-    };
-    let task_json = serde_json::to_vec(task).unwrap_or_else(|_| b"{}".to_vec());
-    let title = task.body.get("title").and_then(Value::as_str).unwrap_or("");
-    let status = status_of(&task.tags, &task.body).unwrap_or_default();
-    let pending_cl = task_pending_cl(&task.body);
-    let submitted_cl = task_submitted_cl(&task.body).map(|c| c.to_string());
-    let workspace_id = opt_trimmed_str(task.body.get("workspace_id").and_then(Value::as_str));
-    let workspace_path = opt_trimmed_str(task.body.get("workspace_path").and_then(Value::as_str));
-    let fast_track_snapshot = match FastTrackReceipt::from_task_body(&task.body) {
-        Ok(Some(receipt)) => Some(receipt.snapshot_hash),
-        Ok(None) => None,
-        Err(e) => {
-            return Err(GateError::Fatal(format!(
-                "{stage} refused malformed body.{BODY_FAST_TRACK_APPROVAL}: {e}"
-            )));
-        }
-    };
-    let mut cmd = tokio::process::Command::new(prog);
-    cmd.args(args)
-        .env("IMP_TASK_ID", &task.id)
-        .env("IMP_TASK_TITLE", title)
-        .env("IMP_TASK_STATUS", status)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    set_or_remove_env(&mut cmd, "IMP_PENDING_CL", pending_cl.as_deref());
-    set_or_remove_env(&mut cmd, "IMP_SUBMITTED_CL", submitted_cl.as_deref());
-    set_or_remove_env(&mut cmd, "IMP_WORKSPACE_ID", workspace_id);
-    set_or_remove_env(&mut cmd, "IMP_WORKSPACE_PATH", workspace_path);
-    set_or_remove_env(&mut cmd, ENV_FAST_TRACK_SNAPSHOT_HASH, fast_track_snapshot.as_deref());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| GateError::Fatal(format!("{stage} failed to execute '{prog}': {e}")))?;
-    let mut stdin = child.stdin.take();
-    let dur = Duration::from_secs(timeout_secs.max(1));
-    let output = tokio::time::timeout(dur, async {
-        let write_fut = async {
-            if let Some(mut s) = stdin.take() {
-                let _ = s.write_all(&task_json).await;
-                let _ = s.shutdown().await;
-            }
-        };
-        let (_, res) = tokio::join!(write_fut, child.wait_with_output());
-        res
-    })
-    .await
-    .map_err(|_| GateError::TempFail(format!("{stage} timed out after {}s", dur.as_secs())))?
-    .map_err(|e| GateError::Fatal(format!("{stage} failed waiting for '{prog}': {e}")))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !output.status.success() {
-        let detail = if stderr.is_empty() { stdout } else { stderr };
-        if output.status.code() == Some(GATE_TEMPFAIL_EXIT_CODE) {
-            return Err(GateError::TempFail(format!(
-                "{stage} deferred (exit {GATE_TEMPFAIL_EXIT_CODE}): {detail}"
-            )));
-        }
-        return Err(GateError::Fatal(format!(
-            "{stage} exited with {:?}: {detail}",
-            output.status.code(),
-        )));
-    }
-    Ok(if stdout.is_empty() { format!("{stage} ok") } else { stdout })
+fn prev_slot_run_interrupted(runs: &[RoleRunReceipt], slot: &RoleSlotState) -> bool {
+    let seat = slot.seat.max(1);
+    runs.iter()
+        .rev()
+        .find(|r| r.role == slot.role && r.seat.max(1) == seat && r.outcome != RunOutcome::Running)
+        .is_some_and(|r| r.outcome == RunOutcome::Interrupted)
 }
 
 fn stage_cleanup_timeout(cfg: &TaskDispatchConfig) -> Duration {
@@ -890,89 +915,6 @@ async fn run_stage_cleanup_cmd(argv: &[String], task_id: &str, timeout: Duration
                 "[task_dispatch] stage_cleanup_cmd failed to run '{prog}' for '{task_id}' (ignored): {err}"
             );
         }
-    }
-}
-
-#[async_trait]
-impl CanaryPromotionGate for CmdCanaryPromotionGate {
-    async fn submit(&self, task: &Node) -> Result<Option<SubmitReceipt>, GateError> {
-        let Some(cmd) = self.submit_cmd.as_ref() else {
-            return Ok(None);
-        };
-        if let Some(submitted_cl) = task_submitted_cl(&task.body) {
-            return Ok(Some(SubmitReceipt {
-                submitted_cl,
-                already_submitted: true,
-                summary: format!("reusing verified submitted_cl {submitted_cl}"),
-            }));
-        }
-        if task_pending_cl(&task.body).is_none() {
-            return Err(GateError::SubmitFailed(format!(
-                "missing pending_cl on approved task '{}' (set pending_cl via task_update, or resolution=\"{RESOLUTION_ALREADY_SHIPPED}\" if verified 0-diff)",
-                task.id
-            )));
-        }
-        let timeout_secs =
-            if self.timeout_secs == 0 { DEFAULT_GATE_CMD_TIMEOUT_SECS } else { self.timeout_secs };
-        let out = match run_gate_cmd(cmd, task, "submit", timeout_secs).await {
-            Ok(out) => out,
-            Err(GateError::TempFail(msg)) => return Err(GateError::TempFail(msg)),
-            Err(GateError::Fatal(msg) | GateError::SubmitFailed(msg)) => {
-                return Err(GateError::SubmitFailed(msg));
-            }
-        };
-        parse_submit_receipt(&out)
-            .map(Some)
-            .map_err(|e| GateError::SubmitFailed(format!("submit returned invalid receipt: {e}")))
-    }
-
-    async fn verify_and_promote(&self, task: &Node) -> Result<PromotionReceipt, GateError> {
-        let timeout_secs =
-            if self.timeout_secs == 0 { DEFAULT_GATE_CMD_TIMEOUT_SECS } else { self.timeout_secs };
-        let canary_executed = self.canary_verify_cmd.is_some();
-        let canary_summary = match self.canary_verify_cmd.as_ref() {
-            Some(cmd) => run_gate_cmd(cmd, task, "canary_verify", timeout_secs).await?,
-            None => "canary check skipped (no canary_verify_cmd configured)".into(),
-        };
-        let promote_executed = self.lkg_promote_cmd.is_some();
-        let promote_summary = match self.lkg_promote_cmd.as_ref() {
-            Some(cmd) => match run_gate_cmd(cmd, task, "lkg_promote", timeout_secs).await {
-                Ok(out) => out,
-                Err(GateError::TempFail(msg)) => return Err(GateError::TempFail(msg)),
-                Err(GateError::Fatal(promote_err) | GateError::SubmitFailed(promote_err)) => {
-                    let rb_note = if let Some(rb) = self.rollback_cmd.as_ref() {
-                        match run_gate_cmd(rb, task, "lkg_rollback", timeout_secs).await {
-                            Ok(msg) => format!("; rollback ok: {msg}"),
-                            Err(rb_err) => format!("; rollback error: {rb_err}"),
-                        }
-                    } else {
-                        String::new()
-                    };
-                    return Err(GateError::Fatal(format!("{promote_err}{rb_note}")));
-                }
-            },
-            None => "lkg promotion skipped (no lkg_promote_cmd configured)".into(),
-        };
-        let submitted_cl = task_submitted_cl(&task.body);
-        let dev_verified_cl = if promote_executed {
-            parse_dev_verified_cl(&promote_summary)
-        } else {
-            parse_dev_verified_cl(&canary_summary)
-        };
-        Ok(PromotionReceipt {
-            canary_passed: canary_executed,
-            promoted: promote_executed,
-            rolled_back: false,
-            summary: format!("{canary_summary}; {promote_summary}"),
-            submitted_cl,
-            dev_verified_cl,
-            details: json!({
-                "canary": canary_summary,
-                "canary_executed": canary_executed,
-                "promote": promote_summary,
-                "promote_executed": promote_executed,
-            }),
-        })
     }
 }
 
@@ -1067,6 +1009,11 @@ pub struct DispatchLedger {
     pub circuit_open: bool,
     #[serde(default)]
     pub circuit_opened_by_external_pause: bool,
+    /// True while an explicit `STATE_TASK_DISPATCH_PAUSE` (`paused: true`) override is active,
+    /// including when layered over an already-open internal canary circuit breaker so unpausing
+    /// without `reset_circuit: true` preserves the underlying canary trip.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_pause_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1086,6 +1033,9 @@ pub struct DispatchLedger {
     /// Bookkeeping for non-task (`PoolScope::Thread`) role-pool scopes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub thread_scopes: BTreeMap<String, ScopeDispatchRecord>,
+    /// Bookkeeping for per-task PM (`PoolScope::Goal`) shepherd role-pool scopes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub goal_scopes: BTreeMap<String, ScopeDispatchRecord>,
     /// Most recent [`RoleRunReceipt`] per configured pool role (for fast snapshot reads).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub latest_runs: BTreeMap<String, RoleRunReceipt>,
@@ -1095,6 +1045,22 @@ pub struct DispatchLedger {
     /// Pending `role:<name>` wake triggers (`"<role>\n<scope_kind>\n<scope_id>" -> seq`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_role_wakes: BTreeMap<String, u64>,
+}
+
+impl DispatchLedger {
+    /// True when an explicit external operator pause (`STATE_TASK_DISPATCH_PAUSE` with
+    /// `paused: true`) is active — a full hard stop across worker dispatch, reviewer dispatch,
+    /// submit, and canary/promote.
+    pub fn is_externally_paused(&self) -> bool {
+        self.external_pause_active || (self.circuit_open && self.circuit_opened_by_external_pause)
+    }
+
+    /// True when the global canary/promote circuit breaker is open without an active external
+    /// operator pause. Holds non-P0 worker dispatch and non-P0 canary/promote while keeping
+    /// reviews, approved submits, P0 worker dispatch, and a single bounded P0 probe active.
+    pub fn is_canary_circuit_open(&self) -> bool {
+        self.circuit_open && !self.is_externally_paused()
+    }
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -1133,6 +1099,7 @@ pub struct DispatchPlan {
     pub deferred_wip_cap: Vec<String>,
     pub deferred_blocked: Vec<String>,
     pub deferred_cooldown: Vec<String>,
+    pub quota_scale_caps: BTreeMap<String, EffectiveQuotaCap>,
 }
 
 /// Summary returned by [`TaskDispatcher::run_once`].
@@ -1175,6 +1142,8 @@ pub struct DispatchSweepReport {
     pub role_escalated: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_principals: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quota_scale_caps: BTreeMap<String, EffectiveQuotaCap>,
     pub global_circuit_open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_circuit_reason: Option<String>,
@@ -1415,6 +1384,58 @@ fn task_priority(body: &Value) -> i64 {
     body.get("priority").and_then(Value::as_i64).unwrap_or(2)
 }
 
+fn task_is_p0(node: &Node) -> bool {
+    match node.body.get("priority").and_then(Value::as_i64) {
+        Some(p) => p <= 0,
+        None => has_tag(&node.tags, "priority:0"),
+    }
+}
+
+fn task_effective_submitted_cl(node: &Node, ledger: &DispatchLedger) -> Option<u64> {
+    task_submitted_cl(&node.body)
+        .or_else(|| ledger.tasks.get(&node.id).and_then(|r| r.submitted_cl).filter(|&cl| cl > 0))
+}
+
+/// Whether `node` may execute a single bounded canary/promote probe while the global canary
+/// circuit breaker is open (P0 only, unparked, and no prior canary failure on the current change).
+fn task_can_probe_canary(
+    node: &Node,
+    ledger: &DispatchLedger,
+    cfg: &TaskDispatchConfig,
+) -> bool {
+    if !task_is_p0(node) || task_is_parked(node, ledger) {
+        return false;
+    }
+    let has_body_canary_err =
+        opt_trimmed_str(node.body.get("last_canary_error").and_then(Value::as_str)).is_some();
+    let Some(rec) = ledger.tasks.get(&node.id) else {
+        return !has_body_canary_err;
+    };
+    if task_effective_submitted_cl(node, ledger).is_some()
+        && task_pending_cl(&node.body).is_none()
+    {
+        rec.canary_failures == 0 && rec.canary_failures < cfg.max_canary_failures
+    } else {
+        rec.canary_failures == 0 && !has_body_canary_err
+    }
+}
+
+/// Whether an approved (or review-exempt `in_review`) task may auto-complete under the current
+/// circuit state (never while externally paused; while a legacy canary circuit is open, only P0
+/// probes and verified `already_shipped` tasks proceed).
+fn task_promotion_allowed(
+    node: &Node,
+    cfg: &TaskDispatchConfig,
+    ledger: &DispatchLedger,
+) -> bool {
+    if ledger.is_externally_paused() {
+        return false;
+    }
+    !ledger.is_canary_circuit_open()
+        || task_can_probe_canary(node, ledger, cfg)
+        || (task_submitted_cl(&node.body).is_none() && task_is_already_shipped(&node.body))
+}
+
 fn task_created_ms(node: &Node) -> i64 {
     node.body.get("created_ms").and_then(Value::as_i64).unwrap_or(node.updated_at)
 }
@@ -1436,7 +1457,7 @@ pub fn lock_node_id_for_task(task_id: &str) -> String {
     format!("lock-{}", sanitize_state_segment(task_id))
 }
 
-fn short_id_hash(raw: &str) -> u32 {
+pub(crate) fn short_id_hash(raw: &str) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for b in raw.as_bytes() {
         h ^= u32::from(*b);
@@ -1503,25 +1524,157 @@ fn is_workspace_already_exists_err(err: &str, candidate_name: &str) -> bool {
         || (!cand.is_empty() && (low.contains(&cand) || low.contains(&cand.replace('.', "_"))))
 }
 
+/// Returns `true` when `node` is intentionally parked by an operator `Stop` action
+/// (`parked_stage == "stopped"` while carrying `parked` or `status:blocked`, and not terminal or
+/// already handed off).
+pub fn is_task_user_stopped(node: &Node) -> bool {
+    if node.deleted {
+        return false;
+    }
+    let stage_stopped = node
+        .body
+        .get("parked_stage")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case(PARKED_STAGE_STOPPED));
+    if !stage_stopped {
+        return false;
+    }
+    let st = status_of(&node.tags, &node.body);
+    if st.as_deref().is_some_and(|s| is_task_hard_terminal(s) || is_task_handed_off(s)) {
+        return false;
+    }
+    has_tag(&node.tags, TAG_PARKED) || st.as_deref() == Some("blocked")
+}
+
 fn task_is_parked(node: &Node, ledger: &DispatchLedger) -> bool {
     has_tag(&node.tags, TAG_PARKED)
         || has_tag(&node.tags, TAG_CIRCUIT_OPEN)
         || ledger.tasks.get(&node.id).is_some_and(|r| r.parked)
 }
 
-fn has_incomplete_deps(task_id: &str, edges: &[Edge], node_map: &HashMap<&str, &Node>) -> bool {
-    edges.iter().any(|e| {
-        let Some((dep, prereq)) = dependency_pair(&e.src, &e.dst, &e.kind) else {
-            return false;
+fn container_task_ids<'a>(edges: &'a [Edge], node_map: &HashMap<&str, &Node>) -> HashSet<&'a str> {
+    let mut parents = HashSet::new();
+    for e in edges {
+        let kind = e.kind.trim();
+        if kind != EDGE_KIND_SUBTASK_OF && kind != EDGE_KIND_STEP_OF {
+            continue;
+        }
+        let Some(dst_id) = e.dst.trim().strip_prefix("node:").map(str::trim) else {
+            continue;
         };
-        if dep != task_id {
-            return false;
+        if dst_id.is_empty() {
+            continue;
         }
-        match node_map.get(prereq.as_str()).copied() {
-            Some(node) => !is_node_resolved_default(node),
-            None => true,
+        let src_id = e.src.trim();
+        if node_map
+            .get(src_id)
+            .is_some_and(|child| !child.deleted && !has_tag(&child.tags, "superseded"))
+        {
+            parents.insert(dst_id);
         }
-    })
+    }
+    parents
+}
+
+fn is_personal_or_cos_task(node: &Node) -> bool {
+    const PERSONAL_TAGS: &[&str] = &[
+        "personal",
+        "cos",
+        "scope:personal",
+        "scope:cos",
+        "channel:cos",
+        "agent:cos",
+        "exec:personal",
+        "exec:cos",
+    ];
+    if PERSONAL_TAGS.iter().any(|t| has_tag(&node.tags, t)) {
+        return true;
+    }
+    if node.body.get("personal").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    for key in ["scope", "channel", "exec"] {
+        if let Some(val) = node.body.get(key).and_then(Value::as_str) {
+            let low = val.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "personal" | "cos") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_needs_decision_status(node: &Node, status: &str) -> bool {
+    status == TAG_NEEDS_DECISION || has_tag(&node.tags, TAG_NEEDS_DECISION)
+}
+
+fn task_is_dispatch_eligible(
+    node: &Node,
+    cfg: &TaskDispatchConfig,
+    container_ids: &HashSet<&str>,
+    status: &str,
+) -> bool {
+    if container_ids.contains(node.id.as_str()) {
+        return false;
+    }
+    if has_tag(&node.tags, TAG_MANUAL) || is_needs_decision_status(node, status) {
+        return false;
+    }
+    if is_personal_or_cos_task(node) && !cfg.dispatch.has_positive_filter() {
+        return false;
+    }
+    cfg.dispatch.matches_node(node)
+}
+
+fn is_prereq_resolved_for_dispatch(node: &Node) -> bool {
+    if node.deleted {
+        return false;
+    }
+    if has_tag(&node.tags, TAG_TASK) {
+        return status_of(&node.tags, &node.body)
+            .is_some_and(|s| s.eq_ignore_ascii_case("done"));
+    }
+    is_node_resolved_default(node)
+}
+
+fn has_incomplete_deps(task_id: &str, edges: &[Edge], node_map: &HashMap<&str, &Node>) -> bool {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut frontier: Vec<(&str, usize)> = vec![(task_id, 0)];
+    while let Some((cur_id, depth)) = frontier.pop() {
+        if !visited.insert(cur_id) {
+            continue;
+        }
+        let direct_blocked = edges.iter().any(|e| {
+            let Some((dep, prereq)) = dependency_pair(&e.src, &e.dst, &e.kind) else {
+                return false;
+            };
+            if dep != cur_id {
+                return false;
+            }
+            match node_map.get(prereq.as_str()).copied() {
+                Some(node) => !is_prereq_resolved_for_dispatch(node),
+                None => true,
+            }
+        });
+        if direct_blocked {
+            return true;
+        }
+        if depth < MAX_TASK_DEPTH {
+            for e in edges {
+                let kind = e.kind.trim();
+                if (kind == EDGE_KIND_SUBTASK_OF || kind == EDGE_KIND_STEP_OF)
+                    && e.src.trim() == cur_id
+                {
+                    if let Some(parent) = e.dst.trim().strip_prefix("node:").map(str::trim) {
+                        if !parent.is_empty() && node_map.contains_key(parent) {
+                            frontier.push((parent, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_active_lock_task(node: &Node) -> bool {
@@ -1729,9 +1882,56 @@ pub(crate) fn split_state_node_key(id: &str) -> Option<&str> {
 }
 
 fn is_quota_state_node(id: &str) -> bool {
-    split_state_node_key(id).is_some_and(|k| {
-        k.starts_with(STATE_QUOTA_MARK_PREFIX) || k.starts_with(STATE_QUOTA_CLEARED_PREFIX)
-    })
+    id == STATE_SPARE_QUOTA_SCALE_NODE_ID
+        || split_state_node_key(id).is_some_and(|k| {
+            k.starts_with(STATE_QUOTA_MARK_PREFIX) || k.starts_with(STATE_QUOTA_CLEARED_PREFIX)
+        })
+}
+
+fn pool_effective_quota_cap(
+    scale: Option<&QuotaScaleState>,
+    pool: &ResolvedRolePool,
+    model: Option<&str>,
+    node: Option<&Node>,
+) -> EffectiveQuotaCap {
+    let admission = if is_interactive_role_name(&pool.role) {
+        QuotaAdmissionClass::Interactive
+    } else {
+        node.map_or(QuotaAdmissionClass::Background, classify_scope_node_admission)
+    };
+    if pool.is_custom_cmd() && !pool.has_explicit_model() {
+        return EffectiveQuotaCap::unscaled(pool.max_concurrent, admission);
+    }
+    let Some(st) = scale else {
+        return EffectiveQuotaCap::unscaled(pool.max_concurrent, admission);
+    };
+    let query = quota_scale_query_for_node(model, node);
+    st.effective_cap(pool.max_concurrent, &query, admission)
+}
+
+fn record_pool_quota_scale_cap(
+    out: &mut BTreeMap<String, EffectiveQuotaCap>,
+    scale: &QuotaScaleState,
+    pool: &ResolvedRolePool,
+    cfg: &TaskDispatchConfig,
+) {
+    if pool.is_custom_cmd() && !pool.has_explicit_model() {
+        return;
+    }
+    let base_class = if is_interactive_role_name(&pool.role) {
+        QuotaAdmissionClass::Interactive
+    } else {
+        QuotaAdmissionClass::Background
+    };
+    let model = pool.effective_model(cfg);
+    let eff = scale.effective_cap(
+        pool.max_concurrent,
+        &QuotaScaleQuery::for_model(model.as_deref()),
+        base_class,
+    );
+    if eff.is_scaled() {
+        out.insert(pool.role.clone(), eff);
+    }
 }
 
 /// Collects lowercased model IDs with an active (unexpired, uncleared) shared `quota.mark.*`
@@ -1977,12 +2177,14 @@ pub fn plan_dispatch_cycle(
         .and_then(|ws| ws.source_cwd.as_deref())
         .filter(|p| p.is_dir());
     let scope_layers = scope_repo_root.map(discover_stack_layer_dirs).unwrap_or_default();
+    let container_ids = container_task_ids(edges, &node_map);
     let mut todo_candidates: Vec<&Node> = Vec::new();
     let mut promo_candidates: Vec<&Node> = Vec::new();
     let mut claim_active_by_role: BTreeMap<String, usize> = BTreeMap::new();
 
     for node in nodes.iter().filter(|n| !n.deleted && has_tag(&n.tags, TAG_TASK)) {
         let st = status_of(&node.tags, &node.body).unwrap_or_else(|| "todo".into());
+        let eligible = task_is_dispatch_eligible(node, cfg, &container_ids, &st);
         let retry_ready = ledger
             .tasks
             .get(&node.id)
@@ -1994,12 +2196,15 @@ pub fn plan_dispatch_cycle(
                     && (task_needs_redispatch(&node.body)
                         || is_pending_claim_resume(&node.id, running_workers, ledger))
                 {
-                    if !has_tag(&node.tags, TAG_MANUAL)
+                    if eligible
                         && !task_is_parked(node, ledger)
                         && retry_ready
                     {
                         todo_candidates.push(node);
                     }
+                    continue;
+                }
+                if !eligible {
                     continue;
                 }
                 plan.active_in_flight += 1;
@@ -2028,27 +2233,34 @@ pub fn plan_dispatch_cycle(
                         }
                     }
                 }
-                if !cfg.require_review_approval
+                if cfg.auto_promote_approved
+                    && !cfg.require_review_approval
                     && st == "in_review"
                     && !task_is_parked(node, ledger)
-                    && !ledger.circuit_open
+                    && task_promotion_allowed(node, cfg, ledger)
                     && retry_ready
                 {
                     promo_candidates.push(node);
                 }
             }
             "approved" => {
+                if !eligible {
+                    continue;
+                }
                 let target = if isolated { &mut soft_scopes } else { &mut exclusive_scopes };
                 for s in extract_task_file_scopes_with_layers(node, scope_repo_root, &scope_layers) {
                     push_scope(target, &s);
                 }
-                if !task_is_parked(node, ledger) && !ledger.circuit_open && retry_ready {
+                if cfg.auto_promote_approved
+                    && !task_is_parked(node, ledger)
+                    && task_promotion_allowed(node, cfg, ledger)
+                    && retry_ready
+                {
                     promo_candidates.push(node);
                 }
             }
             "todo" => {
-                if !has_tag(&node.tags, TAG_MANUAL) && !task_is_parked(node, ledger) && retry_ready
-                {
+                if eligible && !task_is_parked(node, ledger) && retry_ready {
                     todo_candidates.push(node);
                 }
             }
@@ -2065,12 +2277,49 @@ pub fn plan_dispatch_cycle(
     });
     plan.promotions = promo_candidates.into_iter().cloned().collect();
 
-    if ledger.circuit_open {
+    if ledger.is_externally_paused() {
         return plan;
     }
+    if ledger.is_canary_circuit_open() {
+        todo_candidates.retain(|n| task_is_p0(n));
+    }
 
+    let quota_scale = if cfg.quota_scale_disabled {
+        None
+    } else {
+        quota_scale_state_from_nodes(nodes)
+    };
+    if let Some(ref scale) = quota_scale {
+        for pool in pools.values() {
+            if pool.lifecycle.is_ephemeral() && pool.binding == PoolBinding::TaskClaim {
+                record_pool_quota_scale_cap(&mut plan.quota_scale_caps, scale, pool, cfg);
+            }
+        }
+    }
+
+    let scale_active = !plan.quota_scale_caps.is_empty()
+        || quota_scale.as_ref().is_some_and(|scale| {
+            todo_candidates.iter().any(|cand| {
+                select_claim_pool(cand, &pools, &default_role).is_some_and(|pool| {
+                    let model = pool.resolve_model_for_node(cand, cfg);
+                    pool_effective_quota_cap(Some(scale), pool, model.as_deref(), Some(cand))
+                        .is_scaled()
+                })
+            })
+        });
     todo_candidates.sort_by(|a, b| {
-        (task_priority(&a.body), task_created_ms(a), a.id.as_str()).cmp(&(
+        let adm_a = if scale_active {
+            classify_admission_class(&a.tags, &a.body)
+        } else {
+            QuotaAdmissionClass::Background
+        };
+        let adm_b = if scale_active {
+            classify_admission_class(&b.tags, &b.body)
+        } else {
+            QuotaAdmissionClass::Background
+        };
+        (adm_a, task_priority(&a.body), task_created_ms(a), a.id.as_str()).cmp(&(
+            adm_b,
             task_priority(&b.body),
             task_created_ms(b),
             b.id.as_str(),
@@ -2078,25 +2327,33 @@ pub fn plan_dispatch_cycle(
     });
 
     let cooled_models = active_model_cooldowns(nodes, now_ms);
+    let pool_ctrl = role_pool_control_from_nodes(nodes);
     let mut soft_overlap_candidates: Vec<(&Node, &ResolvedRolePool, Vec<String>, Option<String>)> =
         Vec::new();
     let mut planned_by_role: BTreeMap<String, usize> = BTreeMap::new();
     let at_claim_cap = |pool: &ResolvedRolePool,
+                        cand: &Node,
+                        model: Option<&str>,
                         total_planned: usize,
                         planned_map: &BTreeMap<String, usize>| {
-        if claim_pool_count <= 1 {
-            plan.active_in_flight + total_planned >= pool.max_concurrent
+        let eff = pool_effective_quota_cap(quota_scale.as_ref(), pool, model, Some(cand));
+        let occupied = if claim_pool_count <= 1 {
+            plan.active_in_flight + total_planned
         } else {
             let active = claim_active_by_role.get(&pool.role).copied().unwrap_or(0);
             let planned = planned_map.get(&pool.role).copied().unwrap_or(0);
-            active + planned >= pool.max_concurrent
-        }
+            active + planned
+        };
+        (occupied >= eff.effective_cap, eff)
     };
 
     for cand in todo_candidates {
         let Some(claim_pool) = select_claim_pool(cand, &pools, &default_role) else {
             continue;
         };
+        if pool_ctrl.blocks_pool(claim_pool) {
+            continue;
+        }
         if has_incomplete_deps(&cand.id, edges, &node_map) {
             plan.deferred_blocked.push(cand.id.clone());
             continue;
@@ -2115,7 +2372,17 @@ pub fn plan_dispatch_cycle(
             soft_overlap_candidates.push((cand, claim_pool, scopes, model));
             continue;
         }
-        if at_claim_cap(claim_pool, plan.dispatches.len(), &planned_by_role) {
+        let (capped, eff) = at_claim_cap(
+            claim_pool,
+            cand,
+            model.as_deref(),
+            plan.dispatches.len(),
+            &planned_by_role,
+        );
+        if eff.is_scaled() {
+            plan.quota_scale_caps.entry(claim_pool.role.clone()).or_insert(eff);
+        }
+        if capped {
             plan.deferred_wip_cap.push(cand.id.clone());
             continue;
         }
@@ -2128,7 +2395,17 @@ pub fn plan_dispatch_cycle(
     }
 
     for (cand, claim_pool, scopes, model) in soft_overlap_candidates {
-        if at_claim_cap(claim_pool, plan.dispatches.len(), &planned_by_role) {
+        let (capped, eff) = at_claim_cap(
+            claim_pool,
+            cand,
+            model.as_deref(),
+            plan.dispatches.len(),
+            &planned_by_role,
+        );
+        if eff.is_scaled() {
+            plan.quota_scale_caps.entry(claim_pool.role.clone()).or_insert(eff);
+        }
+        if capped {
             plan.deferred_lock_conflicts.push(cand.id.clone());
             continue;
         }
@@ -2250,65 +2527,6 @@ fn format_worker_prompt(
     )
 }
 
-fn format_shell_arg(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'=')
-        })
-    {
-        arg.to_string()
-    } else {
-        format!("'{}'", arg.replace('\'', "'\\''"))
-    }
-}
-
-fn format_canary_retry_instruction(
-    cfg: &TaskDispatchConfig,
-    dispatcher_principal: &str,
-    task_id: &str,
-    submitted_cl: u64,
-    global_circuit_open: bool,
-) -> String {
-    let env_prefix =
-        format!("IMP_TASK_ID={} IMP_SUBMITTED_CL={submitted_cl}", format_shell_arg(task_id));
-    let mut gate_cmds = Vec::new();
-    for cmd_opt in [cfg.canary_verify_cmd.as_deref(), cfg.lkg_promote_cmd.as_deref()] {
-        if let Some(cmd) = cmd_opt.filter(|c| !c.is_empty()) {
-            let joined = cmd.iter().map(|a| format_shell_arg(a)).collect::<Vec<_>>().join(" ");
-            gate_cmds.push(format!("{env_prefix} {joined}"));
-        }
-    }
-    let pause_sid = format_state_node_id(dispatcher_principal, STATE_TASK_DISPATCH_PAUSE)
-        .unwrap_or_else(|_| format!("state:{dispatcher_principal}:{STATE_TASK_DISPATCH_PAUSE}"));
-    let state_sid = format_state_node_id(dispatcher_principal, STATE_TASK_DISPATCH_STATE)
-        .unwrap_or_else(|_| format!("state:{dispatcher_principal}:{STATE_TASK_DISPATCH_STATE}"));
-    let gate_step = if gate_cmds.is_empty() {
-        String::new()
-    } else {
-        format!(" Re-run the gate directly with `{}`.", gate_cmds.join(" && "))
-    };
-    let upgrade_hint = if cfg.auto_clear_circuit_on_upgrade && global_circuit_open {
-        " (or deploy a newer supervisor build / bump `promotion_rev` to auto-clear)"
-    } else {
-        ""
-    };
-    format!(
-        "After fixing the gate, do NOT re-submit (submitted_cl={submitted_cl} is already landed).{gate_step} \
-         To retry via TaskDispatcher, set `tasks.{task_id}.parked=false` and `tasks.{task_id}.canary_failures=0` in `{state_sid}`, \
-         remove `{TAG_PARKED}`/`{TAG_CIRCUIT_OPEN}` tags and restore `status:approved` on `{task_id}` (preserving `submitted_cl={submitted_cl}`), \
-         and write `{{\"paused\": false, \"reset_circuit\": true}}` to `{pause_sid}`{upgrade_hint}."
-    )
-}
-
-struct FailureAccounting {
-    consecutive_failures: u32,
-    canary_failures: u32,
-    post_submit_cl: Option<u64>,
-    trip_circuit: bool,
-    trip_global: bool,
-    global_failures: u32,
-}
-
 /// Canonical Store state node IDs checked for an external pause override (`{"paused": true}`)
 /// or one-shot internal circuit reset (`{"paused": false, "reset_circuit": true}`).
 pub fn external_pause_state_ids(dispatcher_principal: &str) -> Vec<String> {
@@ -2324,16 +2542,27 @@ pub fn external_pause_state_ids(dispatcher_principal: &str) -> Vec<String> {
 }
 
 fn is_relevant_dispatch_event(ev: &StoreEvent) -> bool {
+    let bare_target = ev.target.strip_prefix("node:").unwrap_or(&ev.target);
     if ev.kind == EVENT_TASK_DISPATCH_PAUSE
         || ev.kind == EVENT_TASK_DISPATCH_RESUME
+        || ev.kind == EVENT_TRACE_QUOTA_SCALE_CHANGED
+        || ev.kind == EVENT_ROLE_POOL_STOPPED
+        || ev.kind == EVENT_ROLE_POOL_RESUMED
+        || ev.kind == "config.updated"
         || ev.target.ends_with(STATE_TASK_DISPATCH_PAUSE)
+        || bare_target == STATE_SPARE_QUOTA_SCALE_NODE_ID
+        || bare_target == STATE_ROLE_POOL_STOPPED_NODE_ID
     {
         return true;
     }
     if ev.target.starts_with("state:")
         || ev.target.starts_with("node:state:")
         || ev.target.ends_with(STATE_TASK_DISPATCH_STATE)
-        || ev.target.strip_prefix("node:").unwrap_or(&ev.target) == crate::edges::TASK_SEQ_NODE_ID
+        || matches!(
+            ev.target.strip_prefix("node:").unwrap_or(&ev.target),
+            crate::goal_sync_tasks::TASKS_SEQ_NODE_ID
+                | crate::goal_sync_tasks::TASKS_DAG_EPOCH_NODE_ID
+        )
     {
         return false;
     }
@@ -2414,6 +2643,7 @@ type PoolModelEntry = (Option<String>, Option<String>, BTreeMap<String, String>)
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DispatchModelConfig {
+    enabled: bool,
     default_worker_model: Option<String>,
     model_by_tag: BTreeMap<String, String>,
     role_worker_model: Option<String>,
@@ -2421,6 +2651,7 @@ struct DispatchModelConfig {
     models_default_model: Option<String>,
     pool_models: BTreeMap<String, PoolModelEntry>,
     review_fast_track: ReviewFastTrackConfig,
+    quota_scale_disabled: bool,
 }
 
 impl DispatchModelConfig {
@@ -2436,6 +2667,7 @@ impl DispatchModelConfig {
             })
             .collect();
         Self {
+            enabled: cfg.enabled,
             default_worker_model: cfg.default_worker_model.clone(),
             model_by_tag: cfg.model_by_tag.clone(),
             role_worker_model: cfg.role_worker_model.clone(),
@@ -2443,16 +2675,24 @@ impl DispatchModelConfig {
             models_default_model: cfg.models_default_model.clone(),
             pool_models,
             review_fast_track: cfg.review_fast_track.clone(),
+            quota_scale_disabled: cfg.quota_scale_disabled,
         }
     }
 
-    fn apply_to(&self, cfg: &mut TaskDispatchConfig) {
+    fn apply_to(&self, cfg: &mut TaskDispatchConfig, removed_pools: &BTreeSet<String>, disk_disabled: bool) {
+        if disk_disabled {
+            cfg.enabled = false;
+        }
         cfg.default_worker_model = self.default_worker_model.clone();
         cfg.model_by_tag = self.model_by_tag.clone();
         cfg.role_worker_model = self.role_worker_model.clone();
         cfg.swarm_model = self.swarm_model.clone();
         cfg.models_default_model = self.models_default_model.clone();
         cfg.review_fast_track = self.review_fast_track.clone();
+        cfg.quota_scale_disabled = self.quota_scale_disabled;
+        if !removed_pools.is_empty() {
+            cfg.pools.retain(|role, _| !removed_pools.contains(&role.to_ascii_lowercase()));
+        }
         for (role, pool) in &mut cfg.pools {
             if let Some((m, rm, by_tag)) = self.pool_models.get(&role.to_ascii_lowercase()) {
                 pool.model = m.clone();
@@ -2466,7 +2706,10 @@ impl DispatchModelConfig {
 struct ModelReloadState {
     models: DispatchModelConfig,
     last_seen_bytes: Option<Vec<u8>>,
+    last_valid_bytes: Option<Vec<u8>>,
     last_error: Option<String>,
+    removed_pools: BTreeSet<String>,
+    disk_disabled: bool,
 }
 
 impl ModelReloadState {
@@ -2481,6 +2724,8 @@ impl ModelReloadState {
     }
 }
 
+type FastTrackIneligibleCache = Arc<std::sync::Mutex<HashMap<String, (u64, String, usize, usize)>>>;
+
 /// Host-side watcher & bounded dispatcher for Store `task` nodes.
 #[derive(Clone)]
 pub struct TaskDispatcher {
@@ -2489,15 +2734,16 @@ pub struct TaskDispatcher {
     cfg: TaskDispatchConfig,
     config_path: Option<PathBuf>,
     model_reload: Arc<std::sync::Mutex<ModelReloadState>>,
-    gate: Arc<dyn CanaryPromotionGate>,
     diff_provider: OptionalDiffProvider,
-    fast_track_ineligible: Arc<std::sync::Mutex<HashMap<String, (u64, String)>>>,
+    fast_track_ineligible: FastTrackIneligibleCache,
     boot_token: String,
     effective_promotion_rev: Option<String>,
     ledger_lock: Arc<std::sync::Mutex<()>>,
-    in_flight_promotions: Arc<std::sync::Mutex<HashSet<String>>>,
     gc_cooldown_until: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    last_gc_at_ms: Arc<std::sync::Mutex<Option<i64>>>,
+    bg_gc_in_flight: Arc<std::sync::atomic::AtomicBool>,
     bg_wake: Arc<tokio::sync::Notify>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn current_exe_upgrade_fingerprint() -> Option<String> {
@@ -2516,7 +2762,6 @@ fn current_exe_upgrade_fingerprint() -> Option<String> {
 enum FailureKind {
     Dispatch,
     Submit,
-    Canary,
 }
 
 impl FailureKind {
@@ -2524,16 +2769,20 @@ impl FailureKind {
         match self {
             Self::Dispatch => "dispatch",
             Self::Submit => "submit",
-            Self::Canary => "canary",
         }
     }
 }
 
-enum PromotionOutcome {
-    AlreadyShipped,
-    Promoted(PromotionReceipt),
-    FastTrackInvalidated(String),
-    Failed(GateError),
+fn clear_held_canary_backoffs(ledger: &mut DispatchLedger) {
+    for rec in ledger.tasks.values_mut() {
+        if !rec.parked
+            && ((rec.submitted_cl.is_some() && rec.pending_cl.is_none())
+                || rec.canary_failures > 0
+                || (rec.consecutive_failures == 0 && rec.last_error.is_none()))
+        {
+            rec.next_retry_at_ms = None;
+        }
+    }
 }
 
 struct TaskFailure<'a> {
@@ -2557,14 +2806,6 @@ fn preserve_node_owner(node: &Node, fallback: &Caller) -> String {
 
 type GraphSnapshot = (Vec<Node>, Vec<Edge>, LockIndex, HashSet<String>);
 
-struct PromotionCtx<'a> {
-    caller: &'a Caller,
-    ledger: &'a mut DispatchLedger,
-    saved_snapshot: &'a mut Option<DispatchLedger>,
-    now_ms: i64,
-    report: &'a mut DispatchSweepReport,
-}
-
 struct ReconcileCtx<'a> {
     caller: &'a Caller,
     cfg: &'a TaskDispatchConfig,
@@ -2575,11 +2816,11 @@ struct ReconcileCtx<'a> {
     now_ms: i64,
     report: &'a mut DispatchSweepReport,
     released_resume_locks: &'a mut Vec<String>,
-    cancelled_stops: &'a mut Vec<(String, Option<u32>, Option<String>)>,
+    cancelled_stops: &'a mut Vec<(String, Option<u32>, Option<String>, bool)>,
 }
 
 enum CheckpointDecision {
-    None,
+    None { rejected: bool },
     Resume { ckpt: Box<PauseCheckpoint>, next_streak: u32 },
     Exhausted(String),
 }
@@ -2592,6 +2833,19 @@ struct SlotFailureCtx<'a> {
     max_failures: u32,
     reason: &'a str,
     backoff_ms: Option<i64>,
+    now_ms: i64,
+}
+
+struct GoalRetireCtx<'a> {
+    caller: &'a Caller,
+    escalation_target: &'a str,
+    goal_id: &'a str,
+    goal_node: Option<&'a Node>,
+    cur_status: Option<&'a str>,
+    is_terminal: bool,
+    had_error: bool,
+    err_msg: Option<String>,
+    state_dir: Option<&'a Path>,
     now_ms: i64,
 }
 
@@ -2729,6 +2983,7 @@ fn parse_role_wake_key(key: &str) -> Option<(&str, PoolScope, &str)> {
     let scope_kind = match parts.next()? {
         "task" => PoolScope::Task,
         "thread" => PoolScope::Thread,
+        "goal" => PoolScope::Goal,
         _ => return None,
     };
     let scope_id = parts.next()?;
@@ -2748,9 +3003,10 @@ fn event_has_in_review_status(ev: &StoreEvent) -> bool {
     if !matches!(ev.kind.as_str(), "node.put" | "node.tags_added") {
         return false;
     }
+    let tag_key = if ev.kind == "node.tags_added" { "delta" } else { "tags" };
     if ev
         .payload
-        .get("tags")
+        .get(tag_key)
         .and_then(Value::as_array)
         .is_some_and(|tags| {
             tags.iter()
@@ -3030,14 +3286,21 @@ fn format_role_prompt(
             opt_trimmed_str(
                 n.body
                     .get("description")
+                    .or_else(|| n.body.get("summary"))
                     .or_else(|| n.body.get("text"))
                     .or_else(|| n.body.get("content"))
                     .and_then(Value::as_str),
             )
         })
         .unwrap_or("");
-    let thread_id = scope_node
-        .and_then(|n| opt_trimmed_str(n.body.get("thread_id").and_then(Value::as_str)));
+    let thread_id = scope_node.and_then(|n| {
+        opt_trimmed_str(
+            n.body
+                .get("thread_id")
+                .or_else(|| n.body.get("origin_thread_id"))
+                .and_then(Value::as_str),
+        )
+    });
     let pending_cl = scope_node.and_then(|n| task_pending_cl(&n.body));
     let ws_path = scope_node
         .and_then(|n| opt_trimmed_str(n.body.get("workspace_path").and_then(Value::as_str)));
@@ -3061,6 +3324,15 @@ fn format_role_prompt(
                         .into(),
                 );
             }
+        }
+        PoolBinding::GoalShepherd => {
+            let resume_note = if resumed { " (resumed session)" } else { "" };
+            lines.push(format!(
+                "Shepherd task `{scope_id}` as `{principal}` round {round}{resume_note}: {title}"
+            ));
+            lines.push(format!(
+                "Read task `{scope_id}` (`node_get`), its `subtask_of`/`step_of` subtasks (`edge_list`), and the originating thread (`store_conversation`). Own this task and reply directly to the human in-thread as `{principal}`; slice/delegate subtasks with `goal_id=\"{scope_id}\"`, troubleshoot stalls/blocks/errors without editing code or bypassing review/submit gates, and end your turn to sleep at zero tokens between Store wakes. Once all work completes, post a concise plain-English closeout on the originating thread FIRST, then mark it `shipped` (or `archived`) via `goal_upsert` so `TaskDispatcher` emits a compact completion receipt and retires `{principal}`."
+            ));
         }
         PoolBinding::Role | PoolBinding::TaskClaim => {
             let resume_note = if resumed { " (resumed session)" } else { "" };
@@ -3088,6 +3360,15 @@ fn format_role_prompt(
     lines.join("\n")
 }
 
+struct NonClaimDispatchCtx<'a> {
+    caller: &'a Caller,
+    cfg: &'a TaskDispatchConfig,
+    pools: &'a BTreeMap<String, ResolvedRolePool>,
+    nodes: &'a [Node],
+    edges: &'a [Edge],
+    now_ms: i64,
+}
+
 impl TaskDispatcher {
     pub fn new(
         store: Store,
@@ -3102,8 +3383,11 @@ impl TaskDispatcher {
             if let Some(cp) = config_path.as_ref().filter(|p| p.exists()) {
                 let root: Value = try_load_config(cp)?;
                 if cfg.role_worker_model.is_none() || cfg.swarm_model.is_none() {
-                    let (role_m, swarm_m) =
-                        resolve_role_and_swarm_models(&root, cp, Some(&cfg.default_worker_role))?;
+                    let (role_m, swarm_m) = crate::agent_types::resolve_agent_and_swarm_models(
+                        &root,
+                        cp,
+                        Some(&cfg.default_worker_role),
+                    )?;
                     if cfg.role_worker_model.is_none() {
                         cfg.role_worker_model = role_m;
                     }
@@ -3120,10 +3404,12 @@ impl TaskDispatcher {
         let last_seen_bytes = config_path.as_ref().and_then(|p| std::fs::read(p).ok());
         let model_reload = Arc::new(std::sync::Mutex::new(ModelReloadState {
             models: DispatchModelConfig::from_cfg(&cfg),
+            last_valid_bytes: last_seen_bytes.clone(),
             last_seen_bytes,
             last_error: None,
+            removed_pools: BTreeSet::new(),
+            disk_disabled: false,
         }));
-        let gate = Arc::new(CmdCanaryPromotionGate::from_config(&cfg));
         let boot_token = format!(
             "{}-{}-{}",
             std::process::id(),
@@ -3144,20 +3430,26 @@ impl TaskDispatcher {
             cfg,
             config_path,
             model_reload,
-            gate,
             diff_provider: OptionalDiffProvider::default(),
             fast_track_ineligible: Arc::new(std::sync::Mutex::new(HashMap::new())),
             boot_token,
             effective_promotion_rev,
             ledger_lock: Arc::new(std::sync::Mutex::new(())),
-            in_flight_promotions: Arc::new(std::sync::Mutex::new(HashSet::new())),
             gc_cooldown_until: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            last_gc_at_ms: Arc::new(std::sync::Mutex::new(None)),
+            bg_gc_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bg_wake: Arc::new(tokio::sync::Notify::new()),
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
-    pub fn with_canary_gate(mut self, gate: Arc<dyn CanaryPromotionGate>) -> Self {
-        self.gate = gate;
+    pub(super) fn with_shared_dispatch_sync(
+        mut self,
+        ledger_lock: Arc<std::sync::Mutex<()>>,
+        bg_wake: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.ledger_lock = ledger_lock;
+        self.bg_wake = bg_wake;
         self
     }
 
@@ -3174,8 +3466,11 @@ impl TaskDispatcher {
             let last_seen_bytes = config_path.as_ref().and_then(|p| std::fs::read(p).ok());
             {
                 let mut state = lock_or_recover(&self.model_reload);
+                state.last_valid_bytes = last_seen_bytes.clone();
                 state.last_seen_bytes = last_seen_bytes;
                 state.last_error = None;
+                state.removed_pools.clear();
+                state.disk_disabled = false;
             }
             self.config_path = config_path;
         }
@@ -3198,6 +3493,36 @@ impl TaskDispatcher {
                 Ok(bytes) => match TaskDispatchConfig::load_existing_config_path(cp) {
                     Ok(reloaded) => {
                         let next = DispatchModelConfig::from_cfg(&reloaded);
+                        if let Some(prev_cfg) = state
+                            .last_valid_bytes
+                            .as_deref()
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .and_then(|s| {
+                                let is_json = cp.extension().is_some_and(|e| e == "json" || e == "jsonc");
+                                if is_json {
+                                    serde_json::from_str::<Value>(s).ok()
+                                } else {
+                                    impromptu_core::config::parse_toml_str(s).ok()
+                                }
+                            })
+                            .and_then(|v| TaskDispatchConfig::from_config_root(&v, cp).ok())
+                        {
+                            for role in prev_cfg.pools.keys() {
+                                let low = role.to_ascii_lowercase();
+                                if !next.pool_models.contains_key(&low) {
+                                    state.removed_pools.insert(low);
+                                }
+                            }
+                            if prev_cfg.enabled && !next.enabled {
+                                state.disk_disabled = true;
+                            }
+                        }
+                        for role in next.pool_models.keys() {
+                            state.removed_pools.remove(role);
+                        }
+                        if next.enabled {
+                            state.disk_disabled = false;
+                        }
                         if next != state.models {
                             eprintln!(
                                 "[task_dispatch] hot-reloaded worker model config from {} (role_worker_model={:?}, default_worker_model={:?}, models.default={:?})",
@@ -3208,6 +3533,7 @@ impl TaskDispatcher {
                             );
                             state.models = next;
                         }
+                        state.last_valid_bytes = Some(bytes.clone());
                         state.last_seen_bytes = Some(bytes);
                         state.last_error = None;
                     }
@@ -3228,7 +3554,7 @@ impl TaskDispatcher {
                 }
             }
         }
-        state.models.apply_to(&mut eff);
+        state.models.apply_to(&mut eff, &state.removed_pools, state.disk_disabled);
         eff
     }
 
@@ -3237,12 +3563,11 @@ impl TaskDispatcher {
             .ok()
             .and_then(|aid| self.store.node_get(&aid).ok().flatten())
             .and_then(|node| {
-                let raw = node
-                    .body
-                    .get("meta")
-                    .and_then(|m| m.get("last_turn_error"))
-                    .and_then(|e| e.get("error").or(Some(e)))
-                    .and_then(Value::as_str)?;
+                let err_obj = node.body.get("meta").and_then(|m| m.get("last_turn_error"))?;
+                if err_obj.get("status").and_then(Value::as_str).map(str::trim) == Some("aborted") {
+                    return None;
+                }
+                let raw = err_obj.get("error").or(Some(err_obj)).and_then(Value::as_str)?;
                 let trimmed = opt_trimmed_str(Some(raw))?;
                 Some(truncate_preview_chars(trimmed, MAX_WORKER_EXIT_ERROR_CHARS).0)
             })
@@ -3395,31 +3720,11 @@ impl TaskDispatcher {
     }
 
     fn release_lock_node(&self, caller: &Caller, lock_id: &str) {
-        let mut ops = Vec::new();
-        let dst_str = format!("node:{lock_id}");
-        if let Ok(edges) = self.store.edge_list_kind(None, Some(&dst_str), Some(EDGE_KIND_CLAIMS)) {
-            for e in edges {
-                ops.push(CommitOp::DeleteEdge {
-                    actor: caller.principal.clone(),
-                    src: e.src,
-                    dst: Handle::Node(lock_id.to_string()),
-                    kind: Some(EDGE_KIND_CLAIMS.into()),
-                });
-            }
-        }
-        ops.push(CommitOp::DeleteEdge {
-            actor: caller.principal.clone(),
-            src: caller.principal.clone(),
-            dst: Handle::Node(lock_id.to_string()),
-            kind: Some(EDGE_KIND_CLAIMS.into()),
-        });
-        ops.push(CommitOp::DeleteNode { id: lock_id.to_string(), actor: caller.principal.clone() });
-        let _ = self.store.commit_as(caller, &[], &ops);
+        release_lock_node_in_store(&self.store, caller, lock_id);
     }
 
     fn release_task_lock(&self, caller: &Caller, task_id: &str) {
-        let lock_id = lock_node_id_for_task(task_id);
-        self.release_lock_node(caller, &lock_id);
+        release_task_lock_in_store(&self.store, caller, task_id);
     }
 
     fn rollback_deferred_claim(
@@ -3495,99 +3800,51 @@ impl TaskDispatcher {
             release_lock,
             best_effort_node_update,
         } = failure;
-        let is_canary_failure = kind == FailureKind::Canary;
         let is_submit_failure = kind == FailureKind::Submit;
         let fresh_before = self.store.node_get(task_id)?;
         let submit_worker_running = is_submit_failure
             && fresh_before
                 .as_ref()
                 .filter(|n| !n.deleted)
-                .and_then(|n| opt_trimmed_str(n.body.get("dispatched_worker").and_then(Value::as_str)))
+                .and_then(|n| {
+                    opt_trimmed_str(n.body.get("dispatched_worker").and_then(Value::as_str))
+                })
                 .is_some_and(|w| self.spawn.is_running(w));
         eprintln!("[task_dispatch] task '{task_id}' failure: {reason}");
-        let node_has_pending_cl = fresh_before
-            .as_ref()
-            .filter(|n| !n.deleted)
-            .is_some_and(|n| task_pending_cl(&n.body).is_some());
-        let FailureAccounting {
-            consecutive_failures,
-            canary_failures,
-            post_submit_cl,
-            trip_circuit,
-            trip_global,
-            global_failures,
-        } = {
+        let (consecutive_failures, canary_failures, trip_circuit, global_failures) = {
             let rec = ledger.tasks.entry(task_id.to_string()).or_default();
             if let Some(ref node) = fresh_before {
                 if !node.deleted {
                     rec.sync_from_task_body(&node.body);
                 }
             }
-            // Once a task has a verified `submitted_cl` and cleared `pending_cl`, track
-            // post-submit canary/promote failures separately so earlier pre-submit worker or
-            // submit failures never park an already-landed CL on its first transient canary flake.
-            let post_submit_cl =
-                if is_canary_failure && !node_has_pending_cl && rec.pending_cl.is_none() {
-                    rec.submitted_cl
-                } else {
-                    None
-                };
-            let trip_circuit = if post_submit_cl.is_some() {
-                rec.canary_failures = rec.canary_failures.saturating_add(1);
-                rec.canary_failures >= self.cfg.max_canary_failures
-            } else {
-                let pools = self.cfg.resolved_pools();
-                let def_role = self.cfg.default_worker_role.trim().to_ascii_lowercase();
-                let max_failures = default_claim_pool(&pools, &def_role)
-                    .map_or(self.cfg.max_consecutive_failures, |p| p.max_consecutive_failures);
-                rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
-                rec.consecutive_failures >= max_failures
-            };
+            let pools = self.cfg.resolved_pools();
+            let def_role = self.cfg.default_worker_role.trim().to_ascii_lowercase();
+            let max_failures = default_claim_pool(&pools, &def_role)
+                .map_or(self.cfg.max_consecutive_failures, |p| p.max_consecutive_failures);
+            rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+            let trip_circuit = rec.consecutive_failures >= max_failures;
             rec.last_error = Some(reason.to_string());
-            if is_canary_failure {
-                ledger.global_canary_failures = ledger.global_canary_failures.saturating_add(1);
-            }
-            let trip_global = is_canary_failure
-                && ledger.global_canary_failures >= self.cfg.max_global_canary_failures;
             if trip_circuit {
                 rec.parked = true;
                 rec.next_retry_at_ms = None;
                 report.circuit_opened.push(task_id.to_string());
             } else {
-                if (is_canary_failure || apply_backoff) && self.cfg.canary_retry_backoff_ms > 0 {
+                if apply_backoff && self.cfg.canary_retry_backoff_ms > 0 {
                     rec.next_retry_at_ms =
                         Some(now_ms.saturating_add(self.cfg.canary_retry_backoff_ms));
                 }
                 report.failed.push(task_id.to_string());
             }
-            if trip_global {
-                ledger.circuit_open = true;
-                ledger.circuit_opened_by_external_pause = false;
-                ledger.circuit_opened_at_ms = Some(now_ms);
-                ledger.circuit_reason = Some(format!(
-                    "global canary circuit opened after {} consecutive canary failures (latest {task_id}: {reason})",
-                    ledger.global_canary_failures
-                ));
-                report.global_circuit_open = true;
-                report.global_circuit_reason = ledger.circuit_reason.clone();
-            }
-            FailureAccounting {
-                consecutive_failures: rec.consecutive_failures,
-                canary_failures: rec.canary_failures,
-                post_submit_cl,
+            (
+                rec.consecutive_failures,
+                rec.canary_failures,
                 trip_circuit,
-                trip_global,
-                global_failures: ledger.global_canary_failures,
-            }
+                ledger.global_canary_failures,
+            )
         };
 
-        // Retain the file-scope lock when a canary failure leaves the task `approved` in backoff
-        // for retry, or when a submit failure returns the task to a still-running worker; release
-        // it when returning a failed worker to `todo` / `needs_redispatch` or tripping circuit,
-        // unless `release_lock` is false (e.g. atomic claim `commit_as` failed before lock acquisition).
-        if release_lock
-            && ((!is_canary_failure && !submit_worker_running) || trip_circuit || trip_global)
-        {
+        if release_lock && (!submit_worker_running || trip_circuit) {
             self.release_task_lock(caller, task_id);
         }
 
@@ -3615,13 +3872,8 @@ impl TaskDispatcher {
                             match kind {
                                 FailureKind::Dispatch => body["last_dispatch_error"] = json!(reason),
                                 FailureKind::Submit => body["last_submit_error"] = json!(reason),
-                                FailureKind::Canary => body["last_canary_error"] = json!(reason),
                             }
                             body["consecutive_failures"] = json!(consecutive_failures);
-                            if let Some(sub_cl) = post_submit_cl {
-                                body["canary_failures"] = json!(canary_failures);
-                                body["submitted_cl"] = json!(sub_cl);
-                            }
                         },
                     )
                 } else if is_submit_failure {
@@ -3633,8 +3885,6 @@ impl TaskDispatcher {
                             obj.remove("next_canary_retry_at_ms");
                             obj.remove(BODY_FAST_TRACK_APPROVAL);
                             if auto_dispatched && !submit_worker_running {
-                                // Clear the exited ephemeral worker so the next sweep re-dispatches
-                                // after backoff instead of double-counting a stale-worker exit.
                                 obj.remove("dispatched_worker");
                                 obj.insert("needs_redispatch".into(), json!(true));
                             }
@@ -3642,7 +3892,7 @@ impl TaskDispatcher {
                         body["last_submit_error"] = json!(reason);
                         body["consecutive_failures"] = json!(consecutive_failures);
                     })
-                } else if !is_canary_failure && !best_effort_node_update {
+                } else if !best_effort_node_update {
                     self.transition_task_status(caller, &fresh, "todo", &[], |body| {
                         if let Some(obj) = body.as_object_mut() {
                             obj.remove("dispatched_worker");
@@ -3651,29 +3901,12 @@ impl TaskDispatcher {
                         body["last_dispatch_error"] = json!(reason);
                         body["consecutive_failures"] = json!(consecutive_failures);
                     })
-                } else if !is_canary_failure {
-                    // Best-effort node diagnostic on claim `commit_as` failure: avoid overwriting
-                    // `status:todo` or aborting the sweep if the underlying Store policy vetoed it.
+                } else {
                     let cur_status =
                         status_of(&fresh.tags, &fresh.body).unwrap_or_else(|| "todo".into());
                     self.transition_task_status(caller, &fresh, &cur_status, &[], |body| {
                         body["last_dispatch_error"] = json!(reason);
                         body["consecutive_failures"] = json!(consecutive_failures);
-                    })
-                } else {
-                    let cur_status =
-                        status_of(&fresh.tags, &fresh.body).unwrap_or_else(|| "approved".into());
-                    self.transition_task_status(caller, &fresh, &cur_status, &[], |body| {
-                        body["last_canary_error"] = json!(reason);
-                        body["consecutive_failures"] = json!(consecutive_failures);
-                        if post_submit_cl.is_some() {
-                            body["canary_failures"] = json!(canary_failures);
-                        }
-                        if let Some(until) =
-                            ledger.tasks.get(task_id).and_then(|r| r.next_retry_at_ms)
-                        {
-                            body["next_canary_retry_at_ms"] = json!(until);
-                        }
                     })
                 };
                 if let Err(err) = update_res {
@@ -3685,9 +3918,6 @@ impl TaskDispatcher {
                         return Err(err);
                     }
                 } else if is_submit_failure && !trip_circuit {
-                    // Reverting `approved -> in_progress` for rework/rebase invalidates prior
-                    // review-pool `approves` edges so the next `in_review` round cannot be masked
-                    // by a stale pre-rebase approval.
                     let review_principals: Vec<String> = ledger
                         .tasks
                         .get(task_id)
@@ -3703,12 +3933,9 @@ impl TaskDispatcher {
             }
         }
 
-        let event_kind = if trip_circuit || trip_global {
-            EVENT_TASK_CIRCUIT_OPEN
-        } else {
-            EVENT_TASK_DISPATCH_FAILED
-        };
-        let mut payload = json!({
+        let event_kind =
+            if trip_circuit { EVENT_TASK_CIRCUIT_OPEN } else { EVENT_TASK_DISPATCH_FAILED };
+        let payload = json!({
             "task_id": task_id,
             "stage": kind.stage_name(),
             "reason": reason,
@@ -3719,74 +3946,13 @@ impl TaskDispatcher {
             "circuit_open": trip_circuit,
             "global_circuit_open": ledger.circuit_open,
         });
-        if let Some(sub_cl) = post_submit_cl {
-            payload["submitted_cl"] = json!(sub_cl);
-            if trip_circuit {
-                let retry_instruction = format_canary_retry_instruction(
-                    &self.cfg,
-                    &caller.principal,
-                    task_id,
-                    sub_cl,
-                    ledger.circuit_open,
-                );
-                let text = format!(
-                    "[urgent][escalation] Already-submitted task '{task_id}' (submitted_cl={sub_cl}) \
-                     exhausted post-submit canary retry budget ({canary_failures}/{}): {reason}. \
-                     {retry_instruction}",
-                    self.cfg.max_canary_failures
-                );
-                eprintln!("[task_dispatch] {text}");
-                payload["urgent"] = json!(true);
-                payload["severity"] = json!("urgent");
-                payload["retry_instruction"] = json!(retry_instruction);
-                payload["text"] = json!(text);
-            }
-        }
-        let _ = self.store.emit_event(
-            caller,
-            event_kind,
+        let esc_target = crate::goal_pm::resolve_escalation_target_for_node(
+            &self.store,
+            task_id,
             &self.cfg.escalation_target,
-            Some(payload),
+            None,
         );
-        Ok(())
-    }
-
-    fn handle_canary_deferral(
-        &self,
-        ctx: &mut PromotionCtx<'_>,
-        task_id: &str,
-        reason: &str,
-    ) -> Result<(), String> {
-        let PromotionCtx { caller, ledger, saved_snapshot, now_ms, report } = ctx;
-        let caller = *caller;
-        let now_ms = *now_ms;
-        eprintln!(
-            "[task_dispatch] task '{task_id}' canary/promote deferred (EX_TEMPFAIL): {reason}"
-        );
-        let next_retry_at_ms = {
-            let rec = ledger.tasks.entry(task_id.to_string()).or_default();
-            rec.last_error = Some(reason.to_string());
-            if self.cfg.canary_retry_backoff_ms > 0 {
-                rec.next_retry_at_ms =
-                    Some(now_ms.saturating_add(self.cfg.canary_retry_backoff_ms));
-            }
-            rec.next_retry_at_ms
-        };
-        report.deferred_promotions.push(task_id.to_string());
-        self.save_ledger_if_dirty(ledger, saved_snapshot)?;
-
-        if let Some(fresh) = self.store.node_get(task_id)? {
-            if !fresh.deleted {
-                let cur_status =
-                    status_of(&fresh.tags, &fresh.body).unwrap_or_else(|| "approved".into());
-                self.transition_task_status(caller, &fresh, &cur_status, &[], |body| {
-                    body["last_canary_deferred"] = json!(reason);
-                    if let Some(until) = next_retry_at_ms {
-                        body["next_canary_retry_at_ms"] = json!(until);
-                    }
-                })?;
-            }
-        }
+        let _ = self.store.emit_event(caller, event_kind, &esc_target, Some(payload));
         Ok(())
     }
 
@@ -3814,21 +3980,38 @@ impl TaskDispatcher {
             ..Default::default()
         })?;
         for sn in state_nodes {
-            if !sn.deleted && is_quota_state_node(&sn.id) && seen_ids.insert(sn.id.clone()) {
+            if !sn.deleted
+                && (is_quota_state_node(&sn.id) || sn.id == STATE_ROLE_POOL_STOPPED_NODE_ID)
+                && seen_ids.insert(sn.id.clone())
+            {
                 nodes.push(sn);
             }
         }
         let mut edges = self.store.edge_list_kind(None, None, Some(EDGE_KIND_DEPENDS_ON))?;
         edges.extend(self.store.edge_list_kind(None, None, Some(EDGE_KIND_BLOCKS))?);
         edges.extend(self.store.edge_list_kind(None, None, Some(EDGE_KIND_CLAIMS))?);
+        edges.extend(self.store.edge_list_kind(None, None, Some(EDGE_KIND_SUBTASK_OF))?);
+        edges.extend(self.store.edge_list_kind(None, None, Some(EDGE_KIND_STEP_OF))?);
 
-        // Fetch any prerequisite nodes (e.g., `status:done` tasks or `goal` nodes) referenced by
-        // dependency edges that were excluded from the active-task query.
+        // Fetch any prerequisite nodes (e.g., `status:done` tasks or `goal` nodes) and hierarchy
+        // endpoints (`subtask_of` / `step_of`) excluded from the active-task query.
         let mut missing_prereqs = Vec::new();
         for e in &edges {
             if let Some((_, prereq)) = dependency_pair(&e.src, &e.dst, &e.kind) {
                 if seen_ids.insert(prereq.clone()) {
                     missing_prereqs.push(prereq);
+                }
+            }
+            let kind = e.kind.trim();
+            if kind == EDGE_KIND_SUBTASK_OF || kind == EDGE_KIND_STEP_OF {
+                let child = e.src.trim();
+                if !child.is_empty() && seen_ids.insert(child.to_string()) {
+                    missing_prereqs.push(child.to_string());
+                }
+                if let Some(parent) = e.dst.trim().strip_prefix("node:").map(str::trim) {
+                    if !parent.is_empty() && seen_ids.insert(parent.to_string()) {
+                        missing_prereqs.push(parent.to_string());
+                    }
                 }
             }
         }
@@ -3856,6 +4039,17 @@ impl TaskDispatcher {
         Ok((nodes, edges, lock_index, running_workers))
     }
 
+    fn has_active_external_pause(&self, dispatcher_principal: &str) -> Result<bool, String> {
+        for sid in external_pause_state_ids(dispatcher_principal) {
+            if let Some(node) = self.store.node_get(&sid)? {
+                if !node.deleted && node.body.get("paused").and_then(Value::as_bool) == Some(true) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn apply_external_pause_override(
         &self,
         caller: &Caller,
@@ -3878,12 +4072,17 @@ impl TaskDispatcher {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .unwrap_or("external pause override");
-                        if !ledger.circuit_open {
+                        let was_open = ledger.circuit_open;
+                        let was_ext = ledger.is_externally_paused();
+                        if !was_open {
                             ledger.circuit_open = true;
                             ledger.circuit_opened_by_external_pause = true;
                             ledger.circuit_opened_at_ms = Some(now_ms);
                             ledger.circuit_reason = Some(reason.to_string());
-                            self.save_ledger_if_dirty(ledger, saved_snapshot)?;
+                        }
+                        ledger.external_pause_active = true;
+                        self.save_ledger_if_dirty(ledger, saved_snapshot)?;
+                        if !was_open || !was_ext {
                             let _ = self.store.emit_event(
                                 caller,
                                 EVENT_TASK_CIRCUIT_OPEN,
@@ -3923,12 +4122,16 @@ impl TaskDispatcher {
             }
             if let Some(reset_sid) = reset_source {
                 let was_open = ledger.circuit_open;
-                if was_open || ledger.global_canary_failures > 0 {
+                if was_open || ledger.global_canary_failures > 0 || ledger.external_pause_active {
                     ledger.circuit_open = false;
                     ledger.circuit_opened_by_external_pause = false;
+                    ledger.external_pause_active = false;
                     ledger.circuit_opened_at_ms = None;
                     ledger.circuit_reason = None;
                     ledger.global_canary_failures = 0;
+                    if was_open {
+                        clear_held_canary_backoffs(ledger);
+                    }
                 }
                 self.save_ledger_if_dirty(ledger, saved_snapshot)?;
                 if was_open {
@@ -3951,6 +4154,7 @@ impl TaskDispatcher {
         if ledger.circuit_open && ledger.circuit_opened_by_external_pause {
             ledger.circuit_open = false;
             ledger.circuit_opened_by_external_pause = false;
+            ledger.external_pause_active = false;
             ledger.circuit_opened_at_ms = None;
             ledger.circuit_reason = None;
             self.save_ledger_if_dirty(ledger, saved_snapshot)?;
@@ -3960,6 +4164,19 @@ impl TaskDispatcher {
                 &self.cfg.escalation_target,
                 Some(json!({
                     "source": "external_pause_cleared",
+                    "resumed_at_ms": now_ms,
+                })),
+            );
+        } else if ledger.external_pause_active {
+            ledger.external_pause_active = false;
+            self.save_ledger_if_dirty(ledger, saved_snapshot)?;
+            let _ = self.store.emit_event(
+                caller,
+                EVENT_TASK_DISPATCH_RESUME,
+                &self.cfg.escalation_target,
+                Some(json!({
+                    "source": "external_pause_cleared",
+                    "canary_circuit_open": ledger.circuit_open,
                     "resumed_at_ms": now_ms,
                 })),
             );
@@ -3981,7 +4198,7 @@ impl TaskDispatcher {
             return Ok(false);
         }
         let mut graph_changed = false;
-        let should_clear = !ledger.circuit_opened_by_external_pause
+        let should_clear = !ledger.is_externally_paused()
             && (ledger.circuit_open || ledger.global_canary_failures > 0);
         if should_clear {
             let was_open = ledger.circuit_open;
@@ -3991,6 +4208,7 @@ impl TaskDispatcher {
             ledger.global_canary_failures = 0;
 
             if was_open {
+                clear_held_canary_backoffs(ledger);
                 let blocked_tasks = self.store.node_query(NodeQuery {
                     tags: vec![TAG_TASK.into(), TAG_CIRCUIT_OPEN.into()],
                     exclude_tags: vec![TAG_STATUS_DONE.into()],
@@ -4157,48 +4375,6 @@ impl TaskDispatcher {
         Ok(())
     }
 
-    /// Durably records a verified `submitted_cl` on both the task node and [`DispatchLedger`]
-    /// *before* canary verification / LKG promotion runs so a `TempFail` or supervisor restart
-    /// during promotion never loses `submitted_cl` or re-submits the change.
-    fn persist_submitted_cl(&self, task_id: &str, submitted_cl: u64) -> Result<Option<Node>, String> {
-        let caller = self.caller();
-        let _lg = lock_or_recover(&self.ledger_lock);
-        let mut ledger = self.load_ledger()?;
-        let mut snap = Some(ledger.clone());
-        {
-            let rec = ledger.tasks.entry(task_id.to_string()).or_default();
-            if rec.submitted_cl != Some(submitted_cl) {
-                rec.canary_failures = 0;
-            }
-            rec.submitted_cl = Some(submitted_cl);
-            rec.pending_cl = None;
-        }
-        self.save_ledger_if_dirty(&ledger, &mut snap)?;
-        if let Some(fresh) = self.store.node_get(task_id)? {
-            if !fresh.deleted {
-                let already_saved = task_submitted_cl(&fresh.body) == Some(submitted_cl)
-                    && task_pending_cl(&fresh.body).is_none()
-                    && fresh.body.get("cl_verified").and_then(Value::as_bool) == Some(true);
-                if already_saved {
-                    return Ok(Some(fresh));
-                }
-                let cur_status =
-                    status_of(&fresh.tags, &fresh.body).unwrap_or_else(|| "approved".into());
-                self.transition_task_status(&caller, &fresh, &cur_status, &[], |body| {
-                    if let Some(obj) = body.as_object_mut() {
-                        obj.remove("pending_cl");
-                        obj.remove("last_submit_error");
-                        obj.remove("needs_redispatch");
-                    }
-                    body["submitted_cl"] = json!(submitted_cl);
-                    body["cl_verified"] = json!(true);
-                })?;
-                return self.store.node_get(task_id);
-            }
-        }
-        Ok(None)
-    }
-
     fn live_task_thread_id(&self, task: &Node) -> Result<Option<String>, String> {
         let Some(tid) = opt_trimmed_str(task.body.get("thread_id").and_then(Value::as_str)) else {
             return Ok(None);
@@ -4206,11 +4382,31 @@ impl TaskDispatcher {
         Ok(self.store.node_get(tid)?.filter(|n| !n.deleted).map(|n| n.id))
     }
 
+    fn effective_fast_track_config(
+        &self,
+        cfg: &TaskDispatchConfig,
+        now_ms: i64,
+    ) -> ReviewFastTrackConfig {
+        let base = &cfg.review_fast_track;
+        if !base.enabled || !base.calibration.enabled {
+            return base.clone();
+        }
+        match measure_review_calibration_from_store(
+            &self.store,
+            base.calibration.window_ms,
+            now_ms,
+        ) {
+            Ok(report) => calibrate_fast_track_config(base, report).effective,
+            Err(_) => base.clone(),
+        }
+    }
+
     async fn verify_fast_track_before_submit(&self, approved_task: &Node) -> Result<(), String> {
         let Some(receipt) = FastTrackReceipt::from_task_body(&approved_task.body)? else {
             return Ok(());
         };
         let eff_cfg = self.effective_config();
+        let ft_cfg = self.effective_fast_track_config(&eff_cfg, now_epoch_ms());
         let req = DiffInspectRequest::from_task_body(&approved_task.id, &approved_task.body)
             .ok_or_else(|| {
                 "fast-tracked task is missing a valid pending_cl before submit".to_string()
@@ -4222,7 +4418,7 @@ impl TaskDispatcher {
             ));
         }
         let verified = inspect_and_evaluate(
-            &eff_cfg.review_fast_track,
+            &ft_cfg,
             self.diff_provider.0.as_ref(),
             &req,
             receipt.approved_at_ms,
@@ -4270,6 +4466,7 @@ impl TaskDispatcher {
             "task_id": fresh.id,
             "change_id": change_id,
             "previous_snapshot_hash": prev_snapshot,
+            "scope": prev_receipt.as_ref().map(|r| r.scope.as_str()).filter(|s| !s.is_empty()),
             "reason": reason,
             "invalidated_at_ms": now_ms,
         });
@@ -4330,7 +4527,7 @@ impl TaskDispatcher {
         now_ms: i64,
         report: &mut DispatchSweepReport,
     ) -> Result<bool, String> {
-        if !cfg.review_fast_track.enabled || ledger.circuit_open {
+        if !cfg.review_fast_track.enabled || ledger.is_externally_paused() {
             return Ok(false);
         }
         let mut in_review: Vec<&Node> = nodes
@@ -4349,6 +4546,7 @@ impl TaskDispatcher {
         if in_review.is_empty() {
             return Ok(false);
         }
+        let effective_ft = self.effective_fast_track_config(cfg, now_ms);
         in_review.sort_by(|a, b| {
             (task_priority(&a.body), task_created_ms(a), a.id.as_str()).cmp(&(
                 task_priority(&b.body),
@@ -4411,13 +4609,18 @@ impl TaskDispatcher {
             }
             let already_ineligible = lock_or_recover(&self.fast_track_ineligible)
                 .get(&task.id)
-                .is_some_and(|(ver, cid)| *ver == task.version && cid == &req.change_id);
+                .is_some_and(|(ver, cid, mnt, mt)| {
+                    *ver == task.version
+                        && cid == &req.change_id
+                        && *mnt == effective_ft.max_non_test_lines
+                        && *mt == effective_ft.max_total_lines
+                });
             if already_ineligible {
                 continue;
             }
 
             let receipt = match inspect_and_evaluate(
-                &cfg.review_fast_track,
+                &effective_ft,
                 self.diff_provider.0.as_ref(),
                 &req,
                 now_ms,
@@ -4426,11 +4629,32 @@ impl TaskDispatcher {
             {
                 Ok(r) => r,
                 Err(_) => {
-                    lock_or_recover(&self.fast_track_ineligible)
-                        .insert(task.id.clone(), (task.version, req.change_id));
+                    lock_or_recover(&self.fast_track_ineligible).insert(
+                        task.id.clone(),
+                        (
+                            task.version,
+                            req.change_id,
+                            effective_ft.max_non_test_lines,
+                            effective_ft.max_total_lines,
+                        ),
+                    );
                     continue;
                 }
             };
+
+            let state_receipt = match FastTrackStateReceipt::build(
+                &task.id,
+                task.version,
+                &effective_ft,
+                &caller.principal,
+                receipt.clone(),
+            ) {
+                Ok(sr) => sr,
+                Err(_) => continue,
+            };
+            if commit_fast_track_state_receipt(&self.store, caller, &state_receipt).is_err() {
+                continue;
+            }
 
             let tags = replace_status_tag(&task.tags, "approved");
             let mut body = if task.body.is_object() { task.body.clone() } else { json!({}) };
@@ -4492,8 +4716,15 @@ impl TaskDispatcher {
                         "[task_dispatch] fast-track audit post build failed for '{}': {e}; falling back to 1/1 review",
                         task.id
                     );
-                    lock_or_recover(&self.fast_track_ineligible)
-                        .insert(task.id.clone(), (task.version, req.change_id));
+                    lock_or_recover(&self.fast_track_ineligible).insert(
+                        task.id.clone(),
+                        (
+                            task.version,
+                            req.change_id,
+                            effective_ft.max_non_test_lines,
+                            effective_ft.max_total_lines,
+                        ),
+                    );
                     continue;
                 }
             }
@@ -4517,188 +4748,41 @@ impl TaskDispatcher {
                         "[task_dispatch] fast-track commit rejected for '{}': {err}; falling back to 1/1 review",
                         task.id
                     );
-                    lock_or_recover(&self.fast_track_ineligible)
-                        .insert(task.id.clone(), (task.version, req.change_id));
+                    lock_or_recover(&self.fast_track_ineligible).insert(
+                        task.id.clone(),
+                        (
+                            task.version,
+                            req.change_id,
+                            effective_ft.max_non_test_lines,
+                            effective_ft.max_total_lines,
+                        ),
+                    );
                 }
             }
         }
         Ok(graph_changed)
     }
 
-    async fn execute_promotion_pipeline(&self, approved_task: &Node) -> PromotionOutcome {
-        if task_is_already_shipped(&approved_task.body)
-            && task_submitted_cl(&approved_task.body).is_none()
-        {
-            if task_pending_cl(&approved_task.body).is_some() {
-                return PromotionOutcome::Failed(GateError::SubmitFailed(format!(
-                    "task '{}' sets resolution=\"{RESOLUTION_ALREADY_SHIPPED}\" while pending_cl is still set; clear pending_cl or resolution",
-                    approved_task.id
-                )));
-            }
-            return PromotionOutcome::AlreadyShipped;
-        }
-
-        let mut task_for_promote = approved_task.clone();
-        let mut submitted_cl = task_submitted_cl(&approved_task.body);
-        if submitted_cl.is_none() {
-            if let Err(reason) = self.verify_fast_track_before_submit(approved_task).await {
-                return PromotionOutcome::FastTrackInvalidated(reason);
-            }
-        }
-        match self.gate.submit(approved_task).await {
-            Ok(Some(sub)) => {
-                if sub.submitted_cl == 0 {
-                    return PromotionOutcome::Failed(GateError::SubmitFailed(
-                        "submit receipt returned submitted_cl=0".into(),
-                    ));
-                }
-                submitted_cl = Some(sub.submitted_cl);
-                match self.persist_submitted_cl(&approved_task.id, sub.submitted_cl) {
-                    Ok(Some(updated)) => task_for_promote = updated,
-                    Ok(None) => {
-                        if let Some(obj) = task_for_promote.body.as_object_mut() {
-                            obj.remove("pending_cl");
-                            obj.insert("submitted_cl".into(), json!(sub.submitted_cl));
-                            obj.insert("cl_verified".into(), json!(true));
-                        }
-                    }
-                    Err(err) => {
-                        return PromotionOutcome::Failed(GateError::TempFail(format!(
-                            "submitted {} but failed persisting submitted_cl on task '{}': {err}",
-                            sub.submitted_cl, approved_task.id
-                        )));
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(err) => return PromotionOutcome::Failed(err),
-        }
-
-        match self.gate.verify_and_promote(&task_for_promote).await {
-            Ok(mut receipt) => {
-                let expected_sub = receipt
-                    .submitted_cl
-                    .or(submitted_cl)
-                    .or_else(|| task_submitted_cl(&task_for_promote.body));
-                receipt.submitted_cl = expected_sub;
-                if let Some(sub_cl) = expected_sub {
-                    if receipt.dev_verified_cl.is_none_or(|dev_cl| dev_cl < sub_cl) {
-                        return PromotionOutcome::Failed(GateError::Fatal(format!(
-                            "refusing to mark '{}' done: dev_verified CL {:?} is older than or missing for submitted_cl {sub_cl}",
-                            approved_task.id, receipt.dev_verified_cl
-                        )));
-                    }
-                }
-                PromotionOutcome::Promoted(receipt)
-            }
-            Err(err) => PromotionOutcome::Failed(err),
-        }
-    }
-
-    fn apply_promotion_outcome(
+    /// Completes an approved task directly to `status:done` in-process (zero subprocess promotion
+    /// gate; submission and canary/LKG promotion belong solely to `flywheel::promote_train`).
+    async fn complete_approved_task(
         &self,
-        ctx: &mut PromotionCtx<'_>,
-        task_id: &str,
-        outcome: PromotionOutcome,
+        approved_task: &Node,
+        caller: &Caller,
+        ledger: &mut DispatchLedger,
+        saved_snapshot: &mut Option<DispatchLedger>,
+        now_ms: i64,
+        report: &mut DispatchSweepReport,
     ) -> Result<(), String> {
-        let PromotionCtx { caller, ledger, saved_snapshot, now_ms, report } = ctx;
-        let caller = *caller;
-        let now_ms = *now_ms;
-        match outcome {
-            PromotionOutcome::AlreadyShipped => {
-                if let Some(rec) = ledger.tasks.get_mut(task_id) {
-                    rec.consecutive_failures = 0;
-                    rec.canary_failures = 0;
-                    rec.next_retry_at_ms = None;
-                    rec.last_error = None;
-                    rec.pending_cl = None;
-                }
-                self.save_ledger_if_dirty(ledger, saved_snapshot)?;
-                if let Some(fresh) = self.store.node_get(task_id)? {
-                    if !fresh.deleted {
-                        self.transition_task_status(caller, &fresh, "done", &[], |body| {
-                            if let Some(obj) = body.as_object_mut() {
-                                obj.remove("last_canary_deferred");
-                                obj.remove("next_canary_retry_at_ms");
-                                obj.remove("last_submit_error");
-                                obj.remove("needs_redispatch");
-                                obj.remove("parked_stage");
-                                obj.remove("promotion_receipt");
-                            }
-                            body["resolution"] = json!(RESOLUTION_ALREADY_SHIPPED);
-                            body["completed_at_ms"] = json!(now_epoch_ms());
-                        })?;
-                    }
-                }
-                self.release_task_lock(caller, task_id);
-                report.skipped_already_shipped.push(task_id.to_string());
-            }
-            PromotionOutcome::Promoted(receipt) => {
-                if let Some(rec) = ledger.tasks.get_mut(task_id) {
-                    rec.consecutive_failures = 0;
-                    rec.canary_failures = 0;
-                    rec.next_retry_at_ms = None;
-                    rec.last_error = None;
-                    if let Some(sub_cl) = receipt.submitted_cl {
-                        rec.submitted_cl = Some(sub_cl);
-                        rec.pending_cl = None;
-                    }
-                }
-                ledger.global_canary_failures = 0;
-                self.save_ledger_if_dirty(ledger, saved_snapshot)?;
-                let sub_cl = receipt.submitted_cl;
-                if let Some(fresh) = self.store.node_get(task_id)? {
-                    if !fresh.deleted {
-                        self.transition_task_status(caller, &fresh, "done", &[], |body| {
-                            if let Some(obj) = body.as_object_mut() {
-                                obj.remove("last_canary_deferred");
-                                obj.remove("last_canary_error");
-                                obj.remove("next_canary_retry_at_ms");
-                                obj.remove("last_submit_error");
-                                obj.remove("needs_redispatch");
-                                obj.remove("parked_stage");
-                                if obj.contains_key("canary_failures") {
-                                    obj.insert("canary_failures".into(), json!(0));
-                                }
-                                if sub_cl.is_some() {
-                                    obj.remove("pending_cl");
-                                }
-                            }
-                            if let Some(cl) = sub_cl {
-                                body["submitted_cl"] = json!(cl);
-                                body["cl_verified"] = json!(true);
-                            }
-                            body["promotion_receipt"] = json!(receipt);
-                            body["promoted_at_ms"] = json!(now_epoch_ms());
-                        })?;
-                    }
-                }
-                self.release_task_lock(caller, task_id);
-                let mut ev_payload = json!({ "task_id": task_id });
-                if let Some(cl) = sub_cl {
-                    ev_payload["submitted_cl"] = json!(cl);
-                }
-                let _ = self.store.emit_event(
-                    caller,
-                    EVENT_TASK_PROMOTED,
-                    &format!("node:{task_id}"),
-                    Some(ev_payload),
+        let task_id = approved_task.id.as_str();
+        let body_sub_cl = task_submitted_cl(&approved_task.body);
+        if task_is_already_shipped(&approved_task.body) && body_sub_cl.is_none() {
+            let _lg = lock_or_recover(&self.ledger_lock);
+            if task_pending_cl(&approved_task.body).is_some() {
+                let reason = format!(
+                    "task '{task_id}' sets resolution=\"{RESOLUTION_ALREADY_SHIPPED}\" while pending_cl is still set; clear pending_cl or resolution"
                 );
-                report.promoted.push(task_id.to_string());
-            }
-            PromotionOutcome::FastTrackInvalidated(reason) => {
-                if self.invalidate_fast_track_task(caller, task_id, &reason, now_ms)? {
-                    report.fast_track_invalidated.push(task_id.to_string());
-                }
-            }
-            PromotionOutcome::Failed(GateError::TempFail(reason)) => {
-                let mut defer_ctx =
-                    PromotionCtx { caller, ledger, saved_snapshot, now_ms, report };
-                self.handle_canary_deferral(&mut defer_ctx, task_id, &reason)?;
-            }
-            PromotionOutcome::Failed(GateError::SubmitFailed(err)) => {
-                let reason = format!("submit failed: {err}");
-                self.handle_task_failure(
+                return self.handle_task_failure(
                     caller,
                     ledger,
                     saved_snapshot,
@@ -4712,27 +4796,133 @@ impl TaskDispatcher {
                         best_effort_node_update: false,
                     },
                     report,
-                )?;
+                );
             }
-            PromotionOutcome::Failed(GateError::Fatal(err)) => {
-                let reason = format!("canary/LKG promotion failed: {err}");
-                self.handle_task_failure(
-                    caller,
-                    ledger,
-                    saved_snapshot,
-                    TaskFailure {
-                        now_ms,
-                        task_id,
-                        reason: &reason,
-                        kind: FailureKind::Canary,
-                        apply_backoff: true,
-                        release_lock: true,
-                        best_effort_node_update: false,
-                    },
-                    report,
-                )?;
+            if let Some(rec) = ledger.tasks.get_mut(task_id) {
+                rec.consecutive_failures = 0;
+                rec.canary_failures = 0;
+                rec.next_retry_at_ms = None;
+                rec.last_error = None;
+                rec.pending_cl = None;
+            }
+            self.save_ledger_if_dirty(ledger, saved_snapshot)?;
+            if let Some(fresh) = self.store.node_get(task_id)? {
+                if !fresh.deleted {
+                    self.transition_task_status(caller, &fresh, "done", &[], |body| {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("last_canary_deferred");
+                            obj.remove("next_canary_retry_at_ms");
+                            obj.remove("last_submit_error");
+                            obj.remove("needs_redispatch");
+                            obj.remove("parked_stage");
+                            obj.remove("promotion_receipt");
+                        }
+                        body["resolution"] = json!(RESOLUTION_ALREADY_SHIPPED);
+                        body["completed_at_ms"] = json!(now_epoch_ms());
+                    })?;
+                }
+            }
+            self.release_task_lock(caller, task_id);
+            report.skipped_already_shipped.push(task_id.to_string());
+            return Ok(());
+        }
+
+        let sub_cl = body_sub_cl.or_else(|| {
+            ledger.tasks.get(task_id).and_then(|r| r.submitted_cl).filter(|&cl| cl > 0)
+        });
+        let fast_track_err = if sub_cl.is_none() {
+            if self.has_active_external_pause(&caller.principal).unwrap_or(true) {
+                report.deferred_promotions.push(task_id.to_string());
+                return Ok(());
+            }
+            self.verify_fast_track_before_submit(approved_task).await.err()
+        } else {
+            None
+        };
+        let _lg = lock_or_recover(&self.ledger_lock);
+        if let Some(reason) = fast_track_err {
+            if self.invalidate_fast_track_task(caller, task_id, &reason, now_ms)? {
+                report.fast_track_invalidated.push(task_id.to_string());
+            }
+            return Ok(());
+        }
+
+        if let Some(rec) = ledger.tasks.get_mut(task_id) {
+            rec.consecutive_failures = 0;
+            rec.canary_failures = 0;
+            rec.next_retry_at_ms = None;
+            rec.last_error = None;
+            if let Some(cl) = sub_cl {
+                rec.submitted_cl = Some(cl);
+                rec.pending_cl = None;
             }
         }
+        ledger.global_canary_failures = 0;
+        let cleared_canary_circuit =
+            ledger.circuit_open && !ledger.circuit_opened_by_external_pause;
+        if cleared_canary_circuit {
+            let ext_paused = ledger.external_pause_active
+                || self.has_active_external_pause(&caller.principal).unwrap_or(false);
+            if ext_paused {
+                ledger.external_pause_active = true;
+                ledger.circuit_opened_by_external_pause = true;
+            } else {
+                ledger.circuit_open = false;
+                ledger.circuit_opened_at_ms = None;
+                ledger.circuit_reason = None;
+            }
+            clear_held_canary_backoffs(ledger);
+        }
+        self.save_ledger_if_dirty(ledger, saved_snapshot)?;
+        if cleared_canary_circuit && !ledger.is_externally_paused() {
+            let _ = self.store.emit_event(
+                caller,
+                EVENT_TASK_DISPATCH_RESUME,
+                &self.cfg.escalation_target,
+                Some(json!({
+                    "source": "canary_repair_promoted",
+                    "task_id": task_id,
+                    "resumed_at_ms": now_ms,
+                })),
+            );
+        }
+        if let Some(fresh) = self.store.node_get(task_id)? {
+            if !fresh.deleted {
+                self.transition_task_status(caller, &fresh, "done", &[], |body| {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("last_canary_deferred");
+                        obj.remove("last_canary_error");
+                        obj.remove("next_canary_retry_at_ms");
+                        obj.remove("last_submit_error");
+                        obj.remove("needs_redispatch");
+                        obj.remove("parked_stage");
+                        if obj.contains_key("canary_failures") {
+                            obj.insert("canary_failures".into(), json!(0));
+                        }
+                        if sub_cl.is_some() {
+                            obj.remove("pending_cl");
+                        }
+                    }
+                    if let Some(cl) = sub_cl {
+                        body["submitted_cl"] = json!(cl);
+                        body["cl_verified"] = json!(true);
+                    }
+                    body["promoted_at_ms"] = json!(now_epoch_ms());
+                })?;
+            }
+        }
+        self.release_task_lock(caller, task_id);
+        let mut ev_payload = json!({ "task_id": task_id });
+        if let Some(cl) = sub_cl {
+            ev_payload["submitted_cl"] = json!(cl);
+        }
+        let _ = self.store.emit_event(
+            caller,
+            EVENT_TASK_PROMOTED,
+            &format!("node:{task_id}"),
+            Some(ev_payload),
+        );
+        report.promoted.push(task_id.to_string());
         Ok(())
     }
 
@@ -4748,13 +4938,14 @@ impl TaskDispatcher {
 
     async fn run_sweep(
         &self,
-        spawn_bg_promotions: bool,
+        spawn_bg_maintenance: bool,
         now_ms: i64,
     ) -> Result<DispatchSweepReport, String> {
         let caller = self.caller();
         let eff_cfg = self.effective_config();
         let (
             mut nodes,
+            mut edges,
             mut ledger,
             mut saved_snapshot,
             mut plan,
@@ -4830,10 +5021,12 @@ impl TaskDispatcher {
             report.deferred_wip_cap = plan.deferred_wip_cap.clone();
             report.deferred_blocked = plan.deferred_blocked.clone();
             report.deferred_cooldown = plan.deferred_cooldown.clone();
+            report.quota_scale_caps = plan.quota_scale_caps.clone();
             report.global_circuit_open = ledger.circuit_open;
             report.global_circuit_reason = ledger.circuit_reason.clone();
             (
                 nodes,
+                edges,
                 ledger,
                 saved_snapshot,
                 plan,
@@ -4847,23 +5040,39 @@ impl TaskDispatcher {
             let spawn_cfg = self.spawn.config();
             let grace = spawn_cfg.stop_grace;
             let stop_state_dir = spawn_cfg.state_dir;
-            for (principal, pid, trace_id) in cancelled_stops {
+            for (principal, pid, trace_id, preserve_ckpt) in cancelled_stops {
+                let reason = if preserve_ckpt {
+                    STOP_REASON_SUPERVISOR_CONTROL
+                } else {
+                    "task_cancelled_or_blocked"
+                };
                 if self.spawn.is_running(&principal) {
                     let _ = self
                         .spawn
                         .tool_stop(AgentStopArgs {
                             principal: principal.clone(),
                             delete: Some(false),
-                            reason: Some("task_cancelled_or_blocked".into()),
+                            reason: Some(reason.into()),
                         })
                         .await;
-                } else if let (Some(pid), Some(trace_id)) = (pid, trace_id) {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        terminate_pool_child_pid(pid, &trace_id, grace)
-                    })
-                    .await;
+                } else if let Some(trace_id) = trace_id {
+                    let resolved_pid = pid.or_else(|| {
+                        canonical_actor_id(&principal)
+                            .ok()
+                            .and_then(|aid| self.store.node_get(&aid).ok().flatten())
+                            .and_then(|n| n.body.pointer("/meta/pid").and_then(Value::as_u64))
+                            .and_then(|p| u32::try_from(p).ok())
+                    });
+                    if let Some(pid) = resolved_pid {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            terminate_pool_child_pid(pid, &trace_id, grace)
+                        })
+                        .await;
+                    }
                 }
-                remove_checkpoint_for_principal(stop_state_dir.as_deref(), &principal);
+                if !preserve_ckpt {
+                    remove_checkpoint_for_principal(stop_state_dir.as_deref(), &principal);
+                }
             }
         }
 
@@ -4876,12 +5085,23 @@ impl TaskDispatcher {
             ledger = self.load_ledger()?;
             saved_snapshot = Some(ledger.clone());
             for stale in &plan.stale_failures {
-                let slot_explicitly_failed = ledger
+                if self
+                    .store
+                    .node_get(&stale.task_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|n| is_task_user_stopped(&n))
+                {
+                    continue;
+                }
+                let slot_outcome = ledger
                     .tasks
                     .get(&stale.task_id)
                     .and_then(|r| r.role_slots.values().find(|s| s.principal == stale.worker_id))
-                    .is_some_and(|s| s.last_outcome == Some(RunOutcome::Failed));
-                if supervisor_restarted && !slot_explicitly_failed {
+                    .and_then(|s| s.last_outcome);
+                let slot_explicitly_failed = slot_outcome == Some(RunOutcome::Failed);
+                let slot_interrupted = slot_outcome == Some(RunOutcome::Interrupted);
+                if (supervisor_restarted && !slot_explicitly_failed) || slot_interrupted {
                     self.recover_interrupted_worker_task(
                         &caller,
                         &mut ledger,
@@ -4928,7 +5148,7 @@ impl TaskDispatcher {
             let _lg = lock_or_recover(&self.ledger_lock);
             let fresh = self.snapshot_graph()?;
             nodes = fresh.0;
-            let edges = fresh.1;
+            edges = fresh.1;
             let lock_index = fresh.2;
             let mut running_workers = fresh.3;
             ledger = self.load_ledger()?;
@@ -4948,145 +5168,37 @@ impl TaskDispatcher {
             report.deferred_wip_cap = plan.deferred_wip_cap.clone();
             report.deferred_blocked = plan.deferred_blocked.clone();
             report.deferred_cooldown = plan.deferred_cooldown.clone();
+            report.quota_scale_caps = plan.quota_scale_caps.clone();
         }
 
-        if spawn_bg_promotions {
-            // Launch at most one non-blocking background promotion task while continuing
-            // immediately to dispatch disjoint `status:todo` tasks.
-            let next_promo = if !ledger.circuit_open {
-                let in_flight = lock_or_recover(&self.in_flight_promotions);
-                if in_flight.is_empty() {
-                    plan.promotions.iter().find(|t| !in_flight.contains(&t.id)).cloned()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(approved_task) = next_promo {
-                let task_id = approved_task.id.clone();
-                let should_spawn = {
-                    let mut in_flight = lock_or_recover(&self.in_flight_promotions);
-                    if in_flight.is_empty() {
-                        in_flight.insert(task_id.clone());
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_spawn {
-                    let this = self.clone();
-                    tokio::spawn(async move {
-                        struct InFlightGuard {
-                            set: Arc<std::sync::Mutex<HashSet<String>>>,
-                            wake: Arc<tokio::sync::Notify>,
-                            id: String,
-                        }
-                        impl Drop for InFlightGuard {
-                            fn drop(&mut self) {
-                                let mut s = lock_or_recover(&self.set);
-                                s.remove(&self.id);
-                                drop(s);
-                                self.wake.notify_one();
-                            }
-                        }
-                        let _guard = InFlightGuard {
-                            set: this.in_flight_promotions.clone(),
-                            wake: this.bg_wake.clone(),
-                            id: task_id.clone(),
-                        };
-                        let res = this.execute_promotion_pipeline(&approved_task).await;
-                        let caller = this.caller();
-                        let bg_cfg = this.effective_config();
-                        let bg_cleanups = {
-                            let _lg = lock_or_recover(&this.ledger_lock);
-                            match this.load_ledger() {
-                                Ok(mut bg_ledger) => {
-                                    let mut bg_snap = Some(bg_ledger.clone());
-                                    let mut bg_rep = DispatchSweepReport::default();
-                                    let mut bg_ctx = PromotionCtx {
-                                        caller: &caller,
-                                        ledger: &mut bg_ledger,
-                                        saved_snapshot: &mut bg_snap,
-                                        now_ms: now_epoch_ms(),
-                                        report: &mut bg_rep,
-                                    };
-                                    if let Err(err) =
-                                        this.apply_promotion_outcome(&mut bg_ctx, &task_id, res)
-                                    {
-                                        eprintln!(
-                                            "[task_dispatch] background promotion commit failed for '{task_id}': {err}"
-                                        );
-                                    }
-                                    if bg_rep.circuit_opened.is_empty() {
-                                        Vec::new()
-                                    } else {
-                                        let pending = this.collect_pending_stage_cleanups(
-                                            &bg_cfg,
-                                            &mut bg_ledger,
-                                            &bg_rep.circuit_opened,
-                                        );
-                                        if let Err(err) =
-                                            this.save_ledger_if_dirty(&bg_ledger, &mut bg_snap)
-                                        {
-                                            eprintln!(
-                                                "[task_dispatch] background stage-cleanup ledger save failed for '{task_id}': {err}"
-                                            );
-                                        }
-                                        pending
-                                    }
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "[task_dispatch] background promotion ledger load failed for '{task_id}': {err}"
-                                    );
-                                    Vec::new()
-                                }
-                            }
-                        };
-                        let cleanup_timeout = stage_cleanup_timeout(&bg_cfg);
-                        Self::execute_stage_cleanups(
-                            bg_cfg.stage_cleanup_cmd,
-                            bg_cleanups,
-                            cleanup_timeout,
-                            false,
-                        )
-                        .await;
-                    });
-                }
+        for approved_task in &plan.promotions {
+            if ledger.is_externally_paused() {
+                break;
             }
-        } else {
-            for approved_task in &plan.promotions {
-                if ledger.circuit_open {
-                    break;
-                }
-                let res = self.execute_promotion_pipeline(approved_task).await;
-                let _lg = lock_or_recover(&self.ledger_lock);
-                // Reload ledger because `execute_promotion_pipeline` may have persisted
-                // `submitted_cl` before running canary verification/promotion.
-                ledger = self.load_ledger()?;
-                saved_snapshot = Some(ledger.clone());
-                let mut promo_ctx = PromotionCtx {
-                    caller: &caller,
-                    ledger: &mut ledger,
-                    saved_snapshot: &mut saved_snapshot,
-                    now_ms,
-                    report: &mut report,
-                };
-                self.apply_promotion_outcome(&mut promo_ctx, &approved_task.id, res)?;
+            if !task_promotion_allowed(approved_task, &eff_cfg, &ledger) {
+                continue;
             }
+            self.complete_approved_task(
+                approved_task,
+                &caller,
+                &mut ledger,
+                &mut saved_snapshot,
+                now_ms,
+                &mut report,
+            )
+            .await?;
         }
 
         // If Phase 1 cleaned orphan locks, promoted tasks, or processed stale failures, re-plan
         // Phase 2 dispatches against the updated graph and ledger state.
         if !plan.orphan_locks.is_empty()
-            || (!spawn_bg_promotions && !plan.promotions.is_empty())
+            || !plan.promotions.is_empty()
             || !plan.stale_failures.is_empty()
         {
             let _lg = lock_or_recover(&self.ledger_lock);
             let fresh = self.snapshot_graph()?;
             nodes = fresh.0;
-            let edges = fresh.1;
+            edges = fresh.1;
             let lock_index = fresh.2;
             let mut running_workers = fresh.3;
             self.augment_live_slot_pids(&ledger, &mut running_workers);
@@ -5104,6 +5216,7 @@ impl TaskDispatcher {
             report.deferred_wip_cap = plan.deferred_wip_cap.clone();
             report.deferred_blocked = plan.deferred_blocked.clone();
             report.deferred_cooldown = plan.deferred_cooldown.clone();
+            report.quota_scale_caps = plan.quota_scale_caps.clone();
         }
         report.global_circuit_open = ledger.circuit_open;
         report.global_circuit_reason = ledger.circuit_reason.clone();
@@ -5113,14 +5226,23 @@ impl TaskDispatcher {
             .unwrap_or("worker")
             .to_ascii_lowercase();
         let spawn_state_dir = self.spawn.config().state_dir;
+        let dispatch_quota_scale = if eff_cfg.quota_scale_disabled {
+            None
+        } else {
+            quota_scale_state_from_nodes(&nodes)
+        };
+        let pool_ctrl = load_role_pool_control_state(&self.store)?;
         let node_by_id: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         for mut item in plan.dispatches {
-            if ledger.circuit_open {
+            if (self.cfg.enabled && !eff_cfg.enabled) || ledger.is_externally_paused() {
                 break;
             }
             let Some(task) = node_by_id.get(item.task_id.as_str()).copied() else {
                 continue;
             };
+            if ledger.is_canary_circuit_open() && !task_is_p0(task) {
+                continue;
+            }
             let Some(claim_pool) = item
                 .role
                 .as_deref()
@@ -5130,6 +5252,9 @@ impl TaskDispatcher {
             else {
                 continue;
             };
+            if pool_ctrl.blocks_pool(&claim_pool) {
+                continue;
+            }
             let model = item
                 .model
                 .clone()
@@ -5479,7 +5604,7 @@ impl TaskDispatcher {
                     )
                     .map(str::to_string)
                     .or_else(|| reused_ws_path.map(str::to_string));
-                    {
+                    let dispatched_claim_slot = {
                         let _lg = lock_or_recover(&self.ledger_lock);
                         ledger = self.load_ledger()?;
                         saved_snapshot = Some(ledger.clone());
@@ -5534,53 +5659,52 @@ impl TaskDispatcher {
                         }
                         rec.collided_workspace_ids.extend(newly_collided);
                         rec.record_workspace(spawned_ws_id.as_deref(), spawned_ws_path.as_deref());
-                        rec.role_slots.insert(
-                            slot_key,
-                            RoleSlotState {
-                                role: claim_pool.role.clone(),
-                                seat: 1,
-                                binding: PoolBinding::TaskClaim,
-                                lifecycle: claim_pool.lifecycle,
-                                principal: item.worker_id.clone(),
-                                attempt,
-                                round,
-                                active: true,
-                                resumable: false,
-                                pending_resume: false,
-                                retired: false,
-                                parked: false,
-                                consecutive_failures: prior_slot
+                        let new_claim_slot = RoleSlotState {
+                            role: claim_pool.role.clone(),
+                            seat: 1,
+                            binding: PoolBinding::TaskClaim,
+                            lifecycle: claim_pool.lifecycle,
+                            principal: item.worker_id.clone(),
+                            attempt,
+                            round,
+                            active: true,
+                            resumable: false,
+                            pending_resume: false,
+                            retired: false,
+                            parked: false,
+                            consecutive_failures: prior_slot
+                                .as_ref()
+                                .map_or(0, |s| s.consecutive_failures),
+                            consecutive_checkpoint_resumes: if resume_ckpt.is_some() {
+                                prior_slot
                                     .as_ref()
-                                    .map_or(0, |s| s.consecutive_failures),
-                                consecutive_checkpoint_resumes: if resume_ckpt.is_some() {
-                                    prior_slot
-                                        .as_ref()
-                                        .map_or(0, |s| s.consecutive_checkpoint_resumes)
-                                } else {
-                                    0
-                                },
-                                scheme: Some(claim_pool.target_scheme.clone()),
-                                pid: spawned_pid,
-                                session_id: Some(session_id.clone()),
-                                tape_path: receipt.tape_path.clone(),
-                                trace_id: Some(trace_id.clone()),
-                                model: model.clone(),
-                                dispatched_at_ms: Some(now_ms),
-                                dispatch_seq: pre_spawn_seq,
-                                last_trigger_seq: pre_spawn_seq,
-                                last_status_seen: Some("in_progress".into()),
-                                last_outcome: Some(RunOutcome::Running),
-                                last_error: None,
-                                next_retry_at_ms: None,
-                                completed_at_ms: None,
-                                orphan_rewake_key: None,
-                                orphan_rewakes: 0,
+                                    .map_or(0, |s| s.consecutive_checkpoint_resumes)
+                            } else {
+                                0
                             },
-                        );
+                            scheme: Some(claim_pool.target_scheme.clone()),
+                            pid: spawned_pid,
+                            session_id: Some(session_id.clone()),
+                            tape_path: receipt.tape_path.clone(),
+                            trace_id: Some(trace_id.clone()),
+                            model: model.clone(),
+                            dispatched_at_ms: Some(now_ms),
+                            dispatch_seq: pre_spawn_seq,
+                            last_trigger_seq: pre_spawn_seq,
+                            last_status_seen: Some("in_progress".into()),
+                            last_outcome: Some(RunOutcome::Running),
+                            last_error: None,
+                            next_retry_at_ms: None,
+                            completed_at_ms: None,
+                            orphan_rewake_key: None,
+                            orphan_rewakes: 0,
+                        };
+                        rec.role_slots.insert(slot_key, new_claim_slot.clone());
                         push_bounded_receipt(&mut rec.runs, receipt.clone());
                         ledger.latest_runs.insert(claim_pool.role.clone(), receipt);
                         self.save_ledger_if_dirty(&ledger, &mut saved_snapshot)?;
-                    }
+                        new_claim_slot
+                    };
                     if spawned_ws_id.is_some() || spawned_ws_path.is_some() {
                         if let Ok(Some(fresh)) = self.store.node_get(&task.id) {
                             let id_changed = spawned_ws_id.as_deref().is_some_and(|id| {
@@ -5624,12 +5748,39 @@ impl TaskDispatcher {
                     if let Some(ref m) = model {
                         payload["model"] = json!(m);
                     }
+                    pool_effective_quota_cap(
+                        dispatch_quota_scale.as_ref(),
+                        &claim_pool,
+                        model.as_deref(),
+                        Some(task),
+                    )
+                    .enrich_trace_payload(&mut payload);
                     let _ = self.store.emit_event(
                         &caller,
                         EVENT_TASK_DISPATCHED,
                         &format!("node:{}", task.id),
                         Some(payload),
                     );
+                    let _ = emit_role_slot_dispatched(
+                        &self.store,
+                        &caller,
+                        &dispatched_claim_slot,
+                        PoolScope::Task,
+                        &task.id,
+                        resume_target.is_some(),
+                        model.as_deref(),
+                    );
+                    if crate::actors::actor_get(&self.store, &item.worker_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        let _ = crate::actors::set_working_on(
+                            &self.store,
+                            &Caller::new(&item.worker_id),
+                            Some(&task.id),
+                        );
+                    }
                     report.dispatched.push(item);
                 }
                 Err(spawn_err) => {
@@ -5696,11 +5847,14 @@ impl TaskDispatcher {
             self.save_ledger_if_dirty(&ledger, &mut saved_snapshot)?;
         }
         self.dispatch_non_claim_pools(
-            &caller,
-            &eff_cfg,
-            &resolved_pools,
-            &nodes,
-            now_ms,
+            NonClaimDispatchCtx {
+                caller: &caller,
+                cfg: &eff_cfg,
+                pools: &resolved_pools,
+                nodes: &nodes,
+                edges: &edges,
+                now_ms,
+            },
             &mut report,
         )
         .await?;
@@ -5708,7 +5862,13 @@ impl TaskDispatcher {
             let _lg = lock_or_recover(&self.ledger_lock);
             let mut end_ledger = self.load_ledger()?;
             let mut end_snap = Some(end_ledger.clone());
-            self.retire_terminal_role_slots(&mut end_ledger, now_ms, &mut report);
+            self.retire_terminal_role_slots(
+                &caller,
+                &eff_cfg.escalation_target,
+                &mut end_ledger,
+                now_ms,
+                &mut report,
+            );
             let pending = self.collect_pending_stage_cleanups(
                 &eff_cfg,
                 &mut end_ledger,
@@ -5726,13 +5886,15 @@ impl TaskDispatcher {
             eff_cfg.stage_cleanup_cmd.clone(),
             pending_stage_cleanups,
             stage_cleanup_timeout(&eff_cfg),
-            spawn_bg_promotions,
+            spawn_bg_maintenance,
         )
         .await;
         if let Err(err) = self.reap_stale_ephemeral_workers(now_ms, &mut report).await {
             eprintln!("[task_dispatch] ephemeral worker reap sweep skipped: {err}");
         }
-        if let Err(err) = self.gc_stale_workspaces(now_ms, &mut report).await {
+        if spawn_bg_maintenance {
+            self.maybe_spawn_bg_workspace_gc(now_ms);
+        } else if let Err(err) = self.gc_stale_workspaces(now_ms, &mut report).await {
             eprintln!("[task_dispatch] workspace GC sweep skipped: {err}");
         }
         Ok(report)
@@ -5866,9 +6028,50 @@ impl TaskDispatcher {
         if running_workers.contains(&slot.principal) {
             return true;
         }
-        slot.active
-            && self.spawn.saved_spec(&slot.principal).is_none()
-            && slot.pid.is_some_and(|pid| is_live_pool_child_pid(pid, slot.trace_id.as_deref()))
+        if !slot.active || self.spawn.saved_spec(&slot.principal).is_some() {
+            return false;
+        }
+        let actor_node = canonical_actor_id(&slot.principal)
+            .ok()
+            .and_then(|aid| self.store.node_get(&aid).ok().flatten());
+        let retired_or_stopped = actor_node.as_ref().is_some_and(|n| {
+            n.deleted
+                || n.has_tag(TAG_RETIRED)
+                || n.body
+                    .get("meta")
+                    .and_then(|m| m.get(META_MANUALLY_STOPPED))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+        });
+        if retired_or_stopped {
+            return false;
+        }
+        let trace_id = slot.trace_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let candidate_pid = slot.pid.or_else(|| {
+            // Fall back to `actor.meta.pid` if a crash occurred before the ledger persisted `pid`,
+            // guarded strictly by `trace_id` + detached-pool `/proc` identity below.
+            trace_id.and_then(|_| {
+                actor_node
+                    .as_ref()?
+                    .body
+                    .pointer("/meta/pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u32::try_from(p).ok())
+            })
+        });
+        let Some(pid) = candidate_pid else {
+            return false;
+        };
+        // A trace-ID-verified live detached pool child survives transient `TAG_OFFLINE` (e.g. a
+        // heartbeat gap during Store/supervisor restart) so we never double-spawn into its
+        // workspace while it is still executing.
+        if let Some(tid) = trace_id {
+            if is_live_detached_pool_child_pid(pid, Some(tid)) {
+                return true;
+            }
+        }
+        slot.pid == Some(pid)
+            && is_live_pool_child_pid(pid, trace_id)
             && !self.is_actor_marked_offline_or_retired(&slot.principal)
     }
 
@@ -5881,7 +6084,8 @@ impl TaskDispatcher {
             .tasks
             .values()
             .flat_map(|r| r.role_slots.values())
-            .chain(ledger.thread_scopes.values().flat_map(|r| r.role_slots.values()));
+            .chain(ledger.thread_scopes.values().flat_map(|r| r.role_slots.values()))
+            .chain(ledger.goal_scopes.values().flat_map(|r| r.role_slots.values()));
         for slot in slots {
             if self.is_slot_live(slot, running_workers) {
                 running_workers.insert(slot.principal.clone());
@@ -5945,6 +6149,14 @@ impl TaskDispatcher {
                 .or_else(|| {
                     (pool.lifecycle == RoleLifecycle::Oneshot).then(|| format!("ev-{}", ev.seq))
                 }),
+                PoolScope::Goal => opt_trimmed_str(
+                    ev.payload
+                        .get("goal_id")
+                        .or_else(|| ev.payload.get("scope_id"))
+                        .or_else(|| ev.payload.get("node_id"))
+                        .and_then(Value::as_str),
+                )
+                .map(str::to_string),
             };
             if let Some(sid) = scope_id {
                 let key = role_wake_key(&role, pool.scope, &sid);
@@ -6028,13 +6240,38 @@ impl TaskDispatcher {
             })
     }
 
-    fn load_valid_slot_checkpoint(
+    fn is_clean_slot_shutdown_interrupt(
+        &self,
+        slot: &RoleSlotState,
+        runs: &[RoleRunReceipt],
+        supervisor_restarted: bool,
+        had_error: bool,
+        stopped_by_parent: bool,
+    ) -> bool {
+        if stopped_by_parent {
+            return false;
+        }
+        if supervisor_restarted && !had_error {
+            return true;
+        }
+        self.actor_last_turn_error(&slot.principal).is_none()
+            && self
+                .spawn
+                .last_exit(&slot.principal)
+                .is_some_and(|e| is_clean_shutdown_signal_exit(&e))
+            && (supervisor_restarted || !prev_slot_run_interrupted(runs, slot))
+    }
+
+    fn load_slot_checkpoint_checked(
         &self,
         state_dir: Option<&Path>,
         slot: &RoleSlotState,
         scope_id: &str,
-    ) -> Option<(PathBuf, Box<PauseCheckpoint>)> {
-        let path = checkpoint_path_for_principal(state_dir?, &slot.principal)?;
+    ) -> (Option<(PathBuf, Box<PauseCheckpoint>)>, bool) {
+        let Some(path) = state_dir.and_then(|sd| checkpoint_path_for_principal(sd, &slot.principal))
+        else {
+            return (None, false);
+        };
         match load_matching_checkpoint(
             &path,
             CheckpointExpectation {
@@ -6044,17 +6281,26 @@ impl TaskDispatcher {
                 trace_id: slot.trace_id.as_deref(),
             },
         ) {
-            CheckpointLoad::Missing => None,
-            CheckpointLoad::Valid(ckpt) => Some((path, ckpt)),
+            CheckpointLoad::Missing => (None, false),
+            CheckpointLoad::Valid(ckpt) => (Some((path, ckpt)), false),
             CheckpointLoad::Invalid(reason) => {
                 eprintln!(
                     "[task_dispatch] discarding invalid pause checkpoint for '{}': {reason}",
                     slot.principal
                 );
                 remove_checkpoint(&path);
-                None
+                (None, true)
             }
         }
+    }
+
+    fn load_valid_slot_checkpoint(
+        &self,
+        state_dir: Option<&Path>,
+        slot: &RoleSlotState,
+        scope_id: &str,
+    ) -> Option<(PathBuf, Box<PauseCheckpoint>)> {
+        self.load_slot_checkpoint_checked(state_dir, slot, scope_id).0
     }
 
     fn evaluate_slot_checkpoint(
@@ -6067,24 +6313,24 @@ impl TaskDispatcher {
     ) -> CheckpointDecision {
         if stopped_by_parent || !scope_eligible || slot.lifecycle != RoleLifecycle::Scoped {
             remove_checkpoint_for_principal(state_dir, &slot.principal);
-            return CheckpointDecision::None;
+            return CheckpointDecision::None { rejected: false };
         }
-        let Some((ckpt_path, ckpt)) = self.load_valid_slot_checkpoint(state_dir, slot, scope_id)
-        else {
-            return CheckpointDecision::None;
+        let (loaded, rejected) = self.load_slot_checkpoint_checked(state_dir, slot, scope_id);
+        let Some((ckpt_path, ckpt)) = loaded else {
+            return CheckpointDecision::None { rejected };
         };
         if self.actor_last_turn_error(&slot.principal).is_some() {
             remove_checkpoint(&ckpt_path);
-            return CheckpointDecision::None;
+            return CheckpointDecision::None { rejected: true };
         }
         if let Some(exit) = self.spawn.last_exit(&slot.principal) {
             let clean_pause_exit = exit.clean
-                || matches!(exit.exit_code, Some(0 | 130 | 143))
+                || matches!(exit.exit_code, Some(0 | 129 | 130 | 143))
                 || (exit.exit_code.is_none()
-                    && matches!(exit.summary.as_str(), "signal=15" | "signal=2"));
+                    && matches!(exit.summary.as_str(), "signal=1" | "signal=2" | "signal=15"));
             if !clean_pause_exit {
                 remove_checkpoint(&ckpt_path);
-                return CheckpointDecision::None;
+                return CheckpointDecision::None { rejected: true };
             }
         }
         let scheme = slot.scheme.as_deref().unwrap_or(&self.cfg.worker_target_scheme);
@@ -6096,11 +6342,11 @@ impl TaskDispatcher {
             }
             if !slot.tape_path.as_deref().is_some_and(|p| is_non_empty_file(Path::new(p))) {
                 remove_checkpoint(&ckpt_path);
-                return CheckpointDecision::None;
+                return CheckpointDecision::None { rejected: true };
             }
         } else if slot.session_id.is_none() && ckpt.session_id.is_none() {
             remove_checkpoint(&ckpt_path);
-            return CheckpointDecision::None;
+            return CheckpointDecision::None { rejected: true };
         }
         if slot.session_id.is_none() {
             slot.session_id = ckpt.session_id.clone();
@@ -6120,15 +6366,89 @@ impl TaskDispatcher {
         CheckpointDecision::Resume { ckpt, next_streak }
     }
 
+    fn should_resume_inactive_interrupted_slot(
+        &self,
+        state_dir: Option<&Path>,
+        slot: &mut RoleSlotState,
+        scope_id: &str,
+        rec_workspace: Option<&mut TaskDispatchRecord>,
+    ) -> bool {
+        if slot.last_outcome != Some(RunOutcome::Interrupted)
+            || slot.lifecycle != RoleLifecycle::Scoped
+            || self.is_slot_stopped_by_parent(&slot.principal)
+        {
+            return false;
+        }
+        match self.evaluate_slot_checkpoint(state_dir, slot, scope_id, true, false) {
+            CheckpointDecision::Resume { ckpt, next_streak } => {
+                if let Some(rec) = rec_workspace {
+                    if rec.submitted_cl.is_none() {
+                        if let Some(ref cl) = ckpt.pending_cl {
+                            rec.pending_cl = Some(cl.clone());
+                        }
+                    }
+                    let valid_ckpt_cwd = ckpt.cwd.as_deref().filter(|p| {
+                        let path = Path::new(p);
+                        path.is_dir() && self.spawn.allows_child_cwd(path)
+                    });
+                    if rec.last_workspace_path.is_none()
+                        && (ckpt.workspace_id.is_some() || valid_ckpt_cwd.is_some())
+                    {
+                        rec.record_workspace(ckpt.workspace_id.as_deref(), valid_ckpt_cwd);
+                    }
+                }
+                slot.retired = false;
+                slot.resumable = true;
+                slot.consecutive_checkpoint_resumes = next_streak;
+                true
+            }
+            CheckpointDecision::Exhausted(_) | CheckpointDecision::None { rejected: true } => {
+                slot.resumable = false;
+                slot.pending_resume = false;
+                false
+            }
+            CheckpointDecision::None { rejected: false } => {
+                let has_tape = slot
+                    .tape_path
+                    .as_deref()
+                    .is_some_and(|p| is_non_empty_file(Path::new(p)));
+                if !slot.retired
+                    && slot.resumable
+                    && has_tape
+                    && self.actor_last_turn_error(&slot.principal).is_none()
+                    && slot.consecutive_checkpoint_resumes < MAX_CONSECUTIVE_CHECKPOINT_RESUMES
+                {
+                    slot.consecutive_checkpoint_resumes =
+                        slot.consecutive_checkpoint_resumes.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn emit_slot_exit(
+        &self,
+        caller: &Caller,
+        runs: &mut [RoleRunReceipt],
+        latest_runs: &mut BTreeMap<String, RoleRunReceipt>,
+        exit: RoleSlotExit<'_>,
+    ) {
+        if let Some(ev) = finalize_role_slot_run(runs, latest_runs, exit) {
+            let _ = ev.emit(&self.store, caller);
+        }
+    }
+
     fn apply_checkpoint_resume(
         &self,
+        scope: (&Caller, PoolScope, &str),
         slot: &mut RoleSlotState,
         receipts: (&mut [RoleRunReceipt], &mut BTreeMap<String, RoleRunReceipt>),
-        ckpt: &PauseCheckpoint,
-        next_streak: u32,
-        now_ms: i64,
+        resume: (&PauseCheckpoint, u32, i64),
         report: &mut DispatchSweepReport,
     ) {
+        let (ckpt, next_streak, now_ms) = resume;
         slot.resumable = true;
         slot.pending_resume = true;
         slot.consecutive_checkpoint_resumes = next_streak;
@@ -6140,13 +6460,18 @@ impl TaskDispatcher {
             ckpt.phase.as_str(),
         );
         slot.last_error = Some(summary.clone());
-        finalize_receipt(
+        self.emit_slot_exit(
+            scope.0,
             receipts.0,
             receipts.1,
-            slot,
-            RunOutcome::Interrupted,
-            Some(summary),
-            now_ms,
+            RoleSlotExit {
+                slot,
+                scope_kind: scope.1,
+                scope_id: scope.2,
+                outcome: RunOutcome::Interrupted,
+                summary: Some(summary),
+                now_ms,
+            },
         );
         self.retire_ephemeral_actor(&slot.principal, RunOutcome::Interrupted.as_str(), report);
     }
@@ -6186,15 +6511,19 @@ impl TaskDispatcher {
             &format!("node:{}", ctx.scope_id),
             Some(json!({
                 "role": slot.role,
+                "binding": slot.binding.as_str(),
+                "lifecycle": slot.lifecycle.as_str(),
                 "scope_kind": ctx.scope_kind.as_str(),
                 "scope_id": ctx.scope_id,
                 "seat": slot.seat,
                 "principal": slot.principal,
                 "round": slot.round,
                 "attempt": slot.attempt,
+                "outcome": RunOutcome::Failed.as_str(),
                 "consecutive_failures": slot.consecutive_failures,
                 "max_consecutive_failures": ctx.max_failures,
                 "trace_id": slot.trace_id,
+                "session_id": slot.session_id,
                 "reason": ctx.reason,
             })),
         );
@@ -6202,15 +6531,22 @@ impl TaskDispatcher {
             slot.parked = true;
             slot.retired = true;
             report.role_escalated.push(tag);
+            let esc_target = crate::goal_pm::resolve_escalation_target_for_node(
+                &self.store,
+                ctx.scope_id,
+                ctx.escalation_target,
+                Some(&slot.principal),
+            );
             let _ = self.store.emit_event(
                 ctx.caller,
                 EVENT_ROLE_ESCALATED,
-                ctx.escalation_target,
+                &esc_target,
                 Some(json!({
                     "role": slot.role,
                     "scope_kind": ctx.scope_kind.as_str(),
                     "scope_id": ctx.scope_id,
                     "task_id": (ctx.scope_kind == PoolScope::Task).then_some(ctx.scope_id),
+                    "goal_id": (ctx.scope_kind == PoolScope::Goal).then_some(ctx.scope_id),
                     "seat": slot.seat,
                     "principal": slot.principal,
                     "consecutive_failures": slot.consecutive_failures,
@@ -6219,7 +6555,7 @@ impl TaskDispatcher {
                     "text": format!(
                         "[role_pool] '{}' for {} `{}` hit retry cap ({}/{}) and was parked: {}",
                         slot.role,
-                        ctx.scope_kind.as_str(),
+                        if ctx.scope_kind == PoolScope::Goal { "task" } else { ctx.scope_kind.as_str() },
                         ctx.scope_id,
                         slot.consecutive_failures,
                         ctx.max_failures,
@@ -6231,21 +6567,7 @@ impl TaskDispatcher {
     }
 
     fn refresh_slot_tape(&self, slot: &mut RoleSlotState, state_dir: Option<&Path>) {
-        let scheme = slot.scheme.as_deref().unwrap_or(&self.cfg.worker_target_scheme);
-        // Preserve an already-known non-empty tape across resumed rounds (`plugins/tape` appends
-        // in place on `--resume`) so newer nested CLI subcommand tapes cannot hijack R2 -> R3.
-        if is_local_tape_scheme(scheme) {
-            if slot.tape_path.as_deref().is_some_and(|tp| is_non_empty_file(Path::new(tp))) {
-                return;
-            }
-            slot.tape_path = None;
-        }
-        if let Some((sid, path)) =
-            discover_principal_tape(state_dir, &slot.principal, scheme, slot.pid)
-        {
-            slot.session_id = Some(sid);
-            slot.tape_path = Some(path.to_string_lossy().into_owned());
-        }
+        refresh_slot_tape_in_dir(slot, state_dir, &self.cfg.worker_target_scheme);
     }
 
     fn reconcile_role_slots(&self, ctx: ReconcileCtx<'_>) -> Result<(), String> {
@@ -6284,7 +6606,9 @@ impl TaskDispatcher {
             let cur_status = node
                 .as_ref()
                 .map(|n| status_of(&n.tags, &n.body).unwrap_or_else(|| "todo".into()));
-            let is_terminal = cur_status.as_deref().is_none_or(is_scope_terminal_status);
+            let user_stopped = node.as_ref().is_some_and(is_task_user_stopped);
+            let is_terminal =
+                !user_stopped && cur_status.as_deref().is_none_or(is_scope_terminal_status);
             let Some(rec) = ledger.tasks.get_mut(&task_id) else {
                 continue;
             };
@@ -6299,6 +6623,7 @@ impl TaskDispatcher {
                             slot.principal.clone(),
                             slot.pid,
                             slot.trace_id.clone(),
+                            user_stopped,
                         ));
                     }
                     slot.last_status_seen = cur_status.clone();
@@ -6317,7 +6642,40 @@ impl TaskDispatcher {
                     (None, false)
                 };
 
-                if is_terminal {
+                if user_stopped {
+                    rec.parked = true;
+                    if slot.binding == PoolBinding::TaskClaim {
+                        slot.parked = true;
+                    }
+                    slot.pending_resume = false;
+                    slot.next_retry_at_ms = None;
+                    if slot.active {
+                        slot.active = false;
+                        slot.pid = None;
+                        slot.completed_at_ms = Some(now_ms);
+                        slot.last_outcome = Some(RunOutcome::Interrupted);
+                        slot.retired = false;
+                        slot.resumable = slot.lifecycle == RoleLifecycle::Scoped;
+                        let summary = node
+                            .as_ref()
+                            .and_then(|n| opt_trimmed_str(n.body.get("parked_reason").and_then(Value::as_str)))
+                            .unwrap_or("stopped by operator")
+                            .to_string();
+                        self.emit_slot_exit(
+                            caller,
+                            &mut rec.runs,
+                            &mut ledger.latest_runs,
+                            RoleSlotExit {
+                                slot: &slot,
+                                scope_kind: PoolScope::Task,
+                                scope_id: &task_id,
+                                outcome: RunOutcome::Interrupted,
+                                summary: Some(summary),
+                                now_ms,
+                            },
+                        );
+                    }
+                } else if is_terminal {
                     remove_checkpoint_for_principal(state_dir.as_deref(), &slot.principal);
                     slot.consecutive_checkpoint_resumes = 0;
                     if slot.active {
@@ -6332,7 +6690,7 @@ impl TaskDispatcher {
                                     RunOutcome::Retired
                                 }
                             }
-                            PoolBinding::Role => {
+                            PoolBinding::Role | PoolBinding::GoalShepherd => {
                                 if had_error {
                                     RunOutcome::Failed
                                 } else {
@@ -6344,13 +6702,18 @@ impl TaskDispatcher {
                         slot.pid = None;
                         slot.last_outcome = Some(outcome);
                         slot.completed_at_ms = Some(now_ms);
-                        finalize_receipt(
+                        self.emit_slot_exit(
+                            caller,
                             &mut rec.runs,
                             &mut ledger.latest_runs,
-                            &slot,
-                            outcome,
-                            err_msg.or_else(|| cur_status.clone()),
-                            now_ms,
+                            RoleSlotExit {
+                                slot: &slot,
+                                scope_kind: PoolScope::Task,
+                                scope_id: &task_id,
+                                outcome,
+                                summary: err_msg.or_else(|| cur_status.clone()),
+                                now_ms,
+                            },
                         );
                     }
                     if !slot.retired {
@@ -6385,13 +6748,18 @@ impl TaskDispatcher {
                                 if slot.lifecycle == RoleLifecycle::Oneshot {
                                     slot.retired = true;
                                 }
-                                finalize_receipt(
+                                self.emit_slot_exit(
+                                    caller,
                                     &mut rec.runs,
                                     &mut ledger.latest_runs,
-                                    &slot,
-                                    RunOutcome::HandedOff,
-                                    err_msg,
-                                    now_ms,
+                                    RoleSlotExit {
+                                        slot: &slot,
+                                        scope_kind: PoolScope::Task,
+                                        scope_id: &task_id,
+                                        outcome: RunOutcome::HandedOff,
+                                        summary: err_msg,
+                                        now_ms,
+                                    },
                                 );
                                 self.retire_ephemeral_actor(&slot.principal, "round_done", report);
                                 if returned_from_review {
@@ -6425,11 +6793,10 @@ impl TaskDispatcher {
                                             );
                                         }
                                         self.apply_checkpoint_resume(
+                                            (caller, PoolScope::Task, &task_id),
                                             &mut slot,
                                             (&mut rec.runs, &mut ledger.latest_runs),
-                                            &ckpt,
-                                            next_streak,
-                                            now_ms,
+                                            (&ckpt, next_streak, now_ms),
                                             report,
                                         );
                                         released_resume_locks.push(task_id.clone());
@@ -6440,13 +6807,18 @@ impl TaskDispatcher {
                                         slot.consecutive_checkpoint_resumes = 0;
                                         slot.last_outcome = Some(RunOutcome::Failed);
                                         slot.last_error = Some(reason.clone());
-                                        finalize_receipt(
+                                        self.emit_slot_exit(
+                                            caller,
                                             &mut rec.runs,
                                             &mut ledger.latest_runs,
-                                            &slot,
-                                            RunOutcome::Failed,
-                                            Some(reason),
-                                            now_ms,
+                                            RoleSlotExit {
+                                                slot: &slot,
+                                                scope_kind: PoolScope::Task,
+                                                scope_id: &task_id,
+                                                outcome: RunOutcome::Failed,
+                                                summary: Some(reason),
+                                                now_ms,
+                                            },
                                         );
                                         self.retire_ephemeral_actor(
                                             &slot.principal,
@@ -6454,21 +6826,19 @@ impl TaskDispatcher {
                                             report,
                                         );
                                     }
-                                    CheckpointDecision::None => {
+                                    CheckpointDecision::None { rejected } => {
                                         slot.consecutive_checkpoint_resumes = 0;
                                         let clean_sigterm = !stopped_by_parent
                                             && self.actor_last_turn_error(&slot.principal).is_none()
-                                            && self.spawn.last_exit(&slot.principal).is_some_and(
-                                                |e| {
-                                                    !e.clean
-                                                        && !e.stopped_by_parent
-                                                        && e.exit_code.is_none()
-                                                        && e.summary == "signal=15"
-                                                },
-                                            );
+                                            && self
+                                                .spawn
+                                                .last_exit(&slot.principal)
+                                                .is_some_and(|e| is_clean_shutdown_signal_exit(&e));
+                                        let prev_was_interrupted =
+                                            prev_slot_run_interrupted(&rec.runs, &slot);
                                         let interrupted = (supervisor_restarted
                                             && !stopped_by_parent)
-                                            || clean_sigterm;
+                                            || (clean_sigterm && !prev_was_interrupted);
                                         let outcome = if interrupted {
                                             RunOutcome::Interrupted
                                         } else {
@@ -6478,16 +6848,8 @@ impl TaskDispatcher {
                                             .tape_path
                                             .as_deref()
                                             .is_some_and(|p| is_non_empty_file(Path::new(p)));
-                                        let prev_was_interrupted = rec
-                                            .runs
-                                            .iter()
-                                            .rev()
-                                            .find(|r| {
-                                                r.principal == slot.principal
-                                                    && r.outcome != RunOutcome::Running
-                                            })
-                                            .is_some_and(|r| r.outcome == RunOutcome::Interrupted);
-                                        let can_resume_interrupted = interrupted
+                                        let can_resume_interrupted = !rejected
+                                            && interrupted
                                             && slot.lifecycle == RoleLifecycle::Scoped
                                             && (!had_error || clean_sigterm)
                                             && has_tape
@@ -6497,13 +6859,18 @@ impl TaskDispatcher {
                                         slot.pending_resume = can_resume_interrupted;
                                         slot.last_outcome = Some(outcome);
                                         slot.last_error = err_msg.clone();
-                                        finalize_receipt(
+                                        self.emit_slot_exit(
+                                            caller,
                                             &mut rec.runs,
                                             &mut ledger.latest_runs,
-                                            &slot,
-                                            outcome,
-                                            err_msg,
-                                            now_ms,
+                                            RoleSlotExit {
+                                                slot: &slot,
+                                                scope_kind: PoolScope::Task,
+                                                scope_id: &task_id,
+                                                outcome,
+                                                summary: err_msg,
+                                                now_ms,
+                                            },
                                         );
                                         self.retire_ephemeral_actor(
                                             &slot.principal,
@@ -6545,27 +6912,18 @@ impl TaskDispatcher {
                                 if slot.lifecycle == RoleLifecycle::Oneshot {
                                     slot.retired = true;
                                 }
-                                finalize_receipt(
+                                self.emit_slot_exit(
+                                    caller,
                                     &mut rec.runs,
                                     &mut ledger.latest_runs,
-                                    &slot,
-                                    verdict,
-                                    err_msg,
-                                    now_ms,
-                                );
-                                let _ = self.store.emit_event(
-                                    caller,
-                                    EVENT_ROLE_COMPLETED,
-                                    &format!("node:{task_id}"),
-                                    Some(json!({
-                                        "role": slot.role,
-                                        "scope_id": task_id,
-                                        "principal": slot.principal,
-                                        "round": slot.round,
-                                        "outcome": verdict.as_str(),
-                                        "trace_id": slot.trace_id,
-                                        "session_id": slot.session_id,
-                                    })),
+                                    RoleSlotExit {
+                                        slot: &slot,
+                                        scope_kind: PoolScope::Task,
+                                        scope_id: &task_id,
+                                        outcome: verdict,
+                                        summary: err_msg,
+                                        now_ms,
+                                    },
                                 );
                                 self.retire_ephemeral_actor(&slot.principal, "round_done", report);
                             } else {
@@ -6587,11 +6945,10 @@ impl TaskDispatcher {
                                 ) {
                                     CheckpointDecision::Resume { ckpt, next_streak } => {
                                         self.apply_checkpoint_resume(
+                                            (caller, PoolScope::Task, &task_id),
                                             &mut slot,
                                             (&mut rec.runs, &mut ledger.latest_runs),
-                                            &ckpt,
-                                            next_streak,
-                                            now_ms,
+                                            (&ckpt, next_streak, now_ms),
                                             report,
                                         );
                                     }
@@ -6618,31 +6975,61 @@ impl TaskDispatcher {
                                             report,
                                         );
                                     }
-                                    CheckpointDecision::None
-                                        if supervisor_restarted
-                                            && !had_error
-                                            && !stopped_by_parent =>
+                                    CheckpointDecision::None { rejected }
+                                        if self.is_clean_slot_shutdown_interrupt(
+                                            &slot,
+                                            &rec.runs,
+                                            supervisor_restarted,
+                                            had_error,
+                                            stopped_by_parent,
+                                        ) =>
                                     {
-                                        slot.resumable = false;
+                                        let has_tape = slot
+                                            .tape_path
+                                            .as_deref()
+                                            .is_some_and(|p| is_non_empty_file(Path::new(p)));
+                                        let can_resume = !rejected
+                                            && slot.lifecycle == RoleLifecycle::Scoped
+                                            && has_tape;
+                                        slot.resumable = can_resume;
+                                        slot.pending_resume = can_resume
+                                            && orphan_backoff.is_none()
+                                            && cur_status.as_deref() == Some("in_review");
                                         slot.consecutive_checkpoint_resumes = 0;
                                         slot.last_outcome = Some(RunOutcome::Interrupted);
                                         slot.next_retry_at_ms =
                                             orphan_backoff.map(|b| now_ms.saturating_add(b));
-                                        finalize_receipt(
+                                        let (note, retire_reason) = if supervisor_restarted {
+                                            (
+                                                "supervisor restarted mid-review",
+                                                "supervisor_restarted",
+                                            )
+                                        } else {
+                                            (
+                                                "reviewer interrupted by shutdown signal mid-review",
+                                                "interrupted",
+                                            )
+                                        };
+                                        self.emit_slot_exit(
+                                            caller,
                                             &mut rec.runs,
                                             &mut ledger.latest_runs,
-                                            &slot,
-                                            RunOutcome::Interrupted,
-                                            Some("supervisor restarted mid-review".into()),
-                                            now_ms,
+                                            RoleSlotExit {
+                                                slot: &slot,
+                                                scope_kind: PoolScope::Task,
+                                                scope_id: &task_id,
+                                                outcome: RunOutcome::Interrupted,
+                                                summary: Some(note.into()),
+                                                now_ms,
+                                            },
                                         );
                                         self.retire_ephemeral_actor(
                                             &slot.principal,
-                                            "supervisor_restarted",
+                                            retire_reason,
                                             report,
                                         );
                                     }
-                                    CheckpointDecision::None => {
+                                    CheckpointDecision::None { .. } => {
                                         let reason = match err_msg {
                                             Some(e) => format!(
                                                 "reviewer '{}' exited without verdict: {e}",
@@ -6678,7 +7065,7 @@ impl TaskDispatcher {
                                 }
                             }
                         }
-                        PoolBinding::Role => {
+                        PoolBinding::Role | PoolBinding::GoalShepherd => {
                             match self.evaluate_slot_checkpoint(
                                 state_dir.as_deref(),
                                 &mut slot,
@@ -6688,11 +7075,10 @@ impl TaskDispatcher {
                             ) {
                                 CheckpointDecision::Resume { ckpt, next_streak } => {
                                     self.apply_checkpoint_resume(
+                                        (caller, PoolScope::Task, &task_id),
                                         &mut slot,
                                         (&mut rec.runs, &mut ledger.latest_runs),
-                                        &ckpt,
-                                        next_streak,
-                                        now_ms,
+                                                                        (&ckpt, next_streak, now_ms),
                                         report,
                                     );
                                 }
@@ -6719,27 +7105,53 @@ impl TaskDispatcher {
                                         report,
                                     );
                                 }
-                                CheckpointDecision::None
-                                    if supervisor_restarted && !had_error && !stopped_by_parent =>
+                                CheckpointDecision::None { rejected }
+                                    if self.is_clean_slot_shutdown_interrupt(
+                                        &slot,
+                                        &rec.runs,
+                                        supervisor_restarted,
+                                        had_error,
+                                        stopped_by_parent,
+                                    ) =>
                                 {
-                                    slot.resumable = false;
+                                    let has_tape = slot
+                                        .tape_path
+                                        .as_deref()
+                                        .is_some_and(|p| is_non_empty_file(Path::new(p)));
+                                    slot.resumable = !rejected
+                                        && slot.lifecycle == RoleLifecycle::Scoped
+                                        && has_tape;
+                                    slot.pending_resume = slot.resumable;
+                                    if slot.lifecycle == RoleLifecycle::Oneshot {
+                                        slot.retired = true;
+                                    }
                                     slot.consecutive_checkpoint_resumes = 0;
                                     slot.last_outcome = Some(RunOutcome::Interrupted);
-                                    finalize_receipt(
+                                    let (note, retire_reason) = if supervisor_restarted {
+                                        ("supervisor restarted", "supervisor_restarted")
+                                    } else {
+                                        ("interrupted by shutdown signal", "interrupted")
+                                    };
+                                    self.emit_slot_exit(
+                                        caller,
                                         &mut rec.runs,
                                         &mut ledger.latest_runs,
-                                        &slot,
-                                        RunOutcome::Interrupted,
-                                        Some("supervisor restarted".into()),
-                                        now_ms,
+                                        RoleSlotExit {
+                                            slot: &slot,
+                                            scope_kind: PoolScope::Task,
+                                            scope_id: &task_id,
+                                            outcome: RunOutcome::Interrupted,
+                                            summary: Some(note.into()),
+                                            now_ms,
+                                        },
                                     );
                                     self.retire_ephemeral_actor(
                                         &slot.principal,
-                                        "supervisor_restarted",
+                                        retire_reason,
                                         report,
                                     );
                                 }
-                                CheckpointDecision::None if had_error => {
+                                CheckpointDecision::None { .. } if had_error => {
                                     let reason = err_msg.unwrap_or_else(|| {
                                         format!("'{}' exited with error", slot.principal)
                                     });
@@ -6761,7 +7173,7 @@ impl TaskDispatcher {
                                         report,
                                     );
                                 }
-                                CheckpointDecision::None => {
+                                CheckpointDecision::None { .. } => {
                                     slot.consecutive_failures = 0;
                                     slot.consecutive_checkpoint_resumes = 0;
                                     slot.last_outcome = Some(RunOutcome::Completed);
@@ -6770,27 +7182,18 @@ impl TaskDispatcher {
                                     if slot.lifecycle == RoleLifecycle::Oneshot {
                                         slot.retired = true;
                                     }
-                                    finalize_receipt(
+                                    self.emit_slot_exit(
+                                        caller,
                                         &mut rec.runs,
                                         &mut ledger.latest_runs,
-                                        &slot,
-                                        RunOutcome::Completed,
-                                        None,
-                                        now_ms,
-                                    );
-                                    let _ = self.store.emit_event(
-                                        caller,
-                                        EVENT_ROLE_COMPLETED,
-                                        &format!("node:{task_id}"),
-                                        Some(json!({
-                                            "role": slot.role,
-                                            "scope_id": task_id,
-                                            "principal": slot.principal,
-                                            "round": slot.round,
-                                            "outcome": RunOutcome::Completed.as_str(),
-                                            "trace_id": slot.trace_id,
-                                            "session_id": slot.session_id,
-                                        })),
+                                        RoleSlotExit {
+                                            slot: &slot,
+                                            scope_kind: PoolScope::Task,
+                                            scope_id: &task_id,
+                                            outcome: RunOutcome::Completed,
+                                            summary: None,
+                                            now_ms,
+                                        },
                                     );
                                     self.retire_ephemeral_actor(
                                         &slot.principal,
@@ -6804,14 +7207,23 @@ impl TaskDispatcher {
                 } else if !slot.parked {
                     match slot.binding {
                         PoolBinding::TaskClaim if !slot.retired => {
-                            if cur_status.as_deref() == Some("in_progress")
-                                && !slot.pending_resume
-                                && slot.last_outcome == Some(RunOutcome::HandedOff)
-                                && (slot.last_status_seen.as_deref() == Some("in_review")
-                                    || event_cache.has_changes_requested(&task_id, &slot))
+                            if cur_status.as_deref() == Some("in_progress") && !slot.pending_resume
                             {
-                                slot.pending_resume = true;
-                                released_resume_locks.push(task_id.clone());
+                                let returned_from_review = slot.last_outcome
+                                    == Some(RunOutcome::HandedOff)
+                                    && (slot.last_status_seen.as_deref() == Some("in_review")
+                                        || event_cache.has_changes_requested(&task_id, &slot));
+                                if returned_from_review
+                                    || self.should_resume_inactive_interrupted_slot(
+                                        state_dir.as_deref(),
+                                        &mut slot,
+                                        &task_id,
+                                        Some(rec),
+                                    )
+                                {
+                                    slot.pending_resume = true;
+                                    released_resume_locks.push(task_id.clone());
+                                }
                             }
                         }
                         PoolBinding::TaskReview => {
@@ -6858,15 +7270,35 @@ impl TaskDispatcher {
                                     }
                                     _ => false,
                                 };
-                                if reentered_after_changes || reentered_after_approval_or_retire {
+                                let resumed_interrupt = !slot.retired
+                                    && self.should_resume_inactive_interrupted_slot(
+                                        state_dir.as_deref(),
+                                        &mut slot,
+                                        &task_id,
+                                        None,
+                                    );
+                                if reentered_after_changes
+                                    || reentered_after_approval_or_retire
+                                    || resumed_interrupt
+                                {
                                     slot.pending_resume = true;
                                 }
                             }
                         }
                         PoolBinding::Role if !slot.retired => {
-                            if let Some(want) =
-                                pools.get(&slot.role).and_then(|p| p.on_status.as_deref())
+                            let want_status =
+                                pools.get(&slot.role).and_then(|p| p.on_status.as_deref());
+                            if !slot.pending_resume
+                                && want_status.is_none_or(|want| cur_status.as_deref() == Some(want))
+                                && self.should_resume_inactive_interrupted_slot(
+                                    state_dir.as_deref(),
+                                    &mut slot,
+                                    &task_id,
+                                    None,
+                                )
                             {
+                                slot.pending_resume = true;
+                            } else if let Some(want) = want_status {
                                 if cur_status.as_deref() == Some(want)
                                     && slot.last_status_seen.as_deref() != Some(want)
                                     && slot.last_outcome == Some(RunOutcome::Completed)
@@ -6875,7 +7307,7 @@ impl TaskDispatcher {
                                 }
                             }
                         }
-                        PoolBinding::TaskClaim | PoolBinding::Role => {}
+                        PoolBinding::TaskClaim | PoolBinding::Role | PoolBinding::GoalShepherd => {}
                     }
                 } else if slot.binding == PoolBinding::TaskReview
                     && cur_status.as_deref() == Some("in_review")
@@ -6935,6 +7367,7 @@ impl TaskDispatcher {
                             slot.principal.clone(),
                             slot.pid,
                             slot.trace_id.clone(),
+                            false,
                         ));
                     }
                     slot.last_status_seen = cur_status.clone();
@@ -6961,13 +7394,18 @@ impl TaskDispatcher {
                         slot.pid = None;
                         slot.last_outcome = Some(outcome);
                         slot.completed_at_ms = Some(now_ms);
-                        finalize_receipt(
+                        self.emit_slot_exit(
+                            caller,
                             &mut rec.runs,
                             &mut ledger.latest_runs,
-                            &slot,
-                            outcome,
-                            err_msg,
-                            now_ms,
+                            RoleSlotExit {
+                                slot: &slot,
+                                scope_kind: PoolScope::Thread,
+                                scope_id: &scope_id,
+                                outcome,
+                                summary: err_msg,
+                                now_ms,
+                            },
                         );
                     }
                     if !slot.retired {
@@ -6990,11 +7428,10 @@ impl TaskDispatcher {
                     ) {
                         CheckpointDecision::Resume { ckpt, next_streak } => {
                             self.apply_checkpoint_resume(
+                                (caller, PoolScope::Thread, &scope_id),
                                 &mut slot,
                                 (&mut rec.runs, &mut ledger.latest_runs),
-                                &ckpt,
-                                next_streak,
-                                now_ms,
+                                                                (&ckpt, next_streak, now_ms),
                                 report,
                             );
                         }
@@ -7021,27 +7458,48 @@ impl TaskDispatcher {
                                 report,
                             );
                         }
-                        CheckpointDecision::None
-                            if supervisor_restarted && !had_error && !stopped_by_parent =>
+                        CheckpointDecision::None { rejected }
+                            if self.is_clean_slot_shutdown_interrupt(
+                                &slot,
+                                &rec.runs,
+                                supervisor_restarted,
+                                had_error,
+                                stopped_by_parent,
+                            ) =>
                         {
-                            slot.resumable = false;
+                            let has_tape = slot
+                                .tape_path
+                                .as_deref()
+                                .is_some_and(|p| is_non_empty_file(Path::new(p)));
+                            slot.resumable =
+                                !rejected && slot.lifecycle == RoleLifecycle::Scoped && has_tape;
+                            slot.pending_resume = slot.resumable;
+                            if slot.lifecycle == RoleLifecycle::Oneshot {
+                                slot.retired = true;
+                            }
                             slot.consecutive_checkpoint_resumes = 0;
                             slot.last_outcome = Some(RunOutcome::Interrupted);
-                            finalize_receipt(
+                            let (note, retire_reason) = if supervisor_restarted {
+                                ("supervisor restarted", "supervisor_restarted")
+                            } else {
+                                ("interrupted by shutdown signal", "interrupted")
+                            };
+                            self.emit_slot_exit(
+                                caller,
                                 &mut rec.runs,
                                 &mut ledger.latest_runs,
-                                &slot,
-                                RunOutcome::Interrupted,
-                                Some("supervisor restarted".into()),
-                                now_ms,
+                                RoleSlotExit {
+                                    slot: &slot,
+                                    scope_kind: PoolScope::Thread,
+                                    scope_id: &scope_id,
+                                    outcome: RunOutcome::Interrupted,
+                                    summary: Some(note.into()),
+                                    now_ms,
+                                },
                             );
-                            self.retire_ephemeral_actor(
-                                &slot.principal,
-                                "supervisor_restarted",
-                                report,
-                            );
+                            self.retire_ephemeral_actor(&slot.principal, retire_reason, report);
                         }
-                        CheckpointDecision::None if had_error => {
+                        CheckpointDecision::None { .. } if had_error => {
                             let reason = err_msg
                                 .unwrap_or_else(|| format!("'{}' exited with error", slot.principal));
                             self.retire_ephemeral_actor(&slot.principal, "failed", report);
@@ -7062,7 +7520,7 @@ impl TaskDispatcher {
                                 report,
                             );
                         }
-                        CheckpointDecision::None => {
+                        CheckpointDecision::None { .. } => {
                             slot.consecutive_failures = 0;
                             slot.consecutive_checkpoint_resumes = 0;
                             slot.last_outcome = Some(RunOutcome::Completed);
@@ -7071,41 +7529,485 @@ impl TaskDispatcher {
                             if slot.lifecycle == RoleLifecycle::Oneshot {
                                 slot.retired = true;
                             }
-                            finalize_receipt(
+                            self.emit_slot_exit(
+                                caller,
                                 &mut rec.runs,
                                 &mut ledger.latest_runs,
-                                &slot,
-                                RunOutcome::Completed,
-                                None,
-                                now_ms,
-                            );
-                            let _ = self.store.emit_event(
-                                caller,
-                                EVENT_ROLE_COMPLETED,
-                                &format!("node:{scope_id}"),
-                                Some(json!({
-                                    "role": slot.role,
-                                    "scope_kind": PoolScope::Thread.as_str(),
-                                    "scope_id": scope_id,
-                                    "principal": slot.principal,
-                                    "round": slot.round,
-                                    "outcome": RunOutcome::Completed.as_str(),
-                                    "trace_id": slot.trace_id,
-                                    "session_id": slot.session_id,
-                                })),
+                                RoleSlotExit {
+                                    slot: &slot,
+                                    scope_kind: PoolScope::Thread,
+                                    scope_id: &scope_id,
+                                    outcome: RunOutcome::Completed,
+                                    summary: None,
+                                    now_ms,
+                                },
                             );
                             self.retire_ephemeral_actor(&slot.principal, "completed", report);
                         }
                     }
+                } else if !slot.parked
+                    && !slot.retired
+                    && !slot.pending_resume
+                    && self.should_resume_inactive_interrupted_slot(
+                        state_dir.as_deref(),
+                        &mut slot,
+                        &scope_id,
+                        None,
+                    )
+                {
+                    slot.pending_resume = true;
                 }
+                slot.last_status_seen = cur_status.clone();
+                rec.role_slots.insert(key, slot);
+            }
+        }
+        self.reconcile_goal_role_slots(
+            ReconcileCtx {
+                caller,
+                cfg,
+                pools,
+                ledger,
+                running_workers,
+                supervisor_restarted,
+                now_ms,
+                report,
+                released_resume_locks,
+                cancelled_stops,
+            },
+            state_dir.as_deref(),
+        )?;
+        Ok(())
+    }
+
+    fn reconcile_goal_role_slots(
+        &self,
+        ctx: ReconcileCtx<'_>,
+        state_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        /// Upper bound on waiting for a terminal PM shepherd's active closeout turn before
+        /// stopping it so a wedged turn cannot leak a `keep_alive` process indefinitely.
+        const GOAL_PM_CLOSEOUT_GRACE_MS: i64 = 300_000;
+        let ReconcileCtx {
+            caller,
+            cfg,
+            pools,
+            ledger,
+            running_workers,
+            supervisor_restarted,
+            now_ms,
+            report,
+            cancelled_stops,
+            ..
+        } = ctx;
+        let goal_ids: Vec<String> = ledger.goal_scopes.keys().cloned().collect();
+        for goal_id in goal_ids {
+            let node = self.store.node_get(&goal_id)?;
+            let is_missing_or_deleted = node.as_ref().is_none_or(|n| n.deleted);
+            let cur_status = node
+                .as_ref()
+                .filter(|n| !n.deleted)
+                .and_then(|n| status_of(&n.tags, &n.body));
+            let is_terminal = is_missing_or_deleted
+                || cur_status.as_deref().is_some_and(crate::goal_pm::is_goal_terminal_status);
+            let declared_owner = node.as_ref().and_then(crate::goal_pm::goal_declared_pm_owner);
+            let Some(rec) = ledger.goal_scopes.get_mut(&goal_id) else {
+                continue;
+            };
+            let slot_keys: Vec<String> = rec.role_slots.keys().cloned().collect();
+            for key in slot_keys {
+                let Some(mut slot) = rec.role_slots.remove(&key) else {
+                    continue;
+                };
+                let owner_changed = !is_terminal
+                    && declared_owner.as_deref() != Some(norm_actor_id(&slot.principal).as_str());
+                let should_retire = is_terminal || owner_changed;
+                let actor = crate::actors::actor_get(&self.store, &slot.principal).ok().flatten();
+                if running_workers.contains(&slot.principal) {
+                    // Re-adopt a shepherd paged back in on demand by `ActorBridge`.
+                    if !slot.active {
+                        slot.active = true;
+                        slot.retired = false;
+                        slot.pending_resume = false;
+                    }
+                    if should_retire {
+                        let waiting_closeout = is_terminal
+                            && !is_missing_or_deleted
+                            && actor.as_ref().is_some_and(|a| {
+                                a.is_turn_active()
+                                    && a.meta
+                                        .get(crate::activity::META_ACTIVE_TURN_STARTED_MS)
+                                        .and_then(Value::as_i64)
+                                        .is_none_or(|started| {
+                                            now_ms.saturating_sub(started)
+                                                < GOAL_PM_CLOSEOUT_GRACE_MS
+                                        })
+                            });
+                        if !waiting_closeout {
+                            cancelled_stops.push((
+                                slot.principal.clone(),
+                                slot.pid,
+                                slot.trace_id.clone(),
+                                false,
+                            ));
+                        }
+                    }
+                    slot.last_status_seen = cur_status.clone();
+                    rec.role_slots.insert(key, slot);
+                    continue;
+                }
+                if slot.active || (slot.resumable && slot.tape_path.is_none()) {
+                    self.refresh_slot_tape(&mut slot, state_dir);
+                }
+                let max_failures = pools
+                    .get(&slot.role)
+                    .map_or(cfg.max_consecutive_failures, |p| p.max_consecutive_failures);
+                let (err_msg, had_error) = if slot.active {
+                    self.slot_exit_error(&slot.principal)
+                } else {
+                    (None, false)
+                };
+                if should_retire {
+                    self.finalize_retired_goal_slot(
+                        GoalRetireCtx {
+                            caller,
+                            escalation_target: &cfg.escalation_target,
+                            goal_id: &goal_id,
+                            goal_node: node.as_ref(),
+                            cur_status: cur_status.as_deref(),
+                            is_terminal,
+                            had_error: had_error
+                                && !self.is_slot_stopped_by_parent(&slot.principal),
+                            err_msg,
+                            state_dir,
+                            now_ms,
+                        },
+                        &mut slot,
+                        rec,
+                        &mut ledger.latest_runs,
+                        report,
+                    );
+                } else if slot.active {
+                    slot.active = false;
+                    slot.pid = None;
+                    slot.completed_at_ms = Some(now_ms);
+                    let last_exit = self.spawn.last_exit(&slot.principal);
+                    let is_paged_out = actor.as_ref().is_some_and(is_paged_out_actor)
+                        || last_exit.as_ref().is_some_and(|e| {
+                            e.stopped_by_parent
+                                && e.stop_reason.as_deref()
+                                    == Some(crate::actor_bridge::watchdog::REASON_IDLE_PAGE_OUT)
+                        });
+                    let parent_shutdown = last_exit.as_ref().is_some_and(|e| {
+                        e.stopped_by_parent && e.stop_reason.as_deref() == Some("parent_shutdown")
+                    });
+                    let manually_stopped = !is_paged_out
+                        && (actor.as_ref().is_some_and(|a| {
+                            a.meta.get(META_MANUALLY_STOPPED).and_then(Value::as_bool) == Some(true)
+                        }) || last_exit
+                            .as_ref()
+                            .is_some_and(|e| e.stopped_by_parent && !parent_shutdown));
+                    if is_paged_out {
+                        slot.resumable = true;
+                        slot.pending_resume = false;
+                        slot.last_outcome = Some(RunOutcome::Completed);
+                        self.emit_slot_exit(
+                            caller,
+                            &mut rec.runs,
+                            &mut ledger.latest_runs,
+                            RoleSlotExit {
+                                slot: &slot,
+                                scope_kind: PoolScope::Goal,
+                                scope_id: &goal_id,
+                                outcome: RunOutcome::Completed,
+                                summary: Some("paged_out".into()),
+                                now_ms,
+                            },
+                        );
+                    } else if manually_stopped {
+                        remove_checkpoint_for_principal(state_dir, &slot.principal);
+                        slot.resumable = false;
+                        slot.pending_resume = false;
+                        slot.parked = true;
+                        slot.retired = true;
+                        slot.last_outcome = Some(RunOutcome::Retired);
+                        self.emit_slot_exit(
+                            caller,
+                            &mut rec.runs,
+                            &mut ledger.latest_runs,
+                            RoleSlotExit {
+                                slot: &slot,
+                                scope_kind: PoolScope::Goal,
+                                scope_id: &goal_id,
+                                outcome: RunOutcome::Retired,
+                                summary: Some("stopped_by_parent".into()),
+                                now_ms,
+                            },
+                        );
+                        self.retire_ephemeral_actor(&slot.principal, "manually_stopped", report);
+                    } else {
+                        match self.evaluate_slot_checkpoint(
+                            state_dir,
+                            &mut slot,
+                            &goal_id,
+                            true,
+                            false,
+                        ) {
+                            CheckpointDecision::Resume { ckpt, next_streak } => {
+                                self.apply_checkpoint_resume(
+                                    (caller, PoolScope::Goal, &goal_id),
+                                    &mut slot,
+                                    (&mut rec.runs, &mut ledger.latest_runs),
+                                    (&ckpt, next_streak, now_ms),
+                                    report,
+                                );
+                            }
+                            CheckpointDecision::Exhausted(reason) => {
+                                self.retire_ephemeral_actor(
+                                    &slot.principal,
+                                    "checkpoint_resume_exhausted",
+                                    report,
+                                );
+                                self.record_role_slot_failure(
+                                    SlotFailureCtx {
+                                        caller,
+                                        escalation_target: &cfg.escalation_target,
+                                        scope_kind: PoolScope::Goal,
+                                        scope_id: &goal_id,
+                                        max_failures,
+                                        reason: &reason,
+                                        backoff_ms: None,
+                                        now_ms,
+                                    },
+                                    &mut slot,
+                                    &mut rec.runs,
+                                    &mut ledger.latest_runs,
+                                    report,
+                                );
+                            }
+                            CheckpointDecision::None { rejected }
+                                if (parent_shutdown
+                                    && self.actor_last_turn_error(&slot.principal).is_none())
+                                    || self.is_clean_slot_shutdown_interrupt(
+                                        &slot,
+                                        &rec.runs,
+                                        supervisor_restarted,
+                                        had_error,
+                                        false,
+                                    ) =>
+                            {
+                                let has_tape = slot
+                                    .tape_path
+                                    .as_deref()
+                                    .is_some_and(|p| is_non_empty_file(Path::new(p)));
+                                slot.resumable = !rejected && has_tape;
+                                slot.pending_resume = true;
+                                slot.consecutive_checkpoint_resumes = 0;
+                                slot.last_outcome = Some(RunOutcome::Interrupted);
+                                let (note, retire_reason) = if supervisor_restarted {
+                                    ("supervisor restarted", "supervisor_restarted")
+                                } else {
+                                    ("interrupted by shutdown signal", "interrupted")
+                                };
+                                self.emit_slot_exit(
+                                    caller,
+                                    &mut rec.runs,
+                                    &mut ledger.latest_runs,
+                                    RoleSlotExit {
+                                        slot: &slot,
+                                        scope_kind: PoolScope::Goal,
+                                        scope_id: &goal_id,
+                                        outcome: RunOutcome::Interrupted,
+                                        summary: Some(note.into()),
+                                        now_ms,
+                                    },
+                                );
+                                self.retire_ephemeral_actor(&slot.principal, retire_reason, report);
+                            }
+                            CheckpointDecision::None { .. } => {
+                                let reason = if had_error {
+                                    err_msg.unwrap_or_else(|| {
+                                        format!("'{}' exited with error", slot.principal)
+                                    })
+                                } else {
+                                    format!(
+                                        "keep_alive PM shepherd '{}' exited unexpectedly while task '{goal_id}' is open",
+                                        slot.principal
+                                    )
+                                };
+                                self.retire_ephemeral_actor(&slot.principal, "failed", report);
+                                self.record_role_slot_failure(
+                                    SlotFailureCtx {
+                                        caller,
+                                        escalation_target: &cfg.escalation_target,
+                                        scope_kind: PoolScope::Goal,
+                                        scope_id: &goal_id,
+                                        max_failures,
+                                        reason: &reason,
+                                        backoff_ms: None,
+                                        now_ms,
+                                    },
+                                    &mut slot,
+                                    &mut rec.runs,
+                                    &mut ledger.latest_runs,
+                                    report,
+                                );
+                            }
+                        }
+                    }
+                } else if !slot.parked
+                    && !slot.retired
+                    && !slot.pending_resume
+                    && !actor.as_ref().is_some_and(is_paged_out_actor)
+                    && self.should_resume_inactive_interrupted_slot(
+                        state_dir,
+                        &mut slot,
+                        &goal_id,
+                        None,
+                    )
+                {
+                    slot.pending_resume = true;
+                }
+                slot.last_status_seen = cur_status.clone();
                 rec.role_slots.insert(key, slot);
             }
         }
         Ok(())
     }
 
+    fn finalize_retired_goal_slot(
+        &self,
+        ctx: GoalRetireCtx<'_>,
+        slot: &mut RoleSlotState,
+        rec: &mut ScopeDispatchRecord,
+        latest_runs: &mut BTreeMap<String, RoleRunReceipt>,
+        report: &mut DispatchSweepReport,
+    ) {
+        remove_checkpoint_for_principal(ctx.state_dir, &slot.principal);
+        slot.consecutive_checkpoint_resumes = 0;
+        if slot.active {
+            self.refresh_slot_tape(slot, ctx.state_dir);
+            let outcome = if ctx.had_error { RunOutcome::Failed } else { RunOutcome::Retired };
+            let summary = ctx.err_msg.as_deref().or(ctx.cur_status).map(str::to_string);
+            slot.active = false;
+            slot.pid = None;
+            slot.last_outcome = Some(outcome);
+            slot.completed_at_ms = Some(ctx.now_ms);
+            self.emit_slot_exit(
+                ctx.caller,
+                &mut rec.runs,
+                latest_runs,
+                RoleSlotExit {
+                    slot,
+                    scope_kind: PoolScope::Goal,
+                    scope_id: ctx.goal_id,
+                    outcome,
+                    summary,
+                    now_ms: ctx.now_ms,
+                },
+            );
+        }
+        if !slot.retired {
+            slot.resumable = false;
+            slot.pending_resume = false;
+            slot.retired = true;
+            slot.parked = false;
+            slot.consecutive_failures = 0;
+            slot.next_retry_at_ms = None;
+            if let Ok(Some(actor)) = crate::actors::actor_get(&self.store, &slot.principal) {
+                let pm_caller = Caller::new(&slot.principal);
+                if is_paged_out_actor(&actor) {
+                    let _ = crate::actor_bridge::watchdog::clear_paged_out_meta(
+                        &self.store,
+                        &slot.principal,
+                    );
+                }
+                if actor.meta.get(META_MANUALLY_STOPPED).and_then(Value::as_bool) == Some(true) {
+                    let _ = crate::actors::actor_patch_meta(
+                        &self.store,
+                        &pm_caller,
+                        &slot.principal,
+                        [(META_MANUALLY_STOPPED.into(), None)],
+                        None,
+                    );
+                }
+                if actor.working_on.is_some() {
+                    let _ = crate::actors::set_working_on(&self.store, &pm_caller, None);
+                }
+            }
+            let reason = if ctx.is_terminal { "goal_terminal" } else { "goal_owner_changed" };
+            self.retire_ephemeral_actor(&slot.principal, reason, report);
+        } else if ctx.is_terminal && slot.parked {
+            // Allow clean re-dispatch if a closed goal is later reopened.
+            slot.parked = false;
+            slot.consecutive_failures = 0;
+            slot.next_retry_at_ms = None;
+        }
+        if ctx.is_terminal && !rec.receipt_emitted {
+            self.emit_goal_pm_receipt(&ctx, &slot.principal);
+            rec.receipt_emitted = true;
+        }
+    }
+
+    fn emit_goal_pm_receipt(&self, ctx: &GoalRetireCtx<'_>, principal: &str) {
+        let pm_bare = strip_agent_prefix(principal);
+        let pm_id = norm_actor_id(principal);
+        let status = ctx.cur_status.unwrap_or("deleted");
+        let raw_title = ctx
+            .goal_node
+            .and_then(|n| opt_trimmed_str(n.body.get("title").and_then(Value::as_str)))
+            .unwrap_or(ctx.goal_id);
+        let title = crate::goal_pm::compact_single_line(raw_title, 96);
+        let origin_thread_id = ctx.goal_node.and_then(crate::goal_pm::goal_origin_thread_id);
+        let steps = crate::goal_sync::goal_steps(&self.store, ctx.goal_id).unwrap_or_default();
+        let step_count = steps.len();
+        let done_steps = steps
+            .iter()
+            .filter(|tid| {
+                self.store
+                    .node_get(tid)
+                    .ok()
+                    .flatten()
+                    .filter(|n| !n.deleted)
+                    .is_some_and(|n| status_of(&n.tags, &n.body).as_deref() == Some("done"))
+            })
+            .count();
+        let thread_part = origin_thread_id
+            .as_deref()
+            .map(|t| format!(", thread={t}"))
+            .unwrap_or_default();
+        let summary = format!(
+            "[pm-receipt] {} ({status}) closed by @{pm_bare} ({done_steps}/{step_count} steps done{thread_part}): {title}",
+            ctx.goal_id
+        );
+        // Target `node:<goal_id>` (with `recipient` in payload) so non-escalated completion
+        // receipts never wake `lead`'s raw `StoreWatcher` while `WakeRouter` records a compact
+        // `wake.preview` for `recipient`.
+        let _ = self.store.emit_event(
+            ctx.caller,
+            crate::goal_pm::EVENT_GOAL_PM_RECEIPT,
+            &format!("node:{}", ctx.goal_id),
+            Some(json!({
+                "goal_id": ctx.goal_id,
+                "node_id": ctx.goal_id,
+                "pm_id": pm_id,
+                "status": status,
+                "title": title,
+                "origin_thread_id": origin_thread_id,
+                "step_count": step_count,
+                "done_steps": done_steps,
+                "recipient": ctx.escalation_target,
+                "escalation": false,
+                "closed_at_ms": ctx.now_ms,
+                "summary": summary,
+                "text": summary,
+            })),
+        );
+    }
+
     fn retire_terminal_role_slots(
         &self,
+        caller: &Caller,
+        escalation_target: &str,
         ledger: &mut DispatchLedger,
         now_ms: i64,
         report: &mut DispatchSweepReport,
@@ -7123,13 +8025,17 @@ impl TaskDispatcher {
             if rec.role_slots.is_empty() {
                 continue;
             }
-            let cur_status = self
+            let node = self
                 .store
                 .node_get(task_id)
                 .ok()
                 .flatten()
-                .filter(|n| !n.deleted)
-                .map(|n| status_of(&n.tags, &n.body).unwrap_or_else(|| "todo".into()));
+                .filter(|n| !n.deleted);
+            if node.as_ref().is_some_and(is_task_user_stopped) {
+                continue;
+            }
+            let cur_status =
+                node.map(|n| status_of(&n.tags, &n.body).unwrap_or_else(|| "todo".into()));
             if !cur_status.as_deref().is_none_or(is_scope_terminal_status) {
                 continue;
             }
@@ -7145,13 +8051,18 @@ impl TaskDispatcher {
                     slot.pid = None;
                     slot.completed_at_ms = Some(now_ms);
                     slot.last_outcome = Some(RunOutcome::Retired);
-                    finalize_receipt(
+                    self.emit_slot_exit(
+                        caller,
                         &mut rec.runs,
                         &mut ledger.latest_runs,
-                        slot,
-                        RunOutcome::Retired,
-                        cur_status.clone(),
-                        now_ms,
+                        RoleSlotExit {
+                            slot,
+                            scope_kind: PoolScope::Task,
+                            scope_id: task_id,
+                            outcome: RunOutcome::Retired,
+                            summary: cur_status.clone(),
+                            now_ms,
+                        },
                     );
                 }
                 if !slot.retired {
@@ -7161,6 +8072,54 @@ impl TaskDispatcher {
                     self.retire_ephemeral_actor(&slot.principal, "scope_terminal", report);
                 }
                 slot.last_status_seen = cur_status.clone();
+            }
+        }
+        let goal_ids: Vec<String> = ledger.goal_scopes.keys().cloned().collect();
+        for goal_id in goal_ids {
+            let Some(rec) = ledger.goal_scopes.get_mut(&goal_id) else {
+                continue;
+            };
+            if rec.role_slots.is_empty() {
+                continue;
+            }
+            let Ok(node) = self.store.node_get(&goal_id) else {
+                continue;
+            };
+            let cur_status = node
+                .as_ref()
+                .filter(|n| !n.deleted)
+                .and_then(|n| status_of(&n.tags, &n.body));
+            let is_terminal = node.as_ref().is_none_or(crate::goal_pm::is_goal_terminal_node);
+            let declared_owner = node.as_ref().and_then(crate::goal_pm::goal_declared_pm_owner);
+            let keys: Vec<String> = rec.role_slots.keys().cloned().collect();
+            for key in keys {
+                let Some(mut slot) = rec.role_slots.remove(&key) else {
+                    continue;
+                };
+                let owner_changed = !is_terminal
+                    && declared_owner.as_deref() != Some(norm_actor_id(&slot.principal).as_str());
+                if (is_terminal || owner_changed) && !running.contains(&slot.principal) {
+                    self.finalize_retired_goal_slot(
+                        GoalRetireCtx {
+                            caller,
+                            escalation_target,
+                            goal_id: &goal_id,
+                            goal_node: node.as_ref(),
+                            cur_status: cur_status.as_deref(),
+                            is_terminal,
+                            had_error: false,
+                            err_msg: None,
+                            state_dir: state_dir.as_deref(),
+                            now_ms,
+                        },
+                        &mut slot,
+                        rec,
+                        &mut ledger.latest_runs,
+                        report,
+                    );
+                    slot.last_status_seen = cur_status.clone();
+                }
+                rec.role_slots.insert(key, slot);
             }
         }
     }
@@ -7319,10 +8278,16 @@ impl TaskDispatcher {
         };
         eprintln!("[task_dispatch] {text}");
         report.role_escalated.push(format!("{}:{}", ctx.role, ctx.task_id));
+        let esc_target = crate::goal_pm::resolve_escalation_target_for_node(
+            &self.store,
+            ctx.task_id,
+            ctx.escalation_target,
+            Some(&principal),
+        );
         let _ = self.store.emit_event(
             ctx.caller,
             EVENT_ROLE_ESCALATED,
-            ctx.escalation_target,
+            &esc_target,
             Some(json!({
                 "role": ctx.role,
                 "scope_kind": PoolScope::Task.as_str(),
@@ -7426,6 +8391,16 @@ impl TaskDispatcher {
                     None,
                     BTreeSet::new(),
                 ),
+                PoolScope::Goal => (
+                    ledger
+                        .goal_scopes
+                        .get(req.scope_id)
+                        .and_then(|r| r.role_slots.get(&slot_key))
+                        .cloned(),
+                    None,
+                    None,
+                    BTreeSet::new(),
+                ),
             }
         };
 
@@ -7479,6 +8454,16 @@ impl TaskDispatcher {
             }
             if req.forbidden_actors.contains(&norm_actor_id(&principal)) {
                 return Ok(false);
+            }
+        } else if req.pool.binding == PoolBinding::GoalShepherd {
+            if let Some(declared) =
+                req.scope_node.and_then(crate::goal_pm::goal_declared_pm_owner)
+            {
+                let declared_bare = strip_agent_prefix(&declared).to_string();
+                if principal != declared_bare {
+                    principal = declared_bare;
+                    resume_target = None;
+                }
             }
         }
 
@@ -7539,16 +8524,33 @@ impl TaskDispatcher {
             round,
             resume_target.is_some(),
         );
+        if req.pool.binding == PoolBinding::GoalShepherd {
+            let existing_default_pm = req
+                .scope_node
+                .and_then(crate::goal_pm::goal_origin_thread_id)
+                .and_then(|tid| {
+                    crate::goal_pm::resolve_active_pm_for_node_sync(&self.store, &tid, true)
+                        .ok()
+                        .flatten()
+                })
+                .map(|s| s.pm_id);
+            prompt.push('\n');
+            prompt.push_str(&crate::goal_pm::format_pm_scope_gate_briefing(
+                req.scope_id,
+                &principal,
+                existing_default_pm.as_deref(),
+            ));
+        }
         if let Some((_, ref ckpt)) = resume_ckpt {
             prompt = format!(
                 "Round {round} continuation on {} `{}` (prior `{}` run was cleanly interrupted; prior session context resumed).\nContinue from your prior session without repeating completed reads or work.\n\n{}\n\n{prompt}",
-                req.scope_kind.as_str(),
+                if req.scope_kind == PoolScope::Goal { "task" } else { req.scope_kind.as_str() },
                 req.scope_id,
                 req.pool.role,
                 format_rehydration_brief(ckpt),
             );
         }
-        let spec_res = build_pool_child_spec(PoolSpawnRequest {
+        let mut spec_res = build_pool_child_spec(PoolSpawnRequest {
             pool: req.pool,
             scope_kind: req.scope_kind,
             scope_id: req.scope_id,
@@ -7569,6 +8571,25 @@ impl TaskDispatcher {
             channel: req.scope_node.and_then(extract_task_channel),
             extra_tags: &forwarded_tags,
         });
+        if req.pool.binding == PoolBinding::GoalShepherd {
+            if let Ok(ref mut spec) = spec_res {
+                if let Some(origin_tid) =
+                    req.scope_node.and_then(crate::goal_pm::goal_origin_thread_id)
+                {
+                    spec.meta[crate::goal_pm::META_ORIGIN_THREAD_ID] = json!(origin_tid);
+                    spec.meta[crate::activity::META_ACTIVE_THREAD] = json!(origin_tid);
+                }
+                if self.actor_last_turn_error(&principal).is_some() {
+                    let _ = crate::actors::actor_patch_meta(
+                        &self.store,
+                        &Caller::new(&principal),
+                        &principal,
+                        [("last_turn_error".into(), None)],
+                        None,
+                    );
+                }
+            }
+        }
 
         // Retract a stale `approves` edge before spawning a same-principal `TaskReview` resume so
         // a fast child's new verdict can never be deleted after spawn and a prior-round approval
@@ -7638,7 +8659,12 @@ impl TaskDispatcher {
                     thread_id: req
                         .scope_node
                         .and_then(|n| {
-                            opt_trimmed_str(n.body.get("thread_id").and_then(Value::as_str))
+                            opt_trimmed_str(
+                                n.body
+                                    .get("thread_id")
+                                    .or_else(|| n.body.get("origin_thread_id"))
+                                    .and_then(Value::as_str),
+                            )
                         })
                         .map(str::to_string),
                     seat: req.seat,
@@ -7683,6 +8709,10 @@ impl TaskDispatcher {
                     parked: false,
                     consecutive_failures: prior_slot
                         .as_ref()
+                        .filter(|s| {
+                            req.pool.binding != PoolBinding::GoalShepherd
+                                || norm_actor_id(&s.principal) == norm_actor_id(&principal)
+                        })
                         .map_or(0, |s| s.consecutive_failures),
                     consecutive_checkpoint_resumes: if resume_ckpt.is_some() {
                         prior_slot.as_ref().map_or(0, |s| s.consecutive_checkpoint_resumes)
@@ -7722,6 +8752,7 @@ impl TaskDispatcher {
                     {
                         ledger.pending_role_wakes.remove(&wake_key);
                     }
+                    let dispatched_slot = new_slot.clone();
                     match req.scope_kind {
                         PoolScope::Task => {
                             let rec = ledger.tasks.entry(req.scope_id.to_string()).or_default();
@@ -7735,30 +8766,38 @@ impl TaskDispatcher {
                             rec.role_slots.insert(slot_key, new_slot);
                             push_bounded_receipt(&mut rec.runs, receipt.clone());
                         }
+                        PoolScope::Goal => {
+                            let rec =
+                                ledger.goal_scopes.entry(req.scope_id.to_string()).or_default();
+                            rec.receipt_emitted = false;
+                            rec.role_slots.insert(slot_key, new_slot);
+                            push_bounded_receipt(&mut rec.runs, receipt.clone());
+                        }
                     }
                     ledger.latest_runs.insert(req.pool.role.clone(), receipt);
                     self.save_ledger_if_dirty(&ledger, &mut snap)?;
+                    let _ = emit_role_slot_dispatched(
+                        &self.store,
+                        req.caller,
+                        &dispatched_slot,
+                        req.scope_kind,
+                        req.scope_id,
+                        resume_target.is_some(),
+                        req.model.as_deref(),
+                    );
                 }
-                let _ = self.store.emit_event(
-                    req.caller,
-                    EVENT_ROLE_DISPATCHED,
-                    &format!("node:{}", req.scope_id),
-                    Some(json!({
-                        "role": req.pool.role,
-                        "binding": req.pool.binding.as_str(),
-                        "lifecycle": req.pool.lifecycle.as_str(),
-                        "scope_kind": req.scope_kind.as_str(),
-                        "scope_id": req.scope_id,
-                        "seat": req.seat,
-                        "principal": principal,
-                        "round": round,
-                        "attempt": attempt,
-                        "resumed": resume_target.is_some(),
-                        "trace_id": trace_id,
-                        "session_id": session_id,
-                        "model": req.model,
-                    })),
-                );
+                if matches!(req.pool.binding, PoolBinding::Role | PoolBinding::GoalShepherd)
+                    && crate::actors::actor_get(&self.store, &principal)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    let _ = crate::actors::set_working_on(
+                        &self.store,
+                        &Caller::new(&principal),
+                        Some(req.scope_id),
+                    );
+                }
                 report.role_dispatched.push(RoleDispatchEntry {
                     role: req.pool.role.clone(),
                     binding: req.pool.binding,
@@ -7790,7 +8829,12 @@ impl TaskDispatcher {
                 let mut ledger = self.load_ledger()?;
                 let mut snap = Some(ledger.clone());
                 let reason = format!("role '{}' spawn failed: {spawn_err}", req.pool.role);
-                let mut slot = prior_slot.unwrap_or_else(|| RoleSlotState {
+                let mut slot = prior_slot
+                    .filter(|s| {
+                        req.pool.binding != PoolBinding::GoalShepherd
+                            || norm_actor_id(&s.principal) == norm_actor_id(&principal)
+                    })
+                    .unwrap_or_else(|| RoleSlotState {
                     role: req.pool.role.clone(),
                     seat: req.seat,
                     binding: req.pool.binding,
@@ -7804,6 +8848,7 @@ impl TaskDispatcher {
                 // subsequent retry still retracts its `review_by` and verdict edges.
                 slot.attempt = attempt;
                 slot.round = round;
+                slot.trace_id = Some(trace_id);
                 let backoff_ms = if req.orphan_rewake_key.is_some() {
                     slot.orphan_rewake_key = next_orphan_key;
                     slot.orphan_rewakes = next_orphan_count;
@@ -7845,6 +8890,17 @@ impl TaskDispatcher {
                         );
                         rec.role_slots.insert(slot_key, slot);
                     }
+                    PoolScope::Goal => {
+                        let rec = ledger.goal_scopes.entry(req.scope_id.to_string()).or_default();
+                        self.record_role_slot_failure(
+                            fail_ctx,
+                            &mut slot,
+                            &mut rec.runs,
+                            &mut ledger.latest_runs,
+                            report,
+                        );
+                        rec.role_slots.insert(slot_key, slot);
+                    }
                 }
                 self.save_ledger_if_dirty(&ledger, &mut snap)?;
                 Ok(false)
@@ -7854,16 +8910,21 @@ impl TaskDispatcher {
 
     async fn dispatch_non_claim_pools(
         &self,
-        caller: &Caller,
-        cfg: &TaskDispatchConfig,
-        pools: &BTreeMap<String, ResolvedRolePool>,
-        nodes: &[Node],
-        now_ms: i64,
+        ctx: NonClaimDispatchCtx<'_>,
         report: &mut DispatchSweepReport,
     ) -> Result<(), String> {
+        let NonClaimDispatchCtx { caller, cfg, pools, nodes, edges, now_ms } = ctx;
+        if self.cfg.enabled && !cfg.enabled {
+            return Ok(());
+        }
+        let pool_ctrl = load_role_pool_control_state(&self.store)?;
         let non_claim: Vec<&ResolvedRolePool> = pools
             .values()
-            .filter(|p| p.lifecycle.is_ephemeral() && p.binding != PoolBinding::TaskClaim)
+            .filter(|p| {
+                p.lifecycle.is_ephemeral()
+                    && p.binding != PoolBinding::TaskClaim
+                    && !pool_ctrl.blocks_pool(p)
+            })
             .collect();
         if non_claim.is_empty() {
             return Ok(());
@@ -7872,7 +8933,7 @@ impl TaskDispatcher {
             let _lg = lock_or_recover(&self.ledger_lock);
             self.load_ledger()?
         };
-        if ledger.circuit_open {
+        if ledger.is_externally_paused() {
             return Ok(());
         }
         let mut running: HashSet<String> = self
@@ -7884,11 +8945,41 @@ impl TaskDispatcher {
             .collect();
         self.augment_live_slot_pids(&ledger, &mut running);
         let cooled_models = active_model_cooldowns(nodes, now_ms);
+        let quota_scale = if cfg.quota_scale_disabled {
+            None
+        } else {
+            quota_scale_state_from_nodes(nodes)
+        };
         let spawn_state_dir = self.spawn.config().state_dir;
+        let node_map: HashMap<&str, &Node> =
+            nodes.iter().filter(|n| !n.deleted).map(|n| (n.id.as_str(), n)).collect();
+        let container_ids = container_task_ids(edges, &node_map);
         let mut tasks: Vec<&Node> =
             nodes.iter().filter(|n| !n.deleted && has_tag(&n.tags, TAG_TASK)).collect();
+        let scale_active = quota_scale.as_ref().is_some_and(|scale| {
+            non_claim.iter().any(|pool| {
+                let model = pool.effective_model(cfg);
+                pool_effective_quota_cap(Some(scale), pool, model.as_deref(), None).is_scaled()
+                    || tasks.iter().any(|task| {
+                        let tm = pool.resolve_model_for_node(task, cfg);
+                        pool_effective_quota_cap(Some(scale), pool, tm.as_deref(), Some(task))
+                            .is_scaled()
+                    })
+            })
+        });
         tasks.sort_by(|a, b| {
-            (task_priority(&a.body), task_created_ms(a), a.id.as_str()).cmp(&(
+            let adm_a = if scale_active {
+                classify_admission_class(&a.tags, &a.body)
+            } else {
+                QuotaAdmissionClass::Background
+            };
+            let adm_b = if scale_active {
+                classify_admission_class(&b.tags, &b.body)
+            } else {
+                QuotaAdmissionClass::Background
+            };
+            (adm_a, task_priority(&a.body), task_created_ms(a), a.id.as_str()).cmp(&(
+                adm_b,
                 task_priority(&b.body),
                 task_created_ms(b),
                 b.id.as_str(),
@@ -7897,11 +8988,15 @@ impl TaskDispatcher {
         let empty_forbidden = BTreeSet::new();
 
         for pool in non_claim {
+            if let Some(ref scale) = quota_scale {
+                record_pool_quota_scale_cap(&mut report.quota_scale_caps, scale, pool, cfg);
+            }
             let mut active_count = ledger
                 .tasks
                 .values()
                 .flat_map(|r| r.role_slots.values())
                 .chain(ledger.thread_scopes.values().flat_map(|r| r.role_slots.values()))
+                .chain(ledger.goal_scopes.values().flat_map(|r| r.role_slots.values()))
                 .filter(|s| s.role == pool.role && running.contains(&s.principal))
                 .count();
 
@@ -7909,14 +9004,15 @@ impl TaskDispatcher {
                 PoolBinding::TaskClaim => {}
                 PoolBinding::TaskReview => {
                     for task in &tasks {
-                        if has_tag(&task.tags, TAG_MANUAL)
+                        let st = status_of(&task.tags, &task.body).unwrap_or_else(|| "todo".into());
+                        if !task_is_dispatch_eligible(task, cfg, &container_ids, &st)
                             || task_is_parked(task, &ledger)
                             || task.body.get("circuit_open").and_then(Value::as_bool) == Some(true)
                             || task.body.get(BODY_FAST_TRACK_APPROVAL).is_some_and(|v| !v.is_null())
                         {
                             continue;
                         }
-                        if status_of(&task.tags, &task.body).as_deref() != Some("in_review") {
+                        if st != "in_review" {
                             continue;
                         }
                         let explicit_req = task
@@ -7982,7 +9078,19 @@ impl TaskDispatcher {
                                 report.deferred_cooldown.push(task.id.clone());
                                 continue;
                             }
-                            if active_count >= pool.max_concurrent {
+                            let eff_cap = pool_effective_quota_cap(
+                                quota_scale.as_ref(),
+                                pool,
+                                model.as_deref(),
+                                Some(task),
+                            );
+                            if active_count >= eff_cap.effective_cap {
+                                if eff_cap.is_scaled() {
+                                    report
+                                        .quota_scale_caps
+                                        .entry(pool.role.clone())
+                                        .or_insert(eff_cap);
+                                }
                                 report.role_deferred_cap.push(format!("{}:{}", pool.role, task.id));
                                 continue;
                             }
@@ -8014,12 +9122,132 @@ impl TaskDispatcher {
                         }
                     }
                 }
-                PoolBinding::Role if pool.scope == PoolScope::Task => {
-                    for task in &tasks {
-                        if has_tag(&task.tags, TAG_MANUAL) || task_is_parked(task, &ledger) {
+                PoolBinding::GoalShepherd => {
+                    let mut goals = self.store.node_query(NodeQuery {
+                        tags: vec![crate::goal_sync::TAG_GOAL.into()],
+                        exclude_tags: vec![
+                            "status:shipped".into(),
+                            "status:archived".into(),
+                            "status:done".into(),
+                            "status:closed".into(),
+                            "status:cancelled".into(),
+                            "status:canceled".into(),
+                        ],
+                        limit: None,
+                        ..Default::default()
+                    })?;
+                    goals.retain(|g| !crate::goal_pm::is_goal_terminal_node(g));
+                    goals.sort_by(|a, b| {
+                        (task_created_ms(a), a.id.as_str())
+                            .cmp(&(task_created_ms(b), b.id.as_str()))
+                    });
+                    let self_bare = strip_agent_prefix(&caller.principal);
+                    for goal in &goals {
+                        if has_tag(&goal.tags, TAG_MANUAL) || has_tag(&goal.tags, TAG_PARKED) {
                             continue;
                         }
+                        let Some(pm_id) = crate::goal_pm::goal_declared_pm_owner(goal) else {
+                            continue;
+                        };
+                        let pm_bare = strip_agent_prefix(&pm_id).to_string();
+                        if running.contains(&pm_bare) {
+                            continue;
+                        }
+                        let slot = ledger
+                            .goal_scopes
+                            .get(&goal.id)
+                            .and_then(|r| r.role_slots.get(&role_slot_key(&pool.role, 1)));
+                        let same_owner_slot =
+                            slot.filter(|s| norm_actor_id(&s.principal) == pm_id);
+                        if let Some(existing) =
+                            self.store.node_get(&pm_id)?.filter(|n| !n.deleted)
+                        {
+                            if crate::goal_pm::is_non_pm_existing_actor(&existing) {
+                                continue;
+                            }
+                            let actor = Actor::from_node(&existing, None);
+                            if is_paged_out_actor(&actor) {
+                                continue;
+                            }
+                            if same_owner_slot.is_none() {
+                                if actor
+                                    .meta
+                                    .get(META_MANUALLY_STOPPED)
+                                    .and_then(Value::as_bool)
+                                    == Some(true)
+                                {
+                                    continue;
+                                }
+                                if !actor.offline
+                                    && !crate::actors::is_retired_actor(&actor)
+                                    && actor
+                                        .parent_actor_id()
+                                        .as_deref()
+                                        .map(strip_agent_prefix)
+                                        != Some(self_bare)
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(s) = slot {
+                            if s.active || running.contains(&s.principal) {
+                                continue;
+                            }
+                        }
+                        if let Some(s) = same_owner_slot {
+                            if s.parked || s.next_retry_at_ms.is_some_and(|t| now_ms < t) {
+                                continue;
+                            }
+                        }
+                        let model = pool.resolve_model_for_node(goal, cfg);
+                        if !pool.is_custom_cmd()
+                            && model
+                                .as_deref()
+                                .is_some_and(|m| cooled_models.contains(&m.to_ascii_lowercase()))
+                        {
+                            report.deferred_cooldown.push(goal.id.clone());
+                            continue;
+                        }
+                        if active_count >= pool.max_concurrent {
+                            report.role_deferred_cap.push(format!("{}:{}", pool.role, goal.id));
+                            continue;
+                        }
+                        if self
+                            .dispatch_pool_slot(
+                                RoleSlotDispatchReq {
+                                    caller,
+                                    cfg,
+                                    pool,
+                                    scope_kind: PoolScope::Goal,
+                                    scope_id: &goal.id,
+                                    scope_node: Some(goal),
+                                    seat: 1,
+                                    total_seats: 1,
+                                    trigger_seq: 0,
+                                    model,
+                                    forbidden_actors: &empty_forbidden,
+                                    spawn_state_dir: spawn_state_dir.as_deref(),
+                                    orphan_rewake_key: None,
+                                    now_ms,
+                                },
+                                report,
+                            )
+                            .await?
+                        {
+                            active_count += 1;
+                            running.insert(pm_bare);
+                        }
+                    }
+                }
+                PoolBinding::Role if pool.scope == PoolScope::Task => {
+                    for task in &tasks {
                         let st = status_of(&task.tags, &task.body).unwrap_or_else(|| "todo".into());
+                        if !task_is_dispatch_eligible(task, cfg, &container_ids, &st)
+                            || task_is_parked(task, &ledger)
+                        {
+                            continue;
+                        }
                         if is_scope_terminal_status(&st) {
                             continue;
                         }
@@ -8051,10 +9279,7 @@ impl TaskDispatcher {
                             }
                             let should_run = s.pending_resume
                                 || wake_seq > s.last_trigger_seq
-                                || matches!(
-                                    s.last_outcome,
-                                    Some(RunOutcome::Failed | RunOutcome::Interrupted)
-                                );
+                                || s.last_outcome == Some(RunOutcome::Failed);
                             if !should_run {
                                 continue;
                             }
@@ -8068,7 +9293,16 @@ impl TaskDispatcher {
                             report.deferred_cooldown.push(task.id.clone());
                             continue;
                         }
-                        if active_count >= pool.max_concurrent {
+                        let eff_cap = pool_effective_quota_cap(
+                            quota_scale.as_ref(),
+                            pool,
+                            model.as_deref(),
+                            Some(task),
+                        );
+                        if active_count >= eff_cap.effective_cap {
+                            if eff_cap.is_scaled() {
+                                report.quota_scale_caps.entry(pool.role.clone()).or_insert(eff_cap);
+                            }
                             report.role_deferred_cap.push(format!("{}:{}", pool.role, task.id));
                             continue;
                         }
@@ -8130,17 +9364,31 @@ impl TaskDispatcher {
                             if !s.active
                                 && !s.parked
                                 && (s.pending_resume
-                                    || matches!(
-                                        s.last_outcome,
-                                        Some(RunOutcome::Failed | RunOutcome::Interrupted)
-                                    ))
+                                    || s.last_outcome == Some(RunOutcome::Failed))
                             {
                                 scope_wakes.entry(sid.clone()).or_insert(0);
                             }
                         }
                     }
+                    let mut ordered_scopes = Vec::with_capacity(scope_wakes.len());
                     for (scope_id, wake_seq) in scope_wakes {
                         let node = self.store.node_get(&scope_id)?;
+                        let adm = if scale_active {
+                            if is_interactive_role_name(&pool.role) {
+                                QuotaAdmissionClass::Interactive
+                            } else {
+                                node.as_ref().map_or(
+                                    QuotaAdmissionClass::Background,
+                                    classify_scope_node_admission,
+                                )
+                            }
+                        } else {
+                            QuotaAdmissionClass::Background
+                        };
+                        ordered_scopes.push((adm, scope_id, wake_seq, node));
+                    }
+                    ordered_scopes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    for (_, scope_id, wake_seq, node) in ordered_scopes {
                         if node.as_ref().is_some_and(|n| {
                             n.deleted
                                 || status_of(&n.tags, &n.body)
@@ -8163,10 +9411,7 @@ impl TaskDispatcher {
                             }
                             let should_run = s.pending_resume
                                 || wake_seq > s.last_trigger_seq
-                                || matches!(
-                                    s.last_outcome,
-                                    Some(RunOutcome::Failed | RunOutcome::Interrupted)
-                                );
+                                || s.last_outcome == Some(RunOutcome::Failed);
                             if !should_run {
                                 continue;
                             }
@@ -8183,7 +9428,16 @@ impl TaskDispatcher {
                             report.deferred_cooldown.push(scope_id.clone());
                             continue;
                         }
-                        if active_count >= pool.max_concurrent {
+                        let eff_cap = pool_effective_quota_cap(
+                            quota_scale.as_ref(),
+                            pool,
+                            model.as_deref(),
+                            node.as_ref(),
+                        );
+                        if active_count >= eff_cap.effective_cap {
+                            if eff_cap.is_scaled() {
+                                report.quota_scale_caps.entry(pool.role.clone()).or_insert(eff_cap);
+                            }
                             report.role_deferred_cap.push(format!("{}:{scope_id}", pool.role));
                             continue;
                         }
@@ -8241,8 +9495,6 @@ impl TaskDispatcher {
             .collect();
         let ledger = self.load_ledger().unwrap_or_default();
         self.augment_live_slot_pids(&ledger, &mut running_workers);
-        let in_flight_promos = lock_or_recover(&self.in_flight_promotions).clone();
-
         let agents = agent_list(&self.store, None, None)?;
         let nodes = self.store.node_query(NodeQuery::default())?;
         let mut nodes_by_id: HashMap<&str, &Node> = HashMap::new();
@@ -8297,6 +9549,19 @@ impl TaskDispatcher {
                 }
             }
         }
+        for (gid, rec) in &ledger.goal_scopes {
+            let open = nodes_by_id
+                .get(gid.as_str())
+                .is_some_and(|n| !crate::goal_pm::is_goal_terminal_node(n));
+            if open {
+                for slot in rec.role_slots.values() {
+                    if !slot.retired {
+                        retained_slot_principals
+                            .insert(strip_agent_prefix(&slot.principal).to_string());
+                    }
+                }
+            }
+        }
 
         let mut candidates: Vec<(String, Vec<String>)> = Vec::new();
         for actor in &agents {
@@ -8312,29 +9577,43 @@ impl TaskDispatcher {
             {
                 continue;
             }
+            if crate::role_fork::is_fork_actor(actor) {
+                let trunk = crate::role_fork::fork_parent_of_actor(actor);
+                let live_fork = actor
+                    .meta
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u32::try_from(p).ok())
+                    .is_some_and(|pid| {
+                        crate::role_fork::is_live_detached_fork_pid(
+                            pid,
+                            Some(bare),
+                            trunk.as_deref(),
+                        )
+                    });
+                if live_fork || crate::role_fork::has_fork_inflight(&self.store, actor) {
+                    continue;
+                }
+            }
             let bound_tasks = ephemeral_for_tasks(actor);
             if locks.blocks(bare, &bound_tasks) {
                 continue;
             }
             let eligible = if !bound_tasks.is_empty() {
-                if bound_tasks.iter().any(|tid| in_flight_promos.contains(tid)) {
-                    false
-                } else {
-                    let all_retirable = bound_tasks.iter().all(|tid| {
-                        is_bound_task_retirable(
-                            nodes_by_id.get(tid.as_str()).copied(),
-                            bare,
-                            actor.offline,
-                            false,
-                        )
-                    });
-                    let quiescent =
-                        actor.offline || (!actor.is_turn_active() && actor.working_on.is_none());
-                    let has_other_open_task = open_task_ids.get(bare).is_some_and(|ids| {
-                        ids.iter().any(|id| !bound_tasks.iter().any(|tid| tid == id))
-                    });
-                    all_retirable && quiescent && !has_other_open_task
-                }
+                let all_retirable = bound_tasks.iter().all(|tid| {
+                    is_bound_task_retirable(
+                        nodes_by_id.get(tid.as_str()).copied(),
+                        bare,
+                        actor.offline,
+                        false,
+                    )
+                });
+                let quiescent =
+                    actor.offline || (!actor.is_turn_active() && actor.working_on.is_none());
+                let has_other_open_task = open_task_ids.get(bare).is_some_and(|ids| {
+                    ids.iter().any(|id| !bound_tasks.iter().any(|tid| tid == id))
+                });
+                all_retirable && quiescent && !has_other_open_task
             } else {
                 actor.offline && open_counts.get(bare).copied().unwrap_or(0) == 0
             };
@@ -8388,6 +9667,43 @@ impl TaskDispatcher {
         Ok(())
     }
 
+    fn maybe_spawn_bg_workspace_gc(&self, now_ms: i64) {
+        use std::sync::atomic::Ordering;
+        if self.shutting_down.load(Ordering::Acquire) || self.bg_gc_in_flight.load(Ordering::Acquire)
+        {
+            return;
+        }
+        {
+            let mut last = lock_or_recover(&self.last_gc_at_ms);
+            if last.is_some_and(|t| now_ms.saturating_sub(t) < WORKSPACE_GC_SWEEP_INTERVAL_MS) {
+                return;
+            }
+            if self
+                .bg_gc_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            *last = Some(now_ms);
+        }
+        struct BgGcGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for BgGcGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let dispatcher = self.clone();
+        let guard = BgGcGuard(Arc::clone(&self.bg_gc_in_flight));
+        tokio::spawn(async move {
+            let _guard = guard;
+            let mut report = DispatchSweepReport::default();
+            if let Err(err) = dispatcher.gc_stale_workspaces(now_ms, &mut report).await {
+                eprintln!("[task_dispatch] background workspace GC sweep skipped: {err}");
+            }
+        });
+    }
+
     /// Safely garbage-collects isolated `dev` workspaces belonging to terminal
     /// (`done`/`cancelled`) tasks (with no unsubmitted `pending_cl`) or superseded retry attempts,
     /// always delegating to `workspace_gc(id, force=false)` so dirty/unsubmitted workspaces and
@@ -8409,7 +9725,6 @@ impl TaskDispatcher {
             .filter(|c| c.running)
             .map(|c| crate::actors::strip_agent_prefix(&c.principal).to_string())
             .collect();
-        let in_flight_promos = lock_or_recover(&self.in_flight_promotions).clone();
         let cooldowns = lock_or_recover(&self.gc_cooldown_until).clone();
         let probe_legacy_names = self.cfg.dev_workspace.is_some();
         let spawn_state_dir = self.spawn.config().state_dir;
@@ -8423,9 +9738,6 @@ impl TaskDispatcher {
             };
             let mut out = Vec::new();
             'tasks: for (task_id, rec) in &ledger.tasks {
-                if in_flight_promos.contains(task_id) {
-                    continue;
-                }
                 let Some(task) = self.store.node_get(task_id)? else {
                     continue;
                 };
@@ -8485,12 +9797,13 @@ impl TaskDispatcher {
                         }
                     }
                 } else {
+                    let user_stopped = is_task_user_stopped(&task);
                     for slot in rec.role_slots.values() {
-                        if slot.retired || slot.parked {
+                        if slot.retired || (slot.parked && !user_stopped) {
                             continue;
                         }
                         let is_resumable_interrupt = slot.resumable
-                            && slot.pending_resume
+                            && (slot.pending_resume || user_stopped)
                             && slot.last_outcome == Some(RunOutcome::Interrupted);
                         if is_resumable_interrupt && slot.attempt > 0 {
                             ckpt_protected_ws
@@ -8606,9 +9919,22 @@ impl TaskDispatcher {
                 args: json!({ "id": ws_id, "force": false }),
                 signature: None,
             };
-            let res = match ctx.invoke_tool_checked(call, 0, 0, &queue, &shutdown).await {
-                Ok(r) => r.output,
-                Err(_) => break,
+            let res = match tokio::time::timeout(
+                WORKSPACE_GC_CALL_TIMEOUT,
+                ctx.invoke_tool_checked(call, 0, 0, &queue, &shutdown),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r.output,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    eprintln!(
+                        "[task_dispatch] {TOOL_WORKSPACE_GC} timed out for '{ws_id}' after {}s",
+                        WORKSPACE_GC_CALL_TIMEOUT.as_secs()
+                    );
+                    newly_cooled.push(ws_id);
+                    continue;
+                }
             };
             match res {
                 Ok(raw) => match serde_json::from_str::<Value>(&raw) {
@@ -8680,12 +10006,26 @@ impl TaskDispatcher {
 
     /// Runs a continuous event-driven + periodic reconcile dispatch loop until `stop` is cancelled.
     pub async fn run_loop(&self, stop: CancellationToken) {
+        self.shutting_down.store(false, std::sync::atomic::Ordering::Release);
+        let stop_flag = Arc::clone(&self.shutting_down);
+        let stop_watch = stop.clone();
+        let stop_watcher = tokio::spawn(async move {
+            stop_watch.cancelled().await;
+            stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _stop_watcher = AbortOnDrop(stop_watcher);
         let mut cursor = self.store.head_seq().unwrap_or(0);
         let self_principal = self.caller().principal;
         let mut deferred_ids: HashSet<String> = HashSet::new();
         let mut deferred_workers: HashSet<String> = HashSet::new();
         let mut deferred_seq: u64 = 0;
-        let mut last_logged_circuit: Option<(bool, Option<String>)> = None;
+        let mut last_logged_circuit: Option<(bool, bool, Option<String>)> = None;
         let mut last_logged_summary: Option<(usize, usize, usize, usize, usize, usize)> = None;
         let reconcile_every = Duration::from_secs(self.cfg.poll_interval_secs.max(1));
         let mut last_sweep = tokio::time::Instant::now() - reconcile_every;
@@ -8724,19 +10064,34 @@ impl TaskDispatcher {
             if wake || last_sweep.elapsed() >= reconcile_every {
                 match self.run_sweep(true, now_epoch_ms()).await {
                     Ok(rep) => {
+                        let ext_paused = rep.global_circuit_open
+                            && self
+                                .load_ledger()
+                                .ok()
+                                .is_some_and(|l| l.is_externally_paused());
                         let circuit_state = (
                             rep.global_circuit_open,
+                            ext_paused,
                             rep.global_circuit_open
                                 .then(|| rep.global_circuit_reason.clone())
                                 .flatten(),
                         );
                         if last_logged_circuit.as_ref() != Some(&circuit_state) {
                             if circuit_state.0 {
-                                let reason = circuit_state.1.as_deref().unwrap_or("unspecified");
-                                eprintln!(
-                                    "[task_dispatch] global circuit breaker OPEN — halting dispatch & promotion (reason: {reason})"
-                                );
-                            } else if last_logged_circuit.as_ref().is_some_and(|(open, _)| *open) {
+                                let reason = circuit_state.2.as_deref().unwrap_or("unspecified");
+                                if circuit_state.1 {
+                                    eprintln!(
+                                        "[task_dispatch] external pause ACTIVE — halting all dispatch, review, submit & promotion (reason: {reason})"
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "[task_dispatch] global canary circuit breaker OPEN — holding non-P0 dispatch & canary/promote; P0 repair, reviews & submits remain active (reason: {reason})"
+                                    );
+                                }
+                            } else if last_logged_circuit
+                                .as_ref()
+                                .is_some_and(|(open, _, _)| *open)
+                            {
                                 eprintln!(
                                     "[task_dispatch] global circuit breaker CLOSED — resuming dispatch & promotion"
                                 );
@@ -8756,8 +10111,24 @@ impl TaskDispatcher {
                         if !rep.dispatched.is_empty()
                             || (has_deferrals && last_logged_summary != Some(summary))
                         {
+                            let scale_note = if rep.quota_scale_caps.is_empty() {
+                                String::new()
+                            } else {
+                                let parts: Vec<String> = rep
+                                    .quota_scale_caps
+                                    .iter()
+                                    .map(|(role, eff)| {
+                                        let reason = eff.reason.as_deref().unwrap_or(eff.phase.as_str());
+                                        format!(
+                                            "{role}={}/{} ({reason})",
+                                            eff.effective_cap, eff.configured_cap
+                                        )
+                                    })
+                                    .collect();
+                                format!(" quota_scale=[{}]", parts.join("; "))
+                            };
                             eprintln!(
-                                "[task_dispatch] sweep: in_flight={}/{} dispatched={} deferred(lock={}, wip={}, blocked={}, cooldown={}, pool={})",
+                                "[task_dispatch] sweep: in_flight={}/{} dispatched={} deferred(lock={}, wip={}, blocked={}, cooldown={}, pool={}){scale_note}",
                                 summary.0,
                                 self.cfg.max_concurrent_tasks,
                                 rep.dispatched.len(),
@@ -8804,35 +10175,1831 @@ impl TaskDispatcher {
                 last_sweep = tokio::time::Instant::now();
             }
             tokio::select! {
-                _ = stop.cancelled() => break,
+                _ = stop.cancelled() => {
+                    self.shutting_down.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
                 _ = self.bg_wake.notified() => { bg_woken = true; }
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
         }
+        if stop.is_cancelled() {
+            self.shutting_down.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
+
+    /// Idempotently stops a task-dispatched worker, latching `parked_stage = "stopped"` and
+    /// `rec.parked`/`slot.parked` without incrementing failure counts or tripping the global canary
+    /// circuit breaker, releasing active task locks, preserving workspace/`pending_cl`/checkpoint,
+    /// and running `stage_cleanup_cmd` when configured.
+    pub async fn stop_worker(
+        &self,
+        principal: &str,
+        requested_by: &str,
+        reason: Option<&str>,
+    ) -> Result<WorkerLifecycleOutcome, WorkerLifecycleError> {
+        let caller = self.caller();
+        let ctx = WorkerLifecycleCtx {
+            store: &self.store,
+            spawn: &self.spawn,
+            ledger_lock: &self.ledger_lock,
+            wake: &self.bg_wake,
+            dispatcher_principal: &caller.principal,
+            default_scheme: &self.cfg.worker_target_scheme,
+            stage_cleanup_cmd: &self.cfg.stage_cleanup_cmd,
+            stage_cleanup_timeout: stage_cleanup_timeout(&self.cfg),
+            background_cleanup: false,
+        };
+        stop_dispatched_worker(&ctx, principal, requested_by, reason).await
+    }
+
+    /// Idempotently resumes a stopped, paused, interrupted, failed/step-capped, or
+    /// parked/`circuit-open` task-dispatched worker while preserving workspace, `pending_cl`,
+    /// and saved session/checkpoint tape (and resuming canary/promote without re-submitting when
+    /// `submitted_cl` is already present).
+    pub async fn resume_worker(
+        &self,
+        principal: &str,
+    ) -> Result<WorkerLifecycleOutcome, WorkerLifecycleError> {
+        let caller = self.caller();
+        let ctx = WorkerLifecycleCtx {
+            store: &self.store,
+            spawn: &self.spawn,
+            ledger_lock: &self.ledger_lock,
+            wake: &self.bg_wake,
+            dispatcher_principal: &caller.principal,
+            default_scheme: &self.cfg.worker_target_scheme,
+            stage_cleanup_cmd: &self.cfg.stage_cleanup_cmd,
+            stage_cleanup_timeout: stage_cleanup_timeout(&self.cfg),
+            background_cleanup: false,
+        };
+        resume_dispatched_worker(&ctx, principal).await
+    }
+}
+
+/// Operator-requested worker lifecycle action (`stop` or `resume`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerLifecycleAction {
+    Stop,
+    Resume,
+}
+
+/// Typed error returned by worker `stop`/`resume` preflight and execution helpers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerLifecycleError {
+    NotFound(String),
+    Conflict(String),
+    Store(String),
+}
+
+impl fmt::Display for WorkerLifecycleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(m) | Self::Conflict(m) | Self::Store(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for WorkerLifecycleError {}
+
+/// Read-only snapshot of global dispatcher pause / canary circuit state for honest `Resume` UX.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchPauseNotice {
+    pub paused: bool,
+    pub paused_by_external_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Result of validating a `stop` or `resume` request against current Store & ledger state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerLifecyclePreflight {
+    pub principal: String,
+    pub action: WorkerLifecycleAction,
+    pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_stage: Option<String>,
+    pub already_in_state: bool,
+    pub skip_emit: bool,
+    #[serde(flatten)]
+    pub pause: DispatchPauseNotice,
+}
+
+/// Outcome of executing a `stop` or `resume` operation on a worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerLifecycleOutcome {
+    pub principal: String,
+    pub action: WorkerLifecycleAction,
+    pub handled_as_task_worker: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_stage: Option<String>,
+    pub already_in_state: bool,
+    #[serde(flatten)]
+    pub pause: DispatchPauseNotice,
+}
+
+/// Input bundle for [`preflight_worker_lifecycle`].
+pub struct WorkerLifecyclePreflightReq<'a> {
+    pub action: WorkerLifecycleAction,
+    pub principal: &'a str,
+    pub actor: Option<&'a Actor>,
+    pub dispatcher_principal: Option<&'a str>,
+    pub stale_secs: u64,
+    pub now_ms: i64,
+}
+
+pub(super) struct WorkerLifecycleCtx<'a> {
+    pub(super) store: &'a Store,
+    pub(super) spawn: &'a SpawnHandle,
+    pub(super) ledger_lock: &'a std::sync::Mutex<()>,
+    pub(super) wake: &'a tokio::sync::Notify,
+    pub(super) dispatcher_principal: &'a str,
+    pub(super) default_scheme: &'a str,
+    pub(super) stage_cleanup_cmd: &'a [String],
+    pub(super) stage_cleanup_timeout: Duration,
+    pub(super) background_cleanup: bool,
+}
+
+struct BoundTaskWorker {
+    task: Node,
+    binding: PoolBinding,
+    slot_key: Option<String>,
+}
+
+const LIFECYCLE_CAS_RETRIES: usize = 8;
+
+fn is_task_hard_terminal(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "done" | "closed" | "archived" | "cancelled" | "canceled"
+    )
+}
+
+fn is_task_handed_off(status: &str) -> bool {
+    matches!(status.trim().to_ascii_lowercase().as_str(), "in_review" | "approved")
+}
+
+fn is_actor_manually_stopped(actor: &Actor) -> bool {
+    actor.meta.get(META_MANUALLY_STOPPED).and_then(Value::as_bool) == Some(true)
+}
+
+fn is_actor_row_live(actor: &Actor, stale_secs: u64, now_ms: i64) -> bool {
+    !actor.offline
+        && !is_retired_actor(actor)
+        && !is_paged_out_actor(actor)
+        && !is_actor_manually_stopped(actor)
+        && eval_actor_liveness(actor, stale_secs, now_ms).0
+}
+
+fn task_parked_stage(node: &Node) -> Option<&str> {
+    opt_trimmed_str(node.body.get("parked_stage").and_then(Value::as_str))
+}
+
+fn task_has_park_marker(node: &Node, rec: Option<&TaskDispatchRecord>) -> bool {
+    has_tag(&node.tags, TAG_PARKED)
+        || has_tag(&node.tags, TAG_CIRCUIT_OPEN)
+        || node.body.get("circuit_open").and_then(Value::as_bool) == Some(true)
+        || task_parked_stage(node).is_some()
+        || opt_trimmed_str(node.body.get("parked_reason").and_then(Value::as_str)).is_some()
+        || rec.is_some_and(|r| {
+            r.parked
+                || r.role_slots
+                    .values()
+                    .any(|s| s.binding == PoolBinding::TaskClaim && s.parked)
+        })
+}
+
+fn task_resumes_to_canary(node: &Node, rec: Option<&TaskDispatchRecord>) -> Option<u64> {
+    let sub_cl = task_submitted_cl(&node.body)
+        .or_else(|| rec.and_then(|r| r.submitted_cl).filter(|&cl| cl > 0))?;
+    let stage_canary =
+        task_parked_stage(node).is_some_and(|s| s.eq_ignore_ascii_case(PARKED_STAGE_CANARY));
+    if stage_canary || rec.is_some_and(|r| r.canary_failures > 0) || task_has_park_marker(node, rec)
+    {
+        Some(sub_cl)
+    } else {
+        None
+    }
+}
+
+fn task_dispatched_worker(node: &Node) -> Option<&str> {
+    node.body
+        .get("dispatched_worker")
+        .and_then(Value::as_str)
+        .map(strip_agent_prefix)
+        .filter(|s| !s.is_empty())
+}
+
+fn task_lists_worker(node: &Node, bare: &str) -> bool {
+    task_dispatched_worker(node) == Some(bare)
+        || node
+            .body
+            .get("dispatched_workers")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|w| strip_agent_prefix(w) == bare)
+            })
+}
+
+fn parse_pool_binding_str(raw: &str) -> Option<PoolBinding> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "task_claim" => Some(PoolBinding::TaskClaim),
+        "task_review" => Some(PoolBinding::TaskReview),
+        "role" => Some(PoolBinding::Role),
+        "goal_shepherd" => Some(PoolBinding::GoalShepherd),
+        _ => None,
+    }
+}
+
+fn infer_worker_binding(
+    bare: &str,
+    actor: Option<&Actor>,
+    task: &Node,
+    rec: Option<&TaskDispatchRecord>,
+) -> (PoolBinding, Option<String>) {
+    if let Some(r) = rec {
+        if let Some((k, s)) =
+            r.role_slots.iter().find(|(_, s)| strip_agent_prefix(&s.principal) == bare)
+        {
+            return (s.binding, Some(k.clone()));
+        }
+    }
+    if let Some(b) = actor
+        .and_then(|a| a.meta.get("pool_binding").and_then(Value::as_str))
+        .and_then(parse_pool_binding_str)
+    {
+        return (b, None);
+    }
+    if task_lists_worker(task, bare)
+        || rec.and_then(|r| r.last_worker.as_deref()).map(strip_agent_prefix) == Some(bare)
+    {
+        let claim_key = rec.and_then(|r| {
+            r.role_slots
+                .iter()
+                .find(|(_, s)| s.binding == PoolBinding::TaskClaim)
+                .map(|(k, _)| k.clone())
+        });
+        return (PoolBinding::TaskClaim, claim_key);
+    }
+    let is_reviewer = actor.is_some_and(|a| {
+        a.meta
+            .get("pool_role")
+            .or_else(|| a.spec.get("role"))
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case("reviewer"))
+            || a.tags.iter().any(|t| t.eq_ignore_ascii_case("role:reviewer"))
+    });
+    if is_reviewer {
+        (PoolBinding::TaskReview, None)
+    } else {
+        (PoolBinding::TaskClaim, None)
+    }
+}
+
+fn resolve_bound_task_worker(
+    store: &Store,
+    bare: &str,
+    actor: Option<&Actor>,
+    ledger: &DispatchLedger,
+) -> Result<Option<BoundTaskWorker>, String> {
+    if let Some(a) = actor {
+        if crate::role_fork::is_fork_actor(a) || !is_ephemeral_actor(a) {
+            return Ok(None);
+        }
+        for tid in ephemeral_for_tasks(a) {
+            if let Some(node) = store.node_get(&tid)? {
+                if !node.deleted && has_tag(&node.tags, TAG_TASK) {
+                    let (binding, slot_key) =
+                        infer_worker_binding(bare, actor, &node, ledger.tasks.get(&node.id));
+                    return Ok(Some(BoundTaskWorker { task: node, binding, slot_key }));
+                }
+            }
+        }
+    }
+    for (tid, rec) in &ledger.tasks {
+        let matched = rec.role_slots.values().any(|s| strip_agent_prefix(&s.principal) == bare)
+            || rec.last_worker.as_deref().map(strip_agent_prefix) == Some(bare)
+            || rec.runs.iter().any(|r| strip_agent_prefix(&r.principal) == bare);
+        if matched {
+            if let Some(node) = store.node_get(tid)? {
+                if !node.deleted && has_tag(&node.tags, TAG_TASK) {
+                    let (binding, slot_key) = infer_worker_binding(bare, actor, &node, Some(rec));
+                    return Ok(Some(BoundTaskWorker { task: node, binding, slot_key }));
+                }
+            }
+        }
+    }
+    let tasks = store.node_query(NodeQuery {
+        tags: vec![TAG_TASK.into()],
+        limit: None,
+        ..Default::default()
+    })?;
+    let best = tasks
+        .into_iter()
+        .filter(|n| !n.deleted && task_lists_worker(n, bare))
+        .max_by(|a, b| (a.updated_at, a.version, &a.id).cmp(&(b.updated_at, b.version, &b.id)));
+    Ok(best.map(|node| {
+        let (binding, slot_key) =
+            infer_worker_binding(bare, actor, &node, ledger.tasks.get(&node.id));
+        BoundTaskWorker { task: node, binding, slot_key }
+    }))
+}
+
+fn build_pause_notice(
+    store: &Store,
+    owner_principal: &str,
+    ledger: &DispatchLedger,
+    task: Option<&Node>,
+) -> Result<DispatchPauseNotice, String> {
+    let mut snap = ledger.clone();
+    apply_external_pause_snapshot(store, owner_principal, &mut snap)?;
+    if snap.is_externally_paused() {
+        let reason = snap
+            .circuit_reason
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "operator pause".to_string());
+        let warning = if task.is_some() {
+            format!(
+                "Global operator pause is active ({reason}). Stop and park latches are cleared, and dispatch will resume once the pause is lifted."
+            )
+        } else {
+            format!(
+                "Global operator pause is active ({reason}). Automated task dispatch remains held until the pause is lifted."
+            )
+        };
+        return Ok(DispatchPauseNotice {
+            paused: true,
+            paused_by_external_override: true,
+            pause_reason: Some(reason),
+            warning: Some(warning),
+        });
+    }
+    if let Some(t) = task {
+        if snap.is_canary_circuit_open() && !task_is_p0(t) {
+            let reason = snap
+                .circuit_reason
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "canary circuit breaker open".to_string());
+            return Ok(DispatchPauseNotice {
+                paused: true,
+                paused_by_external_override: false,
+                pause_reason: Some(reason.clone()),
+                warning: Some(format!(
+                    "Global canary circuit breaker is open ({reason}). Stop and park latches are cleared, and non-P0 dispatch/promotion stays held until it closes."
+                )),
+            });
+        }
+    }
+    Ok(DispatchPauseNotice::default())
+}
+
+fn release_lock_node_in_store(store: &Store, caller: &Caller, lock_id: &str) {
+    let mut ops = Vec::new();
+    let dst_str = format!("node:{lock_id}");
+    if let Ok(edges) = store.edge_list_kind(None, Some(&dst_str), Some(EDGE_KIND_CLAIMS)) {
+        for e in edges {
+            ops.push(CommitOp::DeleteEdge {
+                actor: caller.principal.clone(),
+                src: e.src,
+                dst: Handle::Node(lock_id.to_string()),
+                kind: Some(EDGE_KIND_CLAIMS.into()),
+            });
+        }
+    }
+    ops.push(CommitOp::DeleteEdge {
+        actor: caller.principal.clone(),
+        src: caller.principal.clone(),
+        dst: Handle::Node(lock_id.to_string()),
+        kind: Some(EDGE_KIND_CLAIMS.into()),
+    });
+    ops.push(CommitOp::DeleteNode { id: lock_id.to_string(), actor: caller.principal.clone() });
+    let _ = store.commit_as(caller, &[], &ops);
+}
+
+fn release_task_lock_in_store(store: &Store, caller: &Caller, task_id: &str) {
+    let lock_id = lock_node_id_for_task(task_id);
+    release_lock_node_in_store(store, caller, &lock_id);
+}
+
+fn refresh_slot_tape_in_dir(
+    slot: &mut RoleSlotState,
+    state_dir: Option<&Path>,
+    default_scheme: &str,
+) {
+    let scheme = slot.scheme.as_deref().unwrap_or(default_scheme);
+    // Preserve an already-known non-empty tape across resumed rounds (`plugins/tape` appends
+    // in place on `--resume`) so newer nested CLI subcommand tapes cannot hijack R2 -> R3.
+    if is_local_tape_scheme(scheme) {
+        if slot.tape_path.as_deref().is_some_and(|tp| is_non_empty_file(Path::new(tp))) {
+            return;
+        }
+        slot.tape_path = None;
+    }
+    if let Some((sid, path)) = discover_principal_tape(state_dir, &slot.principal, scheme, slot.pid)
+    {
+        slot.session_id = Some(sid);
+        slot.tape_path = Some(path.to_string_lossy().into_owned());
+    }
+}
+
+/// Advances `principal`'s durable watcher cursor past any unconsumed `shutdown` event targeting it
+/// so a resumed worker never replays the `shutdown` signal emitted by its prior `Stop`.
+pub(super) fn advance_cursor_past_shutdown(store: &Store, principal: &str) {
+    let bare = strip_agent_prefix(principal);
+    if bare.is_empty() {
+        return;
+    }
+    let Ok(head) = store.head_seq() else { return };
+    let cur = crate::edges::watcher_cursor_get(store, bare).ok().flatten().unwrap_or(0);
+    if cur >= head {
+        return;
+    }
+    let agent_target = format!("agent:{bare}");
+    let mut scan = cur.max(head.saturating_sub(32 * 512));
+    let mut last_shutdown = None;
+    for _ in 0..32 {
+        let Ok(batch) = store.events_since(scan, Some(512)) else { break };
+        if batch.is_empty() {
+            break;
+        }
+        for ev in &batch {
+            if ev.seq > scan {
+                scan = ev.seq;
+            }
+            if ev.kind.eq_ignore_ascii_case(crate::edges::EVENT_KIND_SHUTDOWN) {
+                let tgt = ev.target.trim();
+                if tgt == bare || tgt == agent_target || tgt == "*" {
+                    last_shutdown = Some(ev.seq);
+                }
+            }
+        }
+        if scan >= head || batch.len() < 512 {
+            break;
+        }
+    }
+    if let Some(seq) = last_shutdown.filter(|&s| s > cur) {
+        let _ = crate::edges::watcher_cursor_set(store, bare, seq);
+    }
+}
+
+fn load_ledger_with_version(
+    store: &Store,
+    caller: &Caller,
+) -> Result<(String, DispatchLedger, Option<u64>), String> {
+    let sid = format_state_node_id(&caller.principal, STATE_TASK_DISPATCH_STATE)?;
+    match store.node_get(&sid)? {
+        Some(n) if !n.deleted && !n.body.is_null() => {
+            let ledger = serde_json::from_value(n.body)
+                .map_err(|e| format!("corrupt {STATE_TASK_DISPATCH_STATE}: {e}"))?;
+            Ok((sid, ledger, Some(n.version)))
+        }
+        Some(n) if !n.deleted => Ok((sid, DispatchLedger::default(), Some(n.version))),
+        _ => Ok((sid, DispatchLedger::default(), None)),
+    }
+}
+
+fn is_principal_live_for_slot(
+    store: &Store,
+    spawn: &SpawnHandle,
+    principal: &str,
+    slot: Option<&RoleSlotState>,
+) -> bool {
+    let bare = strip_agent_prefix(principal);
+    if spawn.is_running(bare) {
+        return true;
+    }
+    let actor = actor_get(store, bare).ok().flatten();
+    let trace_id = slot
+        .and_then(|s| opt_trimmed_str(s.trace_id.as_deref()))
+        .or_else(|| {
+            actor.as_ref().and_then(|a| {
+                opt_trimmed_str(
+                    a.meta
+                        .get("pool_trace_id")
+                        .or_else(|| a.meta.get("trace_id"))
+                        .and_then(Value::as_str),
+                )
+            })
+        });
+    let pid = slot.and_then(|s| s.pid).or_else(|| {
+        actor
+            .as_ref()
+            .and_then(|a| a.meta.get("pid").and_then(Value::as_u64))
+            .and_then(|p| u32::try_from(p).ok())
+    });
+    match (pid, trace_id) {
+        (Some(p), Some(tid)) => {
+            is_live_detached_pool_child_pid(p, Some(tid)) || is_live_pool_child_pid(p, Some(tid))
+        }
+        _ => false,
+    }
+}
+
+fn find_live_other_claim_worker(
+    store: &Store,
+    spawn: &SpawnHandle,
+    task: &Node,
+    rec: Option<&TaskDispatchRecord>,
+    bare: &str,
+) -> Option<String> {
+    if let Some(dw) = task_dispatched_worker(task).filter(|w| *w != bare) {
+        let slot = rec.and_then(|r| {
+            r.role_slots.values().find(|s| strip_agent_prefix(&s.principal) == dw)
+        });
+        if is_principal_live_for_slot(store, spawn, dw, slot) {
+            return Some(dw.to_string());
+        }
+    }
+    if let Some(r) = rec {
+        for slot in r.role_slots.values() {
+            if slot.binding != PoolBinding::TaskClaim {
+                continue;
+            }
+            let sp = strip_agent_prefix(&slot.principal);
+            if sp != bare && is_principal_live_for_slot(store, spawn, sp, Some(slot)) {
+                return Some(sp.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn check_claim_stop_eligibility(
+    bare: &str,
+    task: &Node,
+    rec: Option<&TaskDispatchRecord>,
+    self_live: bool,
+) -> Result<(bool, bool), WorkerLifecycleError> {
+    // Returns `(should_park_task, already_in_state)`.
+    let st = status_of(&task.tags, &task.body).unwrap_or_else(|| "todo".into());
+    if is_task_hard_terminal(&st) || is_task_handed_off(&st) {
+        if self_live {
+            return Ok((false, false));
+        }
+        return Err(WorkerLifecycleError::Conflict(format!(
+            "cannot stop worker '{bare}': task '{}' is already {st}",
+            task.id
+        )));
+    }
+    if let Some(other) = task_dispatched_worker(task).filter(|w| *w != bare) {
+        if self_live {
+            return Ok((false, false));
+        }
+        return Err(WorkerLifecycleError::Conflict(format!(
+            "cannot stop worker '{bare}': task '{}' is assigned to '{other}'",
+            task.id
+        )));
+    }
+    let rec_parked = rec.is_some_and(|r| r.parked);
+    let slot_parked = rec.is_none_or(|r| {
+        r.role_slots
+            .values()
+            .filter(|s| s.binding == PoolBinding::TaskClaim)
+            .all(|s| s.parked && !s.active && !s.pending_resume)
+    });
+    if is_task_user_stopped(task) && st == "blocked" && rec_parked && slot_parked && !self_live {
+        return Ok((false, true));
+    }
+    // Never overwrite a non-stop parked stage (e.g. `canary` or `circuit-open`) on an already
+    // stopped/offline worker.
+    if st == "blocked" && !is_task_user_stopped(task) && task_has_park_marker(task, rec) && !self_live
+    {
+        return Ok((false, true));
+    }
+    Ok((true, false))
+}
+
+fn check_claim_resume_eligibility(
+    bare: &str,
+    task: &Node,
+    rec: Option<&TaskDispatchRecord>,
+    actor_stopped: bool,
+) -> Result<Option<u64>, WorkerLifecycleError> {
+    let st = status_of(&task.tags, &task.body).unwrap_or_else(|| "todo".into());
+    if is_task_hard_terminal(&st) {
+        return Err(WorkerLifecycleError::Conflict(format!(
+            "cannot resume worker '{bare}': task '{}' is already {st}",
+            task.id
+        )));
+    }
+    if st == "in_review" {
+        return Err(WorkerLifecycleError::Conflict(format!(
+            "cannot resume worker '{bare}': task '{}' is already handed off (in_review)",
+            task.id
+        )));
+    }
+    let canary_cl = task_resumes_to_canary(task, rec);
+    if st == "approved" {
+        if let Some(cl) = canary_cl.filter(|_| task_has_park_marker(task, rec)) {
+            return Ok(Some(cl));
+        }
+        return Err(WorkerLifecycleError::Conflict(format!(
+            "cannot resume worker '{bare}': task '{}' is already handed off (approved)",
+            task.id
+        )));
+    }
+    if st == "blocked" && !task_has_park_marker(task, rec) && !actor_stopped {
+        return Err(WorkerLifecycleError::Conflict(format!(
+            "cannot resume worker '{bare}': task '{}' is blocked without a stopped or parked worker state",
+            task.id
+        )));
+    }
+    Ok(canary_cl.or_else(|| {
+        task_submitted_cl(&task.body)
+            .or_else(|| rec.and_then(|r| r.submitted_cl).filter(|&cl| cl > 0))
+    }))
+}
+
+fn check_non_claim_eligibility(
+    action: WorkerLifecycleAction,
+    bare: &str,
+    bound: &BoundTaskWorker,
+    self_live: bool,
+) -> Result<(), WorkerLifecycleError> {
+    let st = status_of(&bound.task.tags, &bound.task.body).unwrap_or_else(|| "todo".into());
+    let ineligible = is_task_hard_terminal(&st)
+        || (bound.binding == PoolBinding::TaskReview && st != "in_review")
+        || (matches!(bound.binding, PoolBinding::Role | PoolBinding::GoalShepherd)
+            && st == "approved");
+    if ineligible && (action == WorkerLifecycleAction::Resume || !self_live) {
+        let verb = match action {
+            WorkerLifecycleAction::Stop => "stop",
+            WorkerLifecycleAction::Resume => "resume",
+        };
+        return Err(WorkerLifecycleError::Conflict(format!(
+            "cannot {verb} worker '{bare}': task '{}' is {st}",
+            bound.task.id
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a `stop` or `resume` lifecycle request before emitting a supervisor control event.
+/// Supports both persisted actors and already-reaped ephemeral task workers still referenced by a
+/// task node or `TaskDispatcher` ledger.
+pub fn preflight_worker_lifecycle(
+    store: &Store,
+    req: WorkerLifecyclePreflightReq<'_>,
+) -> Result<WorkerLifecyclePreflight, WorkerLifecycleError> {
+    let bare = strip_agent_prefix(req.principal).trim().to_string();
+    if bare.is_empty() {
+        return Err(WorkerLifecycleError::NotFound("agent not found".into()));
+    }
+    let (ledger, owner) = read_latest_dispatch_ledger(store, req.dispatcher_principal)
+        .map_err(WorkerLifecycleError::Store)?;
+    let actor_live = req.actor.is_some_and(|a| is_actor_row_live(a, req.stale_secs, req.now_ms));
+    let actor_stopped = req.actor.is_some_and(is_actor_manually_stopped);
+
+    if let Some(a) = req.actor {
+        if crate::role_fork::is_fork_actor(a) {
+            if req.action == WorkerLifecycleAction::Resume {
+                return Err(WorkerLifecycleError::Conflict(format!(
+                    "cannot resume ephemeral prefix fork '{bare}'"
+                )));
+            }
+            if !actor_live {
+                return Err(WorkerLifecycleError::Conflict(format!(
+                    "cannot stop retired prefix fork '{bare}'"
+                )));
+            }
+            return Ok(WorkerLifecyclePreflight {
+                principal: bare,
+                action: req.action,
+                ephemeral: true,
+                task_id: None,
+                resume_stage: None,
+                already_in_state: false,
+                skip_emit: false,
+                pause: DispatchPauseNotice::default(),
+            });
+        }
+        if !is_ephemeral_actor(a) {
+            let pause = if req.action == WorkerLifecycleAction::Resume {
+                build_pause_notice(store, &owner, &ledger, None)
+                    .map_err(WorkerLifecycleError::Store)?
+            } else {
+                DispatchPauseNotice::default()
+            };
+            let already_in_state = match req.action {
+                WorkerLifecycleAction::Stop => a.offline && actor_stopped,
+                WorkerLifecycleAction::Resume => actor_live,
+            };
+            return Ok(WorkerLifecyclePreflight {
+                principal: bare,
+                action: req.action,
+                ephemeral: false,
+                task_id: None,
+                resume_stage: None,
+                already_in_state,
+                skip_emit: false,
+                pause,
+            });
+        }
+    }
+
+    let bound = resolve_bound_task_worker(store, &bare, req.actor, &ledger)
+        .map_err(WorkerLifecycleError::Store)?;
+    let Some(bound) = bound else {
+        let Some(a) = req.actor else {
+            return Err(WorkerLifecycleError::NotFound(format!("agent '{bare}' not found")));
+        };
+        if is_retired_actor(a) && !actor_live && !actor_stopped {
+            let verb = match req.action {
+                WorkerLifecycleAction::Stop => "stop",
+                WorkerLifecycleAction::Resume => "resume",
+            };
+            return Err(WorkerLifecycleError::Conflict(format!(
+                "cannot {verb} retired ephemeral worker '{bare}'"
+            )));
+        }
+        let pause = if req.action == WorkerLifecycleAction::Resume {
+            build_pause_notice(store, &owner, &ledger, None)
+                .map_err(WorkerLifecycleError::Store)?
+        } else {
+            DispatchPauseNotice::default()
+        };
+        return Ok(WorkerLifecyclePreflight {
+            principal: bare,
+            action: req.action,
+            ephemeral: true,
+            task_id: None,
+            resume_stage: None,
+            already_in_state: false,
+            skip_emit: false,
+            pause,
+        });
+    };
+
+    let rec = ledger.tasks.get(&bound.task.id);
+    match bound.binding {
+        PoolBinding::TaskClaim => match req.action {
+            WorkerLifecycleAction::Stop => {
+                let (_, already) =
+                    check_claim_stop_eligibility(&bare, &bound.task, rec, actor_live)?;
+                let actor_settled = req.actor.is_none_or(|a| a.offline && actor_stopped);
+                Ok(WorkerLifecyclePreflight {
+                    principal: bare,
+                    action: req.action,
+                    ephemeral: true,
+                    task_id: Some(bound.task.id),
+                    resume_stage: None,
+                    already_in_state: already,
+                    skip_emit: already && actor_settled,
+                    pause: DispatchPauseNotice::default(),
+                })
+            }
+            WorkerLifecycleAction::Resume => {
+                let canary_cl =
+                    check_claim_resume_eligibility(&bare, &bound.task, rec, actor_stopped)?;
+                if let Some(other) = task_dispatched_worker(&bound.task).filter(|w| *w != bare) {
+                    if let Some(oa) =
+                        actor_get(store, other).map_err(WorkerLifecycleError::Store)?
+                    {
+                        if is_actor_row_live(&oa, req.stale_secs, req.now_ms) {
+                            return Err(WorkerLifecycleError::Conflict(format!(
+                                "cannot resume worker '{bare}': task '{}' already has active worker '{other}'",
+                                bound.task.id
+                            )));
+                        }
+                    }
+                }
+                let pause = build_pause_notice(store, &owner, &ledger, Some(&bound.task))
+                    .map_err(WorkerLifecycleError::Store)?;
+                let already = actor_live && !task_has_park_marker(&bound.task, rec);
+                Ok(WorkerLifecyclePreflight {
+                    principal: bare,
+                    action: req.action,
+                    ephemeral: true,
+                    task_id: Some(bound.task.id),
+                    resume_stage: Some(
+                        if canary_cl.is_some() { "canary" } else { "dispatch" }.to_string(),
+                    ),
+                    already_in_state: already,
+                    skip_emit: false,
+                    pause,
+                })
+            }
+        },
+        PoolBinding::TaskReview | PoolBinding::Role | PoolBinding::GoalShepherd => {
+            check_non_claim_eligibility(req.action, &bare, &bound, actor_live)?;
+            let slot = bound
+                .slot_key
+                .as_deref()
+                .and_then(|k| rec.and_then(|r| r.role_slots.get(k)));
+            let already = match req.action {
+                WorkerLifecycleAction::Stop => {
+                    !actor_live && slot.is_some_and(|s| s.parked && !s.active && !s.pending_resume)
+                }
+                WorkerLifecycleAction::Resume => actor_live && slot.is_none_or(|s| !s.parked),
+            };
+            let pause = if req.action == WorkerLifecycleAction::Resume {
+                build_pause_notice(store, &owner, &ledger, Some(&bound.task))
+                    .map_err(WorkerLifecycleError::Store)?
+            } else {
+                DispatchPauseNotice::default()
+            };
+            Ok(WorkerLifecyclePreflight {
+                principal: bare,
+                action: req.action,
+                ephemeral: true,
+                task_id: Some(bound.task.id),
+                resume_stage: (req.action == WorkerLifecycleAction::Resume)
+                    .then(|| "dispatch".to_string()),
+                already_in_state: already,
+                skip_emit: req.action == WorkerLifecycleAction::Stop
+                    && already
+                    && req.actor.is_none_or(|a| a.offline && actor_stopped),
+                pause,
+            })
+        }
+    }
+}
+
+fn mark_slot_stopped(
+    slot: &mut RoleSlotState,
+    scope: (PoolScope, &str),
+    runs: &mut [RoleRunReceipt],
+    latest_runs: &mut BTreeMap<String, RoleRunReceipt>,
+    reason: &str,
+    now_ms: i64,
+) -> (Option<(u32, String)>, Option<RoleSlotTerminalEvent>) {
+    let detached = match (slot.pid, opt_trimmed_str(slot.trace_id.as_deref())) {
+        (Some(p), Some(t)) => Some((p, t.to_string())),
+        _ => None,
+    };
+    let was_active = slot.active;
+    slot.parked = true;
+    slot.pending_resume = false;
+    slot.next_retry_at_ms = None;
+    slot.active = false;
+    slot.pid = None;
+    let mut terminal_event = None;
+    if was_active || slot.last_outcome == Some(RunOutcome::Running) {
+        slot.completed_at_ms = Some(now_ms);
+        slot.last_outcome = Some(RunOutcome::Interrupted);
+        slot.retired = false;
+        slot.resumable = slot.lifecycle == RoleLifecycle::Scoped;
+        terminal_event = finalize_role_slot_run(
+            runs,
+            latest_runs,
+            RoleSlotExit {
+                slot,
+                scope_kind: scope.0,
+                scope_id: scope.1,
+                outcome: RunOutcome::Interrupted,
+                summary: Some(reason.into()),
+                now_ms,
+            },
+        );
+    } else if slot.lifecycle == RoleLifecycle::Scoped && slot.last_outcome == Some(RunOutcome::Interrupted)
+    {
+        slot.retired = false;
+        slot.resumable = true;
+    }
+    (detached, terminal_event)
+}
+
+fn set_actor_manually_stopped_flag(store: &Store, bare: &str, stopped: bool) {
+    if actor_get(store, bare).ok().flatten().is_none() {
+        return;
+    }
+    let caller = Caller::new(bare);
+    let val = stopped.then(|| json!(true));
+    if let Err(err) = actor_patch_meta(
+        store,
+        &caller,
+        bare,
+        [(META_MANUALLY_STOPPED.into(), val)],
+        None,
+    ) {
+        eprintln!("[task_dispatch] failed updating {META_MANUALLY_STOPPED} on '{bare}': {err}");
+    }
+    let _ = super::actor_bridge::watchdog::clear_paged_out_meta(store, bare);
+}
+
+struct StopLatchResult {
+    task_id: String,
+    already_in_state: bool,
+    parked_task: bool,
+    detached: Option<(u32, String)>,
+    run_stage_cleanup: bool,
+    self_live: bool,
+}
+
+fn latch_task_worker_stop(
+    ctx: &WorkerLifecycleCtx<'_>,
+    bare: &str,
+    reason_text: &str,
+) -> Result<Option<StopLatchResult>, WorkerLifecycleError> {
+    let caller = Caller::new(ctx.dispatcher_principal);
+    let state_dir = ctx.spawn.config().state_dir;
+    let now_ms = now_epoch_ms();
+    let _lg = lock_or_recover(ctx.ledger_lock);
+    for _ in 0..LIFECYCLE_CAS_RETRIES {
+        let actor = actor_get(ctx.store, bare).map_err(WorkerLifecycleError::Store)?;
+        let (sid, mut ledger, ledger_ver) =
+            load_ledger_with_version(ctx.store, &caller).map_err(WorkerLifecycleError::Store)?;
+        let Some(bound) = resolve_bound_task_worker(ctx.store, bare, actor.as_ref(), &ledger)
+            .map_err(WorkerLifecycleError::Store)?
+        else {
+            return Ok(None);
+        };
+        let task = bound.task.clone();
+        let rec_ref = ledger.tasks.get(&task.id);
+        let match_slot = bound
+            .slot_key
+            .as_deref()
+            .and_then(|k| rec_ref.and_then(|r| r.role_slots.get(k)));
+        let self_live = is_principal_live_for_slot(ctx.store, ctx.spawn, bare, match_slot);
+        let actor_detached = actor.as_ref().and_then(|a| {
+            let pid = a.meta.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok())?;
+            let tid = opt_trimmed_str(
+                a.meta
+                    .get("pool_trace_id")
+                    .or_else(|| a.meta.get("trace_id"))
+                    .and_then(Value::as_str),
+            )?;
+            Some((pid, tid.to_string()))
+        });
+
+        match bound.binding {
+            PoolBinding::TaskClaim => {
+                let (should_park, already) =
+                    check_claim_stop_eligibility(bare, &task, rec_ref, self_live)?;
+                if !should_park {
+                    let detached = match_slot
+                        .and_then(|s| {
+                            Some((s.pid?, opt_trimmed_str(s.trace_id.as_deref())?.to_string()))
+                        })
+                        .or(actor_detached);
+                    return Ok(Some(StopLatchResult {
+                        task_id: task.id,
+                        already_in_state: already,
+                        parked_task: false,
+                        detached,
+                        run_stage_cleanup: false,
+                        self_live,
+                    }));
+                }
+                let mut detached = None;
+                let run_stage_cleanup;
+                let stop_events = {
+                    let rec = ledger.tasks.entry(task.id.clone()).or_default();
+                    rec.sync_from_task_body(&task.body);
+                    rec.parked = true;
+                    rec.next_retry_at_ms = None;
+                    if rec.last_worker.is_none() {
+                        rec.last_worker = Some(bare.to_string());
+                    }
+                    run_stage_cleanup = !ctx.stage_cleanup_cmd.is_empty() && !rec.stage_cleaned;
+                    if run_stage_cleanup {
+                        rec.stage_cleaned = true;
+                    }
+                    let keys: Vec<String> = rec
+                        .role_slots
+                        .iter()
+                        .filter(|(_, s)| {
+                            s.binding == PoolBinding::TaskClaim
+                                || strip_agent_prefix(&s.principal) == bare
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let mut stop_events: Vec<RoleSlotTerminalEvent> = Vec::new();
+                    for k in keys {
+                        if let Some(mut slot) = rec.role_slots.remove(&k) {
+                            refresh_slot_tape_in_dir(&mut slot, state_dir.as_deref(), ctx.default_scheme);
+                            let (d, ev) = mark_slot_stopped(
+                                &mut slot,
+                                (PoolScope::Task, &task.id),
+                                &mut rec.runs,
+                                &mut ledger.latest_runs,
+                                reason_text,
+                                now_ms,
+                            );
+                            if let Some(ev) = ev {
+                                stop_events.push(ev);
+                            }
+                            if strip_agent_prefix(&slot.principal) == bare && d.is_some() {
+                                detached = d;
+                            }
+                            rec.role_slots.insert(k, slot);
+                        }
+                    }
+                    stop_events
+                };
+                let mut next_tags = replace_status_tag(&task.tags, "blocked");
+                if !next_tags.iter().any(|t| t == TAG_PARKED) {
+                    next_tags.push(TAG_PARKED.to_string());
+                }
+                next_tags = normalize_tags(&next_tags).unwrap_or(next_tags);
+                let mut body = if task.body.is_object() { task.body.clone() } else { json!({}) };
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("needs_redispatch");
+                    obj.remove("last_dispatch_deferred");
+                    obj.insert("status".into(), json!("blocked"));
+                    obj.insert("parked_stage".into(), json!(PARKED_STAGE_STOPPED));
+                    obj.insert("parked_reason".into(), json!(reason_text));
+                    obj.insert("updated_at_ms".into(), json!(now_ms));
+                    if opt_trimmed_str(obj.get("dispatched_worker").and_then(Value::as_str))
+                        .is_none()
+                    {
+                        obj.insert("dispatched_worker".into(), json!(bare));
+                    }
+                }
+                let ledger_body = serde_json::to_value(&ledger)
+                    .map_err(|e| WorkerLifecycleError::Store(e.to_string()))?;
+                let mut pre = vec![Precondition::NodeVersion {
+                    id: task.id.clone(),
+                    expected: task.version,
+                }];
+                if let Some(v) = ledger_ver {
+                    pre.push(Precondition::NodeVersion { id: sid.clone(), expected: v });
+                }
+                let ops = vec![
+                    CommitOp::PutNode {
+                        id: Some(task.id.clone()),
+                        tags: next_tags,
+                        owner: preserve_node_owner(&task, &caller),
+                        body,
+                    },
+                    CommitOp::PutNode {
+                        id: Some(sid),
+                        tags: vec![TAG_STATE.into()],
+                        owner: caller.principal.clone(),
+                        body: ledger_body,
+                    },
+                ];
+                match ctx.store.commit_as(&caller, &pre, &ops) {
+                    Ok(_) => {
+                        for ev in stop_events {
+                            let _ = ev.emit(ctx.store, &caller);
+                        }
+                        release_task_lock_in_store(ctx.store, &caller, &task.id);
+                        return Ok(Some(StopLatchResult {
+                            task_id: task.id,
+                            already_in_state: false,
+                            parked_task: true,
+                            detached: detached.or(actor_detached),
+                            run_stage_cleanup,
+                            self_live,
+                        }));
+                    }
+                    Err(CommitError::PreconditionFailed(_)) => continue,
+                    Err(err) => return Err(WorkerLifecycleError::Store(err.to_string())),
+                }
+            }
+            PoolBinding::TaskReview | PoolBinding::Role | PoolBinding::GoalShepherd => {
+                check_non_claim_eligibility(WorkerLifecycleAction::Stop, bare, &bound, self_live)?;
+                let Some(sk) = bound.slot_key else {
+                    return Ok(Some(StopLatchResult {
+                        task_id: task.id,
+                        already_in_state: !self_live,
+                        parked_task: false,
+                        detached: actor_detached,
+                        run_stage_cleanup: false,
+                        self_live,
+                    }));
+                };
+                let already = !self_live
+                    && match_slot.is_some_and(|s| s.parked && !s.active && !s.pending_resume);
+                if already {
+                    return Ok(Some(StopLatchResult {
+                        task_id: task.id,
+                        already_in_state: true,
+                        parked_task: false,
+                        detached: None,
+                        run_stage_cleanup: false,
+                        self_live,
+                    }));
+                }
+                let mut detached = None;
+                let mut stop_event = None;
+                if let Some(rec) = ledger.tasks.get_mut(&task.id) {
+                    if let Some(mut slot) = rec.role_slots.remove(&sk) {
+                        refresh_slot_tape_in_dir(&mut slot, state_dir.as_deref(), ctx.default_scheme);
+                        let (d, ev) = mark_slot_stopped(
+                            &mut slot,
+                            (PoolScope::Task, &task.id),
+                            &mut rec.runs,
+                            &mut ledger.latest_runs,
+                            reason_text,
+                            now_ms,
+                        );
+                        detached = d;
+                        stop_event = ev;
+                        rec.role_slots.insert(sk, slot);
+                    }
+                }
+                let ledger_body = serde_json::to_value(&ledger)
+                    .map_err(|e| WorkerLifecycleError::Store(e.to_string()))?;
+                let mut pre = Vec::new();
+                if let Some(v) = ledger_ver {
+                    pre.push(Precondition::NodeVersion { id: sid.clone(), expected: v });
+                }
+                let ops = [CommitOp::PutNode {
+                    id: Some(sid),
+                    tags: vec![TAG_STATE.into()],
+                    owner: caller.principal.clone(),
+                    body: ledger_body,
+                }];
+                match ctx.store.commit_as(&caller, &pre, &ops) {
+                    Ok(_) => {
+                        if let Some(ev) = stop_event {
+                            let _ = ev.emit(ctx.store, &caller);
+                        }
+                        return Ok(Some(StopLatchResult {
+                            task_id: task.id,
+                            already_in_state: false,
+                            parked_task: false,
+                            detached: detached.or(actor_detached),
+                            run_stage_cleanup: false,
+                            self_live,
+                        }));
+                    }
+                    Err(CommitError::PreconditionFailed(_)) => continue,
+                    Err(err) => return Err(WorkerLifecycleError::Store(err.to_string())),
+                }
+            }
+        }
+    }
+    Err(WorkerLifecycleError::Conflict(format!(
+        "concurrent update while stopping worker '{bare}'; retry"
+    )))
+}
+
+pub(super) async fn stop_dispatched_worker(
+    ctx: &WorkerLifecycleCtx<'_>,
+    principal: &str,
+    requested_by: &str,
+    reason: Option<&str>,
+) -> Result<WorkerLifecycleOutcome, WorkerLifecycleError> {
+    let bare = strip_agent_prefix(principal).trim().to_string();
+    if bare.is_empty() {
+        return Err(WorkerLifecycleError::NotFound("agent not found".into()));
+    }
+    let reason_text = opt_trimmed_str(reason)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Stopped by {requested_by}"));
+    let Some(latched) = latch_task_worker_stop(ctx, &bare, &reason_text)? else {
+        return Ok(WorkerLifecycleOutcome {
+            principal: bare,
+            action: WorkerLifecycleAction::Stop,
+            handled_as_task_worker: false,
+            task_id: None,
+            resume_stage: None,
+            already_in_state: false,
+            pause: DispatchPauseNotice::default(),
+        });
+    };
+
+    // Latch `manually_stopped` before stopping so a concurrent sweep/heartbeat cannot respawn or
+    // clear `offline` while the child drains.
+    set_actor_manually_stopped_flag(ctx.store, &bare, true);
+
+    if !latched.already_in_state || latched.self_live {
+        ctx.spawn
+            .tool_stop(AgentStopArgs {
+                principal: bare.clone(),
+                delete: Some(false),
+                reason: Some(STOP_REASON_SUPERVISOR_CONTROL.into()),
+            })
+            .await
+            .map_err(WorkerLifecycleError::Store)?;
+        if let Some((pid, trace_id)) = latched.detached {
+            let grace = ctx.spawn.config().stop_grace;
+            let _ = tokio::task::spawn_blocking(move || {
+                if is_live_detached_pool_child_pid(pid, Some(&trace_id))
+                    || is_live_pool_child_pid(pid, Some(&trace_id))
+                {
+                    terminate_pool_child_pid(pid, &trace_id, grace);
+                }
+            })
+            .await;
+        }
+        set_actor_manually_stopped_flag(ctx.store, &bare, true);
+        if actor_get(ctx.store, &bare).ok().flatten().is_some_and(|a| !a.offline) {
+            mark_actor_offline(ctx.store, &bare);
+        }
+        // Re-check the slot's tape after shutdown in case the child flushed it while exiting.
+        let state_dir = ctx.spawn.config().state_dir;
+        let caller = Caller::new(ctx.dispatcher_principal);
+        let _lg = lock_or_recover(ctx.ledger_lock);
+        if let Ok((sid, mut ledger, ledger_ver)) = load_ledger_with_version(ctx.store, &caller) {
+            let before = ledger.clone();
+            if let Some(rec) = ledger.tasks.get_mut(&latched.task_id) {
+                for slot in rec.role_slots.values_mut() {
+                    if strip_agent_prefix(&slot.principal) == bare {
+                        refresh_slot_tape_in_dir(slot, state_dir.as_deref(), ctx.default_scheme);
+                    }
+                }
+            }
+            if ledger != before {
+                if let Ok(body) = serde_json::to_value(&ledger) {
+                    let _ = ctx.store.node_put(
+                        &caller,
+                        NodePutReq {
+                            id: Some(sid),
+                            tags: vec![TAG_STATE.into()],
+                            body,
+                            expected_version: ledger_ver,
+                        },
+                    );
+                }
+            }
+        }
+    } else if actor_get(ctx.store, &bare).ok().flatten().is_some_and(|a| !a.offline) {
+        mark_actor_offline(ctx.store, &bare);
+    }
+
+    if latched.parked_task && latched.run_stage_cleanup {
+        TaskDispatcher::execute_stage_cleanups(
+            ctx.stage_cleanup_cmd.to_vec(),
+            vec![latched.task_id.clone()],
+            ctx.stage_cleanup_timeout,
+            ctx.background_cleanup,
+        )
+        .await;
+    }
+
+    Ok(WorkerLifecycleOutcome {
+        principal: bare,
+        action: WorkerLifecycleAction::Stop,
+        handled_as_task_worker: true,
+        task_id: Some(latched.task_id),
+        resume_stage: None,
+        already_in_state: latched.already_in_state,
+        pause: DispatchPauseNotice::default(),
+    })
+}
+
+fn sync_checkpoint_into_slot(
+    spawn: &SpawnHandle,
+    state_dir: Option<&Path>,
+    default_scheme: &str,
+    task_id: &str,
+    slot: &mut RoleSlotState,
+    rec: &mut TaskDispatchRecord,
+) -> bool {
+    let Some(path) = state_dir.and_then(|sd| checkpoint_path_for_principal(sd, &slot.principal))
+    else {
+        return false;
+    };
+    let CheckpointLoad::Valid(ckpt) = load_matching_checkpoint(
+        &path,
+        CheckpointExpectation {
+            principal: &slot.principal,
+            role: &slot.role,
+            scope_id: task_id,
+            trace_id: slot.trace_id.as_deref(),
+        },
+    ) else {
+        return false;
+    };
+    let scheme = slot.scheme.as_deref().unwrap_or(default_scheme);
+    if is_local_tape_scheme(scheme) {
+        if let (Some(sd), Some(tp)) = (state_dir, ckpt.tape_path.as_deref()) {
+            if is_tape_path_within_principal_state(sd, &slot.principal, Path::new(tp)) {
+                slot.tape_path = Some(tp.to_string());
+            }
+        }
+    }
+    if slot.session_id.is_none() {
+        slot.session_id = ckpt.session_id.clone();
+    }
+    if rec.submitted_cl.is_none() && rec.pending_cl.is_none() {
+        if let Some(ref cl) = ckpt.pending_cl {
+            rec.pending_cl = Some(cl.clone());
+        }
+    }
+    let valid_cwd = ckpt.cwd.as_deref().filter(|p| {
+        let path = Path::new(p);
+        path.is_dir() && spawn.allows_child_cwd(path)
+    });
+    if rec.last_workspace_path.is_none() && (ckpt.workspace_id.is_some() || valid_cwd.is_some()) {
+        rec.record_workspace(ckpt.workspace_id.as_deref(), valid_cwd);
+    }
+    true
+}
+
+pub(super) async fn resume_dispatched_worker(
+    ctx: &WorkerLifecycleCtx<'_>,
+    principal: &str,
+) -> Result<WorkerLifecycleOutcome, WorkerLifecycleError> {
+    let bare = strip_agent_prefix(principal).trim().to_string();
+    if bare.is_empty() {
+        return Err(WorkerLifecycleError::NotFound("agent not found".into()));
+    }
+    let caller = Caller::new(ctx.dispatcher_principal);
+    let state_dir = ctx.spawn.config().state_dir;
+    let now_ms = now_epoch_ms();
+    let (outcome, clear_principals) = {
+        let _lg = lock_or_recover(ctx.ledger_lock);
+        let mut done = None;
+        for _ in 0..LIFECYCLE_CAS_RETRIES {
+            let actor = actor_get(ctx.store, &bare).map_err(WorkerLifecycleError::Store)?;
+            let actor_stopped = actor.as_ref().is_some_and(is_actor_manually_stopped);
+            let (sid, mut ledger, ledger_ver) =
+                load_ledger_with_version(ctx.store, &caller).map_err(WorkerLifecycleError::Store)?;
+            let Some(bound) = resolve_bound_task_worker(ctx.store, &bare, actor.as_ref(), &ledger)
+                .map_err(WorkerLifecycleError::Store)?
+            else {
+                return Ok(WorkerLifecycleOutcome {
+                    principal: bare,
+                    action: WorkerLifecycleAction::Resume,
+                    handled_as_task_worker: false,
+                    task_id: None,
+                    resume_stage: None,
+                    already_in_state: false,
+                    pause: DispatchPauseNotice::default(),
+                });
+            };
+            let task = bound.task.clone();
+            let pause = build_pause_notice(ctx.store, &caller.principal, &ledger, Some(&task))
+                .map_err(WorkerLifecycleError::Store)?;
+            let rec_ref = ledger.tasks.get(&task.id);
+            let match_slot = bound
+                .slot_key
+                .as_deref()
+                .and_then(|k| rec_ref.and_then(|r| r.role_slots.get(k)));
+            let self_live = is_principal_live_for_slot(ctx.store, ctx.spawn, &bare, match_slot);
+
+            match bound.binding {
+                PoolBinding::TaskClaim => {
+                    let canary_cl =
+                        check_claim_resume_eligibility(&bare, &task, rec_ref, actor_stopped)?;
+                    if let Some(other) =
+                        find_live_other_claim_worker(ctx.store, ctx.spawn, &task, rec_ref, &bare)
+                    {
+                        return Err(WorkerLifecycleError::Conflict(format!(
+                            "cannot resume worker '{bare}': task '{}' already has active worker '{other}'",
+                            task.id
+                        )));
+                    }
+                    let resume_stage =
+                        if canary_cl.is_some() { "canary" } else { "dispatch" }.to_string();
+                    let cur_status =
+                        status_of(&task.tags, &task.body).unwrap_or_else(|| "todo".into());
+                    let was_parked = task_has_park_marker(&task, rec_ref);
+                    if self_live && !was_parked {
+                        done = Some((
+                            WorkerLifecycleOutcome {
+                                principal: bare.clone(),
+                                action: WorkerLifecycleAction::Resume,
+                                handled_as_task_worker: true,
+                                task_id: Some(task.id),
+                                resume_stage: Some(resume_stage),
+                                already_in_state: true,
+                                pause,
+                            },
+                            vec![bare.clone()],
+                        ));
+                        break;
+                    }
+                    let has_backoff_or_failures = rec_ref.is_some_and(|r| {
+                        r.consecutive_failures > 0
+                            || r.canary_failures > 0
+                            || r.next_retry_at_ms.is_some()
+                            || r.role_slots.values().any(|s| {
+                                s.binding == PoolBinding::TaskClaim
+                                    && (s.consecutive_failures > 0 || s.next_retry_at_ms.is_some())
+                            })
+                    });
+                    let already_queued = !self_live
+                        && !was_parked
+                        && !actor_stopped
+                        && !has_backoff_or_failures
+                        && canary_cl.is_none()
+                        && (cur_status == "todo"
+                            || (cur_status == "in_progress"
+                                && (task_needs_redispatch(&task.body)
+                                    || is_pending_claim_resume(
+                                        &task.id,
+                                        &HashSet::new(),
+                                        &ledger,
+                                    ))));
+                    if already_queued {
+                        done = Some((
+                            WorkerLifecycleOutcome {
+                                principal: bare.clone(),
+                                action: WorkerLifecycleAction::Resume,
+                                handled_as_task_worker: true,
+                                task_id: Some(task.id),
+                                resume_stage: Some(resume_stage),
+                                already_in_state: true,
+                                pause,
+                            },
+                            vec![bare.clone()],
+                        ));
+                        break;
+                    }
+
+                    let was_user_stopped = is_task_user_stopped(&task) || actor_stopped;
+                    let mut to_clear = vec![bare.clone()];
+                    let mut resumed_slot_principal: Option<String> = None;
+                    let mut resume_stop_events: Vec<RoleSlotTerminalEvent> = Vec::new();
+                    let (carry_ws_id, carry_ws_path, carry_pending_cl);
+                    {
+                        let rec = ledger.tasks.entry(task.id.clone()).or_default();
+                        rec.sync_from_task_body(&task.body);
+                        rec.parked = false;
+                        rec.consecutive_failures = 0;
+                        rec.canary_failures = 0;
+                        rec.next_retry_at_ms = None;
+                        rec.stage_cleaned = false;
+                        if let Some(sub_cl) = canary_cl {
+                            rec.submitted_cl = Some(sub_cl);
+                            rec.pending_cl = None;
+                            rec.last_error = None;
+                        }
+                        let claim_keys: Vec<String> = rec
+                            .role_slots
+                            .iter()
+                            .filter(|(_, s)| s.binding == PoolBinding::TaskClaim)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let primary_key = bound
+                            .slot_key
+                            .clone()
+                            .filter(|k| claim_keys.contains(k))
+                            .or_else(|| claim_keys.first().cloned());
+                        for k in claim_keys {
+                            let Some(mut slot) = rec.role_slots.remove(&k) else { continue };
+                            slot.parked = false;
+                            slot.consecutive_failures = 0;
+                            slot.consecutive_checkpoint_resumes = 0;
+                            slot.next_retry_at_ms = None;
+                            let sp = strip_agent_prefix(&slot.principal).to_string();
+                            if !sp.is_empty() && !to_clear.contains(&sp) {
+                                to_clear.push(sp.clone());
+                            }
+                            if canary_cl.is_none() && !self_live && primary_key.as_ref() == Some(&k)
+                            {
+                                refresh_slot_tape_in_dir(
+                                    &mut slot,
+                                    state_dir.as_deref(),
+                                    ctx.default_scheme,
+                                );
+                                let has_ckpt = sync_checkpoint_into_slot(
+                                    ctx.spawn,
+                                    state_dir.as_deref(),
+                                    ctx.default_scheme,
+                                    &task.id,
+                                    &mut slot,
+                                    rec,
+                                );
+                                let has_tape = slot
+                                    .tape_path
+                                    .as_deref()
+                                    .is_some_and(|p| is_non_empty_file(Path::new(p)));
+                                let overflow = slot
+                                    .last_error
+                                    .as_deref()
+                                    .is_some_and(is_context_overflow_error);
+                                let can_resume_same = slot.lifecycle == RoleLifecycle::Scoped
+                                    && !overflow
+                                    && (was_user_stopped
+                                        || matches!(
+                                            slot.last_outcome,
+                                            Some(RunOutcome::Interrupted | RunOutcome::HandedOff)
+                                        )
+                                        || has_ckpt
+                                        || has_tape);
+                                let was_active = slot.active;
+                                slot.active = false;
+                                slot.pid = None;
+                                if can_resume_same {
+                                    slot.retired = false;
+                                    slot.resumable = true;
+                                    slot.pending_resume = true;
+                                    if was_user_stopped
+                                        || has_ckpt
+                                        || slot.last_outcome != Some(RunOutcome::HandedOff)
+                                    {
+                                        slot.last_outcome = Some(RunOutcome::Interrupted);
+                                    }
+                                    resumed_slot_principal = Some(slot.principal.clone());
+                                } else {
+                                    slot.resumable = false;
+                                    slot.pending_resume = false;
+                                    if was_active {
+                                        slot.last_outcome = Some(RunOutcome::Interrupted);
+                                    }
+                                }
+                                if was_active {
+                                    let exit_outcome =
+                                        slot.last_outcome.unwrap_or(RunOutcome::Interrupted);
+                                    if let Some(ev) = finalize_role_slot_run(
+                                        &mut rec.runs,
+                                        &mut ledger.latest_runs,
+                                        RoleSlotExit {
+                                            slot: &slot,
+                                            scope_kind: PoolScope::Task,
+                                            scope_id: &task.id,
+                                            outcome: exit_outcome,
+                                            summary: Some("resumed_by_operator".into()),
+                                            now_ms,
+                                        },
+                                    ) {
+                                        resume_stop_events.push(ev);
+                                    }
+                                }
+                            } else if self_live && primary_key.as_ref() == Some(&k) {
+                                slot.active = true;
+                                slot.pending_resume = false;
+                            }
+                            rec.role_slots.insert(k, slot);
+                        }
+                        carry_ws_id = rec.last_workspace_id.clone();
+                        carry_ws_path = rec.last_workspace_path.clone();
+                        carry_pending_cl = if canary_cl.is_some()
+                            || task_is_already_shipped(&task.body)
+                        {
+                            None
+                        } else {
+                            rec.pending_cl.clone()
+                        };
+                    }
+
+                    let next_status = if canary_cl.is_some() {
+                        "approved"
+                    } else if self_live || resumed_slot_principal.is_some() {
+                        "in_progress"
+                    } else {
+                        "todo"
+                    };
+                    let mut next_tags: Vec<String> = task
+                        .tags
+                        .iter()
+                        .filter(|t| *t != TAG_PARKED && *t != TAG_CIRCUIT_OPEN)
+                        .cloned()
+                        .collect();
+                    next_tags = replace_status_tag(&next_tags, next_status);
+                    next_tags = normalize_tags(&next_tags).unwrap_or(next_tags);
+                    let mut body = if task.body.is_object() { task.body.clone() } else { json!({}) };
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("circuit_open");
+                        obj.remove("parked_reason");
+                        obj.remove("parked_stage");
+                        obj.remove("needs_redispatch");
+                        obj.remove("last_dispatch_deferred");
+                        obj.remove("last_canary_deferred");
+                        obj.remove("next_canary_retry_at_ms");
+                        obj.insert("status".into(), json!(next_status));
+                        obj.insert("consecutive_failures".into(), json!(0));
+                        obj.insert("updated_at_ms".into(), json!(now_ms));
+                        if let Some(ref ws_id) = carry_ws_id {
+                            obj.entry("workspace_id").or_insert_with(|| json!(ws_id));
+                        }
+                        if let Some(ref ws_path) = carry_ws_path {
+                            obj.entry("workspace_path").or_insert_with(|| json!(ws_path));
+                        }
+                        if let Some(sub_cl) = canary_cl {
+                            obj.remove("pending_cl");
+                            obj.remove("last_canary_error");
+                            obj.insert("submitted_cl".into(), json!(sub_cl));
+                            obj.insert("cl_verified".into(), json!(true));
+                            obj.insert("canary_failures".into(), json!(0));
+                        } else {
+                            if obj.contains_key("canary_failures") {
+                                obj.insert("canary_failures".into(), json!(0));
+                            }
+                            if let Some(ref cl) = carry_pending_cl {
+                                obj.entry("pending_cl").or_insert_with(|| json!(cl));
+                            }
+                            if let Some(ref sp) = resumed_slot_principal {
+                                obj.insert("auto_dispatched".into(), json!(true));
+                                obj.insert("dispatched_worker".into(), json!(sp));
+                            } else if !self_live {
+                                obj.remove("dispatched_worker");
+                            }
+                        }
+                    }
+                    let ledger_body = serde_json::to_value(&ledger)
+                        .map_err(|e| WorkerLifecycleError::Store(e.to_string()))?;
+                    let mut pre = vec![Precondition::NodeVersion {
+                        id: task.id.clone(),
+                        expected: task.version,
+                    }];
+                    if let Some(v) = ledger_ver {
+                        pre.push(Precondition::NodeVersion { id: sid.clone(), expected: v });
+                    }
+                    let ops = vec![
+                        CommitOp::PutNode {
+                            id: Some(task.id.clone()),
+                            tags: next_tags,
+                            owner: preserve_node_owner(&task, &caller),
+                            body,
+                        },
+                        CommitOp::PutNode {
+                            id: Some(sid),
+                            tags: vec![TAG_STATE.into()],
+                            owner: caller.principal.clone(),
+                            body: ledger_body,
+                        },
+                    ];
+                    match ctx.store.commit_as(&caller, &pre, &ops) {
+                        Ok(_) => {
+                            for ev in resume_stop_events {
+                                let _ = ev.emit(ctx.store, &caller);
+                            }
+                            if !self_live && canary_cl.is_none() {
+                                release_task_lock_in_store(ctx.store, &caller, &task.id);
+                            }
+                            done = Some((
+                                WorkerLifecycleOutcome {
+                                    principal: bare.clone(),
+                                    action: WorkerLifecycleAction::Resume,
+                                    handled_as_task_worker: true,
+                                    task_id: Some(task.id),
+                                    resume_stage: Some(resume_stage),
+                                    already_in_state: false,
+                                    pause,
+                                },
+                                to_clear,
+                            ));
+                            break;
+                        }
+                        Err(CommitError::PreconditionFailed(_)) => continue,
+                        Err(err) => return Err(WorkerLifecycleError::Store(err.to_string())),
+                    }
+                }
+                PoolBinding::TaskReview | PoolBinding::Role | PoolBinding::GoalShepherd => {
+                    check_non_claim_eligibility(
+                        WorkerLifecycleAction::Resume,
+                        &bare,
+                        &bound,
+                        self_live,
+                    )?;
+                    let Some(sk) = bound.slot_key else {
+                        return Ok(WorkerLifecycleOutcome {
+                            principal: bare,
+                            action: WorkerLifecycleAction::Resume,
+                            handled_as_task_worker: false,
+                            task_id: Some(task.id),
+                            resume_stage: Some("dispatch".into()),
+                            already_in_state: false,
+                            pause,
+                        });
+                    };
+                    let already = match_slot.is_some_and(|s| {
+                        !s.parked
+                            && s.consecutive_failures == 0
+                            && s.next_retry_at_ms.is_none()
+                            && (self_live || s.pending_resume)
+                    }) && !actor_stopped;
+                    if already {
+                        done = Some((
+                            WorkerLifecycleOutcome {
+                                principal: bare.clone(),
+                                action: WorkerLifecycleAction::Resume,
+                                handled_as_task_worker: true,
+                                task_id: Some(task.id),
+                                resume_stage: Some("dispatch".into()),
+                                already_in_state: true,
+                                pause,
+                            },
+                            vec![bare.clone()],
+                        ));
+                        break;
+                    }
+                    let mut resume_stop_event = None;
+                    if let Some(rec) = ledger.tasks.get_mut(&task.id) {
+                        if let Some(mut slot) = rec.role_slots.remove(&sk) {
+                            slot.parked = false;
+                            slot.consecutive_failures = 0;
+                            slot.consecutive_checkpoint_resumes = 0;
+                            slot.next_retry_at_ms = None;
+                            if !self_live {
+                                let was_active = slot.active;
+                                refresh_slot_tape_in_dir(
+                                    &mut slot,
+                                    state_dir.as_deref(),
+                                    ctx.default_scheme,
+                                );
+                                let has_ckpt = sync_checkpoint_into_slot(
+                                    ctx.spawn,
+                                    state_dir.as_deref(),
+                                    ctx.default_scheme,
+                                    &task.id,
+                                    &mut slot,
+                                    rec,
+                                );
+                                slot.active = false;
+                                slot.pid = None;
+                                slot.retired = false;
+                                slot.pending_resume = true;
+                                if slot.lifecycle == RoleLifecycle::Scoped
+                                    && (has_ckpt
+                                        || slot.last_outcome == Some(RunOutcome::Interrupted)
+                                        || slot.resumable)
+                                {
+                                    slot.resumable = true;
+                                }
+                                if was_active {
+                                    slot.last_outcome = Some(RunOutcome::Interrupted);
+                                    resume_stop_event = finalize_role_slot_run(
+                                        &mut rec.runs,
+                                        &mut ledger.latest_runs,
+                                        RoleSlotExit {
+                                            slot: &slot,
+                                            scope_kind: PoolScope::Task,
+                                            scope_id: &task.id,
+                                            outcome: RunOutcome::Interrupted,
+                                            summary: Some("resumed_by_operator".into()),
+                                            now_ms,
+                                        },
+                                    );
+                                }
+                            }
+                            rec.role_slots.insert(sk, slot);
+                        }
+                    }
+                    let ledger_body = serde_json::to_value(&ledger)
+                        .map_err(|e| WorkerLifecycleError::Store(e.to_string()))?;
+                    let mut pre = Vec::new();
+                    if let Some(v) = ledger_ver {
+                        pre.push(Precondition::NodeVersion { id: sid.clone(), expected: v });
+                    }
+                    let ops = [CommitOp::PutNode {
+                        id: Some(sid),
+                        tags: vec![TAG_STATE.into()],
+                        owner: caller.principal.clone(),
+                        body: ledger_body,
+                    }];
+                    match ctx.store.commit_as(&caller, &pre, &ops) {
+                        Ok(_) => {
+                            if let Some(ev) = resume_stop_event {
+                                let _ = ev.emit(ctx.store, &caller);
+                            }
+                            done = Some((
+                                WorkerLifecycleOutcome {
+                                    principal: bare.clone(),
+                                    action: WorkerLifecycleAction::Resume,
+                                    handled_as_task_worker: true,
+                                    task_id: Some(task.id),
+                                    resume_stage: Some("dispatch".into()),
+                                    already_in_state: false,
+                                    pause,
+                                },
+                                vec![bare.clone()],
+                            ));
+                            break;
+                        }
+                        Err(CommitError::PreconditionFailed(_)) => continue,
+                        Err(err) => return Err(WorkerLifecycleError::Store(err.to_string())),
+                    }
+                }
+            }
+        }
+        let (outcome, clear_principals) = done.ok_or_else(|| {
+            WorkerLifecycleError::Conflict(format!(
+                "concurrent update while resuming worker '{bare}'; retry"
+            ))
+        })?;
+        for p in &clear_principals {
+            ctx.spawn.clear_last_exit(p);
+            set_actor_manually_stopped_flag(ctx.store, p, false);
+            advance_cursor_past_shutdown(ctx.store, p);
+        }
+        (outcome, clear_principals)
+    };
+    let _ = clear_principals;
+    ctx.wake.notify_one();
+    Ok(outcome)
 }
 
 impl ActorBridge {
     pub(super) fn spawn_task_dispatcher_loop(
         &self,
         td_cfg: TaskDispatchConfig,
-        gate: Option<Arc<dyn CanaryPromotionGate>>,
         stop: CancellationToken,
     ) {
         let st = self.cfg.store.clone();
         let sh = self.cfg.spawn.clone();
         let cfg_path = self.cfg.config_path.clone().or_else(|| sh.config().config_path);
+        let ledger_lock = self.dispatch_ledger_lock.clone();
+        let bg_wake = self.dispatch_wake.clone();
         tokio::spawn(async move {
-            let mut dispatcher = match TaskDispatcher::new(st, sh, td_cfg) {
-                Ok(d) => d.with_config_path(cfg_path),
+            let dispatcher = match TaskDispatcher::new(st, sh, td_cfg) {
+                Ok(d) => d
+                    .with_config_path(cfg_path)
+                    .with_shared_dispatch_sync(ledger_lock, bg_wake),
                 Err(err) => {
                     eprintln!("[task_dispatch] failed to initialize TaskDispatcher: {err}");
                     return;
                 }
             };
-            if let Some(g) = gate {
-                dispatcher = dispatcher.with_canary_gate(g);
-            }
             dispatcher.run_loop(stop).await;
         });
     }

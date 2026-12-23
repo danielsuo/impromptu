@@ -121,6 +121,12 @@ export function guardState(raw, caps, ns, die) {
     const rd = (ss) => { if ((ss.length ? ss : ['*']).some((s) => !s || isProtoKey(s) || !canRead(s, caps())))
         die('E_CAPABILITY_DENIED'); };
     const wr = (ops) => ops.some((op) => opScopes(op).some((s) => !canWrite(s, caps())));
+    const chk = (tx) => {
+        if (caps().tainted)
+            die('E_TAINT_BLOCKED');
+        const clean = sanitizeRecord(tx);
+        return !clean || !Array.isArray(clean.ops) || !clean.ops.length || wr(clean.ops) ? die('E_CAPABILITY_DENIED') : clean;
+    };
     return Object.freeze({
         ...(raw.sync ? { sync: raw.sync } : {}),
         ...(raw.outbox ? { outbox: { get value() { rd(['*']); return raw.outbox.value; }, peek: () => (rd(['*']), raw.outbox.peek()) } } : {}),
@@ -131,12 +137,8 @@ export function guardState(raw, caps, ns, die) {
                 die('E_CAPABILITY_DENIED'); rd(nodeReadScopes(q)); return raw.query(q, o); } } : {}),
         ...(raw.queryTable ? { queryTable: (s, o) => { const q = sanitizeRecord(s); if (!q || q.kind !== 'table' || typeof q.table !== 'string')
                 die('E_CAPABILITY_DENIED'); rd([q.table]); return raw.queryTable(q, o); } } : {}),
-        mutate: async (tx) => {
-            if (caps().tainted)
-                die('E_TAINT_BLOCKED');
-            const clean = sanitizeRecord(tx);
-            return !clean || !Array.isArray(clean.ops) || !clean.ops.length || wr(clean.ops) ? die('E_CAPABILITY_DENIED') : raw.mutate(clean);
-        },
+        mutate: async (tx) => raw.mutate(chk(tx)),
+        ...(raw.enqueue ? { enqueue: async (tx) => raw.enqueue(chk(tx)) } : {}),
         ...(raw.dismissOp ? { dismissOp(id) {
                 if (caps().tainted)
                     die('E_TAINT_BLOCKED');

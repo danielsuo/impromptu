@@ -1,0 +1,693 @@
+/* <imp-diff-view> — Lazy semantic-token unified/split diff view w/ non-selectable gutters & donut-scoped annotations (ui/SPEC.md §7.3 #59). */
+@layer components {
+  @scope (imp-diff-view) to ([data-part='annotation-body']) {
+    :scope {
+      --_ln-ch: 2ch;
+      --_blame-w: 14ch;
+      --_dv-max-h: 36rem;
+      --_ins-bg: light-dark(
+        color-mix(in oklab, var(--imp-ok) 22%, var(--imp-surface-2)),
+        color-mix(in oklab, var(--imp-ok) 26%, var(--imp-surface-1))
+      );
+      --_del-bg: light-dark(
+        color-mix(in oklab, var(--imp-danger) 22%, var(--imp-surface-2)),
+        color-mix(in oklab, var(--imp-danger) 26%, var(--imp-surface-1))
+      );
+      --_ins-ring: color-mix(in oklab, var(--imp-ok) 45%, transparent);
+      --_del-ring: color-mix(in oklab, var(--imp-danger) 45%, transparent);
+      display: flex;
+      flex-direction: column;
+      inline-size: 100%;
+      min-inline-size: 0;
+      max-inline-size: 100%;
+      box-sizing: border-box;
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      overflow: hidden;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope > [data-slot='empty'] {
+      display: none;
+    }
+
+    :scope[data-empty] > [data-slot='empty'] {
+      display: block;
+    }
+
+    .imp-dv-empty {
+      padding-block: var(--imp-space-5);
+      padding-inline: var(--imp-space-4);
+      color: var(--imp-fg-muted);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-prose);
+      text-align: center;
+    }
+
+    .imp-dv-empty[hidden],
+    .imp-dv-scroll[hidden] {
+      display: none;
+    }
+
+    .imp-dv-scroll {
+      position: relative;
+      flex: 1 1 auto;
+      inline-size: 100%;
+      min-inline-size: 0;
+      max-inline-size: 100%;
+      min-block-size: 0;
+      container-type: inline-size;
+      overflow: auto;
+      overflow-anchor: none;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-x: contain;
+      overscroll-behavior-y: auto;
+      touch-action: pan-x pan-y;
+      scrollbar-width: thin;
+      scrollbar-color: var(--imp-scrollbar-thumb) transparent;
+    }
+
+    :scope[data-virtualized] .imp-dv-scroll {
+      max-block-size: var(--_dv-max-h);
+    }
+
+    .imp-dv-spacer {
+      inline-size: 100%;
+      block-size: 0;
+      flex: 0 0 auto;
+    }
+
+    .imp-dv-rows {
+      display: flex;
+      flex-direction: column;
+      inline-size: max-content;
+      min-inline-size: 100%;
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-row);
+      tab-size: 2;
+    }
+
+    :scope[wrap] .imp-dv-rows,
+    :scope[data-effective-mode='split'] .imp-dv-rows {
+      inline-size: 100%;
+      min-inline-size: 0;
+    }
+
+    /* Hunk gaps & hunk headers stay pinned inside the visible inline viewport during horizontal scroll. */
+    .imp-dv-gap,
+    .imp-dv-hunk {
+      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .imp-dv-gap {
+      background-color: var(--imp-surface-1);
+      color: var(--imp-fg-muted);
+    }
+
+    .imp-dv-hunk {
+      background-color: var(--imp-info-soft);
+      color: var(--imp-on-info-soft);
+    }
+
+    .imp-dv-hunk[data-active] .imp-dv-hunk-inner {
+      border-inline-start-color: var(--imp-accent);
+    }
+
+    .imp-dv-hunk[data-ws-only] {
+      background-color: var(--imp-surface-1);
+      color: var(--imp-fg-muted);
+    }
+
+    .imp-dv-gap-inner,
+    .imp-dv-hunk-inner,
+    .imp-dv-ann-inner {
+      position: sticky;
+      inset-inline-start: 0;
+      box-sizing: border-box;
+      inline-size: 100cqi;
+      max-inline-size: 100%;
+    }
+
+    .imp-dv-gap-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-2);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-2xs);
+      line-height: var(--imp-lh-control);
+    }
+
+    .imp-dv-gap-actions {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-1);
+    }
+
+    .imp-dv-gap-btn,
+    .imp-dv-hunk-comment,
+    .imp-dv-trunc-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--imp-space-1);
+      min-inline-size: var(--imp-control-xs);
+      min-block-size: var(--imp-control-xs);
+      padding-block: 0;
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-xs);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      cursor: pointer;
+      touch-action: manipulation;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .imp-dv-gap-btn:disabled {
+      border-color: var(--imp-border);
+      background-color: var(--imp-surface-1);
+      color: var(--imp-fg-muted);
+      cursor: not-allowed;
+    }
+
+    .imp-dv-gap-label {
+      color: var(--imp-fg-muted);
+      font-variant-numeric: tabular-nums lining-nums;
+      overflow-wrap: anywhere;
+    }
+
+    .imp-dv-hunk-inner {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-3);
+      min-block-size: var(--imp-control-sm);
+      border-inline-start: 3px solid transparent;
+    }
+
+    .imp-dv-hunk-range {
+      flex: 0 0 auto;
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-medium);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    .imp-dv-hunk-sym {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-2xs);
+      color: var(--imp-fg-muted);
+    }
+
+    .imp-dv-hunk-comment {
+      flex: 0 0 auto;
+      margin-inline-start: auto;
+      padding-inline: var(--imp-space-1);
+    }
+
+    /* Unified & split diff rows. */
+    .imp-dv-split {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      min-inline-size: 0;
+    }
+
+    .imp-dv-cell[data-side='old'] {
+      border-inline-end: var(--imp-border-width) solid var(--imp-border-subtle);
+    }
+
+    .imp-dv-line,
+    .imp-dv-cell {
+      display: flex;
+      align-items: stretch;
+      min-inline-size: 0;
+      min-block-size: var(--imp-lh-row);
+      border-inline-start: 3px solid transparent;
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+    }
+
+    .imp-dv-cell[data-kind='empty'] {
+      background-color: var(--imp-surface-1);
+    }
+
+    :is(.imp-dv-line, .imp-dv-cell)[data-kind='add'] {
+      background-color: var(--imp-ok-soft);
+    }
+
+    :is(.imp-dv-line, .imp-dv-cell)[data-kind='del'] {
+      background-color: var(--imp-danger-soft);
+    }
+
+    :is(.imp-dv-line, .imp-dv-cell)[data-selected] {
+      border-inline-start-color: var(--imp-accent);
+      outline: 1px solid color-mix(in oklab, var(--imp-accent) 42%, transparent);
+      outline-offset: -1px;
+    }
+
+    :is(.imp-dv-line, .imp-dv-cell)[data-kind='context'][data-selected] {
+      background-color: var(--imp-state-selected);
+    }
+
+    /* Non-selectable gutter: line numbers, blame, and +/- markers render via ::before for clean copy. */
+    .imp-dv-blame,
+    .imp-dv-ln,
+    .imp-dv-add-btn,
+    .imp-dv-mark,
+    .imp-dv-trunc {
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .imp-dv-blame {
+      flex: 0 0 var(--_blame-w);
+      inline-size: var(--_blame-w);
+      box-sizing: border-box;
+      padding-inline: var(--imp-space-2);
+      border-inline-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-2xs);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .imp-dv-blame::before {
+      content: attr(data-blame);
+    }
+
+    .imp-dv-ln {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: flex-start;
+      justify-content: flex-end;
+      box-sizing: content-box;
+      inline-size: var(--_ln-ch);
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      border: 0;
+      background-color: transparent;
+      color: var(--imp-fg-muted);
+      font: inherit;
+      font-size: var(--imp-fs-2xs);
+      line-height: var(--imp-lh-row);
+      font-variant-numeric: tabular-nums lining-nums;
+      text-align: end;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+
+    .imp-dv-ln::before {
+      content: attr(data-line);
+    }
+
+    .imp-dv-ln-empty {
+      cursor: default;
+      pointer-events: none;
+    }
+
+    :is(.imp-dv-line, .imp-dv-cell)[data-kind='add'] :is(.imp-dv-ln, .imp-dv-mark) {
+      color: var(--imp-on-ok-soft);
+    }
+
+    :is(.imp-dv-line, .imp-dv-cell)[data-kind='del'] :is(.imp-dv-ln, .imp-dv-mark) {
+      color: var(--imp-on-danger-soft);
+    }
+
+    .imp-dv-ln[aria-pressed='true'] {
+      color: var(--imp-fg);
+      font-weight: var(--imp-fw-semibold);
+    }
+
+    .imp-dv-add-btn {
+      position: relative;
+      flex: 0 0 auto;
+      align-self: flex-start;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: var(--imp-lh-row);
+      block-size: var(--imp-lh-row);
+      padding: 0;
+      border: 0;
+      border-radius: var(--imp-radius-xs);
+      background-color: var(--imp-accent);
+      color: var(--imp-accent-fg);
+      opacity: 0;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-dv-add-btn:focus-visible,
+    :is(.imp-dv-line, .imp-dv-cell):is([data-selected], :focus-within) .imp-dv-add-btn {
+      opacity: 1;
+    }
+
+    .imp-dv-mark {
+      flex: 0 0 1.5ch;
+      inline-size: 1.5ch;
+      text-align: center;
+      color: var(--imp-fg-muted);
+      font-weight: var(--imp-fw-semibold);
+      white-space: pre;
+      pointer-events: none;
+    }
+
+    .imp-dv-mark::before {
+      content: attr(data-mark);
+    }
+
+    .imp-dv-code-wrap {
+      flex: 1 1 auto;
+      display: flex;
+      align-items: baseline;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      padding-inline-start: var(--imp-space-1);
+      padding-inline-end: var(--imp-space-3);
+    }
+
+    :scope[data-effective-mode='split']:not([wrap]) .imp-dv-code-wrap {
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-x: contain;
+      scrollbar-width: thin;
+      scrollbar-color: var(--imp-scrollbar-thumb) transparent;
+    }
+
+    :scope[wrap] .imp-dv-code-wrap {
+      flex-wrap: wrap;
+    }
+
+    .imp-dv-code {
+      white-space: pre;
+      unicode-bidi: isolate;
+    }
+
+    :scope[wrap] .imp-dv-code {
+      min-inline-size: 0;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    /* Intra-line word/token highlights: crisp --imp-fg ink preserves AA/AAA contrast over stronger tint. */
+    .imp-dv-ins,
+    .imp-dv-del {
+      border-radius: var(--imp-radius-xs);
+      color: var(--imp-fg);
+      font-weight: var(--imp-fw-medium);
+      text-decoration-thickness: 1px;
+      outline-offset: -1px;
+    }
+
+    .imp-dv-ins {
+      background-color: var(--_ins-bg);
+      outline: 1px solid var(--_ins-ring);
+      text-decoration-line: underline;
+      text-decoration-color: var(--_ins-ring);
+      text-underline-offset: 2px;
+    }
+
+    .imp-dv-del {
+      background-color: var(--_del-bg);
+      outline: 1px solid var(--_del-ring);
+      text-decoration-line: line-through;
+      text-decoration-color: var(--_del-ring);
+    }
+
+    .imp-dv-trunc {
+      position: sticky;
+      inset-inline-end: 0;
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      padding-inline: var(--imp-space-1);
+      background-color: var(--imp-surface-2);
+    }
+
+    .imp-dv-trunc-note {
+      color: var(--imp-fg-muted);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-2xs);
+      white-space: nowrap;
+    }
+
+    /* Inline anchored annotations (donut boundary stops before [data-part='annotation-body']). */
+    .imp-dv-ann {
+      border-block: var(--imp-border-width) solid var(--imp-border);
+      background-color: var(--imp-surface-1);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-prose);
+    }
+
+    .imp-dv-ann[data-pinned-offscreen] {
+      position: absolute;
+      inset-block-start: var(--_pin-y, 0px);
+      inset-inline: 0;
+    }
+
+    .imp-dv-ann-inner {
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+    }
+
+    /* Semantic --imp-* syntax palette (high-contrast on-soft tokens preserve AA/AAA across add/del/context). */
+    .imp-tok-kw {
+      color: var(--imp-on-accent-soft);
+      font-weight: var(--imp-fw-medium);
+    }
+
+    .imp-tok-str,
+    .imp-tok-add {
+      color: var(--imp-on-ok-soft);
+    }
+
+    .imp-tok-num,
+    .imp-tok-attr {
+      color: var(--imp-on-warn-soft);
+    }
+
+    .imp-tok-type,
+    .imp-tok-fn,
+    .imp-tok-meta {
+      color: var(--imp-on-info-soft);
+    }
+
+    .imp-tok-del {
+      color: var(--imp-on-danger-soft);
+    }
+
+    .imp-tok-cmt {
+      color: var(--imp-fg-muted);
+      font-style: italic;
+    }
+
+    :is(.imp-dv-ins, .imp-dv-del) [data-tok] {
+      color: inherit;
+    }
+
+    @media not (prefers-contrast: more) {
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope [data-kind='context'] .imp-tok-kw {
+        color: var(--imp-syntax);
+      }
+
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope [data-kind='context'] :is(.imp-tok-str, .imp-tok-add) {
+        color: var(--imp-ok);
+      }
+
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope [data-kind='context'] :is(.imp-tok-num, .imp-tok-attr) {
+        color: var(--imp-literal);
+      }
+
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope [data-kind='context'] .imp-tok-type {
+        color: var(--imp-warn);
+      }
+
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope [data-kind='context'] .imp-tok-fn {
+        color: var(--imp-accent-text);
+      }
+
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope [data-kind='context'] .imp-tok-meta {
+        color: var(--imp-info);
+      }
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :is(.imp-dv-line, .imp-dv-cell):hover .imp-dv-add-btn {
+        opacity: 1;
+      }
+
+      :is(.imp-dv-gap-btn, .imp-dv-hunk-comment, .imp-dv-trunc-btn):hover:not(:disabled) {
+        background-color: var(--imp-surface-3);
+      }
+
+      .imp-dv-ln:not(.imp-dv-ln-empty):hover {
+        color: var(--imp-fg);
+      }
+
+      .imp-dv-add-btn:hover {
+        background-color: var(--imp-accent-hover);
+      }
+    }
+
+    :scope:has(> .imp-dv-scroll:focus-visible) {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    .imp-dv-scroll:focus-visible {
+      outline: none;
+    }
+
+    :is(.imp-dv-gap-btn, .imp-dv-hunk-comment, .imp-dv-trunc-btn, .imp-dv-ln, .imp-dv-add-btn):focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: -2px;
+    }
+
+    /* Compact phone (< 600 px): single line-number gutter (new line, or old on del). */
+    @media (width < 37.5rem) {
+      :scope[data-effective-mode='unified'] .imp-dv-line:not([data-kind='del']) .imp-dv-ln[data-side='old'],
+      :scope[data-effective-mode='unified'] .imp-dv-line[data-kind='del'] .imp-dv-ln[data-side='new'] {
+        display: none;
+      }
+
+      .imp-dv-blame {
+        --_blame-w: 10ch;
+      }
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-dv-gap-btn,
+      .imp-dv-hunk-comment,
+      .imp-dv-trunc-btn {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+
+      :is(.imp-dv-line, .imp-dv-cell):is([data-selected], :focus-within) .imp-dv-add-btn::after {
+        content: '';
+        position: absolute;
+        inset: calc((100% - var(--imp-touch-min)) / 2);
+      }
+    }
+
+    html[data-contrast='more'] :scope {
+      --_ins-bg: var(--imp-ok-soft);
+      --_del-bg: var(--imp-danger-soft);
+      --_ins-ring: var(--imp-on-ok-soft);
+      --_del-ring: var(--imp-on-danger-soft);
+      border-color: var(--imp-border-strong);
+    }
+
+    @media (prefers-contrast: more) {
+      html:not([data-contrast='normal']) :scope {
+        --_ins-bg: var(--imp-ok-soft);
+        --_del-bg: var(--imp-danger-soft);
+        --_ins-ring: var(--imp-on-ok-soft);
+        --_del-ring: var(--imp-on-danger-soft);
+        border-color: var(--imp-border-strong);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .imp-dv-add-btn {
+        transition: none;
+      }
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope .imp-dv-add-btn {
+      transition: none;
+    }
+
+    @media (forced-colors: active) {
+      :scope,
+      .imp-dv-gap,
+      .imp-dv-hunk,
+      .imp-dv-line,
+      .imp-dv-cell,
+      .imp-dv-ann {
+        forced-color-adjust: auto;
+        border-color: CanvasText;
+        background-color: Canvas;
+        color: CanvasText;
+      }
+
+      :is(.imp-dv-gap-btn, .imp-dv-hunk-comment, .imp-dv-trunc-btn) {
+        border-color: ButtonText;
+        background-color: ButtonFace;
+        color: ButtonText;
+      }
+
+      .imp-dv-gap-btn:disabled {
+        border-color: GrayText;
+        color: GrayText;
+      }
+
+      .imp-dv-add-btn {
+        border: 1px solid Highlight;
+        background-color: Highlight;
+        color: HighlightText;
+      }
+
+      :is(.imp-dv-line, .imp-dv-cell)[data-selected],
+      .imp-dv-hunk[data-active] .imp-dv-hunk-inner {
+        border-inline-start-color: Highlight;
+        outline: 1px solid Highlight;
+        outline-offset: -1px;
+      }
+
+      .imp-dv-ins {
+        background-color: Canvas;
+        color: CanvasText;
+        outline: 1px solid Highlight;
+        outline-offset: -1px;
+        text-decoration: underline;
+      }
+
+      .imp-dv-del {
+        background-color: Canvas;
+        color: CanvasText;
+        outline: 1px dashed CanvasText;
+        outline-offset: -1px;
+        text-decoration: line-through;
+      }
+
+      [data-tok],
+      .imp-dv-ln,
+      .imp-dv-mark,
+      .imp-dv-blame {
+        color: CanvasText;
+      }
+    }
+  }
+}

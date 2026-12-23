@@ -51,10 +51,77 @@ async fn boot_shell_html_contract_and_cached_version() {
     assert!(bundle_css_pos < preload_pos, "stylesheet bundle must precede modulepreload links");
     assert!(preload_pos < head_end, "modulepreload links must stay inside <head>");
     assert!(head_end < root_pos && root_pos < plugins_pos && plugins_pos < entry_pos);
+    for lazy_stem in ["canvas_annotator", "diff_view"] {
+        assert!(
+            !html.contains(lazy_stem),
+            "lazy {lazy_stem} must not be eagerly preloaded on GET /"
+        );
+    }
+
+    let bundle_resp = agent_test_common::http::raw_http(
+        u.addr,
+        "GET",
+        &format!("/assets/{mhash}/ui/bundle.css"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(bundle_resp.status, 200);
     assert!(
-        !html.contains("canvas_annotator"),
-        "lazy canvas_annotator must not be eagerly preloaded on GET /"
+        !bundle_resp.body().contains("imp-diff-view"),
+        "ui/bundle.css must not inline lazy diff_view.css"
     );
+
+    let all_resp = agent_test_common::http::raw_http(
+        u.addr,
+        "GET",
+        &format!("/assets/{mhash}/ui/all.css"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(all_resp.status, 200);
+    assert!(
+        all_resp.body().contains("@scope (imp-diff-view)"),
+        "ui/all.css must include lazy diff_view.css"
+    );
+
+    for (rel, mime) in [
+        ("ui/components/diff_view.js", "text/javascript"),
+        ("ui/components/diff_view.css", "text/css"),
+    ] {
+        let resp = agent_test_common::http::raw_http(
+            u.addr,
+            "GET",
+            &format!("/assets/{mhash}/{rel}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(resp.status, 200, "GET /assets/{mhash}/{rel}");
+        let hdrs = resp.headers.to_ascii_lowercase();
+        assert!(hdrs.contains("immutable"), "expected immutable cache-control for {rel}: {hdrs}");
+        assert!(hdrs.contains(mime), "expected {mime} content-type for {rel}: {hdrs}");
+    }
+
+    let mvp_resp = agent_test_common::http::raw_http(u.addr, "GET", "/api/mvp/plugins", &[], None).await;
+    assert_eq!(mvp_resp.status, 200);
+    let mvp_json: serde_json::Value = serde_json::from_str(mvp_resp.body()).unwrap();
+    let ui_assets: Vec<&str> = mvp_json["ui_assets"]
+        .as_array()
+        .expect("/api/mvp/plugins ui_assets")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for rel in [
+        "ui/components/canvas_annotator.css",
+        "ui/components/canvas_annotator.js",
+        "ui/components/diff_view.css",
+        "ui/components/diff_view.js",
+    ] {
+        let expected = format!("/assets/{mhash}/{rel}");
+        assert!(ui_assets.contains(&expected.as_str()), "offline precache missing {expected}");
+    }
 
     let post_root = agent_test_common::http::raw_http(u.addr, "POST", "/", &[], None).await;
     assert_eq!(post_root.status, 405, "POST / must remain 405 Method Not Allowed");

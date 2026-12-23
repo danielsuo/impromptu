@@ -3,7 +3,7 @@
 // Flagship Exemplar #11: <imp-table> — CSS-Grid 100k virtualized data grid (ui/SPEC.md §§4.3, 5.1, 7.2.3, 7.3 #86).
 import { defaultUndoStack } from '../core/doors.js';
 import { attachDrivable } from '../core/drivable.js';
-import { isEditableElement, registerEscapePreemptor } from '../core/focus.js';
+import { isEditableElement, isElementInert, registerEscapePreemptor } from '../core/focus.js';
 import { MISSING_VALUE, copyText, formatNumber, formatValue } from '../core/format.js';
 import { attachPress } from '../core/press.js';
 import { createVirtualizer } from '../core/virtual.js';
@@ -698,8 +698,9 @@ export class ImpTable extends ElementBase {
         attr(input, 'aria-label', col.header);
         this._edit = { key, colId, input, ac };
         this._syncPin();
-        registerEscapePreemptor(() => (this._edit ? (this._cancelEdit(true), true) : false), ac.signal);
-        input.addEventListener('blur', () => { if (this._edit?.input === input)
+        registerEscapePreemptor(() => (this._edit && !isElementInert(this) ? (this._cancelEdit(true), true) : false), ac.signal);
+        input.addEventListener('blur', (e) => { if (isElementInert(this) || (e.relatedTarget instanceof Element && e.relatedTarget.closest('[data-imp-preserve-overlays]')))
+            return; if (this._edit?.input === input)
             this._cancelEdit(false); }, { signal: ac.signal });
         input.addEventListener('keydown', (e) => {
             if (e.isComposing || (e.key !== 'Escape' && e.key !== 'Enter'))

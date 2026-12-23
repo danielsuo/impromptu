@@ -1,12 +1,71 @@
-//! One-shot migration of legacy `"skills"` nodes and per-agent skill blobs into Store ORM tables.
+//! One-shot migration of legacy `skills:*` nodes and per-agent skill blobs into Store ORM tables.
 
 use crate::store::{
     agent_skill_pk, ensure_skill_tables_only, is_file_skill_source, read_bounded_skill_content,
     AgentSkill, Skill,
 };
 use crate::{SkillSelection, SkillsState};
-use impromptu_store::{CommitOp, NodeQuery, Store};
+use impromptu_store::{CommitOp, Node, NodeQuery, Store};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+const LEGACY_SKILLS_NODE_PREFIX: &str = "skills:";
+const LEGACY_SKILLS_NODE_TAG: &str = "skills";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacySkillSelectionBody {
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    enabled: Option<Vec<String>>,
+    #[serde(default)]
+    disabled: Vec<String>,
+}
+
+struct LegacySkillsNode {
+    id: String,
+    agent: String,
+    selection: SkillSelection,
+}
+
+/// Parses a genuine legacy `skills:<agent>` selection node written before the `agent_skills` ORM
+/// table existed. Rejects non-`skills:*` nodes (including entity or user nodes carrying the bare
+/// `"skills"` topic tag), nodes carrying any tag other than `"skills"`, and bodies outside the
+/// legacy `{agent?, enabled?, disabled?}` schema (requiring `enabled` or `disabled` to be present).
+fn parse_legacy_skills_node(node: Node) -> Option<LegacySkillsNode> {
+    if node.deleted {
+        return None;
+    }
+    let id_agent = node
+        .id
+        .strip_prefix(LEGACY_SKILLS_NODE_PREFIX)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if !node.tags.iter().all(|t| t == LEGACY_SKILLS_NODE_TAG) {
+        return None;
+    }
+    let obj = node.body.as_object()?;
+    if !obj.contains_key("enabled") && !obj.contains_key("disabled") {
+        return None;
+    }
+    let parsed: LegacySkillSelectionBody = serde_json::from_value(node.body).ok()?;
+    let agent = parsed
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id_agent)
+        .to_string();
+    Some(LegacySkillsNode {
+        id: node.id,
+        agent,
+        selection: SkillSelection {
+            enabled: parsed.enabled,
+            disabled: parsed.disabled,
+        },
+    })
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LegacyAgentSkills {
@@ -83,71 +142,60 @@ fn collect_legacy_agent_entries(
 }
 
 fn collect_legacy_node_ops(
-    legacy_nodes: Vec<impromptu_store::Node>,
+    legacy_nodes: Vec<LegacySkillsNode>,
     existing_agent_skills: &BTreeMap<String, AgentSkill>,
     agent_skill_upserts: &mut BTreeMap<String, AgentSkill>,
     ops: &mut Vec<CommitOp>,
 ) {
     for node in legacy_nodes {
-        let aid: Option<String> = node.body["agent"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                node.id
-                    .strip_prefix("skills:")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .map(str::to_string);
-        if let (Some(aid), Ok(sel)) = (aid, serde_json::from_value::<SkillSelection>(node.body)) {
-            let mut known: BTreeSet<String> = existing_agent_skills
-                .values()
-                .chain(agent_skill_upserts.values())
-                .filter(|r| r.agent == aid)
-                .map(|r| r.skill.clone())
-                .collect();
-            if let Some(ref en) = sel.enabled {
-                known.extend(en.iter().cloned());
-            }
-            known.extend(sel.disabled.iter().cloned());
-            for skill in known {
-                let ov = if sel.disabled.iter().any(|d| d == &skill) {
-                    Some("disabled".to_string())
-                } else if sel
-                    .enabled
-                    .as_ref()
-                    .is_some_and(|en| en.iter().any(|e| e == &skill))
-                {
-                    Some("enabled".to_string())
-                } else if sel.enabled.is_some() {
-                    Some("disabled".to_string())
-                } else {
-                    None
-                };
-                if let Some(ov_s) = ov {
-                    let pk = agent_skill_pk(&aid, &skill);
-                    let cur = agent_skill_upserts
-                        .get(&pk)
-                        .or_else(|| existing_agent_skills.get(&pk))
-                        .cloned();
-                    let next = match cur {
-                        Some(mut r) => {
-                            if r.override_state.is_none() {
-                                r.override_state = Some(ov_s);
-                            }
-                            r
+        let aid = node.agent;
+        let sel = node.selection;
+        let mut known: BTreeSet<String> = existing_agent_skills
+            .values()
+            .chain(agent_skill_upserts.values())
+            .filter(|r| r.agent == aid)
+            .map(|r| r.skill.clone())
+            .collect();
+        if let Some(ref en) = sel.enabled {
+            known.extend(en.iter().cloned());
+        }
+        known.extend(sel.disabled.iter().cloned());
+        for skill in known {
+            let ov = if sel.disabled.iter().any(|d| d == &skill) {
+                Some("disabled".to_string())
+            } else if sel
+                .enabled
+                .as_ref()
+                .is_some_and(|en| en.iter().any(|e| e == &skill))
+            {
+                Some("enabled".to_string())
+            } else if sel.enabled.is_some() {
+                Some("disabled".to_string())
+            } else {
+                None
+            };
+            if let Some(ov_s) = ov {
+                let pk = agent_skill_pk(&aid, &skill);
+                let cur = agent_skill_upserts
+                    .get(&pk)
+                    .or_else(|| existing_agent_skills.get(&pk))
+                    .cloned();
+                let next = match cur {
+                    Some(mut r) => {
+                        if r.override_state.is_none() {
+                            r.override_state = Some(ov_s);
                         }
-                        None => AgentSkill {
-                            id: pk.clone(),
-                            agent: aid.clone(),
-                            skill,
-                            enabled: ov_s != "disabled",
-                            override_state: Some(ov_s),
-                        },
-                    };
-                    agent_skill_upserts.insert(pk, next);
-                }
+                        r
+                    }
+                    None => AgentSkill {
+                        id: pk.clone(),
+                        agent: aid.clone(),
+                        skill,
+                        enabled: ov_s != "disabled",
+                        override_state: Some(ov_s),
+                    },
+                };
+                agent_skill_upserts.insert(pk, next);
             }
         }
         ops.push(CommitOp::DeleteNode {
@@ -162,13 +210,13 @@ pub(crate) fn migrate_legacy_skills_state(
     legacy_agent_rows: &[LegacyAgentSkills],
     mut clear_agent: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    let legacy_nodes: Vec<_> = store
+    let legacy_nodes: Vec<LegacySkillsNode> = store
         .node_query(NodeQuery {
             limit: Some(500),
             ..Default::default()
         })?
         .into_iter()
-        .filter(|n| n.has_tag("skills") || n.id.starts_with("skills:"))
+        .filter_map(parse_legacy_skills_node)
         .collect();
     if legacy_nodes.is_empty() && legacy_agent_rows.is_empty() {
         return Ok(());

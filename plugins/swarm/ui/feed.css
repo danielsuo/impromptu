@@ -10,54 +10,31 @@
       min-inline-size: 0;
       min-block-size: 0;
       background: var(--imp-surface-2);
-      color: var(--imp-fg);
-      font-family: var(--imp-font-sans);
     }
 
     .swarm-feed-bar {
       flex: 0 0 auto;
       display: flex;
       align-items: center;
+      justify-content: center;
       gap: var(--imp-space-2);
-      inline-size: 100%;
       min-inline-size: 0;
-      max-inline-size: min(100%, 760px);
-      margin-inline: auto;
-      padding-block: var(--imp-space-1);
-      padding-inline: var(--imp-space-3);
+      inline-size: 100%;
+      overflow-y: hidden;
+      scrollbar-gutter: stable;
+      padding: var(--imp-space-2) var(--imp-space-4);
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
-    .swarm-feed-pills {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--imp-space-1);
+    .swarm-feed-filter {
+      flex: 1 1 0;
       min-inline-size: 0;
-      max-inline-size: 100%;
-      margin-inline-start: auto;
-    }
-
-    .swarm-filter-pill {
-      min-inline-size: 0;
-      max-inline-size: 100%;
-    }
-
-    @media (any-pointer: coarse) {
-      .swarm-filter-pill {
-        min-inline-size: min(100%, var(--imp-touch-min));
-      }
+      max-inline-size: calc(760px - var(--imp-space-8));
     }
 
     .swarm-mark-read-btn {
       flex: 0 0 auto;
-    }
-
-    .swarm-filter-pill-text {
-      min-inline-size: 0;
-      max-inline-size: 24ch;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      align-self: start;
     }
 
     :scope [hidden] {
@@ -74,17 +51,14 @@
 
     .swarm-feed-stream .imp-feed-log {
       padding-block-start: var(--imp-space-3);
-    }
-
-    .swarm-feed-stream .imp-feed-item {
       inline-size: 100%;
-      max-inline-size: min(100%, 760px);
+      max-inline-size: 760px;
       margin-inline: auto;
     }
 
-    .swarm-feed-state {
+    :scope > imp-state-card {
       margin: auto;
-      padding-inline: var(--imp-space-4);
+      max-inline-size: calc(100% - var(--imp-space-8));
     }
   }
 
@@ -111,17 +85,31 @@
     }
 
     .swarm-channel-group-label {
-      padding-block: var(--imp-space-1);
-      padding-inline: var(--imp-space-2);
+      padding: var(--imp-space-1) var(--imp-space-2);
       color: var(--imp-fg-subtle);
       font-size: var(--imp-fs-2xs);
       font-weight: var(--imp-fw-semibold);
-      letter-spacing: 0.04em;
+      letter-spacing: var(--imp-track-caps);
       text-transform: uppercase;
       user-select: none;
     }
 
+    .swarm-channel-item {
+      border-radius: var(--imp-radius-sm);
+    }
+
+    .swarm-channel-item:hover {
+      background: var(--imp-state-hover);
+    }
+
+    .swarm-channel-item[data-selected] {
+      background: var(--imp-state-selected);
+    }
+
     .swarm-channel-row {
+      flex: 1 1 auto;
+      padding-inline-end: var(--imp-space-1);
+      background: none;
       touch-action: pan-y;
     }
 
@@ -130,15 +118,19 @@
       flex: 0 0 auto;
     }
 
-    .swarm-channel-row:focus-visible {
+    :focus-visible {
       outline-offset: -2px;
     }
 
-    .swarm-channel-row:is([data-selected], [data-has-unread]) [data-part='title'] {
+    :is([data-selected], [data-has-unread]:not([data-muted])) [data-part='title'] {
       font-weight: var(--imp-fw-semibold);
     }
 
-    .swarm-channel-row[data-selected] .swarm-channel-hash {
+    [data-muted]:not([data-selected]) [data-part='title'] {
+      color: var(--imp-fg-muted);
+    }
+
+    [data-selected] .swarm-channel-hash {
       color: var(--imp-accent-text);
     }
   }
@@ -154,8 +146,7 @@
     :scope {
       position: relative;
       min-inline-size: 0;
-      padding-block: var(--imp-space-1);
-      padding-inline: var(--imp-space-4);
+      padding: var(--imp-space-1) var(--imp-space-4);
       border-radius: var(--imp-radius-md);
     }
 
@@ -202,9 +193,9 @@
     .swarm-msg-body {
       display: flex;
       flex-direction: column;
-      gap: var(--imp-space-2);
       inline-size: 100%;
       min-inline-size: 0;
+      gap: var(--imp-space-2);
     }
 
     .swarm-embed-frame {
@@ -219,31 +210,32 @@
       overflow: clip;
     }
 
+    /* Inline prose chips (WCAG 2.5.5/2.5.8 inline exception): clear base/button 34px/44px floors so
+       @mention, about:, and aux:// pills sit on the text baseline without inflating line height. */
+    .swarm-mention-chip,
+    .swarm-link-chip,
+    .swarm-aux-chip {
+      gap: var(--imp-space-1);
+      min-inline-size: 0;
+      min-block-size: 0;
+      max-inline-size: 100%;
+      padding: 0 var(--imp-space-1);
+      border-radius: var(--imp-radius-sm);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-heading);
+      vertical-align: baseline;
+    }
+
     .swarm-mention-chip,
     .swarm-link-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--imp-space-1);
-      padding-block: 0;
-      padding-inline: var(--imp-space-1);
-      border: var(--imp-border-width) solid transparent;
-      border-radius: var(--imp-radius-sm);
-      background: var(--imp-accent-soft);
-      color: var(--imp-on-accent-soft);
-      font-size: var(--imp-fs-sm);
-      font-weight: var(--imp-fw-medium);
-      line-height: var(--imp-lh-row);
-      cursor: pointer;
+      border-color: transparent;
+      background: var(--imp-syntax-soft);
+      color: var(--imp-on-syntax-soft);
     }
 
     .swarm-link-chip {
       background: var(--imp-info-soft);
       color: var(--imp-on-info-soft);
-    }
-
-    :is(.swarm-mention-chip, .swarm-link-chip, .swarm-att-thumb):focus-visible {
-      outline: 2px solid var(--imp-focus-ring);
-      outline-offset: 2px;
     }
 
     .swarm-aux-chip {
@@ -256,6 +248,7 @@
     }
 
     .swarm-aux-title {
+      align-self: baseline;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -275,14 +268,14 @@
     }
 
     .swarm-att-thumb {
-      display: block;
       padding: 0;
-      max-inline-size: min(100%, 18rem);
+      inline-size: min(100%, 18rem);
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-md);
       background: var(--imp-surface-1);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
       overflow: hidden;
-      cursor: pointer;
     }
 
     .swarm-att-thumb > img {
@@ -299,7 +292,7 @@
     .swarm-entry-actions {
       position: static;
       grid-column: 3;
-      grid-row: 1 / span 2;
+      grid-row: 1 / 3;
       align-self: start;
       display: inline-flex;
       align-items: center;
@@ -324,7 +317,6 @@
 
     :scope[data-compact='true'] > .swarm-entry-actions {
       grid-row: 1;
-      align-self: start;
     }
 
     @media (any-pointer: coarse) {
@@ -422,14 +414,9 @@
       gap: var(--imp-space-2);
       inline-size: 100%;
       min-inline-size: 0;
-      padding-block: var(--imp-space-1);
-      padding-inline: var(--imp-space-4);
-      border: 0;
-      background: none;
+      padding: var(--imp-space-1) var(--imp-space-4);
       color: var(--imp-fg-muted);
-      font-family: var(--imp-font-sans);
       font-size: var(--imp-fs-xs);
-      text-align: start;
     }
 
     :scope.swarm-audit-cluster {
@@ -442,7 +429,6 @@
     }
 
     :scope.swarm-audit-cluster:focus-visible {
-      outline: 2px solid var(--imp-focus-ring);
       outline-offset: -2px;
     }
 
@@ -495,8 +481,9 @@
       flex-direction: column;
       gap: var(--imp-space-3);
       min-inline-size: 0;
+      min-block-size: 0;
       max-inline-size: 100%;
-      max-block-size: 70dvh;
+      max-block-size: min(70dvh, 100%);
       overflow: hidden auto;
       overscroll-behavior: contain;
       -webkit-overflow-scrolling: touch;
@@ -513,9 +500,7 @@
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-md);
       background: var(--imp-surface-1);
-      font-family: var(--imp-font-mono);
       font-size: var(--imp-fs-xs);
-      overflow-x: auto;
       white-space: pre-wrap;
     }
 
@@ -534,8 +519,8 @@
     }
 
     .swarm-mention-option-id {
-      font-weight: var(--imp-fw-medium);
       color: var(--imp-fg);
+      font-weight: var(--imp-fw-medium);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;

@@ -1,6 +1,6 @@
 /**
  * Phase 2 Closeout (M4-E) unified live headless Chromium CDP Exit-Gate certification
- * (`todo/UI.md` M3–M4 Gate, `ui/SPEC.md` §§1.2, 2.5, 6.1–6.4, 8.2, 8.4, 9, `todo/WORKBENCH.md` §6.1).
+ * (`specs/ui-roadmap.md` M3–M4 Gate, `ui/SPEC.md` §§1.2, 2.5, 6.1–6.4, 8.2, 8.4, 9, `specs/workbench.md` §6.1).
  *
  * Complements per-cohort CDP suites (`ui/tests/{m3*,m4*}_cdp.test.ts`) and real Rust `start_server`
  * HTTP integration tests (`ui/tests/health_probes_test.rs` for `/llms.txt`, `/custom-elements.json`,

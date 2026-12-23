@@ -1,7 +1,7 @@
 // <imp-popover> — Top-Layer anchored popover, hover safe-triangle & which-key chord HUD (ui/SPEC.md §§3.2, 6.4, 7.3 #92).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { type Placement, attachFloating, resolveSafeWorkRect } from '../core/floating';
-import { announce, getResponderChain, isElementInert, isElementVisible, pushFocusScope } from '../core/focus';
+import { announce, getResponderChain, isElementInert, isElementVisible, pushFocusScope, setAnchorOwner } from '../core/focus';
 import { type ChordContinuation, type KeyEngine, type SubscribableSignal, formatChord } from '../core/key';
 import { presence } from '../core/motion';
 import { attachPress } from '../core/press';
@@ -122,8 +122,8 @@ export class ImpPopover extends HTMLElement {
     if (!this.arrow) { arrow?.remove(); arrow = undefined; }
     else if (!arrow) { arrow = this.ownerDocument.createElement('span'); arrow.className = 'imp-popover-arrow'; arrow.setAttribute('data-imp-arrow', ''); arrow.setAttribute('aria-hidden', 'true'); this.prepend(arrow); }
     const anc = this._resolveAnchor();
-    if (!anc) { this.removeAttribute('data-anchor-owner'); return; }
-    this.setAttribute('data-anchor-owner', uid(anc, 'anc'));
+    setAnchorOwner(this, anc);
+    if (!anc) return;
     if (this.trigger === 'click') anc.setAttribute('aria-expanded', 'true');
     this._floatCtl = attachFloating(anc, this, { placement: this.placement, offset: arrow ? 9 : 6, flip: true, shift: true, ...(arrow ? { arrow } : {}), signal: ac.signal });
   }
@@ -164,16 +164,16 @@ export class ImpPopover extends HTMLElement {
     sig.addEventListener('abort', stop, { once: true });
     anc.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') { stop(); this.show(); } }, { signal: sig });
     this.addEventListener('pointerenter', stop, { signal: sig });
-    this.addEventListener('pointerleave', () => { stop(); this._hovT = setTimeout(() => { if (!anc.matches(':hover') && !this.matches(':hover')) this.hide(); }, 90); }, { signal: sig });
+    this.addEventListener('pointerleave', (e) => { if (e.pointerType === 'touch' || isElementInert(this)) return; stop(); this._hovT = setTimeout(() => { if (!isElementInert(this) && !anc.matches(':hover') && !this.matches(':hover')) this.hide(); }, 90); }, { signal: sig });
     anc.addEventListener('pointerleave', (e) => {
-      if (!this.open || e.pointerType === 'touch') return;
+      if (!this.open || e.pointerType === 'touch' || isElementInert(this)) return;
       stop(); const [ox, oy, pr, s] = [e.clientX, e.clientY, this.getBoundingClientRect(), this.dataset['side'] ?? 'bottom'];
       const [bx, by, cx, cy] = s === 'top' ? [pr.left, pr.bottom, pr.right, pr.bottom]
         : s === 'left' ? [pr.right, pr.top, pr.right, pr.bottom] : s === 'right' ? [pr.left, pr.top, pr.left, pr.bottom] : [pr.left, pr.top, pr.right, pr.top];
       corAc = new AbortController();
-      this._hovT = setTimeout(() => { stop(); if (!this.matches(':hover') && !anc.matches(':hover')) this.hide(); }, 260);
+      this._hovT = setTimeout(() => { stop(); if (!isElementInert(this) && !this.matches(':hover') && !anc.matches(':hover')) this.hide(); }, 260);
       this.ownerDocument.addEventListener('pointermove', (m) => {
-        if (this.matches(':hover') || anc.matches(':hover')) stop();
+        if (isElementInert(this) || this.matches(':hover') || anc.matches(':hover')) stop();
         else if (!inTri(m.clientX, m.clientY, ox, oy, bx, by, cx, cy)) { stop(); this.hide(); }
       }, { passive: true, signal: corAc.signal });
     }, { signal: sig });

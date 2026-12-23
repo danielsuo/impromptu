@@ -27,9 +27,6 @@ NDJSON.
     -   Tracks `compaction_count` against optional `compaction_limit`, writing
         `RotationSignal` to `plugin_state["compaction.rotation"]` and emitting
         `compaction.limit_reached` when `events.emit` is granted.
-    -   Provides ephemeral read-only `/btw` side-questions (`src/btw.rs`:
-        `parse_btw_command`, `build_btw_model_request`, `run_btw`) with zero
-        tools and zero state or `.segments.jsonl` mutation.
     -   Loads `[compaction]` from `IMP_CONFIG_PATH` / `--config`, overlaid by
         `plugin_state["compaction.config"]` and `plugin_state["model_hint"]`.
 

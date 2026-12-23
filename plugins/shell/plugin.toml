@@ -50,6 +50,7 @@ kill_guard = { type = "boolean", default = true, title = "Process kill guard", d
 deny_credentials = { type = "boolean", default = true, title = "Deny credential files", description = "Block shell commands reading .env, .ssh, and cloud credential files.", "x-reload" = "hot", "x-door" = "one-way" }
 allow_prefixes = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed command prefixes", description = "When non-empty, every shell segment must match an allowed prefix.", "x-reload" = "hot", "x-door" = "one-way" }
 deny_prefixes = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Denied command prefixes", description = "Shell command prefixes unconditionally blocked before execution.", "x-reload" = "hot", "x-door" = "one-way" }
+sandbox = { type = "object", default = { network_namespace = true, require_network_namespace = false }, title = "OS Sandbox", description = "Ring 3b Linux namespace and rlimit isolation for shell commands (network_namespace defaults to true where supported and isolates all interfaces including lo; set network_namespace = false for networked commands such as curl, git, or remote build tools).", "x-reload" = "hot", "x-door" = "one-way" }
 
 [[groups]]
 name = "loop_breaker"

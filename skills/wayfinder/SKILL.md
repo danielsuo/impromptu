@@ -44,20 +44,26 @@ ticket, so the map never restates it, only gists it and links.
 
 ### Supported Trackers
 
-Use whichever tracker the repository or session provides (defaulting to **Local
-Markdown** when none is configured):
+Default to the connected **Impromptu `Store`** whenever available (avoiding
+unsolicited Markdown files in the repo). Otherwise use **GitHub Issues** if
+configured, or **Local Markdown** as the offline fallback:
 
--   **Local Markdown** *(default)*: Store the map in
-    `docs/wayfinder/<slug>/MAP.md` (or `WAYFINDER.md`) and child tickets in
-    `docs/wayfinder/<slug>/tickets/T-NNNN-<slug>.md` with frontmatter fields
-    (`id`, `type`, `status`, `assignee`, `blocked_by`).
--   **GitHub Issues**: Store the map and tickets as GitHub issues (`gh issue`)
-    labelled `wayfinder:map` and `wayfinder:<type>`, using sub-issues /
-    tracked-by links or explicit `Blocked by #<n>` lines when native blocking is
-    unavailable.
--   **Impromptu Store**: Store the map (`kind: "wayfinder_map"`) and decision
-    tickets (`kind: "wayfinder_ticket"`) as `nodes`, with parent-child and
-    blocking dependencies represented as typed `edges`.
+-   **Impromptu `Store`** *(default when connected)*: Create the map as a
+    tag-native `goal` via `goal_upsert` tagged `wayfinder:map` (pass
+    `origin_message_id` on human-originated work; no `Node.kind`). Keep the
+    destination/status in `summary` (`<= 1024` chars); put longer map indexes in
+    a linked `knowledge` item or `Store` node cited from `summary`. Create
+    decision tickets via `task_create(goal_id="<goal>", required_approvals=0,
+    tags=["wayfinder:<type>", "manual"])` (`step_of` edge; `manual` prevents
+    coding auto-dispatch), and wire prerequisites via `depends_on` edges
+    (`<dependent> --depends_on--> node:<prerequisite>`).
+-   **GitHub Issues**: Store the map and tickets via `gh issue` labelled
+    `wayfinder:map` and `wayfinder:<type>`, using sub-issues / tracked-by links
+    or explicit `Blocked by #<n>` lines when native blocking is unavailable.
+-   **Local Markdown** *(fallback when no tracker is connected)*: Store the map
+    in `.wayfinder/<slug>/MAP.md` (or `WAYFINDER.md`) and child tickets in
+    `.wayfinder/<slug>/tickets/T-NNNN-<slug>.md` with frontmatter (`id`, `type`,
+    `status`, `assignee`, `blocked_by`).
 
 ### The map body
 
@@ -99,95 +105,87 @@ Its body is the question, sized to one 100K token agent session:
 <the decision or investigation this ticket resolves>
 ```
 
-Each ticket carries a `wayfinder:<type>` label, one of `research`, `specify`, or
-`task` (see [Ticket Types](#ticket-types)). `wayfinder:` labels are the only
-labels a map and its tickets carry, never a triage label like `ready-for-agent`:
-they are decisions, not implementation work.
+Each ticket carries a `wayfinder:<type>` label (`research`, `specify`, or
+`task`; see [Ticket Types](#ticket-types)). Apart from `Store`-managed tags and
+`manual` (to keep decision tickets out of auto-dispatch), add no implementation
+triage labels such as `ready-for-agent`.
 
-A session **claims** a ticket by assigning it to the dev or agent driving the
-map, **first**, before any work, so concurrent sessions skip it. That assignee
-*is* the claim: an open, unassigned ticket is unclaimed.
+A session **claims** a ticket by assigning it **first**, before any work (in
+`Store`, `task_update(..., claim_if_unassigned=true)`), so concurrent sessions
+skip it. An open, unassigned ticket is unclaimed.
 
-Blocking uses the tracker's **native** dependency relationship when available
-(or `blocked_by` edges/frontmatter in Local Markdown / Impromptu Store). A
-ticket is **unblocked** when every ticket blocking it is closed; the
-**frontier** is the open, unblocked, unclaimed children, the edge of the known.
+Blocking uses the tracker's **native** dependency (`depends_on` edges in
+Impromptu `Store`, `blocked_by` frontmatter in Local Markdown). A ticket is
+**unblocked** when every blocker is closed; the **frontier** is the open,
+unblocked, unclaimed children.
 
-The answer isn't part of the body; it's recorded on resolution (see
-[Work through the map](#work-through-the-map)). Assets created while resolving a
-ticket are linked from the ticket, not pasted in.
+Record the answer on resolution, not in the question body (see
+[Work through the map](#work-through-the-map)); link created assets instead of
+pasting them in.
 
 ## Ticket Types
 
-Every ticket is either **HITL** (human in the loop, worked *with* a human who
-speaks for themselves) or **AFK**, driven by the agent alone. A HITL ticket only
-resolves through that live exchange; the agent never stands in for the human's
-side of it (an interview agent that answers its own questions has broken this).
+Every ticket is **HITL** (worked *with* a human who speaks for themselves) or
+**AFK** (agent-driven). Never answer a HITL ticket on the human's behalf.
 
--   **Research** (AFK): Reading documentation, third-party APIs, or local
-    resources like knowledge bases to surface a fact a decision waits on.
-    Resolved by a subagent invoking `research`. Use when knowledge outside the
-    current working directory is required.
--   **Specify** (HITL): Interactive design-tree interview and spec convergence.
-    The default case. Invoke `specify` (which includes active domain modeling in
-    `GLOSSARY.md`, `docs/adr/` capture, and `SPEC.md` synthesis).
--   **Task** (HITL or AFK): Manual prerequisite work that must happen before a
-    *decision* can be made: signing up for a service so its API can be judged,
-    provisioning access, moving data so its shape can be seen. This is the one
-    type that *does* rather than decides, and it earns its place by unblocking a
-    decision, not by delivering the destination. The agent drives it alone where
-    it can (AFK); otherwise it hands the human a precise checklist (HITL).
-    Resolved when the work is done; the answer records what was done and any
-    resulting facts (credentials location, URLs, row counts) later tickets
-    depend on.
+-   **Research** (AFK): Surface facts outside the working directory (docs,
+    third-party APIs, knowledge bases) that a decision waits on. Resolved by a
+    subagent invoking `research`.
+-   **Specify** (HITL, default): Interactive design-tree interview and spec
+    convergence. Invoke `specify` (domain modeling, seam identification, and
+    spec synthesis into the repo's canonical spec path, e.g. `specs/<slug>.md`;
+    keep standalone ADRs rare).
+-   **Task** (HITL or AFK): Prerequisite work required before a *decision* can
+    be made (access, provisioning, inspecting sample data) — never delivering
+    the destination. Drive AFK when possible; otherwise give the human a precise
+    checklist (HITL). Record what was done and resulting facts (URLs, counts,
+    credential locations).
+
+### Goal Decision Prompts
+
+When an unresolved design/intent question or HITL ticket waits on a human in
+Impromptu `Store` (see `specs/tasks.md`), surface it as a goal decision instead
+of leaving it buried in a ticket or Markdown:
+
+-   Record the wait explicitly with `waiting:<target>` (`set_waiting_on`,
+    emitting `wait.opened` / `wait.resolved`), transition the goal to
+    `status="waiting_on_human"` via `goal_upsert` (or the task to
+    `status="blocked"` via `task_update`), and post **one** concise 3-part
+    decision packet (1-sentence blocker, 2–3 concrete options with recommended
+    default, explicit question and what resumes next) on the discussion thread.
+-   Only when `plugins/tasks`'s `task_decide` tool is equipped in the session,
+    record structured `body.decision` (`kind`:
+    `question | choice | approval | escalation`, `question`, `options`,
+    `resume_status`) via `task_decide` alongside `waiting:<target>` — never pass
+    `status="needs_decision"` to `swarm`'s `task_update` (which accepts only
+    `todo | in_progress | in_review | approved | blocked | done`). Never
+    auto-clear a human wait when `depends_on` completes; on answer, record the
+    outcome on the ticket, clear `waiting:<target>`, and resume the goal/task.
 
 ## Fog of war
 
-The map is *deliberately* incomplete: don't chart what you can't yet see. Past
-the live tickets lies the **fog of war**: the dim view of decisions and
-investigations you can tell are coming but can't yet pin down, because they
-depend on questions still open. Resolving a ticket clears the fog ahead of it,
-graduating whatever's now specifiable into fresh tickets, one at a time, until
-the way to the destination is clear and no tickets remain.
+The map is *deliberately* incomplete: don't chart what you can't yet see.
+Record dim, in-scope areas that depend on open questions under **Not yet
+specified**. Resolving a ticket clears the fog ahead, graduating newly sharp
+questions into tickets until the route is clear and none remain.
 
-The map's **Not yet specified** section is where that dim view is written down:
-the suspected question, the area to revisit later. It's the undiscovered
-frontier *toward* the destination: everything here is in scope, just not sharp
-enough to ticket. Write as loosely or as fully as the view allows; it doubles as
-a signpost for collaborators reading where the effort is headed.
+**Fog or ticket?** Ask whether you can state the question precisely now, *not*
+whether you can answer it now:
 
-**Fog or ticket?** The test is whether you can state the question precisely now,
-*not* whether you can answer it now.
-
--   **Ticket when** the question is already sharp, even if it's blocked and you
-    can't act on it yet.
--   **Not yet specified when** you can't yet phrase it that sharply. Don't
-    pre-slice the fog into ticket-sized pieces: it's coarser than a ticket, and
-    one patch may graduate into several tickets, or none, once the frontier
-    reaches it.
-
-**Not yet specified** excludes what's already decided (Decisions so far), what's
-already a live ticket, and what's out of scope (the next section).
+-   **Ticket** when the question is sharp, even if blocked.
+-   **Not yet specified** when it isn't sharp yet; keep it coarse rather than
+    pre-slicing. Exclude decided items, live tickets, and out-of-scope work.
 
 ## Out of scope
 
-Fog only ever gathers *toward* the destination. The destination fixes the scope,
-so work outside it is **out of scope**: it isn't fog, and it doesn't belong in
-**Not yet specified**. It gets its own **Out of scope** section on the map: work
-you've consciously ruled out of *this* effort. Scope, not sharpness, lands it
-here.
+The destination fixes scope. Work consciously ruled past it belongs in **Out of
+scope**, never **Not yet specified**; it never graduates unless the destination
+is redrawn as a fresh effort.
 
-Out-of-scope work never graduates (the frontier stops at the destination), so it
-returns only if the destination is redrawn, and then as a fresh effort, not a
-resumption.
-
-Ruling something out of scope is a scoping act, not a step on the route. When a
-ticket that already exists turns out to sit past the destination (mis-scoped in
-while charting, or exposed by a resolution), **close it** (a closed ticket is
-unambiguously off the frontier) and leave one line in the **Out of scope**
-section: the gist plus why it's out of scope, linking the closed ticket. It
-stays out of **Decisions so far**, which records the route actually walked; a
-scope boundary isn't a step on it.
+When an existing ticket turns out to sit past the destination, **close it** (in
+`Store`, `resolution="wontfix"`) and add one line under **Out of scope** (gist,
+why, and link). Keep it out of **Decisions so far**, which tracks only the route
+actually walked.
 
 ## Invocation
 
@@ -214,10 +212,12 @@ User invokes with a loose idea.
     ids. Wiring sorts them into the frontier and the blocked; everything you
     can't yet specify stays in **Not yet specified**.
 5.  **Fire the research subagents.** For each `research` ticket just created,
-    spin up a subagent with a fresh context window invoking `research` in
-    parallel, capturing its findings in a repo research note (or throwaway
-    `research/<name>` branch) linked from the ticket.
-6.  Stop: charting is one session's work; it hand-resolves nothing.
+    spin up a fresh-context subagent invoking `research` in parallel, capturing
+    findings in a `Store` `knowledge` item when connected (otherwise a repo
+    research note or throwaway `research/<name>` branch) linked from the ticket.
+6.  Stop: charting is one session's work; it hand-resolves nothing. If the
+    frontier is purely HITL in `Store`, bridge the next question via
+    [Goal Decision Prompts](#goal-decision-prompts).
 
 ### Work through the map
 
@@ -232,8 +232,10 @@ User invokes with a map (file path, URL, node id, or issue number). A ticket is
     any related or closed ticket on demand; invoke whichever skills the
     `## Notes` block names. If in doubt, invoke `specify`.
 4.  Record the resolution: write the answer on the ticket (comment / resolution
-    section), **close** the ticket, and **append a context pointer** to the
-    map's Decisions-so-far.
+    section), **close** the ticket (in `Store`, `status="done"` with
+    `resolution="no_code"`), and **append a context pointer** to the map's
+    Decisions-so-far. If a HITL ticket remains unanswered, pause and surface the
+    decision prompt on the `Store` goal instead of closing it.
 5.  Add newly-surfaced tickets (create-then-wire); graduate any fog the answer
     has made specifiable, clearing each graduated patch from **Not yet
     specified** so it lives only as its new ticket. If the answer reveals that a

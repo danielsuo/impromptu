@@ -2,8 +2,8 @@
 name: specify
 description: >-
   Interactive interview-to-spec skill combining a relentless round-by-round
-  design-tree interview (maintaining GLOSSARY.md and docs/adr/ ADRs) with
-  seam identification and structured SPEC.md / docs/specs/ synthesis. Use when
+  design-tree interview (maintaining GLOSSARY.md and specs/adr/ ADRs) with
+  seam identification and structured specs/<slug>.md synthesis. Use when
   the user says "specify", "/specify", "grill", "grill me", "/grill",
   "interview to spec", "to-spec", "write a spec", or "turn this into a spec".
 tags:
@@ -14,9 +14,10 @@ tags:
 # Specify (Interview to Spec)
 
 Turn an idea, plan, or design into a crisp, production-ready specification
-(`SPEC.md` or `docs/specs/<feature>.md`) by running a relentless design-tree
-interview first, capturing domain language (`GLOSSARY.md`) and lightweight ADRs
-(`docs/adr/`), identifying testing seams, and synthesizing the settled spec.
+(`specs/<slug>.md`, or `SPEC.md` when a repository has no `specs/` directory) by
+running a relentless design-tree interview first, capturing domain language
+(`GLOSSARY.md`) and lightweight ADRs (`specs/adr/`), identifying testing seams,
+and synthesizing the settled spec.
 
 If the design interview has already converged in the current conversation—or the
 user explicitly asks to skip interviewing (`"to-spec"`,
@@ -77,9 +78,9 @@ A customer's confirmed request to purchase goods or services.
 _Avoid_: Purchase, transaction
 ```
 
-### Lightweight ADRs (`docs/adr/0001-slug.md`)
+### Lightweight ADRs (`specs/adr/0001-<slug>.md`)
 
-Create `docs/adr/` lazily only when **all three** gates hold:
+Create `specs/adr/` lazily only when **all three** gates hold:
 
 1.  **Hard to reverse** (database choice, protocol contract, storage layout).
 2.  **Surprising without context** (future readers would ask *"why was it built
@@ -115,9 +116,18 @@ Once decisions are settled (do NOT re-interview):
     -   Use the highest seam possible and the fewest seams across the codebase
         (ideally one).
     -   Confirm with the user that these seams match expectations.
-3.  **Write `SPEC.md`** (or `docs/specs/<feature>.md`):
+3.  **Write `specs/<slug>.md`** (kebab-case; add or update the matching row
+    under its lifecycle section in `specs/README.md` when present, or fall back
+    to `SPEC.md` only when the repository has no `specs/` directory):
 
 ```markdown
+---
+title: <Feature / Component Name>
+status: draft
+summary: One-line description of scope and outcome.
+updated: YYYY-MM-DD
+---
+
 # Specification: <Feature / Component Name>
 
 ## Problem Statement

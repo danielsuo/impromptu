@@ -2,9 +2,24 @@
  * Domain-free Omnibox query routing, multi-token fuzzy/prefix/acronym scoring,
  * match-span extraction, category grouping, and version-memoized source caching.
  */
+import type { ReadonlySignal } from '../core/reactive';
 import type { JsonValue, UiState } from '../core/state';
+import {
+  type PageSearchFilterHooks,
+  type PageSearchQuery,
+  type SearchTagBackspaceRange,
+  isSearchTagBody,
+  matchesSearchTags,
+  spliceOmniboxInsert,
+  syncSearchTagHighlights,
+} from './omnibox_search';
+export * from './omnibox_search';
 
+export type OmniboxMode = 'dock' | 'modal' | 'search';
 export type OmniboxTrigger = '?' | '/' | '@';
+
+export const parseOmniboxMode = (raw: string | null | undefined): OmniboxMode =>
+  raw === 'modal' || raw === 'search' ? raw : 'dock';
 
 export interface OmniboxMatchSpan {
   readonly start: number;
@@ -34,6 +49,12 @@ export interface OmniboxTriggerMatch {
   readonly end: number;
 }
 
+export interface TokenBackspaceRange {
+  readonly trigger: OmniboxTrigger;
+  readonly start: number;
+  readonly end: number;
+}
+
 export interface OmniboxRankedRow<T extends OmniboxCandidate = OmniboxCandidate> {
   readonly item: T;
   readonly score: number;
@@ -45,6 +66,7 @@ export interface OmniboxRankedRow<T extends OmniboxCandidate = OmniboxCandidate>
 export interface OmniboxGroupOptions {
   readonly maxPerCategory?: number;
   readonly maxTotal?: number;
+  readonly preserveOrder?: boolean;
 }
 
 const WORD_SEP = /[\s._:/\\-]/;
@@ -72,7 +94,12 @@ function mergeSpans(spans: OmniboxMatchSpan[]): readonly OmniboxMatchSpan[] {
   return out;
 }
 
-function scoreFieldWithSpans(q: string, raw: string, collectSpans: boolean): OmniboxScoreResult | null {
+function scoreFieldWithSpans(
+  q: string,
+  raw: string,
+  collectSpans: boolean,
+  substringOnly = false,
+): OmniboxScoreResult | null {
   if (!raw) return null;
   const low = raw.toLowerCase();
   if (low === q) {
@@ -84,33 +111,37 @@ function scoreFieldWithSpans(q: string, raw: string, collectSpans: boolean): Omn
       spans: collectSpans ? [{ start: 0, end: q.length }] : [],
     };
   }
-  for (let i = 1; i <= low.length - q.length; i++) {
-    if (isWordBoundary(raw, i) && low.startsWith(q, i)) {
-      return {
-        score: 680 - Math.min(50, i),
-        spans: collectSpans ? [{ start: i, end: i + q.length }] : [],
-      };
+  if (q.length > 0) {
+    for (let i = low.indexOf(q, 1); i >= 0; i = low.indexOf(q, i + 1)) {
+      if (isWordBoundary(raw, i)) {
+        return {
+          score: 680 - Math.min(50, i),
+          spans: collectSpans ? [{ start: i, end: i + q.length }] : [],
+        };
+      }
     }
   }
   let qi = 0;
   let bh = 0;
   let first = -1;
   let last = -1;
-  const acroSpans: OmniboxMatchSpan[] = [];
-  for (let i = 0; i < low.length && qi < q.length; i++) {
-    if (low[i] === q[qi] && isWordBoundary(raw, i)) {
-      if (first < 0) first = i;
-      last = i;
-      bh++;
-      qi++;
-      if (collectSpans) acroSpans.push({ start: i, end: i + 1 });
+  if (!substringOnly) {
+    const acroSpans: OmniboxMatchSpan[] = [];
+    for (let i = 0; i < low.length && qi < q.length; i++) {
+      if (low[i] === q[qi] && isWordBoundary(raw, i)) {
+        if (first < 0) first = i;
+        last = i;
+        bh++;
+        qi++;
+        if (collectSpans) acroSpans.push({ start: i, end: i + 1 });
+      }
     }
-  }
-  if (qi === q.length) {
-    return {
-      score: 540 + bh * 18 - Math.min(40, last - first),
-      spans: collectSpans ? mergeSpans(acroSpans) : [],
-    };
+    if (qi === q.length) {
+      return {
+        score: 540 + bh * 18 - Math.min(40, last - first),
+        spans: collectSpans ? mergeSpans(acroSpans) : [],
+      };
+    }
   }
   const sub = low.indexOf(q);
   if (sub >= 0) {
@@ -119,6 +150,7 @@ function scoreFieldWithSpans(q: string, raw: string, collectSpans: boolean): Omn
       spans: collectSpans ? [{ start: sub, end: sub + q.length }] : [],
     };
   }
+  if (substringOnly) return null;
   qi = 0;
   bh = 0;
   first = -1;
@@ -142,28 +174,29 @@ function scoreFieldWithSpans(q: string, raw: string, collectSpans: boolean): Omn
   };
 }
 
-function scoreSingleToken(token: string, cand: OmniboxCandidate): OmniboxScoreResult | null {
+function scoreSingleToken(token: string, cand: OmniboxCandidate, strict = false): OmniboxScoreResult | null {
   let bestScore: number | null = null;
   let bestSpans: readonly OmniboxMatchSpan[] = [];
-  const labelHit = scoreFieldWithSpans(token, cand.label, true);
+  const rawLabel = scoreFieldWithSpans(token, cand.label, true, strict && cand.label.length > 80);
+  const labelHit = rawLabel && (!strict || rawLabel.score >= 200) ? rawLabel : null;
   if (labelHit) {
     bestScore = labelHit.score;
     bestSpans = labelHit.spans;
   }
-  const alt = (raw: string | undefined, weight: number): void => {
+  const alt = (raw: string | undefined, weight: number, subOnly = false): void => {
     if (!raw) return;
-    const hit = scoreFieldWithSpans(token, raw, false);
-    if (!hit) return;
+    const hit = scoreFieldWithSpans(token, raw, false, subOnly);
+    if (!hit || (strict && hit.score < 200)) return;
     const weighted = hit.score * weight;
     if (bestScore === null || weighted > bestScore) {
       bestScore = weighted;
     }
   };
-  alt(cand.id, 0.92);
-  alt(cand.badge, 0.86);
-  alt(cand.category, 0.8);
-  for (const kw of cand.keywords ?? []) alt(kw, 0.88);
-  alt(cand.description, 0.65);
+  alt(cand.id, 0.92, strict);
+  alt(cand.badge, 0.86, strict);
+  alt(cand.category, 0.8, strict);
+  for (const kw of cand.keywords ?? []) alt(kw, 0.88, strict && kw.length > 48);
+  alt(cand.description, 0.65, strict);
   return bestScore === null ? null : { score: bestScore, spans: bestSpans };
 }
 
@@ -173,6 +206,7 @@ export function scoreOmniboxCandidate(
   cand: OmniboxCandidate,
   frecency = 0,
   nowMs = 0,
+  strict = false,
 ): OmniboxScoreResult | null {
   const q = query.trim().toLowerCase();
   const recencyBoost =
@@ -184,14 +218,14 @@ export function scoreOmniboxCandidate(
 
   const tokens = q.split(/\s+/).filter(Boolean);
   if (tokens.length <= 1) {
-    const single = scoreSingleToken(tokens[0] ?? q, cand);
+    const single = scoreSingleToken(tokens[0] ?? q, cand, strict);
     return single ? { score: single.score + boost, spans: single.spans } : null;
   }
 
   let total = 0;
   const allSpans: OmniboxMatchSpan[] = [];
   for (const tok of tokens) {
-    const hit = scoreSingleToken(tok, cand);
+    const hit = scoreSingleToken(tok, cand, strict);
     if (!hit) return null;
     total += hit.score;
     for (const sp of hit.spans) allSpans.push(sp);
@@ -235,6 +269,221 @@ export function matchOmniboxTrigger(
   return null;
 }
 
+const TOKEN_BODY_RE = /^[\p{L}\p{N}_](?:[\p{L}\p{N}_.:-]*[\p{L}\p{N}_-])?$/u;
+const TOKEN_CONT_RE = /[\p{L}\p{N}_/-]/u;
+const TOKEN_AFTER_SEP_RE = /[\p{L}\p{N}_:]/u;
+
+/** Returns true when `pos` lies inside a fenced (``` / ~~~) or inline backtick code span (incl. unclosed same-line runs). */
+export function isInsideMarkdownCode(text: string, pos: number): boolean {
+  if (!text.includes('`') && !text.includes('~~~')) return false;
+  const n = text.length, lineStart = text.lastIndexOf('\n', Math.max(0, pos - 1)) + 1;
+  let i = 0, bol = true, fenceCh = '', fenceLen = 0;
+  while (i < n && i <= pos) {
+    if (bol) {
+      let sp = i;
+      while (sp < n && sp - i < 3 && text[sp] === ' ') sp++;
+      const ch = text[sp];
+      if (ch === '`' || ch === '~') {
+        let fe = sp;
+        while (fe < n && text[fe] === ch) fe++;
+        const flen = fe - sp, rawNl = text.indexOf('\n', fe), nl = rawNl < 0 ? n : rawNl;
+        if (flen >= 3) {
+          if (!fenceCh && (ch === '~' || !text.slice(fe, nl).includes('`'))) {
+            fenceCh = ch; fenceLen = flen; i = nl + 1; continue;
+          }
+          if (fenceCh === ch && flen >= fenceLen && !text.slice(fe, nl).trim()) {
+            if (pos <= nl) return true;
+            fenceCh = ''; i = nl + 1; continue;
+          }
+        }
+      }
+    }
+    if (fenceCh) {
+      const nl = text.indexOf('\n', i);
+      if (nl < 0 || pos <= nl) return true;
+      i = nl + 1; bol = true; continue;
+    }
+    if (text[i] === '`') {
+      let te = i;
+      while (te < n && text[te] === '`') te++;
+      const tlen = te - i;
+      let s = te, close = -1;
+      while (s < n) {
+        const idx = text.indexOf('`', s);
+        if (idx < 0) break;
+        let ce = idx;
+        while (ce < n && text[ce] === '`') ce++;
+        if (ce - idx === tlen) { close = ce; break; }
+        s = ce;
+      }
+      if (close >= 0) {
+        if (pos >= i && pos < close) return true;
+        i = close; bol = false; continue;
+      }
+      if (i >= lineStart && pos >= i) return true;
+      i = te; bol = false; continue;
+    }
+    bol = text[i] === '\n';
+    i++;
+  }
+  return Boolean(fenceCh);
+}
+
+/**
+ * Resolves the `[start, end)` token-body slice to delete on Backspace when a collapsed caret sits
+ * immediately after an active trigger token's body (e.g. `@worker|` -> `@|`), keeping the trigger.
+ */
+export function matchTokenBackspaceRange(
+  text: string,
+  selStart: number,
+  selEnd: number,
+  allowed: ReadonlySet<OmniboxTrigger>,
+  inlineSlash = false,
+): TokenBackspaceRange | null {
+  if (!text || selStart !== selEnd || selStart <= 1 || selStart > text.length) return null;
+  if (/\s/.test(text[selStart - 1]!)) return null;
+  const next = text[selStart];
+  if (next !== undefined && (TOKEN_CONT_RE.test(next) || ((next === '.' || next === ':') && TOKEN_AFTER_SEP_RE.test(text[selStart + 1] ?? '')))) {
+    return null;
+  }
+  const m = matchOmniboxTrigger(text, selStart, allowed, inlineSlash);
+  if (!m) return null;
+  const start = m.start + 1;
+  if (start >= selStart || !TOKEN_BODY_RE.test(text.slice(start, selStart))) return null;
+  if (isInsideMarkdownCode(text, m.start)) return null;
+  return { trigger: m.trigger, start, end: selStart };
+}
+
+/**
+ * Resolves the `[start, end)` body slice to delete on Backspace for a `#<tag>` token inside
+ * `<imp-omnibox mode="search">` (e.g. `#unread|` -> `#|`), leaving dock/composer `#` inert.
+ */
+export function matchSearchTagBackspaceRange(
+  text: string,
+  selStart: number,
+  selEnd: number,
+): SearchTagBackspaceRange | null {
+  if (!text || selStart !== selEnd || selStart <= 1 || selStart > text.length) return null;
+  if (/\s/.test(text[selStart - 1]!)) return null;
+  const next = text[selStart];
+  const after = text[selStart + 1] ?? '';
+  if (next !== undefined && (TOKEN_CONT_RE.test(next) || next === '@' || ((next === '.' || next === ':') && (TOKEN_AFTER_SEP_RE.test(after) || after === '@')))) {
+    return null;
+  }
+  let i = selStart - 1;
+  while (i >= 0 && !/\s/.test(text[i]!)) i--;
+  const hashPos = i + 1;
+  if (text[hashPos] !== '#') return null;
+  const start = hashPos + 1;
+  if (start >= selStart || !isSearchTagBody(text.slice(start, selStart))) return null;
+  if (isInsideMarkdownCode(text, hashPos)) return null;
+  return { trigger: '#', start, end: selStart };
+}
+
+/** Dispatches whole-token Backspace for `<imp-omnibox>` (`#` in `mode="search"`, active triggers otherwise). */
+export function matchOmniboxTokenDelete(
+  r: Range,
+  text: string,
+  caret: number,
+  search: boolean,
+  allowed: () => ReadonlySet<OmniboxTrigger>,
+): { readonly start: number; readonly end: number } | null {
+  if (!isRangeAfterText(r)) return null;
+  return search
+    ? matchSearchTagBackspaceRange(text, caret, caret)
+    : matchTokenBackspaceRange(text, caret, caret, allowed(), false);
+}
+
+/** Scores a candidate in `<imp-omnibox mode="search">`, enforcing `AND` `#<tag>` filtering and ranking tag options. */
+export function scorePageSearchCandidate(
+  parsed: PageSearchQuery,
+  cand: OmniboxCandidate & { readonly tags?: readonly string[]; readonly tagToken?: string },
+): OmniboxScoreResult | null {
+  if (cand.tagToken !== undefined) {
+    const q = parsed.activeTag ? parsed.activeTag.query : (parsed.plainToken?.text ?? '');
+    const idx = q ? cand.label.toLowerCase().indexOf(q, 1) : -1;
+    return {
+      score: cand.scoreBoost ?? 10_000,
+      spans: idx >= 0 ? [{ start: idx, end: idx + q.length }] : [],
+    };
+  }
+  if (!matchesSearchTags(cand.tags, parsed.tags, parsed.activeTag?.query ?? '')) return null;
+  return scoreOmniboxCandidate(parsed.text, cand, 0, 0, true);
+}
+
+/** Resolves an inline token splice for `@` mentions or `mode="search"` `#<tag>` completions. */
+export function resolveOmniboxInlineInsert(
+  value: string,
+  m: OmniboxTriggerMatch | null,
+  it: {
+    readonly label: string;
+    readonly insertText?: string;
+    readonly replaceRange?: readonly [number, number];
+    readonly commandId?: string;
+    readonly onSelect?: unknown;
+  },
+  search: boolean,
+): { readonly next: string; readonly pos: number; readonly trigger: OmniboxTrigger | '#' } | null {
+  if (!m || it.commandId || it.onSelect) return null;
+  if (search && it.insertText && it.replaceRange) {
+    const sp = spliceOmniboxInsert(value, it.replaceRange[0], it.replaceRange[1], it.insertText, true);
+    return { ...sp, trigger: '#' };
+  }
+  if (!search && m.trigger === '@') {
+    const raw = it.insertText ?? (it.label.startsWith('@') ? it.label : `@${it.label}`);
+    return { ...spliceOmniboxInsert(value, m.start, m.end, raw, false), trigger: '@' };
+  }
+  return null;
+}
+
+/** Merges late async provider rows while keeping `0..activeIdx` cursor-stable (§7.2.4). */
+export function mergeAsyncOmniboxRows<T extends OmniboxCandidate>(
+  cur: readonly OmniboxRankedRow<T>[],
+  arr: readonly OmniboxRankedRow<T>[],
+  activeIdx: number,
+  dedupKeyOf: (it: T) => string,
+  opts: OmniboxGroupOptions,
+): { readonly rows: OmniboxRankedRow<T>[]; readonly resetActive: boolean } {
+  const arrIds = new Set(arr.map((a) => a.item.id));
+  const arrKeys = new Set(arr.map((a) => dedupKeyOf(a.item)).filter(Boolean));
+  const maxTotal = opts.maxTotal ?? 40;
+  if (cur.length && activeIdx >= 0) {
+    const cut = Math.min(cur.length, activeIdx + 1);
+    const head = cur.slice(0, cut);
+    const headIds = new Set(head.map((r) => r.item.id));
+    const headKeys = new Set(head.map((r) => dedupKeyOf(r.item)).filter(Boolean));
+    const cleanArr = arr.filter((a) => !headIds.has(a.item.id) && !headKeys.has(dedupKeyOf(a.item)));
+    const cleanTail = cur.slice(cut).filter((r) => !arrIds.has(r.item.id) && !arrKeys.has(dedupKeyOf(r.item)));
+    const prevCat = cur[cut - 1]?.item.category?.trim() || 'Other';
+    const tail = groupAndCapOmniboxResults([...cleanTail, ...cleanArr], { ...opts, maxTotal: Math.max(0, maxTotal - cut) })
+      .map((r, i) => (i === 0 && r.groupStart && r.groupLabel === prevCat ? { item: r.item, score: r.score, spans: r.spans, groupLabel: prevCat } : r));
+    return { rows: [...head, ...tail], resetActive: false };
+  }
+  const base = cur.filter((r) => !arrIds.has(r.item.id) && !arrKeys.has(dedupKeyOf(r.item)));
+  return { rows: [...groupAndCapOmniboxResults([...base, ...arr], opts)], resetActive: true };
+}
+
+/** Returns true when a collapsed DOM range immediately follows non-empty text (ignoring ZWS). */
+export function isRangeAfterText(r: Range): boolean {
+  const sc = r.startContainer, so = r.startOffset;
+  if (sc.nodeType === 3 && so > 0) return (sc.nodeValue ?? '').slice(0, so).replaceAll('\u200B', '').length > 0;
+  const prev = sc.nodeType === 3 ? sc.previousSibling : sc.childNodes[so - 1];
+  return prev?.nodeType === 3 && (prev.nodeValue ?? '').replaceAll('\u200B', '').length > 0;
+}
+
+/** Deletes `[start, end)` from a textarea via `execCommand('delete')` to preserve native Undo, with `setRangeText` fallback. */
+export function deleteTextareaRange(ta: HTMLTextAreaElement, start: number, end: number): boolean {
+  const prev = ta.value, doc = ta.ownerDocument;
+  ta.setSelectionRange(start, end);
+  if (doc?.activeElement === ta && typeof doc.execCommand === 'function') {
+    try {
+      if (doc.execCommand('delete') && ta.value !== prev) return true;
+    } catch { /* fall back to setRangeText */ }
+  }
+  ta.setRangeText('', start, end, 'end');
+  return false;
+}
+
 /**
  * Orders ranked omnibox items by category group (highest-scoring group first), caps per-category
  * noise when multiple categories are present, and annotates `groupStart` boundaries.
@@ -263,7 +512,7 @@ export function groupAndCapOmniboxResults<T extends OmniboxCandidate>(
   }
 
   const orderedCats = [...groups.keys()].sort(
-    (a, b) => (groupTop.get(b) ?? 0) - (groupTop.get(a) ?? 0) || a.localeCompare(b),
+    (a, b) => (groupTop.get(b) ?? 0) - (groupTop.get(a) ?? 0) || (opts?.preserveOrder ? 0 : a.localeCompare(b)),
   );
   const multi = orderedCats.length > 1;
   const out: OmniboxRankedRow<T>[] = [];
@@ -463,10 +712,21 @@ export type EnterKeyEventLike = Pick<
   'key' | 'shiftKey' | 'metaKey' | 'ctrlKey' | 'altKey' | 'isComposing' | 'keyCode'
 >;
 export interface MediaQueryViewLike {
+  readonly innerWidth?: number;
   readonly matchMedia?: (query: string) => {
     readonly matches: boolean;
     readonly addEventListener?: (type: 'change', listener: () => void, options?: AddEventListenerOptions) => void;
   };
+}
+
+/** Media query matching compact (<= 768px) or coarse-pointer viewports where auto-focus would pop a soft keyboard. */
+export const SUPPRESS_AUTO_FOCUS_MEDIA = `${ENTER_NEWLINE_MEDIA}, (max-width: 768px)`;
+
+/** Returns true on compact (<= 768px) or coarse-pointer viewports where navigation must not auto-focus composers. */
+export function shouldSuppressAutoFocus(view?: MediaQueryViewLike | null): boolean {
+  if (!view) return false;
+  if (typeof view.matchMedia === 'function' && view.matchMedia(SUPPRESS_AUTO_FOCUS_MEDIA).matches) return true;
+  return typeof view.innerWidth === 'number' && view.innerWidth > 0 && view.innerWidth <= 768;
 }
 
 export const isImeComposing = (ev: ImeKeyEventLike, active = false): boolean =>
@@ -502,8 +762,9 @@ export function resolveEnterKeyAction(
 export function resolveEnterKeyHint(opts: {
   readonly enterNewline: boolean;
   readonly popupAction?: boolean;
-}): 'enter' | 'send' | 'go' {
-  return opts.popupAction ? 'go' : opts.enterNewline ? 'enter' : 'send';
+  readonly search?: boolean;
+}): 'enter' | 'send' | 'go' | 'search' {
+  return opts.popupAction ? 'go' : opts.search ? 'search' : opts.enterNewline ? 'enter' : 'send';
 }
 
 /** Keeps the active caret visible inside an overflowing contenteditable input without scrolling ancestors. */
@@ -577,6 +838,8 @@ export function buildOmniboxFilterBar(doc: Document): HTMLDivElement {
   return flt;
 }
 
+const rowRenderSigs = new WeakMap<HTMLDivElement, string>();
+
 export function renderOmniboxOptionRow(
   doc: Document,
   row: HTMLDivElement,
@@ -584,7 +847,7 @@ export function renderOmniboxOptionRow(
     readonly uid: number;
     readonly index: number;
     readonly active: boolean;
-    readonly item: { readonly id: string; readonly label: string; readonly description?: string; readonly category?: string; readonly icon?: string; readonly badge?: string; readonly disabled?: boolean };
+    readonly item: { readonly id: string; readonly label: string; readonly description?: string; readonly category?: string; readonly icon?: string; readonly badge?: string; readonly disabled?: boolean; readonly tagToken?: string };
     readonly spans: readonly OmniboxMatchSpan[];
     readonly groupStart?: boolean;
     readonly groupLabel?: string;
@@ -598,6 +861,9 @@ export function renderOmniboxOptionRow(
   Object.assign(row, { id: `imp-omnibox-opt-${opt.uid}-${index}` });
   row.dataset['index'] = String(index);
   row.dataset['itemId'] = it.id;
+  row.toggleAttribute('data-tag-option', Boolean(it.tagToken));
+  if (it.tagToken) row.dataset['tag'] = it.tagToken;
+  else delete row.dataset['tag'];
   row.toggleAttribute('data-group-start', Boolean(opt.groupStart));
   if (groupLabel) row.dataset['group'] = groupLabel;
   else delete row.dataset['group'];
@@ -605,6 +871,12 @@ export function renderOmniboxOptionRow(
   row.toggleAttribute('data-active', active);
   if (it.disabled) row.setAttribute('aria-disabled', 'true');
   else row.removeAttribute('aria-disabled');
+  const sig = [
+    it.label, desc ?? '', badgeTxt ?? '', it.icon ?? '', opt.chord ?? '', opt.isOneWay ? '1' : '0',
+    opt.spans.map((s) => `${s.start}:${s.end}`).join(','),
+  ].join('\0');
+  if (rowRenderSigs.get(row) === sig) return;
+  rowRenderSigs.set(row, sig);
   const kids: Node[] = [];
   const main = makeEl(doc, 'span', 'imp-omnibox-option-main');
   const trail = makeEl(doc, 'span', 'imp-omnibox-option-trail');
@@ -639,9 +911,10 @@ export function syncOmniboxActiveFilterBar(
   start: number,
   curTrig: string,
   hasSpace: boolean,
+  hide = false,
 ): void {
   if (!flt) return;
-  const show = start === 0 && (curTrig === '?' || curTrig === '/' || (curTrig === '@' && !hasSpace));
+  const show = !hide && start === 0 && (curTrig === '?' || curTrig === '/' || (curTrig === '@' && !hasSpace));
   flt.hidden = !show;
   if (show) {
     for (const b of flt.querySelectorAll<HTMLButtonElement>('[data-trig]')) {
@@ -672,4 +945,331 @@ export function syncOmniboxGroupHeader(
   hdr.toggleAttribute('data-first', index === 0);
   if (cur.nextSibling !== hdr) list.insertBefore(hdr, cur.nextSibling);
   return hdr;
+}
+
+export function omniboxDedupKey(
+  it: { readonly label: string; readonly insertText?: string; readonly commandId?: string; readonly onSelect?: unknown },
+  trigger: OmniboxTrigger,
+  search: boolean,
+): string {
+  if (search) return '';
+  if (it.label.startsWith('/')) return `slash:${it.label.toLowerCase()}`;
+  if (trigger === '@' && !it.commandId && !it.onSelect) {
+    const tok = (it.insertText ?? it.label).trim().replace(/^@+/, '').toLowerCase();
+    if (tok) return `at:${tok}`;
+  }
+  return '';
+}
+
+export function mergeOmniboxMention<T extends { readonly description?: string; readonly category?: string; readonly icon?: string; readonly badge?: string }>(
+  win: T,
+  lose: T,
+  trigger: OmniboxTrigger,
+): T {
+  if (trigger !== '@') return win;
+  const desc = win.description ?? lose.description, cat = win.category ?? lose.category;
+  const icon = win.icon ?? lose.icon, badge = win.badge ?? lose.badge;
+  return desc === win.description && cat === win.category && icon === win.icon && badge === win.badge
+    ? win
+    : { ...win, ...(desc !== undefined ? { description: desc } : {}), ...(cat !== undefined ? { category: cat } : {}), ...(icon !== undefined ? { icon } : {}), ...(badge !== undefined ? { badge } : {}) };
+}
+
+export function syncOmniboxModeChrome(
+  frame: HTMLElement,
+  inp: HTMLElement | null,
+  list: HTMLElement | null,
+  empty: HTMLElement | null,
+  search: boolean,
+  label: string | null,
+): void {
+  if (search) {
+    frame.setAttribute('role', 'dialog');
+    frame.setAttribute('aria-label', label ?? 'Search this page');
+    empty?.setAttribute('role', 'status');
+  } else {
+    frame.removeAttribute('role');
+    frame.removeAttribute('aria-label');
+    empty?.removeAttribute('role');
+  }
+  inp?.setAttribute('aria-multiline', search ? 'false' : 'true');
+  if (!search) syncSearchTagHighlights(inp, '');
+  list?.setAttribute('aria-label', search ? 'Page search results' : 'Suggestions');
+}
+
+export const OMNIBOX_SEND_ICON = 'arrow-up' as const;
+export const OMNIBOX_CANCEL_ICON = 'x' as const;
+
+/** Minimal button element shared by `<button>` and `<imp-button>` send controls. */
+export interface SendActionButtonLike extends HTMLElement {
+  disabled: boolean;
+}
+
+/** Syncs the canonical omnibox send icon (`arrow-up`), disabled flag, and `data-ready` state. */
+export function syncSendActionButton(btn: SendActionButtonLike | null, disabled: boolean): void {
+  if (!btn) return;
+  const ic = btn.querySelector('imp-icon') as (HTMLElement & { name?: string }) | null;
+  if (ic && ic.name !== OMNIBOX_SEND_ICON) ic.name = OMNIBOX_SEND_ICON;
+  btn.disabled = disabled;
+  btn.toggleAttribute('data-ready', !disabled);
+}
+
+export function syncOmniboxActionButton(
+  btn: HTMLButtonElement | null,
+  search: boolean,
+  hasValue: boolean,
+  off: boolean,
+): void {
+  if (!btn) return;
+  const wantLabel = search ? (hasValue ? 'Clear search' : 'Close search') : 'Send';
+  if (btn.getAttribute('aria-label') !== wantLabel) btn.setAttribute('aria-label', wantLabel);
+  if (search) {
+    const ic = btn.querySelector('imp-icon') as (HTMLElement & { name?: string }) | null;
+    if (ic && ic.name !== OMNIBOX_CANCEL_ICON) ic.name = OMNIBOX_CANCEL_ICON;
+    if (btn.title !== wantLabel) btn.title = wantLabel;
+    btn.disabled = false;
+    btn.removeAttribute('data-ready');
+  } else {
+    if (btn.hasAttribute('title')) btn.removeAttribute('title');
+    syncSendActionButton(btn, off);
+  }
+}
+
+export function resolveOmniboxEmptyText(
+  pending: number,
+  search: boolean,
+  hasQuery: boolean,
+  custom?: string | null,
+): string {
+  if (pending > 0) return 'Searching…';
+  if (search) return custom?.trim() || (hasQuery ? 'No matches on this page' : 'Nothing to search on this page');
+  return 'No matches — try ?, /, or @';
+}
+
+/** Single entry surfaced by a view-scoped {@link PageSearchSource} inside `<imp-omnibox mode="search">`. */
+export interface PageSearchItem extends OmniboxCandidate {
+  readonly icon?: string;
+  readonly disabled?: boolean;
+  /** Canonical lowercase `#<tag>` bodies (without leading `#`) indexing real + viewer-derived tags. */
+  readonly tags?: readonly string[];
+  readonly onSelect?: () => void | Promise<void>;
+  /** Optional lazy target resolver (e.g. expand/scroll a virtualized row) revealed by the enclosing search host. */
+  readonly resolveTarget?: () => HTMLElement | null | Promise<HTMLElement | null>;
+}
+
+/** Domain-free, view-owned provider contract for page-scoped search (no cross-plugin imports or untyped events). */
+export interface PageSearchSource extends PageSearchFilterHooks {
+  readonly id: string;
+  readonly label?: string;
+  readonly placeholder?: string;
+  readonly emptyText?: string;
+  readonly version?: ReadonlySignal<number | string>;
+  readonly getItems: () => readonly PageSearchItem[];
+}
+
+/** Request from a scoped pane/view trigger to toggle the enclosing host's `<imp-omnibox mode="search">`. */
+export interface PageSearchOpenRequest {
+  readonly scopeRoot: HTMLElement;
+  readonly trigger?: HTMLElement | null;
+  readonly anchor?: HTMLElement | null;
+  readonly actionId?: string;
+}
+
+export type PageSearchHostHandler = (req: PageSearchOpenRequest) => void;
+
+export const PAGE_SEARCH_HOST_ATTR = 'data-imp-page-search' as const;
+const pageSearchSources = new WeakMap<Element, PageSearchSource>();
+const pageSearchHosts = new WeakMap<Element, PageSearchHostHandler>();
+
+/** Registers a {@link PageSearchSource} on a mounted view element until disposed or `signal` aborts. */
+export function registerPageSearch(host: Element, source: PageSearchSource, signal?: AbortSignal): () => void {
+  if (signal?.aborted) return () => {};
+  pageSearchSources.set(host, source);
+  host.setAttribute?.(PAGE_SEARCH_HOST_ATTR, '');
+  const dispose = (): void => {
+    if (pageSearchSources.get(host) !== source) return;
+    pageSearchSources.delete(host);
+    host.removeAttribute?.(PAGE_SEARCH_HOST_ATTR);
+  };
+  signal?.addEventListener('abort', dispose, { once: true });
+  return dispose;
+}
+
+/** Resolves the first non-hidden {@link PageSearchSource} registered on or inside `root`. */
+export function findPageSearch(root: Element | null | undefined): PageSearchSource | null {
+  if (!root) return null;
+  const direct = pageSearchSources.get(root);
+  if (direct) return direct;
+  for (const el of root.querySelectorAll?.(`[${PAGE_SEARCH_HOST_ATTR}]`) ?? []) {
+    const src = pageSearchSources.get(el);
+    if (!src) continue;
+    let hidden = false;
+    for (let cur: Element | null = el; cur && cur !== root; cur = cur.parentElement) {
+      if ((cur as HTMLElement).hidden || cur.hasAttribute('hidden')) { hidden = true; break; }
+    }
+    if (!hidden) return src;
+  }
+  return null;
+}
+
+/** Registers a container handler that toggles `<imp-omnibox mode="search">` for descendant scoped panes. */
+export function registerPageSearchHost(
+  container: Element,
+  handler: PageSearchHostHandler,
+  signal?: AbortSignal,
+): () => void {
+  if (signal?.aborted) return () => {};
+  pageSearchHosts.set(container, handler);
+  const dispose = (): void => {
+    if (pageSearchHosts.get(container) === handler) pageSearchHosts.delete(container);
+  };
+  signal?.addEventListener('abort', dispose, { once: true });
+  return dispose;
+}
+
+function findPageSearchHost(from: Element | null | undefined): PageSearchHostHandler | null {
+  for (let cur: Element | null | undefined = from; cur; cur = cur.parentElement) {
+    const handler = pageSearchHosts.get(cur);
+    if (handler) return handler;
+  }
+  return null;
+}
+
+/** Returns true when `from` sits inside a container with a registered page-search host handler. */
+export function hasPageSearchHost(from: Element | null | undefined): boolean {
+  return findPageSearchHost(from) !== null;
+}
+
+/** Asks the nearest enclosing page-search host to toggle scoped search for `req.scopeRoot`. */
+export function requestPageSearch(req: PageSearchOpenRequest): boolean {
+  const handler = findPageSearchHost(req.scopeRoot) ?? findPageSearchHost(req.trigger);
+  if (!handler) return false;
+  handler(req);
+  return true;
+}
+
+/** Editable text control accepted by a {@link DictationTarget} (`<input>`, `<textarea>`, or omnibox input). */
+export interface DictationInputElement extends HTMLElement {
+  value: string;
+  readonly selectionStart: number | null;
+  readonly selectionEnd: number | null;
+  setSelectionRange(start: number, end: number): void;
+}
+
+/** Domain-free composer surface that an optional dictation provider may enhance (no cross-plugin imports). */
+export interface DictationTarget {
+  readonly root: HTMLElement;
+  readonly insertBefore: HTMLElement;
+  readonly statusContainer?: HTMLElement | null;
+  readonly inputs: readonly DictationInputElement[];
+  /** Set `false` when the host owns `Escape` ordering and invokes `cancelActive()` itself. */
+  readonly handleEscape?: boolean;
+  readonly onActiveChange?: (active: boolean) => void;
+}
+
+/** Binding returned when an observer attaches dictation controls to a {@link DictationTarget}. */
+export interface DictationTargetBinding {
+  cancelActive(): boolean;
+  destroy(): void;
+}
+
+export type DictationTargetObserver = (target: DictationTarget) => DictationTargetBinding | null;
+
+/** Handle returned by {@link registerDictationTarget} to cancel active dictation or unregister. */
+export interface DictationTargetRegistration {
+  cancelActive(): boolean;
+  dispose(): void;
+}
+
+interface DictationRegistry {
+  readonly targets: Set<DictationTarget>;
+  readonly observers: Set<DictationTargetObserver>;
+  readonly bindings: Map<DictationTarget, Map<DictationTargetObserver, DictationTargetBinding>>;
+}
+
+const dictationRegistries = new WeakMap<Document, DictationRegistry>();
+
+function getDictationRegistry(doc: Document): DictationRegistry {
+  let reg = dictationRegistries.get(doc);
+  if (!reg) {
+    reg = { targets: new Set(), observers: new Set(), bindings: new Map() };
+    dictationRegistries.set(doc, reg);
+  }
+  return reg;
+}
+
+function bindDictationTarget(
+  reg: DictationRegistry,
+  target: DictationTarget,
+  obs: DictationTargetObserver,
+): void {
+  if (!reg.targets.has(target) || !reg.observers.has(obs)) return;
+  let byObs = reg.bindings.get(target);
+  if (byObs?.has(obs)) return;
+  const binding = obs(target);
+  if (!binding) return;
+  if (!reg.targets.has(target) || !reg.observers.has(obs)) {
+    binding.destroy();
+    return;
+  }
+  if (!byObs) {
+    byObs = new Map();
+    reg.bindings.set(target, byObs);
+  }
+  byObs.set(obs, binding);
+}
+
+/** Registers a mounted {@link DictationTarget} on `doc` until disposed or `signal` aborts. */
+export function registerDictationTarget(
+  doc: Document,
+  target: DictationTarget,
+  signal?: AbortSignal,
+): DictationTargetRegistration {
+  if (signal?.aborted) return { cancelActive: () => false, dispose: () => {} };
+  const reg = getDictationRegistry(doc);
+  reg.targets.add(target);
+  const dispose = (): void => {
+    if (!reg.targets.delete(target)) return;
+    const byObs = reg.bindings.get(target);
+    if (!byObs) return;
+    reg.bindings.delete(target);
+    for (const b of Array.from(byObs.values())) b.destroy();
+  };
+  signal?.addEventListener('abort', dispose, { once: true });
+  for (const obs of Array.from(reg.observers)) bindDictationTarget(reg, target, obs);
+  return {
+    cancelActive: () => {
+      const byObs = reg.bindings.get(target);
+      if (!byObs) return false;
+      let cancelled = false;
+      for (const b of Array.from(byObs.values())) {
+        if (b.cancelActive()) cancelled = true;
+      }
+      return cancelled;
+    },
+    dispose,
+  };
+}
+
+/** Observes current and future {@link DictationTarget}s on `doc` until disposed or `signal` aborts. */
+export function observeDictationTargets(
+  doc: Document,
+  observer: DictationTargetObserver,
+  signal?: AbortSignal,
+): () => void {
+  if (signal?.aborted) return () => {};
+  const reg = getDictationRegistry(doc);
+  reg.observers.add(observer);
+  const dispose = (): void => {
+    if (!reg.observers.delete(observer)) return;
+    for (const [target, byObs] of Array.from(reg.bindings.entries())) {
+      const b = byObs.get(observer);
+      if (!b) continue;
+      byObs.delete(observer);
+      if (byObs.size === 0) reg.bindings.delete(target);
+      b.destroy();
+    }
+  };
+  signal?.addEventListener('abort', dispose, { once: true });
+  for (const target of Array.from(reg.targets)) bindDictationTarget(reg, target, observer);
+  return dispose;
 }

@@ -6,6 +6,7 @@ import { defineCheckbox } from './checkbox.js';
 import { ImpElement, defineComponent } from './element.js';
 import { defineField } from './field.js';
 import { defineInput } from './input.js';
+import { defineSelect } from './select.js';
 export const IMP_FORM_TAG = 'imp-form';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/, INPUT_FMTS = new Set(['email', 'url', 'password', 'search', 'tel']);
 const humanize = (k) => k.replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase());
@@ -83,11 +84,10 @@ export class ImpForm extends ImpElement {
             const field = doc.createElement('imp-field');
             setAttrs(field, [['label', prop.title ?? humanize(name)], ['hint', prop.description], ['required', req]]);
             if (prop.enum) {
-                const sel = doc.createElement('select');
-                setAttrs(sel, [['name', name], ['data-imp-enum', true], ['required', req], ['disabled', prop.readOnly]]);
-                const addOpt = (v, t) => { const o = doc.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o); };
-                addOpt('', prop.placeholder ?? 'Select…');
-                prop.enum.forEach((opt, i) => addOpt(String(opt), prop.enumLabels?.[i] ?? String(opt)));
+                const sel = doc.createElement('imp-select'), ph = prop.placeholder ?? 'Select…';
+                setAttrs(sel, [['name', name], ['data-imp-enum', true], ['placeholder', ph], ['required', req], ['disabled', prop.readOnly]]);
+                const opts = prop.enum.map((opt, i) => ({ value: String(opt), label: prop.enumLabels?.[i] ?? String(opt) }));
+                sel.options = req || opts.some((o) => o.value === '') ? opts : [{ value: '', label: ph }, ...opts];
                 sel.value = init !== undefined && init !== '' ? String(init) : '';
                 field.appendChild(sel);
                 box.appendChild(field);
@@ -336,7 +336,7 @@ export class ImpForm extends ImpElement {
             if (Object.hasOwn(this.#errors, n)) {
                 const el = l[0];
                 el.focus();
-                return el.inputElement ?? el.controlElement ?? el;
+                return el.inputElement ?? el.controlElement ?? el.triggerElement ?? el;
             }
         return null;
     }
@@ -472,7 +472,7 @@ export class ImpForm extends ImpElement {
         this.addEventListener('focusout', (ev) => {
             if (this.validateOn === 'blur' && !this.disabled && !this.busy && !this.#submitValSeq) {
                 const n = this.#targetName(ev.target);
-                if (n)
+                if (n && n !== this.#targetName(ev.relatedTarget))
                     void this.validate(n).catch(() => { });
             }
         }, { signal });
@@ -527,5 +527,5 @@ export class ImpForm extends ImpElement {
         };
     }
 }
-export const defineForm = () => (defineField(), defineInput(), defineCheckbox(), defineComponent(IMP_FORM_TAG, ImpForm));
+export const defineForm = () => (defineField(), defineInput(), defineCheckbox(), defineSelect(), defineComponent(IMP_FORM_TAG, ImpForm));
 defineForm();

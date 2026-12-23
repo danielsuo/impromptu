@@ -139,8 +139,8 @@ fn codemode_method_specs_constants_and_plugin_toml_parity() {
     .unwrap();
     assert_eq!(
         spec.default_enabled,
-        Some(false),
-        "codemode must be opt-in by default"
+        Some(true),
+        "codemode must be default-enabled for lazy tool discovery"
     );
     assert!(spec.allowed.allows(Capability::Tools));
     assert!(spec.allowed.allows(Capability::ToolsInvoke));
@@ -185,8 +185,11 @@ fn codemode_method_specs_constants_and_plugin_toml_parity() {
         .collect();
     assert_eq!(schema_keys, cfg_keys);
 
-    // Without explicit opt-in, builtin_plugin_spec stays disabled.
-    assert!(builtin_plugin_spec(None).is_none());
+    // Enabled by default (`default_enabled = true`) when binary is discoverable; explicit
+    // `[plugins.codemode] enabled = false` disables it.
+    if impromptu_codemode::find_codemode_bin().is_some() {
+        assert!(builtin_plugin_spec(None).is_some());
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cfg_off = tmp.path().join("off.toml");
     std::fs::write(&cfg_off, "[plugins.codemode]\nenabled = false\n").unwrap();

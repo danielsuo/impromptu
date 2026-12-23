@@ -2,7 +2,7 @@
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import {
   type ChromeRect, type FloatAnchor, type ReservedInsets, type SafeRect, type ShellSlot, type ViewportTier,
-  computeSafeWorkRect, ensureFocusVisible, getActiveModalRoot, isElementInert, isElementVisible, resolveViewportTier,
+  computeSafeWorkRect, ensureFocusVisible, getActiveModalRoot, isEditableElement, isElementInert, isElementVisible, resolveViewportTier,
 } from '../core/focus';
 import { type ReadonlySignal, type Signal, signal } from '../core/reactive';
 
@@ -32,7 +32,7 @@ export class ImpShell extends HTMLElement {
   private _skip: HTMLAnchorElement | null = null; private _probe: HTMLDivElement | null = null;
   private _ac: AbortController | null = null; private _vvAc: AbortController | null = null; private _vvRef: VisualViewport | null = null;
   private _ro: ResizeObserver | null = null; private _mo: MutationObserver | null = null;
-  private _raf: number | null = null; private _drivable: DrivableHandle | null = null;
+  private _raf: number | null = null; private _drivable: DrivableHandle | null = null; private _baseW = 0; private _baseH = 0; private _layKb = false; private _vvOn = false;
 
   get skipLabel(): string { return this.getAttribute('skip-label') || 'Skip to main content'; }
   set skipLabel(v: string) { if (v) this.setAttribute('skip-label', v); else this.removeAttribute('skip-label'); }
@@ -66,15 +66,19 @@ export class ImpShell extends HTMLElement {
     const sr = this.getBoundingClientRect(), rtl = win.getComputedStyle(this).direction === 'rtl';
     const pcs = this._probe ? win.getComputedStyle(this._probe) : null;
     const [saT, saB, saL, saR] = pcs ? [px(pcs.paddingBlockStart), px(pcs.paddingBlockEnd), px(pcs.paddingInlineStart), px(pcs.paddingInlineEnd)] : [0, 0, 0, 0];
-    const safeArea: ReservedInsets = { top: saT, bottom: saB, start: rtl ? saR : saL, end: rtl ? saL : saR };
-
-    const extKb = px(win.getComputedStyle(doc.documentElement).getPropertyValue('--imp-inset-kb'));
-    const vv = win.visualViewport;
-    const vvKb = vv && sr.height > 0 && Math.abs(sr.bottom - win.innerHeight) <= 2 && Math.abs((vv.scale || 1) - 1) < 0.05
-      ? Math.max(0, Math.round(sr.bottom - (vv.offsetTop + vv.height))) : 0;
+    const extKb = px(win.getComputedStyle(doc.documentElement).getPropertyValue('--imp-inset-kb')), thr = this.kbThreshold;
+    const [vw, vh, ae] = [win.innerWidth, win.innerHeight, doc.activeElement], ed = isEditableElement(ae) || ae?.tagName === 'IFRAME';
+    const mob = (vw > 0 && vw <= 768) || Boolean(win.matchMedia?.('(pointer: coarse), (hover: none) and (any-pointer: coarse)').matches);
+    const atBot = sr.height > 0 && Math.abs(sr.bottom - vh) <= 2, vv = win.visualViewport, vvOk = Boolean(vv && atBot && Math.abs((vv.scale || 1) - 1) < 0.05);
+    const rawT = vvOk && Math.abs(sr.top) <= 2 ? Math.max(0, Math.min(vh, Math.round(vv!.offsetTop))) : 0;
+    const rawB = vvOk ? Math.max(0, Math.round(sr.bottom - (vv!.offsetTop + vv!.height))) : 0, vvUse = rawT + rawB > 0 && (rawT + rawB >= thr || extKb > 0 || this._vvOn || (mob && ed));
+    const [vvTop, vvKb] = vvUse ? [rawT, rawB] : [0, 0]; this._vvOn = vvTop + vvKb > 0;
+    if (Math.abs(vw - this._baseW) > 2 || vh > this._baseH || (!ed && !this._layKb)) { this._baseW = vw; this._baseH = vh; this._layKb = false; }
+    this._layKb = Boolean(atBot && mob && this._baseH - vh >= 120 && (ed || this._layKb));
     const setV = (k: string, v: string): void => { if (this.style.getPropertyValue(k) !== v) this.style.setProperty(k, v); };
-    const keyboardPx = Math.max(extKb, vvKb), kbOn = keyboardPx >= this.kbThreshold;
-    setV('--imp-inset-kb', `${keyboardPx}px`); this.toggleAttribute('data-kb-open', kbOn); this._kbOpen.value = kbOn;
+    const rawKb = Math.max(extKb, vvKb), keyboardPx = sr.height > 0 ? Math.min(Math.max(0, Math.round(sr.height) - vvTop), rawKb) : rawKb, kbOn = keyboardPx + vvTop >= thr || this._layKb;
+    const safeArea: ReservedInsets = { top: saT + vvTop, bottom: kbOn ? 0 : Math.max(0, saB - keyboardPx), start: rtl ? saR : saL, end: rtl ? saL : saR };
+    setV('--_shell-vv-top', `${vvTop}px`); setV('--imp-inset-kb', `${keyboardPx}px`); this.toggleAttribute('data-kb-open', kbOn); this._kbOpen.value = kbOn;
 
     let [bT, bB, bS, bE] = [safeArea.top, safeArea.bottom + keyboardPx, safeArea.start, safeArea.end];
     const chrome: ChromeRect[] = [], floats: { el: HTMLElement; anchor: FloatAnchor }[] = [];
@@ -112,7 +116,7 @@ export class ImpShell extends HTMLElement {
     const insets: ReservedInsets = { top: Math.ceil(raw.top), bottom: Math.ceil(raw.bottom), start: Math.ceil(raw.start), end: Math.ceil(raw.end) };
     const next = mkRect(sr.left + (rtl ? insets.end : insets.start), sr.top + insets.top, sr.width - insets.start - insets.end, sr.height - insets.top - insets.bottom);
     for (const k of ['top', 'bottom', 'start', 'end'] as const) setV(`--imp-reserve-${k}`, `${insets[k]}px`);
-    setV('--_shell-main-reserve-bottom', `${Math.max(0, insets.bottom - (chrome.some((c) => c.slot === 'bottombar') ? bB : 0))}px`);
+    setV('--_shell-main-reserve-bottom', `${Math.max(0, insets.bottom - (chrome.some((c) => c.slot === 'bottombar') ? bB : keyboardPx))}px`);
     if (!this.hasAttribute('data-safe-work-rect')) this.setAttribute('data-safe-work-rect', '');
     const tier = resolveViewportTier(sr.width || win.innerWidth);
     if (this.dataset['tier'] !== tier) this.dataset['tier'] = tier; this._tier.value = tier;
@@ -146,7 +150,7 @@ export class ImpShell extends HTMLElement {
     win?.addEventListener('resize', () => this.measure(), { passive: true, signal: ac.signal });
     win?.addEventListener('orientationchange', () => this.measure(), { passive: true, signal: ac.signal });
     if (win) this._bindVv(win);
-    if (typeof ResizeObserver === 'function') { this._ro = new ResizeObserver(() => this.measure()); this._syncRo(); }
+    if (typeof ResizeObserver === 'function') { this._ro = new ResizeObserver(sched); this._syncRo(); }
     if (typeof MutationObserver === 'function') {
       this._mo = new MutationObserver(() => { this._syncSkip(); this._syncRo(); sched(); });
       this._mo.observe(this, { childList: true, attributes: true, attributeFilter: ['dir'] });

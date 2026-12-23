@@ -7,7 +7,7 @@
         var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) -
         2 * var(--imp-space-4) -
         max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) -
-        max(0px, var(--imp-inset-bottom) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
+        max(0px, var(--_dlg-safe-b, var(--imp-inset-bottom)) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
       )
     );
     inline-size: min(45rem, calc(100vi - 2 * var(--imp-space-5)));
@@ -164,6 +164,10 @@
   .imp-wb-fb-toolbar-wrap[hidden],
   .imp-wb-fb-tools[hidden],
   .imp-wb-fb-zoom[hidden],
+  .imp-wb-fb-zoom-popover[hidden],
+  .imp-wb-fb-zoom-toggle[hidden],
+  .imp-wb-fb-zoom-toggle-icon[hidden],
+  .imp-wb-fb-zoom-toggle-label[hidden],
   .imp-wb-fb-stage[hidden],
   .imp-wb-fb-empty[hidden],
   .imp-wb-fb-extras[hidden],
@@ -280,7 +284,9 @@
   .imp-wb-fb-toolbar-wrap {
     flex: 0 0 auto;
     display: flex;
-    flex-direction: column;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
     min-inline-size: var(--imp-space-0);
     border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     background-color: var(--imp-surface-1);
@@ -288,6 +294,7 @@
 
   /* Compact single-line icon toolbar with semantic ink swatches & history controls. */
   .imp-wb-fb-tools {
+    flex: 1 1 auto;
     display: flex;
     align-items: center;
     flex-wrap: nowrap;
@@ -308,6 +315,7 @@
   }
 
   .imp-wb-fb-zoom {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     flex-wrap: nowrap;
@@ -316,16 +324,26 @@
     min-block-size: 2.5rem;
     padding-block: var(--imp-space-1);
     padding-inline: var(--imp-space-2);
-    border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-inline-start: var(--imp-border-width) solid var(--imp-border-subtle);
     background-color: var(--imp-surface-1);
   }
 
-  .imp-wb-fb-zoom-spacer {
-    flex: 1 1 auto;
-    min-inline-size: var(--imp-space-1);
+  .imp-wb-fb-zoom-items {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: var(--imp-space-1);
   }
 
-  .imp-wb-fb-zoom-readout {
+  .imp-wb-fb-zoom-popover {
+    padding: var(--imp-space-1);
+    border-radius: var(--imp-radius-md);
+    overflow: visible;
+    scrollbar-gutter: auto;
+  }
+
+  .imp-wb-fb-zoom-readout,
+  .imp-wb-fb-zoom-toggle {
     flex: 0 0 auto;
     min-inline-size: 3.5rem;
     padding-inline: var(--imp-space-2);
@@ -337,35 +355,27 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .imp-wb-fb-zoom-readout:hover:not([aria-disabled='true']) {
+  .imp-wb-fb-zoom-toggle {
+    min-inline-size: 2.75rem;
+    padding-inline: var(--imp-space-1);
+  }
+
+  .imp-wb-fb-zoom-readout:hover:not([aria-disabled='true']),
+  .imp-wb-fb-zoom-toggle:hover:not([aria-disabled='true']):not([aria-expanded='true']):not([data-active='true']) {
     border-color: var(--imp-border-strong);
     background-color: var(--imp-state-hover);
   }
 
-  .imp-wb-fb-zoom-label {
-    white-space: nowrap;
-    pointer-events: none;
+  .imp-wb-fb-zoom-toggle:is([aria-expanded='true'], [data-active='true']) {
+    background-color: var(--imp-accent-soft);
+    border-color: var(--imp-accent);
+    color: var(--imp-accent-text);
   }
 
-  @media (min-width: 52rem) {
-    .imp-wb-fb-toolbar-wrap {
-      flex-direction: row;
-      align-items: center;
-    }
-
-    .imp-wb-fb-tools {
-      flex: 1 1 auto;
-    }
-
-    .imp-wb-fb-zoom {
-      flex: 0 0 auto;
-      border-block-start: 0;
-      border-inline-start: var(--imp-border-width) solid var(--imp-border-subtle);
-    }
-
-    .imp-wb-fb-zoom-spacer {
-      display: none;
-    }
+  .imp-wb-fb-zoom-label,
+  .imp-wb-fb-zoom-toggle-label {
+    white-space: nowrap;
+    pointer-events: none;
   }
 
   .imp-wb-fb-group {
@@ -401,6 +411,7 @@
 
   .imp-wb-fb-sep {
     flex: 0 0 auto;
+    display: none;
     inline-size: var(--imp-border-width);
     block-size: 1.125rem;
     margin-inline: var(--imp-space-1);
@@ -414,7 +425,7 @@
 
   .imp-wb-fb-swatches {
     flex: 0 0 auto;
-    display: inline-flex;
+    display: none;
     align-items: center;
     gap: var(--imp-space-0h);
     transition: opacity var(--imp-duration-fast) var(--imp-ease-standard);
@@ -472,10 +483,17 @@
     outline-offset: 1px;
   }
 
-  /* Compact ringed color-cycle button (active on narrow mobile viewports <= 34rem). */
+  /* Compact ringed color-cycle button (active below 52rem; full swatches & zoom inline >= 52rem). */
   .imp-wb-fb-color-cycle {
     --_sw: var(--imp-danger);
-    display: none;
+    display: inline-flex;
+  }
+
+  @media (min-width: 52rem) {
+    .imp-wb-fb-sep { display: block; }
+    .imp-wb-fb-swatches { display: inline-flex; }
+    .imp-wb-fb-color-cycle,
+    .imp-wb-fb-zoom-toggle { display: none; }
   }
 
   .imp-wb-fb-color-cycle[data-swatch='warn'] { --_sw: var(--imp-warn); }
@@ -546,6 +564,55 @@
     cursor: grabbing;
   }
 
+  .imp-wb-fb-fallback {
+    position: absolute;
+    inset: var(--_fb-stage-pad, var(--imp-space-2));
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--imp-space-2);
+    min-block-size: var(--imp-space-0);
+    touch-action: auto;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .imp-wb-fb-fallback-img {
+    flex: 1 1 auto;
+    min-block-size: var(--imp-space-0);
+    max-inline-size: 100%;
+    max-block-size: 100%;
+    object-fit: contain;
+    border-radius: var(--imp-radius-xs);
+    box-shadow:
+      0 0 0 var(--imp-border-width) var(--imp-border-subtle),
+      var(--imp-shadow-1);
+  }
+
+  .imp-wb-fb-fallback-bar {
+    flex: 0 0 auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: var(--imp-space-2);
+    max-inline-size: 100%;
+    padding-block: var(--imp-space-2);
+    padding-inline: var(--imp-space-2);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-sm);
+    background-color: var(--imp-surface-1);
+    color: var(--imp-fg-muted);
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-row);
+    text-align: center;
+  }
+
+  .imp-wb-fb-fallback-msg {
+    min-inline-size: var(--imp-space-0);
+  }
+
   .imp-wb-fb-empty {
     padding-block: var(--imp-space-4);
     padding-inline: var(--imp-space-3);
@@ -606,11 +673,12 @@
     outline-offset: 1px;
   }
 
-  /* Grounded full-bleed footer bar: Include UI context on start, Cancel + Send Feedback on end. */
+  /* Grounded full-bleed footer bar: Include UI context (+ live status) on start, [Cancel] [Mic] [Send] on end. */
   .imp-wb-fb-footer {
     order: 2;
     flex: 0 0 auto;
     display: flex;
+    flex-wrap: nowrap;
     align-items: center;
     justify-content: space-between;
     gap: var(--imp-space-3);
@@ -621,6 +689,16 @@
     background-color: color-mix(in oklab, var(--imp-surface-2) 55%, var(--imp-surface-1));
   }
 
+  .imp-wb-fb-footer-start {
+    flex: 1 1 auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: var(--imp-space-3);
+    row-gap: var(--imp-space-0h);
+    min-inline-size: var(--imp-space-0);
+  }
+
   .imp-wb-fb-context {
     flex: 0 1 auto;
     min-inline-size: var(--imp-space-0);
@@ -628,26 +706,56 @@
     color: var(--imp-fg-muted);
   }
 
+  .imp-wb-fb-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--imp-space-1);
+    min-inline-size: var(--imp-space-0);
+    max-inline-size: 100%;
+    font-size: var(--imp-fs-xs);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-wb-fb-meta[hidden] {
+    display: none;
+  }
+
+  /* Fixed, non-shifting trailing cluster matching the omnibox: [Cancel] [Mic?] [Send]. */
   .imp-wb-fb-actions {
     flex: 0 0 auto;
     display: inline-flex;
+    flex-direction: row;
     align-items: center;
-    gap: var(--imp-space-2);
+    flex-wrap: nowrap;
+    gap: var(--imp-space-1);
   }
 
   .imp-wb-fb-actions > imp-button {
-    gap: calc(var(--imp-space-1) + var(--imp-space-0h));
-    padding-inline: calc(var(--imp-space-2) + var(--imp-space-0h));
-    font-weight: var(--imp-fw-semibold);
+    flex: none;
+    gap: var(--imp-space-1);
+    min-inline-size: var(--imp-control-sm);
+    min-block-size: var(--imp-control-sm);
+    padding-block: var(--imp-space-0);
+    padding-inline: var(--imp-space-2);
+    border: 0;
+    border-radius: var(--imp-radius-concentric);
+    box-shadow: none;
+    font-weight: var(--imp-fw-medium);
+  }
+
+  .imp-wb-fb-actions > imp-button:where([variant='ghost']:not([data-ready]):not([loading])) {
+    color: var(--imp-fg-muted);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-fb-actions > imp-button:where([variant='ghost']:not([data-ready]):not([disabled]):not([loading])):hover {
+      color: var(--imp-fg);
+    }
   }
 
   .imp-wb-fb-action-icon {
     flex: 0 0 auto;
     pointer-events: none;
-  }
-
-  .imp-wb-fb-action-label {
-    display: none;
   }
 
   .imp-wb-fb-kbd {
@@ -660,7 +768,7 @@
     border: var(--imp-border-width) solid var(--imp-border);
     border-radius: var(--imp-radius-xs);
     background-color: var(--imp-surface-3);
-    color: currentcolor;
+    color: var(--imp-fg);
     font-family: var(--imp-font-mono);
     font-size: var(--imp-fs-2xs);
     font-weight: var(--imp-fw-medium);
@@ -675,32 +783,21 @@
   .imp-wb-fb-actions > imp-button[variant='primary'] .imp-wb-fb-kbd {
     border-color: color-mix(in oklab, var(--imp-accent-fg) 38%, transparent);
     background-color: color-mix(in oklab, var(--imp-accent) 84%, var(--imp-fg));
+    color: currentcolor;
   }
 
-  .imp-wb-fb-actions > imp-button[variant='outline'] {
-    background-color: var(--imp-surface-1);
-    border-color: var(--imp-border);
-    font-weight: var(--imp-fw-medium);
-  }
-
-  .imp-wb-fb-actions > imp-button[variant='outline']:hover:not([aria-disabled='true']) {
-    border-color: var(--imp-border-strong);
-    background-color: var(--imp-state-hover);
-  }
-
-  /* Compact / coarse-pointer viewports: swap desktop icon+keycap badges for clean touch labels. */
+  /* Compact / coarse-pointer viewports: hide desktop keycaps for uniform >=44px omnibox-style icon buttons. */
   @media (max-width: 34rem), (pointer: coarse) {
-    .imp-wb-fb-actions > imp-button {
-      padding-inline: var(--imp-space-3);
+    .imp-wb-fb-actions > :is(imp-button, button) {
+      inline-size: max(var(--imp-control-sm), var(--imp-touch-min));
+      min-inline-size: max(var(--imp-control-sm), var(--imp-touch-min));
+      block-size: max(var(--imp-control-sm), var(--imp-touch-min));
+      min-block-size: max(var(--imp-control-sm), var(--imp-touch-min));
+      padding: var(--imp-space-0);
     }
 
-    .imp-wb-fb-action-icon,
     .imp-wb-fb-kbd {
       display: none;
-    }
-
-    .imp-wb-fb-action-label {
-      display: inline;
     }
   }
 
@@ -712,7 +809,7 @@
         var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) -
         2 * var(--imp-space-3) -
         max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) -
-        max(0px, var(--imp-inset-bottom) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
+        max(0px, var(--_dlg-safe-b, var(--imp-inset-bottom)) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
       );
       inline-size: calc(100vi - 2 * var(--imp-space-3));
       max-inline-size: calc(100vi - 2 * var(--imp-space-3));
@@ -722,6 +819,10 @@
     imp-dialog[data-widget='workbench.feedback'] .imp-dialog-chrome,
     .imp-wb-fb-footer {
       padding-inline: var(--imp-space-3);
+    }
+
+    .imp-wb-fb-footer {
+      gap: var(--imp-space-2);
     }
 
     .imp-wb-fb-form {
@@ -734,24 +835,38 @@
       gap: var(--imp-space-2);
     }
 
-    .imp-wb-fb-hint,
-    .imp-wb-fb-sep,
-    .imp-wb-fb-swatches {
+    .imp-wb-fb-hint {
       display: none;
     }
 
-    .imp-wb-fb-color-cycle {
-      display: inline-flex;
-    }
-
     .imp-wb-fb-icon-btn {
-      inline-size: 2.375rem;
-      min-inline-size: 2.375rem;
-      min-block-size: 2.375rem;
+      inline-size: 2.25rem;
+      min-inline-size: 2.25rem;
+      min-block-size: 2.25rem;
     }
 
-    .imp-wb-fb-zoom-readout {
-      min-block-size: 2.375rem;
+    .imp-wb-fb-zoom-readout,
+    .imp-wb-fb-zoom-toggle {
+      min-block-size: 2.25rem;
+    }
+
+    .imp-wb-fb-toolbar-wrap .imp-wb-fb-group,
+    .imp-wb-fb-tools,
+    .imp-wb-fb-zoom {
+      gap: var(--imp-space-0h);
+    }
+
+    .imp-wb-fb-tools,
+    .imp-wb-fb-zoom {
+      padding-inline: var(--imp-space-1);
+    }
+
+    .imp-wb-fb-spacer {
+      min-inline-size: var(--imp-space-0);
+    }
+
+    .imp-wb-fb-toolbar-wrap :is(.imp-wb-fb-icon-btn, .imp-wb-fb-zoom-toggle):focus-visible {
+      outline-offset: -2px;
     }
 
     .imp-wb-fb-icon-btn .imp-wb-fb-icon {
@@ -761,7 +876,7 @@
   }
 
   /* Narrow phones (e.g. 375px): override UA dialog max-width (100% - 6px - 2em) and tighten gutter
-     so 7 x 44px annotation controls fit cleanly on one row with zero horizontal overflow. */
+     so all 8 single-row annotation & zoom-popover controls fit with zero horizontal overflow. */
   @media (max-width: 25rem) {
     imp-dialog[data-widget='workbench.feedback'] .imp-dialog-surface,
     imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] .imp-dialog-surface {
@@ -798,6 +913,11 @@
       min-block-size: var(--imp-touch-min);
     }
 
+    .imp-wb-fb-zoom-toggle {
+      min-inline-size: var(--imp-touch-min);
+      min-block-size: var(--imp-touch-min);
+    }
+
     .imp-wb-fb-swatch,
     .imp-wb-fb-chip-remove {
       inline-size: var(--imp-touch-min);
@@ -813,19 +933,17 @@
       padding-inline: var(--imp-space-1);
     }
 
-    .imp-wb-fb-shot-actions,
-    .imp-wb-fb-group {
+    .imp-wb-fb-shot-actions {
       gap: var(--imp-space-0h);
     }
+  }
 
-    .imp-wb-fb-tools,
-    .imp-wb-fb-zoom {
-      gap: var(--imp-space-0h);
-      padding-inline: var(--imp-space-1);
-    }
-
-    .imp-wb-fb-spacer {
-      min-inline-size: var(--imp-space-0h);
+  /* Below 440px (e.g. 375px/390px), compact inline toolbar icon width to 36px (keeping 44px height
+     and full 44x44px zoom trigger + popover controls) so all 8 controls stay on one line. */
+  @media (max-width: 27.5rem) and (any-pointer: coarse) {
+    .imp-wb-fb-toolbar-wrap .imp-wb-fb-icon-btn {
+      inline-size: 2.25rem;
+      min-inline-size: 2.25rem;
     }
   }
 
@@ -837,7 +955,7 @@
         var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) -
         2 * var(--imp-space-2) -
         max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) -
-        max(0px, var(--imp-inset-bottom) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
+        max(0px, var(--_dlg-safe-b, var(--imp-inset-bottom)) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
       );
     }
 
@@ -1013,7 +1131,8 @@
       border-color: CanvasText;
     }
 
-    .imp-wb-fb-icon-btn[aria-pressed='true'] {
+    .imp-wb-fb-icon-btn[aria-pressed='true'],
+    .imp-wb-fb-zoom-toggle:is([aria-expanded='true'], [data-active='true']) {
       border-color: Highlight;
       background-color: Highlight;
       color: HighlightText;
@@ -1022,6 +1141,23 @@
     .imp-wb-fb-swatch[aria-pressed='true'] {
       outline: 2px solid Highlight;
       outline-offset: 1px;
+    }
+
+    .imp-wb-fb-actions > imp-button {
+      border: var(--imp-border-width) solid ButtonBorder;
+    }
+
+    .imp-wb-fb-actions > imp-button[variant='ghost']:not([data-ready]):not([loading]):not([disabled]) {
+      color: ButtonText;
+    }
+
+    .imp-wb-fb-actions > imp-button[variant='primary'] {
+      border-color: Highlight;
+    }
+
+    .imp-wb-fb-actions > imp-button[disabled] {
+      border-color: GrayText;
+      color: GrayText;
     }
 
     .imp-wb-fb-kbd,

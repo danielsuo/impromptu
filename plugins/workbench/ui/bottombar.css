@@ -14,6 +14,10 @@
     overflow: visible;
   }
 
+  #pane-rail[hidden] {
+    display: none;
+  }
+
   #pane-rail::after {
     content: '';
     position: absolute;
@@ -61,7 +65,7 @@
     min-inline-size: 0;
   }
 
-  .imp-wb-bottombar:not([data-slot='bottombar'] *) {
+  .imp-wb-bottombar:not([data-slot='bottombar'] *):not([data-kb-open='true']) {
     padding-block-end: calc(var(--imp-space-1) + var(--imp-inset-bottom));
   }
 
@@ -98,6 +102,19 @@
     inline-size: 1.25rem;
     block-size: 1.25rem;
     pointer-events: none;
+  }
+
+  /* Crisp border separates the calm soft-accent unread count from --imp-surface-1 with 0px box shift. */
+  .imp-wb-nav-badge[data-kind='unread'] {
+    border-color: var(--imp-accent);
+  }
+
+  @media (forced-colors: active) {
+    .imp-wb-nav-badge[data-kind='mention'] {
+      background-color: Highlight;
+      color: HighlightText;
+      border-color: Highlight;
+    }
   }
 
   .imp-wb-nav[data-orientation='vertical'] {
@@ -168,6 +185,31 @@
 
   .imp-wb-nav[data-kb-hidden='true'] {
     display: none;
+  }
+
+  /* Keep simultaneous top-end and bottom-end corner badges separated across text scales and contrast modes. */
+  .imp-wb-icon-wrap[data-dual-badge='true'] > .imp-wb-nav-badge {
+    inset-inline-end: calc(0px - var(--imp-space-3));
+    min-inline-size: calc(var(--imp-fs-2xs) + 2 * var(--imp-border-width) + var(--imp-space-0h));
+    block-size: calc(var(--imp-fs-2xs) + 2 * var(--imp-border-width) + var(--imp-space-0h));
+  }
+
+  .imp-wb-icon-wrap[data-dual-badge='true'] > .imp-wb-nav-badge[data-corner='top-end'] {
+    inset-block-start: auto;
+    inset-block-end: calc(50% + var(--imp-space-0h));
+  }
+
+  .imp-wb-icon-wrap[data-dual-badge='true'] > .imp-wb-nav-badge[data-corner='bottom-end'] {
+    inset-block-start: calc(50% + var(--imp-space-0h));
+    inset-block-end: auto;
+  }
+
+  .imp-wb-nav[data-orientation='horizontal'] .imp-wb-icon-wrap[data-dual-badge='true'] > .imp-wb-nav-badge[data-corner='top-end'] {
+    inset-block-end: calc(50% + var(--imp-space-1));
+  }
+
+  .imp-wb-nav[data-orientation='horizontal'] .imp-wb-icon-wrap[data-dual-badge='true'] > .imp-wb-nav-badge[data-corner='bottom-end'] {
+    inset-block-start: calc(50% + var(--imp-space-1));
   }
 
   @media (any-pointer: coarse), (max-width: 1023.98px) {

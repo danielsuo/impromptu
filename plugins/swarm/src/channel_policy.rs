@@ -334,6 +334,17 @@ impl ChannelPolicy {
             if was_task && is_task && proj.prev_tags == proj.tags && proj.prev_body == proj.body {
                 continue;
             }
+            if was_task
+                && is_task
+                && proj.prev_body == proj.body
+                && proj
+                    .prev_tags
+                    .iter()
+                    .filter(|t| !crate::waiting::is_waiting_tag(t))
+                    .eq(proj.tags.iter().filter(|t| !crate::waiting::is_waiting_tag(t)))
+            {
+                continue;
+            }
             let prev_channels = if was_task {
                 extract_task_channels_lossy(&proj.prev_tags, &proj.prev_body)
             } else {

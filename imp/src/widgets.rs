@@ -6,8 +6,9 @@ use impromptu_core::config::{config_path, is_child_agent_process, resolve_config
 use impromptu_core::child::ChildProcessGroup;
 use impromptu_turn::ContextTurnExt;
 use impromptu_store::{
-    canonical_store_path_str, ensure_store_daemon, is_memory_target, is_remote_store_target,
-    resolve_shared_store_socket_path, resolve_store_db_path, resolve_ui_discovery_path,
+    canonical_store_path_str, ensure_store_daemon_for_target, is_memory_target,
+    is_remote_store_target, resolve_shared_store_socket_path, resolve_store_db_path,
+    resolve_ui_discovery_path,
 };
 use impromptu_swarm::DEFAULT_STALE_AFTER_SECS;
 use serde::Deserialize;
@@ -253,7 +254,9 @@ fn resolve_ui_store_and_socket(
     let sqlite_store = !is_remote_store_target(&store_raw);
     let socket = store_socket.map(Path::to_path_buf).or_else(|| {
         sqlite_store.then(|| resolve_shared_store_socket_path(&resolved_store)).and_then(|sock| {
-            ensure_store_daemon(None, cfg_p, &sock).ok().map(|e| e.socket_path)
+            ensure_store_daemon_for_target(None, cfg_p, &sock, Some(&resolved_store), &[])
+                .ok()
+                .map(|e| e.socket_path)
         })
     });
     Ok((resolved_store, canonical_store, socket))
@@ -329,7 +332,8 @@ async fn spawn_and_wait_ui_peer(
         .map_err(|e| format!("failed to spawn shared {}: {e}", bin.display()))?;
     let spawned_pid = group.id();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Unoptimized debug `imp ui` takes ~4.8s to initialize built-in plugins before binding.
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if let Some(desc) = std::fs::read_to_string(disc_path)
             .ok()

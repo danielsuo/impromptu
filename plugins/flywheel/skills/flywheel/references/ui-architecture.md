@@ -28,14 +28,14 @@ cross-plugin dependencies.
 See [`ui-feature-map.md`](ui-feature-map.md) for the complete module-by-module
 inventory, [`../../../../../ui/SPEC.md`](../../../../../ui/SPEC.md) for the
 normative v2 architecture specification, and
-[`../../../../../docs/VISUAL_STYLE.md`](../../../../../docs/VISUAL_STYLE.md) for
+[`../../../../../specs/visual-style.md`](../../../../../specs/visual-style.md) for
 the canonical **Visual Style, Component Reference & Evaluation Rubric** ("Calm
 Operational Workbench" philosophy, 5-tier OKLCH surfaces, 3-role interactive
 grammar, typography/4px spacing/concentric radii, motion restraint, responsive
 breakpoints, and fixed-point UI audit contract). For harness crates (`core/`,
 `plugins/*`, `imp/`) and Rust/TS code standards, see
 [`../SKILL.md`](../SKILL.md) and
-[`../../../../../docs/CODE_STYLE.md`](../../../../../docs/CODE_STYLE.md).
+[`../../../../../specs/code-style.md`](../../../../../specs/code-style.md).
 
 --------------------------------------------------------------------------------
 
@@ -98,6 +98,47 @@ Layer 5: ui/static/, ui/skills/, ui/src/   PWA icons/manifest, runtime UI skills
 -   **Closure / local component state**: Ephemeral pointer/drag/focus/draft
     state only.
 
+### Path-Encoded Execution Zones (`*_hot.rs` & `*_render.ts`)
+
+Lift runtime-latency constraints directly into filenames (one canonical suffix
+per zone, zero dual aliases) so agents see the boundary before opening a file
+and `verifiers/doctor.sh` (`verifiers/_path_guards.py`) enforces it fail-closed
+(ignoring comments, string literals, and strictly test-only `#[cfg(test)]`
+items; downstream verifiers reuse the same helper):
+
+-   **`*_hot.rs` (latency-critical Rust handlers & projections)** — e.g.
+    `ui/src/api_flywheel_hot.rs`, `ui/src/api_flywheel_health_hot.rs`,
+    `plugins/flywheel/src/triage_hot.rs`. Serve cached/SWR `Arc` snapshots or
+    strictly bounded queries (`limit: Some(...)`). Forbidden: subprocess
+    spawning (`std::process`, `tokio::process`, `Command::new`, `process_wrap`,
+    `impromptu_core::child`, `nix` fork/exec/spawn), blocking `std::fs` /
+    `walkdir` / `ignore::Walk*` / `load_config_json` / path stat probes,
+    blocking `std::net` (except pure IP/socket address types) /
+    `std::os::unix::net` / `reqwest::blocking`, `thread::sleep`/`park*`,
+    `block_in_place`/`block_on`, unbounded `NodeQuery`/`StoreRead::Nodes`/
+    `NodeTagEntries`/`TableQuery`/`Edges { src: None, dst: None }`,
+    from-seq-0 `events_since(0, ...)` / `EventsSince { since_seq: 0, .. }`,
+    event-paging loops, and full-tag scan helpers. Put config reads,
+    pagination, and incremental `EventsSince` backfills in a sibling background
+    indexer (e.g. `ui/src/flywheel_index.rs` + `ui/src/flywheel_snapshot.rs`).
+-   **`*_render.ts` (pure synchronous TS DOM render modules)** — e.g.
+    `plugins/flywheel/ui/flywheel_render.ts`. Accept state and perform
+    dirty-gated, bounded, incrementally keyed DOM patches (`preserveDom`).
+    Forbidden: network I/O (`fetch`, `XMLHttpRequest`, `EventSource`,
+    `WebSocket`, `sendBeacon`, `getDefaultImpClient`,
+    `@imp/core/{client,idb,transports}` imports), storage/channel I/O
+    (`localStorage`, `sessionStorage`, `indexedDB`, `BroadcastChannel`,
+    `document.cookie`, `caches`, `navigator.storage`), raw HTML wipes
+    (`innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`),
+    timers/frame scheduling (`setInterval`, `setTimeout`, `setImmediate`,
+    `requestAnimationFrame`, `requestIdleCallback`), `Worker`/`SharedWorker`,
+    `eval`/`new Function`, and forced synchronous layout reads
+    (`getBoundingClientRect`, `getComputedStyle`, `offset*`, `client*`,
+    `scroll*`, `innerText`), including template `${...}` and bracket access.
+    Keep fetching, SSE throttling, `rAF` coalescing, and routing in the
+    controller entrypoint (`index.ts`). Reuse this split directly when promoting
+    Flywheel into the `Tasks -> Pipeline` tab.
+
 --------------------------------------------------------------------------------
 
 ## 4. Pre-Code Subtraction & Composition Checklist
@@ -155,7 +196,7 @@ post-submit `dev` canary during pre-review work:
     prebuilt capture command), capture and visually inspect once:
     -   **Rendered screenshots** on **mobile + desktop** viewports in the active
         theme(s), audited against §5 and
-        [`../../../../../docs/VISUAL_STYLE.md`](../../../../../docs/VISUAL_STYLE.md).
+        [`../../../../../specs/visual-style.md`](../../../../../specs/visual-style.md).
     -   **A screen-capture video walkthrough** **ONLY** when animation,
         transition, gesture, or streaming UI behavior changed (not on static
         layout, copy, or asset bugfixes), verifying zero FOUC/flicker, zero
@@ -178,7 +219,7 @@ post-submit `dev` canary during pre-review work:
 
 Every UI author, reviewer, and automated screenshot/DOM auditor must judge
 surfaces consistently against
-[`../../../../../docs/VISUAL_STYLE.md`](../../../../../docs/VISUAL_STYLE.md):
+[`../../../../../specs/visual-style.md`](../../../../../specs/visual-style.md):
 
 1.  **Four Evaluation Categories**:
     -   **`layout`**: Zero horizontal overflow (`<= 1px`), `CLS <= 0.02`, zero
@@ -205,5 +246,5 @@ surfaces consistently against
         (`light` / `dark`), and deduplicate by `(category, surface, viewport)`.
     -   Never flag valid `<imp-state-card state="empty">` states, honest em-dash
         fallbacks, or tooltip-backed single-line ellipsis (`title`). Once a
-        surface satisfies `docs/VISUAL_STYLE.md`, repeat audits over unchanged
+        surface satisfies `specs/visual-style.md`, repeat audits over unchanged
         state converge to zero findings.

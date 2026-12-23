@@ -12,7 +12,7 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use impromptu_core::config::{load_config_json, match_role_entry, opt_trimmed};
+use impromptu_core::config::{load_config_json, opt_trimmed};
 use impromptu_core::plugin::{discover_config_and_root_plugins_tolerant, discover_config_root_and_builtin_plugins_tolerant, PluginSpec};
 use impromptu_services::plugin_host::{PluginRunState, PluginRuntimeStatus};
 use impromptu_store::rpc::METHOD_STORE_READ;
@@ -129,23 +129,25 @@ fn build_ui_config_provenance(
         },
     ];
 
-    if let Some(roles_obj) = disk.get("roles").and_then(Value::as_object) {
-        let roles_map: BTreeMap<String, Value> =
-            roles_obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let active_role = disk["store"]["role"].as_str().and_then(|s| opt_trimmed(Some(s)));
-        if let Some(ref role_name) = active_role {
-            if let Some(role_val) = match_role_entry(&roles_map, Some(role_name.as_str())).cloned()
-            {
-                if role_val.is_object() {
-                    layers.push(ConfigLayerInput {
-                        id: format!("role:{role_name}"),
-                        kind: "role".into(),
-                        label: format!("[roles.{role_name}]"),
-                        path: cfg_path.map(|p| p.display().to_string()),
-                        loaded: true,
-                        values: role_val,
-                    });
-                }
+    let active_role = cfg
+        .active_role
+        .as_deref()
+        .and_then(|s| opt_trimmed(Some(s)))
+        .or_else(|| disk["store"]["role"].as_str().and_then(|s| opt_trimmed(Some(s))));
+    if let Some(ref role_name) = active_role {
+        let resolve_path = cfg_path.unwrap_or_else(|| Path::new("config.toml"));
+        if let Some((label, role_val)) =
+            impromptu_swarm::resolve_effective_agent_config(&disk, resolve_path, role_name)?
+        {
+            if role_val.is_object() {
+                layers.push(ConfigLayerInput {
+                    id: format!("role:{role_name}"),
+                    kind: "role".into(),
+                    label: format!("[{label}]"),
+                    path: cfg_path.map(|p| p.display().to_string()),
+                    loaded: true,
+                    values: role_val,
+                });
             }
         }
     }

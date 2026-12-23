@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Self-contained verifier for asset-only plugin `{{NAME}}`.
+# Run from the plugin dir (`./verifiers/verify.sh`) or any working directory.
+# Exits 0 iff manifest/asset tests, optional strict-TS check, and imp check pass.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PLUGIN_NAME="{{NAME}}"
+
+[[ -f "${PLUGIN_DIR}/plugin.toml" ]] || { echo "error: missing plugin.toml" >&2; exit 1; }
+[[ -x "${PLUGIN_DIR}/tests/{{SNAKE}}_test.sh" ]] || {
+  echo "error: missing executable tests/{{SNAKE}}_test.sh" >&2
+  exit 1
+}
+
+# 1. Behavioral manifest & bundled-asset contract tests.
+sh -n "${PLUGIN_DIR}/tests/{{SNAKE}}_test.sh"
+"${PLUGIN_DIR}/tests/{{SNAKE}}_test.sh"
+
+# 2. Optional strict TypeScript widget check (fail closed when REQUIRE_TSC=1).
+if [[ -f "${PLUGIN_DIR}/ui/tsconfig.json" ]]; then
+  TSC_CMD="${TSC_BIN:-$(command -v tsc || true)}"
+  if [[ -n "${TSC_CMD}" ]]; then
+    "${TSC_CMD}" -p "${PLUGIN_DIR}/ui/tsconfig.json" --noEmit
+  elif [[ "${REQUIRE_TSC:-0}" == "1" ]]; then
+    echo "error: REQUIRE_TSC=1 but tsc not found (set TSC_BIN or PATH)" >&2
+    exit 1
+  fi
+fi
+
+# 3. Host manifest & compatibility checks (fail closed when REQUIRE_IMP=1).
+IMP_CMD="${IMP_BIN:-$(command -v imp || true)}"
+if [[ -n "${IMP_CMD}" ]]; then
+  "${IMP_CMD}" plugin check "${PLUGIN_DIR}" --strict
+  "${IMP_CMD}" plugin compat "${PLUGIN_DIR}"
+  if [[ -d "${PLUGIN_DIR}/ui/dist" ]]; then
+    "${IMP_CMD}" ui check "${PLUGIN_DIR}" --strict
+  fi
+elif [[ "${REQUIRE_IMP:-0}" == "1" ]]; then
+  echo "error: REQUIRE_IMP=1 but imp not found (set IMP_BIN or PATH)" >&2
+  exit 1
+fi
+
+echo "ok: ${PLUGIN_NAME} verified"

@@ -1,0 +1,83 @@
+#!/bin/sh
+# Behavioral manifest and bundled-asset contract tests for `{{NAME}}`.
+set -eu
+
+PLUGIN_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+
+python3 - "$PLUGIN_DIR" "{{NAME}}" <<'PY'
+import pathlib, re, sys, tomllib
+
+plugin_dir = pathlib.Path(sys.argv[1])
+expected_name = sys.argv[2]
+manifest_path = plugin_dir / "plugin.toml"
+if not manifest_path.is_file():
+    sys.exit(f"FAIL: missing {manifest_path}")
+
+with manifest_path.open("rb") as fh:
+    data = tomllib.load(fh)
+
+errors: list[str] = []
+if data.get("name") != expected_name:
+    errors.append(f"name {data.get('name')!r} != {expected_name!r}")
+if data.get("rpc_version") != 1:
+    errors.append(f"rpc_version must be 1 (got {data.get('rpc_version')!r})")
+if not isinstance(data.get("version"), str) or not data["version"].strip():
+    errors.append("version must be a non-empty string")
+if not isinstance(data.get("description"), str) or not data["description"].strip():
+    errors.append("description must be a non-empty string")
+if "cmd" in data:
+    errors.append("asset-only plugin.toml must not declare cmd")
+
+caps = data.get("capabilities")
+allow = caps.get("allow", []) if isinstance(caps, dict) else None
+if not isinstance(caps, dict) or not isinstance(allow, list):
+    errors.append("plugin.toml must declare [capabilities] with allow = [...]")
+    allow = []
+elif "*" in [str(x).strip() for x in caps.get("emit_allow", [])]:
+    errors.append('wildcard emit_allow = ["*"] is forbidden')
+
+for rel in data.get("skills", []):
+    if "skills" not in allow:
+        errors.append("skills requires 'skills' in [capabilities].allow")
+    skill_path = (plugin_dir / rel).resolve()
+    if not skill_path.is_relative_to(plugin_dir.resolve()) or not skill_path.is_file():
+        errors.append(f"declared skill missing or escapes plugin dir: {rel!r}")
+        continue
+    lines = skill_path.read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0] != "---" or "---" not in lines[1:]:
+        errors.append(f"{rel}: missing YAML frontmatter")
+    else:
+        fm = lines[1 : lines.index("---", 1)]
+        if not any(re.match(r"^name:\s*\S+", ln) for ln in fm) or not any(
+            re.match(r"^description:\s*\S+", ln) for ln in fm
+        ):
+            errors.append(f"{rel}: frontmatter requires non-empty name and description")
+
+for widget in data.get("widgets", []):
+    if "widgets" not in allow:
+        errors.append("[[widgets]] requires 'widgets' in [capabilities].allow")
+    entry = pathlib.PurePosixPath(str(widget.get("entry", "")))
+    if entry.parent.name != "dist" or entry.suffix not in {".js", ".mjs"}:
+        errors.append(f"widget entry {str(entry)!r} must target <dir>/dist/<name>.js")
+        continue
+    src_ext = ".ts" if entry.suffix == ".js" else ".mts"
+    ts_src = plugin_dir / entry.parent.parent / f"{entry.stem}{src_ext}"
+    if not ts_src.is_file():
+        errors.append(f"missing TypeScript source for widget entry: {ts_src}")
+        continue
+    txt = ts_src.read_text(encoding="utf-8")
+    if "export function mount" not in txt or not re.search(r"\bdestroy\s*\(", txt):
+        errors.append(f"{ts_src.name}: widget must export mount() and define destroy()")
+
+for path in plugin_dir.rglob("*"):
+    if path.is_file() and path.suffix.lower() in {".js", ".mjs", ".cjs", ".jsx"}:
+        if "dist" not in path.relative_to(plugin_dir).parts:
+            errors.append(f"plain JS source outside dist/ is forbidden: {path}")
+
+if errors:
+    for err in errors:
+        print(f"FAIL: {err}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+echo "ok: {{NAME}} asset contract tests passed"

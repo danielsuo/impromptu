@@ -1,0 +1,64 @@
+/* <imp-filter-box> — Expandable filter input with optional toggleable shortcut chips. */
+@layer components {
+  @scope (imp-filter-box) {
+    :scope {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-2);
+      inline-size: 100%;
+      min-inline-size: 0;
+      max-inline-size: 100%;
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+    }
+
+    :scope:not([open]),
+    :scope[hidden],
+    :scope [hidden] {
+      display: none;
+    }
+
+    [data-part='row'] {
+      display: flex;
+      flex: 1 1 16rem;
+      align-items: center;
+      gap: var(--imp-space-1);
+      min-inline-size: 0;
+      max-inline-size: 100%;
+    }
+
+    [data-part='input'] {
+      flex: 1 1 auto;
+      inline-size: 100%;
+      min-inline-size: 0;
+    }
+
+    [data-part='shortcuts'] {
+      display: inline-flex;
+      flex: 0 1 auto;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-1);
+      min-inline-size: 0;
+      max-inline-size: 100%;
+    }
+
+    [data-part='shortcut'] {
+      flex: 0 0 auto;
+    }
+
+    [data-part='shortcut-count'] {
+      color: var(--imp-fg-muted);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    [data-part='shortcut'][selected] [data-part='shortcut-count'] {
+      color: inherit;
+    }
+
+    [data-part='clear-all'] {
+      flex: 0 0 auto;
+    }
+  }
+}

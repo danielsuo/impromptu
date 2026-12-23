@@ -279,6 +279,62 @@ fn install_model_swap_guard(ctx: &mut Context) {
     ctx.funcs.push(swap_guard);
 }
 
+pub(crate) fn build_auto_mode_judge(
+    ctx: &Context,
+    auto_mode: &impromptu_services::policy::AutoModeConfig,
+) -> Option<impromptu_services::policy::AutoModeJudgeFn> {
+    if !auto_mode.enabled {
+        return None;
+    }
+    let handles = impromptu_models::ToollessJudgeHandles::from_context(
+        ctx,
+        auto_mode.judge_model.as_deref(),
+    )?;
+    Some(std::sync::Arc::new(move |req: impromptu_services::policy::AutoModeJudgeInput| {
+        let handles = handles.clone();
+        Box::pin(async move {
+            let msgs = [
+                impromptu_turn::Message {
+                    role: "system".into(),
+                    content: req.system_prompt,
+                    ..Default::default()
+                },
+                impromptu_turn::Message::user(req.user_prompt),
+            ];
+            let started = std::time::Instant::now();
+            let cancel = impromptu_core::CancellationToken::new();
+            let timeout = std::time::Duration::from_millis(req.timeout_ms.max(1));
+            let res = tokio::time::timeout(
+                timeout,
+                handles.complete_toolless(req.judge_model.as_deref(), &msgs, cancel.clone()),
+            )
+            .await;
+            let (resolved_model, provider_opt, reply) = match res {
+                Err(_) => {
+                    cancel.cancel();
+                    return Err(format!("auto_mode judge timed out after {}ms", req.timeout_ms));
+                }
+                Ok(Err(e)) => return Err(e),
+                Ok(Ok(v)) => v,
+            };
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let usage = impromptu_services::policy::usage_from_reply(
+                &resolved_model,
+                provider_opt.as_deref(),
+                &reply,
+                elapsed_ms,
+            );
+            Ok(impromptu_services::policy::AutoModeJudgeOutput { text: reply.text, usage })
+        })
+    }))
+}
+
+pub(crate) fn build_auto_mode_telemetry(
+    store: Option<&impromptu_store::Store>,
+) -> Option<impromptu_services::policy::AutoModeTelemetryFn> {
+    crate::builtins::auto_mode_telemetry_sink(store)
+}
+
 pub(crate) fn wire_tool_access(
     ctx: &mut Context,
     w: &StoreWireResult,
@@ -294,7 +350,7 @@ pub(crate) fn wire_tool_access_with_cfg(
     cfg_override: Option<&Path>,
 ) -> Result<(), String> {
     use impromptu_services::ContextPolicyExt;
-    let cur_policy = ctx.tool_policy();
+    let mut cur_policy = ctx.tool_policy();
     let has_policy_func =
         ctx.funcs.iter().any(|f| f.name == impromptu_services::TOOL_POLICY_NAME);
     let principal = w
@@ -312,6 +368,16 @@ pub(crate) fn wire_tool_access_with_cfg(
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "agent".to_string());
+    if cur_policy.auto_mode.enabled && cur_policy.auto_mode_judge.is_none() {
+        if let Some(judge) = build_auto_mode_judge(ctx, &cur_policy.auto_mode) {
+            cur_policy = cur_policy.with_auto_mode_judge(judge);
+        }
+    }
+    if cur_policy.auto_mode.enabled && cur_policy.auto_mode_telemetry.is_none() {
+        if let Some(tel) = build_auto_mode_telemetry(w.store.as_ref()) {
+            cur_policy = cur_policy.with_auto_mode_telemetry(tel);
+        }
+    }
     let cfg_p = cfg_override
         .map(Path::to_path_buf)
         .or_else(|| impromptu_core::config::config_path(&ctx.trusted()));

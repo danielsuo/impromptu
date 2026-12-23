@@ -19,16 +19,16 @@
 use async_trait::async_trait;
 use impromptu_core::{Context, Event, Plugin};
 use impromptu_store::{
-    format_state_node_id, in_memory_store, Caller, CommitOp, Handle, Node, NodePutReq, Store,
+    format_state_node_id, in_memory_store, Caller, CommitOp, Handle, NodePutReq, Store,
 };
-use impromptu_swarm::edges::{task_review, ReviewVerdict, TaskReviewReq};
+use impromptu_tasks::{review_task_in_store as task_review, ReviewVerdict, TaskReviewReq};
 use impromptu_swarm::{
     actor_get, actor_upsert_host_spawn, agent_list, build_pool_child_spec,
     classify_actor_lifecycle, discover_principal_tape, read_role_pools_snapshot,
     resolve_resume_target, resolve_role_pools, set_role_pool_model, status_of, ActorBridge,
-    ActorBridgeConfig, ActorLifecycle, ActorUpsertReq, AgentStopArgs, CanaryPromotionGate,
-    ChildSpec, DispatchLedger, GateError, PoolBinding, PoolScope, PoolSpawnRequest,
-    PromotionReceipt, RemoteHandle, RemoteTransport, RoleLifecycle, RolePoolConfig,
+    ActorBridgeConfig, ActorLifecycle, ActorUpsertReq, AgentStopArgs, ChildSpec, DispatchLedger,
+    PoolBinding, PoolScope, PoolSpawnRequest, RemoteHandle, RemoteTransport, RoleLifecycle,
+    RolePoolConfig,
     RolePoolConfigError, RoleSlotState, RunOutcome, Spawn, SpawnConfig, SpawnWorkspace, Swarm,
     TaskDispatchConfig, TaskDispatchRecord, TaskDispatcher, WorkspaceMode,
     DEFAULT_MAX_ORPHAN_REVIEW_REWAKES, DEFAULT_ORPHAN_REVIEW_GRACE_MS, EDGE_APPROVES,
@@ -319,25 +319,6 @@ impl RemoteTransport for RecordingRemote {
     }
 }
 
-struct ToggleCanaryGate {
-    hold: std::sync::atomic::AtomicBool,
-}
-
-#[async_trait]
-impl CanaryPromotionGate for ToggleCanaryGate {
-    async fn verify_and_promote(&self, _task: &Node) -> Result<PromotionReceipt, GateError> {
-        if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(GateError::TempFail("holding at approved for inspection".into()));
-        }
-        Ok(PromotionReceipt {
-            canary_passed: true,
-            promoted: true,
-            rolled_back: false,
-            ..Default::default()
-        })
-    }
-}
-
 fn build_proc_supervisor(
     store: Store,
     root: &TempDir,
@@ -468,11 +449,8 @@ workspace_mode = "inherit"
     let (spawn, _bridge, _ctx) =
         build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), true);
     let mut cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
-    cfg.canary_retry_backoff_ms = 1;
-    let gate = Arc::new(ToggleCanaryGate { hold: std::sync::atomic::AtomicBool::new(true) });
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg)
-        .unwrap()
-        .with_canary_gate(Arc::clone(&gate) as Arc<dyn CanaryPromotionGate>);
+    cfg.auto_promote_approved = false;
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
 
     // 1. todo -> R1 worker spawns as `worker-t1` (fresh tape, no `--resume`).
     put_task(&store, "t1", "todo", 1, &["core"], json!({}));
@@ -526,6 +504,7 @@ workspace_mode = "inherit"
             verdict: ReviewVerdict::Changes,
             comment: Some("Please handle empty input".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -593,6 +572,7 @@ workspace_mode = "inherit"
             verdict: ReviewVerdict::Approve,
             comment: Some("LGTM".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -625,10 +605,11 @@ workspace_mode = "inherit"
     assert!(rec.runs[3].resumed);
     assert!(rec.role_slots.values().all(|s| s.retired && !s.active && !s.resumable));
 
-    // 7. Promote `approved -> done` via canary gate; no standing `agent:reviewer` ever existed.
-    gate.hold.store(false, std::sync::atomic::Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    let s6 = dispatcher.run_once().await.unwrap();
+    // 7. Complete `approved -> done` with `auto_promote_approved = true`; no standing
+    //    `agent:reviewer` ever existed.
+    cfg.auto_promote_approved = true;
+    let promote_dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let s6 = promote_dispatcher.run_once().await.unwrap();
     assert_eq!(s6.promoted, vec!["t1"]);
     assert_eq!(task_status(&store, "t1"), "done");
     assert!(actor_get(&store, "reviewer").unwrap().is_none());
@@ -694,6 +675,7 @@ model = "r-model"
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -713,6 +695,7 @@ model = "r-model"
                 verdict: ReviewVerdict::Approve,
                 comment: None,
                 store: None,
+                defect_class: None,
             },
         )
         .unwrap();
@@ -736,6 +719,7 @@ model = "r-model"
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -752,6 +736,7 @@ model = "r-model"
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -782,6 +767,7 @@ model = "r-model"
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     );
     assert_eq!(task_status(&store, "sr"), "in_review");
@@ -1548,6 +1534,7 @@ max_concurrent = 2
             verdict: ReviewVerdict::Approve,
             comment: Some("LGTM".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -1951,6 +1938,205 @@ command = ["/usr/bin/env", "auditor"]
     spawn.handle().shutdown_all().await;
 }
 
+#[tokio::test]
+async fn role_pool_stop_resume_and_delete_gate_dispatch_and_preserve_config() {
+    use impromptu_store::human_caller;
+    use impromptu_swarm::{
+        delete_role_pool, delete_role_pool_in_store, set_role_pool_stopped, RolePoolStopReq,
+    };
+
+    let root = TempDir::new().unwrap();
+    let real_cfg = root.path().join("dotfiles/live_swarm.toml");
+    fs::create_dir_all(real_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &real_cfg,
+        r#"# Keep operator header comment!
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "mock"
+default_worker_role = "worker"
+default_worker_model = "wrk-m"
+
+[agents.reviewer.config]
+model = "rev-m"
+
+[agents.worker.config]
+model = "wrk-m"
+
+[deploy.lead]
+type = "lead"
+principal = "lead"
+lifecycle = "standing"
+
+[deploy.reviewer]
+type = "reviewer"
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 3
+workspace_mode = "none"
+
+[deploy.worker]
+type = "worker"
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 4
+workspace_mode = "none"
+"#,
+    )
+    .unwrap();
+    let link_cfg = root.path().join("live_swarm.toml");
+    std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+
+    let store = open_store_with_swarm(Some(&link_cfg));
+    let (spawn, _bridge, remote, _ctx) =
+        build_mock_supervisor(store.clone(), &root, Some(link_cfg.clone()));
+    let cfg = TaskDispatchConfig::from_config_path(Some(&link_cfg)).unwrap();
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let owner = human_caller();
+
+    // Stop reviewer pool (idempotent, zero TOML mutation, works while worker still dispatches).
+    let before_toml = fs::read_to_string(&real_cfg).unwrap();
+    let s1 = set_role_pool_stopped(
+        &store,
+        &owner,
+        RolePoolStopReq {
+            config_path: Some(&link_cfg),
+            role: "REVIEWER",
+            stopped: true,
+            reason: Some("hold reviews"),
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+    assert!(s1.stopped && !s1.already_in_state);
+    let s2 = set_role_pool_stopped(
+        &store,
+        &owner,
+        RolePoolStopReq {
+            config_path: Some(&link_cfg),
+            role: "reviewer",
+            stopped: true,
+            reason: Some("ignored dup"),
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+    assert!(s2.stopped && s2.already_in_state);
+    assert_eq!(s2.reason.as_deref(), Some("hold reviews"));
+    assert_eq!(fs::read_to_string(&real_cfg).unwrap(), before_toml);
+
+    // Standing and unknown pools fail closed.
+    assert!(matches!(
+        set_role_pool_stopped(
+            &store,
+            &owner,
+            RolePoolStopReq { config_path: Some(&link_cfg), role: "lead", stopped: true, reason: None, now_ms: 1_200 },
+        ),
+        Err(RolePoolConfigError::Standing(_))
+    ));
+    assert!(matches!(
+        delete_role_pool(&link_cfg, &[], "lead"),
+        Err(RolePoolConfigError::Standing(_))
+    ));
+    assert!(matches!(
+        delete_role_pool(&link_cfg, std::slice::from_ref(&real_cfg), "reviewer"),
+        Err(RolePoolConfigError::ReadOnly(_))
+    ));
+
+    let snap_stopped =
+        read_role_pools_snapshot(&store, Some(&link_cfg), &[], Some("lead"), 120, 1_300).unwrap();
+    assert!(snap_stopped.pools["reviewer"].stopped && snap_stopped.pools["reviewer"].paused);
+    assert_eq!(snap_stopped.pools["reviewer"].pause_reason.as_deref(), Some("hold reviews"));
+    assert!(!snap_stopped.pools["worker"].stopped && !snap_stopped.pools["worker"].paused);
+
+    put_task(&store, "t-w1", "todo", 1, &["core"], json!({}));
+    put_task(&store, "t-r1", "in_review", 1, &["ui"], json!({}));
+    let rep1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep1.dispatched.len(), 1, "worker should still dispatch: {rep1:?}");
+    assert_eq!(rep1.role_dispatched.len(), 0, "stopped reviewer must not dispatch: {rep1:?}");
+    let _ = remote.take();
+
+    // Resume reviewer pool (idempotent) -> dispatches queued review on next sweep.
+    let r1 = set_role_pool_stopped(
+        &store,
+        &owner,
+        RolePoolStopReq { config_path: Some(&link_cfg), role: "reviewer", stopped: false, reason: None, now_ms: 2_000 },
+    )
+    .unwrap();
+    assert!(!r1.stopped && !r1.already_in_state);
+    let r2 = set_role_pool_stopped(
+        &store,
+        &owner,
+        RolePoolStopReq { config_path: Some(&link_cfg), role: "reviewer", stopped: false, reason: None, now_ms: 2_100 },
+    )
+    .unwrap();
+    assert!(!r2.stopped && r2.already_in_state);
+    let rep2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep2.role_dispatched.len(), 1, "resumed reviewer should dispatch: {rep2:?}");
+    let _ = remote.take();
+
+    // Delete sole task_claim `worker` while `reviewer` remains: suppresses ghost synthesized default,
+    // preserves symlink, comments, `[agents.worker.config]`, and `[deploy.reviewer]`, and blocks new worker spawns.
+    let del_w = delete_role_pool_in_store(&store, &link_cfg, &[], "worker").unwrap();
+    assert!(del_w.removed_deploy && !del_w.disabled_dispatch && del_w.suppressed_legacy_default);
+    assert!(fs::symlink_metadata(&link_cfg).unwrap().file_type().is_symlink());
+    let after_w = fs::read_to_string(&real_cfg).unwrap();
+    assert!(after_w.contains("# Keep operator header comment!"));
+    assert!(after_w.contains("[agents.worker.config]"));
+    assert!(after_w.contains("[deploy.reviewer]"));
+    assert!(!after_w.contains("[deploy.worker]"));
+    let snap_after_w =
+        read_role_pools_snapshot(&store, Some(&link_cfg), &[], Some("lead"), 120, 3_000).unwrap();
+    assert_eq!(snap_after_w.pools.keys().cloned().collect::<Vec<_>>(), vec!["reviewer"]);
+    assert!(matches!(
+        delete_role_pool_in_store(&store, &link_cfg, &[], "worker"),
+        Err(RolePoolConfigError::UnknownRole(_))
+    ));
+
+    put_task(&store, "t-w2", "todo", 1, &["net"], json!({}));
+    put_task(&store, "t-r2", "in_review", 1, &["docs"], json!({}));
+    let rep3 = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep3.dispatched.len(), 0, "deleted worker must not dispatch: {rep3:?}");
+    assert_eq!(rep3.role_dispatched.len(), 1, "sibling reviewer must keep dispatching: {rep3:?}");
+    let _ = remote.take();
+
+    // Deleting the last remaining pool disables `[swarm.task_dispatch].enabled` and stops live spawns.
+    let del_r = delete_role_pool_in_store(&store, &link_cfg, &[], "reviewer").unwrap();
+    assert!(del_r.removed_deploy && del_r.disabled_dispatch);
+    let snap_after_r =
+        read_role_pools_snapshot(&store, Some(&link_cfg), &[], Some("lead"), 120, 4_000).unwrap();
+    assert!(!snap_after_r.enabled && snap_after_r.pools.is_empty());
+    put_task(&store, "t-r3", "in_review", 1, &["fs"], json!({}));
+    let rep4 = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep4.role_dispatched.len(), 0, "deleted reviewer must not dispatch: {rep4:?}");
+
+    // JSON config deletion removes legacy `swarm.pools.reviewer` without touching `worker` or `roles`.
+    let json_cfg = root.path().join("swarm.json");
+    fs::write(
+        &json_cfg,
+        serde_json::to_string_pretty(&json!({
+            "roles": { "reviewer": { "model": "r" } },
+            "swarm": {
+                "task_dispatch": { "enabled": true, "worker_target_scheme": "mock" },
+                "pools": {
+                    "worker": { "lifecycle": "scoped", "binding": "task_claim", "workspace_mode": "none" },
+                    "reviewer": { "lifecycle": "scoped", "binding": "task_review", "workspace_mode": "none" }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let del_j = delete_role_pool(&json_cfg, &[], "reviewer").unwrap();
+    assert!(del_j.removed_pool && !del_j.disabled_dispatch);
+    let jv: Value = serde_json::from_str(&fs::read_to_string(&json_cfg).unwrap()).unwrap();
+    assert!(jv["swarm"]["pools"].get("reviewer").is_none());
+    assert!(jv["swarm"]["pools"].get("worker").is_some());
+    assert_eq!(jv["roles"]["reviewer"]["model"], "r");
+
+    spawn.handle().shutdown_all().await;
+}
+
 #[test]
 fn backward_compat_rollback_serde_schema_and_inproc_tape_discovery() {
     // 1. Omitting `[swarm.pools]` synthesizes legacy `worker` `TaskClaim` pool.
@@ -2211,6 +2397,7 @@ model = "rev-m"
                 verdict: ReviewVerdict::Changes,
                 comment: Some(format!("fix before r{round}")),
                 store: None,
+                defect_class: None,
             },
         )
         .unwrap();
@@ -2277,6 +2464,7 @@ model = "rev-m"
             verdict: ReviewVerdict::Changes,
             comment: Some("R1 changes".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2329,6 +2517,7 @@ model = "rev-m"
             verdict: ReviewVerdict::Approve,
             comment: Some("R3 LGTM".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2369,6 +2558,7 @@ model = "rev-m"
             verdict: ReviewVerdict::Approve,
             comment: Some("seat 1 ok".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2434,6 +2624,7 @@ model = "rev-m"
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2445,6 +2636,7 @@ model = "rev-m"
             verdict: ReviewVerdict::Changes,
             comment: Some("fix".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2464,6 +2656,7 @@ model = "rev-m"
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2480,6 +2673,7 @@ model = "rev-m"
             verdict: ReviewVerdict::Approve,
             comment: None,
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2578,6 +2772,7 @@ model = "r-m"
             verdict: ReviewVerdict::Changes,
             comment: Some("tweak".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2591,6 +2786,7 @@ model = "r-m"
             verdict: ReviewVerdict::Changes,
             comment: Some("r1 fix".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2675,7 +2871,7 @@ enabled = true
 worker_target_scheme = "proc"
 max_consecutive_failures = 3
 canary_retry_backoff_ms = 60000
-submit_cmd = ["/bin/sh", "-c", "echo '3-way merge conflict in markdown.css' >&2; exit 1"]
+auto_promote_approved = false
 
 [swarm.pools.critic]
 lifecycle = "scoped"
@@ -2708,22 +2904,16 @@ model = "critic-m"
             verdict: ReviewVerdict::Approve,
             comment: Some("R1 LGTM".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
     assert_eq!(task_status(&store, "t23"), "approved");
 
-    // While `critic-t23` is still running, submit fails and reverts `t23` to `in_progress`.
-    let s_sub = dispatcher.run_once().await.unwrap();
-    assert_eq!(s_sub.failed, vec!["t23"], "s_sub={s_sub:?}");
+    // While `critic-t23` is still running, external promoter hits a rebase conflict and
+    // reverts `t23` from `approved` to `in_progress`.
+    set_task_status(&store, "lead", "t23", "in_progress");
     assert_eq!(task_status(&store, "t23"), "in_progress");
-    assert!(
-        store
-            .edge_list_kind(Some("agent:critic-t23"), Some("node:t23"), Some(EDGE_APPROVES))
-            .unwrap()
-            .is_empty(),
-        "submit failure reverting approved -> in_progress must retract stale pool approves edge"
-    );
 
     // Reviewer exits after `t23` is already `in_progress` (non-terminal -> `retired == false`).
     fs::remove_file(&hold).unwrap();
@@ -2756,6 +2946,13 @@ model = "critic-m"
     assert_eq!(s_r2.role_dispatched[0].principal, "critic-t23");
     assert_eq!(s_r2.role_dispatched[0].round, 2);
     assert!(s_r2.role_dispatched[0].resumed);
+    assert!(
+        store
+            .edge_list_kind(Some("agent:critic-t23"), Some("node:t23"), Some(EDGE_APPROVES))
+            .unwrap()
+            .is_empty(),
+        "R2 re-entry after post-approval rebase must retract stale R1 pool approves edge"
+    );
     wait_until_stopped(&spawn, "critic-t23").await;
 
     task_review(
@@ -2766,6 +2963,7 @@ model = "critic-m"
             verdict: ReviewVerdict::Approve,
             comment: Some("R2 LGTM after rebase".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2787,6 +2985,7 @@ model = "critic-m"
             verdict: ReviewVerdict::Approve,
             comment: Some("R1 ok".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2820,6 +3019,7 @@ model = "critic-m"
             verdict: ReviewVerdict::Approve,
             comment: Some("R1 ok".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2882,6 +3082,7 @@ model = "critic-m"
             verdict: ReviewVerdict::Approve,
             comment: Some("seat 1 R1 ok".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2900,6 +3101,7 @@ model = "critic-m"
             verdict: ReviewVerdict::Changes,
             comment: Some("seat 2 wants fix".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2921,6 +3123,7 @@ model = "critic-m"
             verdict: ReviewVerdict::Approve,
             comment: Some("seat 2 R2 ok".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -2933,6 +3136,7 @@ model = "critic-m"
             verdict: ReviewVerdict::Approve,
             comment: Some("seat 1 R2 ok".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -3104,6 +3308,7 @@ model = "critic-m"
                 verdict: ReviewVerdict::Approve,
                 comment: Some("LGTM".into()),
                 store: None,
+                defect_class: None,
             },
         )
         .unwrap();
@@ -3249,6 +3454,7 @@ model = "critic-m"
             verdict: ReviewVerdict::Approve,
             comment: Some("R1 ok".into()),
             store: None,
+            defect_class: None,
         },
     )
     .unwrap();
@@ -3341,5 +3547,456 @@ model = "critic-m"
 
     let _ = fs::remove_file(&hold_live);
     let _ = fs::remove_file(&hold_pair2);
+    spawn.handle().shutdown_all().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn restart_readopts_offline_tagged_worker_and_resumes_sigterm_reviewer_and_tapeless_worker() {
+    use impromptu_swarm::{
+        actor_get, actor_patch_meta, is_live_non_zombie_pid, mark_actor_offline,
+    };
+
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+max_consecutive_failures = 1
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 3
+workspace_mode = "none"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 2
+workspace_mode = "none"
+"#,
+    )
+    .unwrap();
+
+    let store = open_store_with_swarm(Some(&cfg_path));
+    fs::write(log_dir.join("hold-worker-wlive"), "1").unwrap();
+    fs::write(log_dir.join("hold-reviewer-rev1"), "1").unwrap();
+
+    let (spawn1, _b1, _c1) = build_proc_supervisor(
+        store.clone(),
+        &root,
+        fake_imp.clone(),
+        Some(cfg_path.clone()),
+        false,
+    );
+    let cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let disp1 = TaskDispatcher::new(store.clone(), spawn1.handle(), cfg.clone()).unwrap();
+
+    put_task(&store, "wlive", "todo", 1, &[], json!({ "file_scopes": ["src/wlive.rs"] }));
+    put_task(
+        &store,
+        "rev1",
+        "in_review",
+        1,
+        &[],
+        json!({ "pending_cl": "555", "file_scopes": ["src/rev1.rs"] }),
+    );
+    let s1 = disp1.run_once().await.unwrap();
+    assert_eq!(s1.dispatched.len(), 1, "s1={s1:?}");
+    assert_eq!(s1.role_dispatched.len(), 1, "s1={s1:?}");
+
+    let _ = wait_for_tape(root.path(), "worker-wlive").await;
+    let rev_tape = wait_for_tape(root.path(), "reviewer-rev1").await;
+    let l1 = disp1.load_ledger().unwrap();
+    let wlive_pid = l1.tasks["wlive"].role_slots["worker#1"].pid.expect("wlive pid");
+    let rev_pid1 = l1.tasks["rev1"].role_slots["reviewer#1"].pid.expect("rev1 pid");
+
+    // 1. Clean SIGTERM on scoped reviewer resumes with its prior tape and 0 failure penalty.
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(rev_pid1 as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    wait_until_stopped(&spawn1, "reviewer-rev1").await;
+    let s2 = disp1.run_once().await.unwrap();
+    assert!(s2.role_escalated.is_empty() && s2.failed.is_empty(), "s2={s2:?}");
+    assert_eq!(s2.role_dispatched.len(), 1, "expected resumed reviewer: {s2:?}");
+    assert_eq!(s2.role_dispatched[0].principal, "reviewer-rev1");
+    let l2 = disp1.load_ledger().unwrap();
+    assert_eq!(l2.tasks["rev1"].role_slots["reviewer#1"].consecutive_failures, 0);
+    let rev_pid2 = l2.tasks["rev1"].role_slots["reviewer#1"].pid.expect("rev1 pid2");
+    let dl = Instant::now() + Duration::from_secs(10);
+    let rev_logs = loop {
+        let logs = read_invocation_logs(&log_dir, "reviewer-rev1");
+        if logs.len() >= 2 {
+            break logs;
+        }
+        assert!(Instant::now() < dl, "timed out waiting for reviewer round-2 log");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        log_field(&rev_logs[1], "RESUME").as_deref(),
+        Some(rev_tape.to_string_lossy().as_ref()),
+        "resumed reviewer must reuse prior tape: {}",
+        rev_logs[1]
+    );
+
+    // 2. Graceful restart preserves `worker-wlive` even if `TAG_OFFLINE` was stamped during a
+    //    transient heartbeat gap and `meta.trace_id` was overwritten by a turn checkpoint
+    //    (`meta.pool_trace_id` remains intact).
+    spawn1.handle().shutdown_for_restart().await;
+    assert!(is_live_non_zombie_pid(wlive_pid));
+    assert!(is_live_non_zombie_pid(rev_pid2));
+    mark_actor_offline(&store, "worker-wlive");
+    actor_patch_meta(
+        &store,
+        &Caller::new("worker-wlive"),
+        "worker-wlive",
+        [("trace_id".into(), Some(json!("turn-trace-overwritten")))],
+        None,
+    )
+    .unwrap();
+    assert!(
+        actor_get(&store, "worker-wlive")
+            .unwrap()
+            .unwrap()
+            .meta
+            .get("pool_trace_id")
+            .and_then(Value::as_str)
+            .is_some(),
+        "pool_trace_id must be persisted alongside trace_id"
+    );
+
+    let (spawn2, _b2, _c2) = build_proc_supervisor(
+        store.clone(),
+        &root,
+        fake_imp,
+        Some(cfg_path.clone()),
+        false,
+    );
+    let disp2 = TaskDispatcher::new(store.clone(), spawn2.handle(), cfg.clone()).unwrap();
+    let s3 = disp2.run_once().await.unwrap();
+    assert!(s3.dispatched.is_empty(), "live offline-tagged worker must not double-spawn: {s3:?}");
+    assert!(s3.role_dispatched.is_empty(), "live reviewer must not double-spawn: {s3:?}");
+    assert!(s3.failed.is_empty() && s3.role_escalated.is_empty(), "s3={s3:?}");
+
+    // 3. Explicit `tool_stop` on the restarted supervisor terminates re-adopted detached children.
+    for (p, pid) in [("worker-wlive", wlive_pid), ("reviewer-rev1", rev_pid2)] {
+        let res = spawn2
+            .handle()
+            .tool_stop(AgentStopArgs {
+                principal: p.into(),
+                delete: Some(false),
+                reason: Some("operator_stop".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res["status"], json!("stopped"), "p={p} res={res}");
+        assert!(!is_live_non_zombie_pid(pid), "tool_stop must kill adopted {p} (pid {pid})");
+    }
+
+    // 4. Worker exiting with SIGTERM status (143) before creating any tape is re-queued to `todo`
+    //    with `workspace_id`, `pending_cl`, and `steps` intact and 0 failure/circuit penalty.
+    let no_tape_bin = root.path().join("exit143.sh");
+    fs::write(&no_tape_bin, "#!/bin/sh\nexit 143\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&no_tape_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let store_nt = open_store_with_swarm(Some(&cfg_path));
+    let (spawn_nt, _bnt, _cnt) = build_proc_supervisor(
+        store_nt.clone(),
+        &root,
+        no_tape_bin,
+        Some(cfg_path),
+        false,
+    );
+    let disp_nt = TaskDispatcher::new(store_nt.clone(), spawn_nt.handle(), cfg).unwrap();
+    put_task(
+        &store_nt,
+        "notape",
+        "todo",
+        1,
+        &[],
+        json!({
+            "file_scopes": ["src/notape.rs"],
+            "workspace_id": "dev-notape-a1",
+            "pending_cl": "9001",
+            "steps": ["[x] step 1", "[~] step 2"],
+        }),
+    );
+    let nt1 = disp_nt.run_once().await.unwrap();
+    assert_eq!(nt1.dispatched.len(), 1, "nt1={nt1:?}");
+    let first_worker = nt1.dispatched[0].worker_id.clone();
+    wait_until_stopped(&spawn_nt, &first_worker).await;
+    // Phase 1 recovers the interrupted tapeless worker back to `todo` with zero failure penalty,
+    // and Phase 2 re-plans and immediately re-dispatches it in the same sweep.
+    let nt2 = disp_nt.run_once().await.unwrap();
+    assert!(nt2.failed.is_empty() && nt2.circuit_opened.is_empty(), "nt2={nt2:?}");
+    assert_eq!(nt2.dispatched.len(), 1, "expected immediate penalty-free re-dispatch: {nt2:?}");
+    let second_worker = nt2.dispatched[0].worker_id.clone();
+    let nt_ledger = disp_nt.load_ledger().unwrap();
+    assert_eq!(nt_ledger.tasks["notape"].consecutive_failures, 0);
+    assert!(!nt_ledger.tasks["notape"].parked);
+    assert!(
+        nt_ledger.tasks["notape"]
+            .runs
+            .iter()
+            .any(|r| r.principal == first_worker && r.outcome == impromptu_swarm::RunOutcome::Interrupted),
+        "first tapeless exit-143 run must be recorded as Interrupted: {:?}",
+        nt_ledger.tasks["notape"].runs
+    );
+    let nt_node = store_nt.node_get("notape").unwrap().unwrap();
+    assert_eq!(nt_node.body["status"], json!("in_progress"));
+    assert_eq!(nt_node.body["workspace_id"], json!("dev-notape-a1"));
+    assert_eq!(nt_node.body["pending_cl"], json!("9001"));
+    assert_eq!(nt_node.body["steps"], json!(["[x] step 1", "[~] step 2"]));
+
+    // Second consecutive exit 143 without a supervisor restart must still be bounded
+    // (`max_consecutive_failures = 1` trips the per-task circuit breaker immediately).
+    wait_until_stopped(&spawn_nt, &second_worker).await;
+    let nt3 = disp_nt.run_once().await.unwrap();
+    assert_eq!(
+        nt3.circuit_opened,
+        vec!["notape"],
+        "second consecutive exit 143 must fail and open circuit: {nt3:?}"
+    );
+    let nt_ledger_after = disp_nt.load_ledger().unwrap();
+    assert_eq!(nt_ledger_after.tasks["notape"].consecutive_failures, 1);
+    assert!(nt_ledger_after.tasks["notape"].parked);
+    spawn_nt.handle().shutdown_all().await;
+    spawn2.handle().shutdown_all().await;
+}
+
+#[test]
+fn build_pool_child_spec_preserves_session_affinity_across_attempt_retries() {
+    let mut pools = std::collections::BTreeMap::new();
+    pools.insert(
+        "worker".to_string(),
+        RolePoolConfig {
+            lifecycle: RoleLifecycle::Scoped,
+            scope: PoolScope::Task,
+            binding: PoolBinding::TaskClaim,
+            model: Some("pool-worker".into()),
+            ..Default::default()
+        },
+    );
+    let td = TaskDispatchConfig { pools, ..Default::default() };
+    let resolved = resolve_role_pools(&td);
+    let pool = &resolved["worker"];
+    let r1 = PoolSpawnRequest {
+        pool,
+        scope_kind: PoolScope::Task,
+        scope_id: "task-6526",
+        principal: "worker-task-6526-a1",
+        seat: 1,
+        round: 1,
+        attempt: 1,
+        trace_id: "tr-1",
+        session_id: "worker-task-6526",
+        resume_target: None,
+        model: None,
+        prompt: "step 1".into(),
+        cwd: None,
+        workspace: None,
+        reused_workspace_id: None,
+        pending_cl: None,
+        file_scopes: &[],
+        channel: None,
+        extra_tags: &[],
+    };
+    let r2 = PoolSpawnRequest {
+        pool,
+        scope_kind: PoolScope::Task,
+        scope_id: "task-6526",
+        principal: "worker-task-6526-a2",
+        seat: 1,
+        round: 1,
+        attempt: 2,
+        trace_id: "tr-1",
+        session_id: "worker-task-6526",
+        resume_target: None,
+        model: None,
+        prompt: "step 2".into(),
+        cwd: None,
+        workspace: None,
+        reused_workspace_id: None,
+        pending_cl: None,
+        file_scopes: &[],
+        channel: None,
+        extra_tags: &[],
+    };
+    let c1 = build_pool_child_spec(r1).unwrap();
+    let c2 = build_pool_child_spec(r2).unwrap();
+    assert_eq!(c1.env.get("IMP_SESSION_ID").map(String::as_str), Some("worker-task-6526"));
+    assert_eq!(c2.env.get("IMP_SESSION_ID").map(String::as_str), Some("worker-task-6526"));
+    assert_eq!(c1.principal, "worker-task-6526-a1");
+    assert_eq!(c2.principal, "worker-task-6526-a2");
+}
+
+#[tokio::test]
+async fn role_pool_emits_symmetric_completed_and_failed_across_scoped_and_oneshot_exits() {
+    use impromptu_swarm::{EVENT_ROLE_COMPLETED, EVENT_ROLE_DISPATCHED, EVENT_ROLE_FAILED};
+
+    let root = TempDir::new().unwrap();
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[plugins.review_gate]
+enabled = true
+mode = "pool"
+default_required_approvals = 1
+
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "mock"
+auto_promote_approved = false
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+workspace_mode = "none"
+max_concurrent = 4
+max_consecutive_failures = 2
+model = "w-model"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 4
+max_consecutive_failures = 2
+model = "r-model"
+
+[swarm.pools.prover]
+lifecycle = "oneshot"
+scope = "task"
+binding = "role"
+on_status = "in_review"
+max_concurrent = 2
+max_consecutive_failures = 1
+model = "p-model"
+"#,
+    )
+    .unwrap();
+
+    let store = open_store_with_swarm(Some(&cfg_path));
+    let (spawn, _bridge, _remote, _ctx) =
+        build_mock_supervisor(store.clone(), &root, Some(cfg_path.clone()));
+    let mut cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    cfg.dev_workspace = None;
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // 1. Clean scoped reviewer + oneshot prover on `t-ok` -> `role_pool.dispatched` + `role_pool.completed`
+    //    for BOTH scoped AND oneshot slots!
+    put_task(&store, "t-ok", "in_review", 1, &["ui", "pool:prover"], json!({ "pending_cl": "9001" }));
+    let r1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r1.role_dispatched.len(), 2, "r1={r1:?}");
+    let rev_ok = r1.role_dispatched.iter().find(|d| d.role == "reviewer").unwrap().principal.clone();
+    let prov_ok = r1.role_dispatched.iter().find(|d| d.role == "prover").unwrap().principal.clone();
+    task_review(
+        &store,
+        &Caller::new(&rev_ok),
+        TaskReviewReq {
+            task_id: "t-ok".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("LGTM".into()),
+            store: None,
+            defect_class: None,
+        },
+    )
+    .unwrap();
+    stop_mock(&spawn, &rev_ok).await;
+    stop_mock(&spawn, &prov_ok).await;
+    dispatcher.run_once().await.unwrap();
+
+    // 2. Verdict-less scoped reviewer crash on `t-fail` -> emits symmetric `role_pool.failed`!
+    put_task(&store, "t-fail", "in_review", 1, &["eval", "pool:prover"], json!({ "pending_cl": "9002" }));
+    let r2 = dispatcher.run_once().await.unwrap();
+    let rev_fail =
+        r2.role_dispatched.iter().find(|d| d.role == "reviewer").unwrap().principal.clone();
+    let prov_fail =
+        r2.role_dispatched.iter().find(|d| d.role == "prover").unwrap().principal.clone();
+    stop_mock(&spawn, &rev_fail).await;
+    stop_mock(&spawn, &prov_fail).await;
+    // Sweep observes dead `rev_fail` without a review verdict (fails + spawns retry `-a2`), and
+    // oneshot `prov_fail` completes cleanly; then close retry `-a2` via cancellation so total
+    // `dispatched == completed + failed` holds with 0 active slots remaining!
+    let r2b = dispatcher.run_once().await.unwrap();
+    assert_eq!(r2b.role_dispatched.len(), 1, "expected 1 reviewer retry, got {r2b:?}");
+    let rev_retry = r2b.role_dispatched[0].principal.clone();
+    set_task_status(&store, "lead", "t-fail", "cancelled");
+    stop_mock(&spawn, &rev_retry).await;
+    dispatcher.run_once().await.unwrap();
+
+    // 3. `task_claim` worker slot (`todo -> in_progress -> in_review`) -> emits symmetric
+    //    `role_pool.dispatched` + `role_pool.completed` (and no duplicate on subsequent sweep).
+    put_task(&store, "t-work", "todo", 1, &["core"], json!({ "required_approvals": 0 }));
+    let r3 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r3.dispatched.len(), 1, "r3={r3:?}");
+    let w_done = r3.dispatched[0].worker_id.clone();
+    set_task_status(&store, "lead", "t-work", "done");
+    stop_mock(&spawn, &w_done).await;
+    dispatcher.run_once().await.unwrap();
+    // Extra idle sweep must NOT double-emit any terminal event.
+    dispatcher.run_once().await.unwrap();
+
+    let evs = store.events_since(0, None).unwrap();
+    let dispatched: Vec<_> = evs.iter().filter(|e| e.kind == EVENT_ROLE_DISPATCHED).collect();
+    let completed: Vec<_> = evs.iter().filter(|e| e.kind == EVENT_ROLE_COMPLETED).collect();
+    let failed: Vec<_> = evs.iter().filter(|e| e.kind == EVENT_ROLE_FAILED).collect();
+
+    // 6 total slots dispatched: (rev_ok, prov_ok, rev_fail, prov_fail, rev_retry, w_stop).
+    // 5 completed (completed/cancelled/interrupted) + 1 failed (rev_fail) == 6!
+    assert_eq!(dispatched.len(), 6, "dispatched={dispatched:?}");
+    assert_eq!(failed.len(), 1, "failed={failed:?}");
+    assert_eq!(completed.len(), 5, "completed={completed:?}");
+    assert_eq!(dispatched.len(), completed.len() + failed.len());
+
+    fn find_terminal<'a>(
+        list: &[&'a impromptu_store::StoreEvent],
+        principal: &str,
+    ) -> &'a impromptu_store::StoreEvent {
+        list.iter()
+            .copied()
+            .find(|e| e.payload["principal"].as_str() == Some(principal))
+            .unwrap_or_else(|| panic!("missing terminal event for {principal} in {list:?}"))
+    }
+
+    let ok_ev = find_terminal(&completed, &rev_ok);
+    assert_eq!(ok_ev.target, "node:t-ok");
+    assert_eq!(ok_ev.payload["role"], "reviewer");
+    assert_eq!(ok_ev.payload["lifecycle"], "scoped");
+    assert_eq!(ok_ev.payload["scope_kind"], "task");
+    assert_eq!(ok_ev.payload["scope_id"], "t-ok");
+    assert_eq!(ok_ev.payload["attempt"], 1);
+    assert_eq!(ok_ev.payload["outcome"], "approved");
+    assert!(ok_ev.payload["trace_id"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let prov_ev = find_terminal(&completed, &prov_ok);
+    assert_eq!(prov_ev.target, "node:t-ok");
+    assert_eq!(prov_ev.payload["role"], "prover");
+    assert_eq!(prov_ev.payload["lifecycle"], "oneshot");
+    assert_eq!(prov_ev.payload["outcome"], "completed");
+
+    let cancel_ev = find_terminal(&completed, &rev_retry);
+    assert_eq!(cancel_ev.target, "node:t-fail");
+    assert_eq!(cancel_ev.payload["outcome"], "retired");
+
+    let work_ev = find_terminal(&completed, &w_done);
+    assert_eq!(work_ev.target, "node:t-work");
+    assert_eq!(work_ev.payload["role"], "worker");
+    assert_eq!(work_ev.payload["outcome"], "handed_off");
+
+    let fail_ev = find_terminal(&failed, &rev_fail);
+    assert_eq!(fail_ev.target, "node:t-fail");
+    assert_eq!(fail_ev.payload["role"], "reviewer");
+    assert_eq!(fail_ev.payload["outcome"], "failed");
+    assert!(fail_ev.payload["reason"].as_str().is_some_and(|s| s.contains("verdict")));
+
     spawn.handle().shutdown_all().await;
 }

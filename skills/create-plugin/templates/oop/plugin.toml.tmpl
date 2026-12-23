@@ -1,0 +1,30 @@
+name = "{{NAME}}"
+version = "0.1.0"
+rpc_version = 1
+description = "{{DESCRIPTION_TOML}}"
+cmd = {{CMD_TOML}}
+handshake = true
+handshake_timeout_ms = 5000
+{{SKILLS_LINE}}
+[capabilities]
+allow = {{CAPABILITIES_TOML}}
+allow_in_subagent = false
+
+[[callbacks]]
+pattern = "app.start"
+mode = "observe"
+state = "none"
+
+[[tools]]
+name = "{{TOOL_NAME}}"
+description = "{{TOOL_DESCRIPTION_TOML}}"
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.name]
+type = "string"
+description = "Name to greet."
+{{WIDGET_BLOCK}}

@@ -640,3 +640,73 @@ type = "object"
 
     ui_new.end().await;
 }
+
+#[tokio::test]
+async fn inspector_config_provenance_resolves_canonical_and_nested_agents() {
+    let env_dir = tempfile::tempdir().expect("tempdir");
+    let cos_bundle = env_dir.path().join("bundles/cos");
+    let nested_bundle = cos_bundle.join("agents/workflow-auditor");
+    std::fs::create_dir_all(&nested_bundle).unwrap();
+    std::fs::write(cos_bundle.join("config.toml"), "model = \"cos-bundle-model\"\n").unwrap();
+    std::fs::write(nested_bundle.join("config.toml"), "model = \"auditor-nested-model\"\n")
+        .unwrap();
+    let cfg_path = env_dir.path().join("config.toml");
+
+    for (role, expected_model, expected_label) in [
+        ("cos", "cos-bundle-model", "[agents.cos.config]"),
+        (
+            "cos/workflow-auditor",
+            "auditor-nested-model",
+            "[agents.cos/workflow-auditor.config]",
+        ),
+        ("cos/inline-sub", "inline-sub-model", "[agents.cos/inline-sub.config]"),
+        ("reviewer", "legacy-reviewer-model", "[roles.reviewer]"),
+    ] {
+        let cfg_p = cfg_path.clone();
+        let (ui, _db, _store) = Box::pin(Ui::start_seeded(
+            "inspector_agents.db",
+            |_, _| {},
+            move |mut cfg| {
+                std::fs::write(
+                    &cfg_p,
+                    format!(
+                        r#"
+model = "base-model"
+
+[store]
+path = "{db}"
+role = "{role}"
+
+[agents.cos]
+bundle = "bundles/cos"
+
+[agents."cos/inline-sub".config]
+model = "inline-sub-model"
+
+[roles.reviewer]
+model = "legacy-reviewer-model"
+"#,
+                        db = cfg.store_path.display(),
+                    ),
+                )
+                .unwrap();
+                cfg.config_path = Some(cfg_p);
+                cfg.hot_reload = false;
+                cfg
+            },
+        ))
+        .await;
+        let snap = ui.req("GET", "/api/inspect", None, 200).await;
+        let entries = snap["config"]["entries"].as_array().expect("config entries");
+        let model_entry = entries.iter().find(|e| e["key"] == "model").expect("model entry");
+        assert_eq!(model_entry["value"], json!(expected_model), "role={role}");
+        assert_eq!(model_entry["source_kind"], json!("role"), "role={role}");
+        let layers = snap["config"]["layers"].as_array().expect("config layers");
+        let role_layer = layers
+            .iter()
+            .find(|l| l["id"] == format!("role:{role}"))
+            .expect("role layer");
+        assert_eq!(role_layer["label"], json!(expected_label), "role={role}");
+        ui.end().await;
+    }
+}

@@ -8,8 +8,16 @@
 use crate::actors::{
     agent_list, classify_actor_lifecycle, is_task_dispatch_worker_id, Actor, ActorLifecycle,
 };
+use crate::agent_bundle::BundleResolveOptions;
+use crate::agent_types::{
+    resolve_agent_and_swarm_models, AgentCatalog, AgentEntryOrigin, AgentRuntime, ExecProtocol,
+};
+pub use crate::agent_types::{PoolBinding, PoolScope, RoleLifecycle, WorkspaceMode};
 use crate::edges::TAG_PREFIX_WL_MODEL;
 use crate::process::{ENV_STORE_ADMIN_TOKEN, ENV_STORE_AUTH_TOKEN};
+use crate::spare_quota::{
+    load_quota_scale_state, QuotaAdmissionClass, QuotaScalePhase, QuotaScaleQuery,
+};
 use crate::spawn::{
     ChildSpec, InprocForkMode, InprocOptions, SpawnWorkspace, INPROC_SCHEME, PROC_SCHEME,
     STDIO_SCHEME,
@@ -20,12 +28,12 @@ use crate::task_dispatch::{
 };
 use impromptu_core::config::{
     is_bundle_default_config_path, load_config_json, match_role_iter, parse_toml_str,
-    resolve_role_and_swarm_models, resolve_symlink_target, save_config_json, write_file_atomic,
+    resolve_symlink_target, save_config_json, write_file_atomic,
 };
 use impromptu_core::lock_or_recover;
 use impromptu_store::{
-    format_state_node_id, opt_trimmed_str, watcher::truncate_preview_chars, Caller, Node,
-    NodeQuery, Store,
+    format_state_node_id, human_caller, opt_trimmed_str, watcher::truncate_preview_chars, Caller,
+    CommitOp, Node, NodePutReq, NodeQuery, Store,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,6 +56,13 @@ pub const EVENT_ROLE_DISPATCHED: &str = "role_pool.dispatched";
 pub const EVENT_ROLE_COMPLETED: &str = "role_pool.completed";
 pub const EVENT_ROLE_FAILED: &str = "role_pool.failed";
 pub const EVENT_ROLE_ESCALATED: &str = "role_pool.escalated";
+pub const EVENT_ROLE_POOL_STOPPED: &str = "role_pool.stopped";
+pub const EVENT_ROLE_POOL_RESUMED: &str = "role_pool.resumed";
+/// Canonical `state:human:owner:*` node storing rollback-safe per-pool operator stop latches and
+/// deleted-synthesized-default pool suppressions (mirrors `STATE_TASK_DISPATCH_PAUSE`, writable
+/// over Store RPC by `human_caller()` after admin gating, and avoids new TOML keys).
+pub const STATE_ROLE_POOL_STOPPED_NODE_ID: &str = "state:human:owner:swarm.pool.stopped";
+const ROLE_POOL_CONTROL_CAS_RETRIES: usize = 4;
 
 static NEXT_TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 static ROLE_POOL_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -66,92 +81,6 @@ fn is_zero_u64(v: &u64) -> bool {
 
 fn is_false(v: &bool) -> bool {
     !*v
-}
-
-/// Lifecycle policy for a configured `[swarm.pools.<role>]` entry.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RoleLifecycle {
-    /// Long-lived standing actor (optional `max_forks` burst concurrency wired separately).
-    Standing,
-    /// Ephemeral instance scoped to a task/thread; resumes the same tape via `--resume` across
-    /// clean repeated rounds within the scope and retires once the scope reaches a terminal state.
-    #[default]
-    Scoped,
-    /// Ephemeral fresh process per wake/invocation; retires immediately on exit.
-    Oneshot,
-}
-
-impl RoleLifecycle {
-    pub fn is_ephemeral(self) -> bool {
-        !matches!(self, Self::Standing)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Standing => "standing",
-            Self::Scoped => "scoped",
-            Self::Oneshot => "oneshot",
-        }
-    }
-}
-
-/// Scope entity that bounds a [`RoleLifecycle::Scoped`] or [`RoleLifecycle::Oneshot`] instance.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PoolScope {
-    #[default]
-    Task,
-    Thread,
-}
-
-impl PoolScope {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Task => "task",
-            Self::Thread => "thread",
-        }
-    }
-}
-
-/// Dispatch trigger binding for a pooled role.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PoolBinding {
-    /// Claims `status:todo` (and review-returned / `needs_redispatch` `status:in_progress`) tasks,
-    /// acquires file-scope locks, and transitions the task to `status:in_progress`.
-    TaskClaim,
-    /// Dispatches on `status:in_review` tasks (supporting multi-seat `required_approvals > 1`,
-    /// preserving explicit live standing reviewer pins, and requiring a verdict edge on exit).
-    TaskReview,
-    /// Generic routing via `role:<name>` tag, `body.role` / `body.roles`, or `role:<name>` events,
-    /// optionally gated on `on_status`.
-    #[default]
-    Role,
-}
-
-impl PoolBinding {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::TaskClaim => "task_claim",
-            Self::TaskReview => "task_review",
-            Self::Role => "role",
-        }
-    }
-}
-
-/// Workspace provisioning mode for spawned pool instances.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkspaceMode {
-    /// Use the supervisor's default `cwd` without provisioning or inheriting a workspace.
-    #[default]
-    None,
-    /// Provision an isolated workspace from [`RolePoolConfig::workspace`] (reusing the task's
-    /// existing workspace path on subsequent rounds/retries when it still exists).
-    Isolated,
-    /// Inherit the task's `workspace_path` as `cwd` when present and allowed by parent jail rules.
-    Inherit,
 }
 
 /// Compact lifecycle outcome recorded on [`RoleRunReceipt`] and [`RoleSlotState`].
@@ -179,6 +108,20 @@ impl RunOutcome {
             Self::Failed => "failed",
             Self::Interrupted => "interrupted",
             Self::Retired => "retired",
+        }
+    }
+
+    /// Canonical terminal `role_pool.*` Store event kind for a finished slot invocation, or
+    /// `None` while still [`Self::Running`].
+    pub fn terminal_event_kind(self) -> Option<&'static str> {
+        match self {
+            Self::Running => None,
+            Self::Completed
+            | Self::HandedOff
+            | Self::Approved
+            | Self::ChangesRequested
+            | Self::Retired => Some(EVENT_ROLE_COMPLETED),
+            Self::Failed | Self::Interrupted => Some(EVENT_ROLE_FAILED),
         }
     }
 }
@@ -262,6 +205,13 @@ pub struct RolePoolConfig {
     /// Inherited `[roles.<role>].config` (never serialized into `[swarm.pools.<role>]`).
     #[serde(skip)]
     pub role_config: Option<PathBuf>,
+    /// Canonical `AgentTypeId` when parsed from `[deploy.<name>]` (allows multiple deployments of
+    /// one agent type, e.g. `worker-local` and `worker-remote`, to launch `--role worker`).
+    #[serde(skip)]
+    pub agent_type: Option<String>,
+    /// Full `[deploy.<name>].target` URI when it includes a host/authority (e.g. `ssh://host-a`).
+    #[serde(skip)]
+    pub target_uri: Option<String>,
 }
 
 fn is_default_scope(s: &PoolScope) -> bool {
@@ -293,7 +243,11 @@ pub fn normalize_pool_role(raw: &str) -> Result<String, String> {
 
 impl RolePoolConfig {
     pub fn validate(&self, role: &str) -> Result<(), String> {
-        let _ = normalize_pool_role(role)?;
+        if self.agent_type.is_some() {
+            let _ = crate::agent_types::validate_deploy_name(role)?;
+        } else {
+            let _ = normalize_pool_role(role)?;
+        }
         if self.max_concurrent == Some(0) {
             return Err(format!("swarm.pools.{role}.max_concurrent must be >= 1"));
         }
@@ -359,6 +313,24 @@ impl RolePoolConfig {
                 self.binding.as_str()
             ));
         }
+        if self.binding == PoolBinding::GoalShepherd && self.scope != PoolScope::Goal {
+            return Err(format!(
+                "swarm.pools.{role}: binding '{}' requires scope = 'goal'",
+                self.binding.as_str()
+            ));
+        }
+        if self.binding == PoolBinding::GoalShepherd && self.lifecycle != RoleLifecycle::Scoped {
+            return Err(format!(
+                "swarm.pools.{role}: binding '{}' requires lifecycle = 'scoped'",
+                self.binding.as_str()
+            ));
+        }
+        if self.scope == PoolScope::Goal && self.binding != PoolBinding::GoalShepherd {
+            return Err(format!(
+                "swarm.pools.{role}: scope 'goal' requires binding = 'goal_shepherd' (got '{}')",
+                self.binding.as_str()
+            ));
+        }
         let mut seen_tags = HashSet::new();
         for (raw_tag, raw_model) in &self.model_by_tag {
             let tag = raw_tag.trim().to_ascii_lowercase();
@@ -390,6 +362,10 @@ impl RolePoolConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedRolePool {
     pub role: String,
+    /// Canonical `AgentTypeId` when backed by `[deploy.<name>]` (`None` for legacy pools).
+    pub agent_type: Option<String>,
+    /// Explicit `[deploy.<name>].target` URI when it specifies a host/authority.
+    pub target_uri: Option<String>,
     pub lifecycle: RoleLifecycle,
     pub scope: PoolScope,
     pub binding: PoolBinding,
@@ -448,11 +424,7 @@ impl ResolvedRolePool {
     /// `body.role_models[<role>]` > (for `TaskClaim`: `wl:model:<id>` > `body.model`) >
     /// `pool.model_by_tag` > `[roles.<role>].model` > `[swarm.pools.<role>].model` >
     /// `[swarm].model` > `[models].default`.
-    pub fn resolve_model_for_node(
-        &self,
-        node: &Node,
-        cfg: &TaskDispatchConfig,
-    ) -> Option<String> {
+    pub fn resolve_model_for_node(&self, node: &Node, cfg: &TaskDispatchConfig) -> Option<String> {
         if let Some(rm) = node.body.get("role_models").and_then(Value::as_object) {
             if let Some(v) = match_role_iter(rm.iter(), Some(&self.role))
                 .and_then(Value::as_str)
@@ -581,13 +553,36 @@ pub(crate) struct RoleTemplateDefaults {
     pub(crate) config: Option<PathBuf>,
 }
 
-/// Loads inheritable `skills`, `stack`, and `config` template fields from `[roles.<role>]`
-/// (case-insensitive via `match_role_iter`).
+/// Loads inheritable `skills`, `stack`, and `config` template fields from `[agents.<id>]` or
+/// legacy `[roles.<role>]` (case-insensitive via `match_role_iter`).
 pub(crate) fn parse_role_template_from_root(
     root: &Value,
     cp: &Path,
     raw_role: &str,
 ) -> Result<RoleTemplateDefaults, String> {
+    if root.get("agents").is_some_and(|v| !v.is_null()) {
+        let catalog = AgentCatalog::from_config_root(root, cp)?;
+        let Some(entry) = catalog.lookup_role(Some(raw_role)) else {
+            return Ok(RoleTemplateDefaults::default());
+        };
+        if entry.origin == AgentEntryOrigin::LegacyPool {
+            return Ok(RoleTemplateDefaults::default());
+        }
+        if entry.origin != AgentEntryOrigin::LegacyRole {
+            if entry.config.runtime.as_imp().is_none() {
+                return Ok(RoleTemplateDefaults::default());
+            }
+            let resolved = catalog.resolve_agent(&entry.id, &BundleResolveOptions::default())?;
+            let skills = parse_role_skills(
+                resolved.config.get("skills"),
+                &format!("agents.{}.config.skills", entry.id),
+                cp,
+            )?;
+            let stack =
+                resolved.runtime.as_imp().map(|i| i.legacy_stack.clone()).unwrap_or_default();
+            return Ok(RoleTemplateDefaults { skills, stack, config: None });
+        }
+    }
     let Some(rc) = root
         .get("roles")
         .and_then(Value::as_object)
@@ -618,40 +613,155 @@ fn clean_vec(items: &[String]) -> Vec<String> {
     items.iter().filter_map(|s| opt_trimmed_str(Some(s)).map(str::to_string)).collect()
 }
 
-/// Parses `[swarm.pools.<role>]` from a loaded root config `Value` and inherits template fields
-/// from `[roles.<role>]` (case-insensitive). Fails closed on malformed tables, duplicate
-/// case-insensitive pool keys, or unknown fields.
+fn non_empty_target_uri(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let (_, rest) = trimmed.split_once("://")?;
+    (!rest.trim().is_empty()).then(|| trimmed.to_string())
+}
+
+/// Parses `[deploy.<name>]` and legacy `[swarm.pools.<role>]` (via [`AgentCatalog`]) from a loaded
+/// root config `Value`, inheriting template fields from `[agents.<id>]` or `[roles.<role>]`.
+/// Fails closed on malformed tables, duplicate/conflicting IDs, or unknown fields.
+///
+/// Externally managed `runtime = "endpoint"` deployments carry zero local process supervision and
+/// are omitted from the returned spawn-pool map.
 pub fn parse_role_pools_from_root(
     root: &Value,
     cp: &Path,
 ) -> Result<BTreeMap<String, RolePoolConfig>, String> {
-    let Some(pools_val) = root.get("swarm").and_then(|s| s.get("pools")) else {
+    let has_pools = root.get("swarm").and_then(|s| s.get("pools")).is_some();
+    let has_deploy = root.get("deploy").is_some_and(|v| !v.is_null());
+    let has_agents = root.get("agents").is_some_and(|v| !v.is_null());
+    if !has_pools && !has_deploy && !has_agents {
         return Ok(BTreeMap::new());
-    };
-    let pools_obj = pools_val
-        .as_object()
-        .ok_or_else(|| format!("invalid [swarm.pools] in {}: expected table", cp.display()))?;
+    }
+    let catalog = AgentCatalog::from_config_root(root, cp)?;
+    if catalog.deployments.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     let mut out: BTreeMap<String, RolePoolConfig> = BTreeMap::new();
-    for (raw_role, raw_cfg) in pools_obj {
-        let role = normalize_pool_role(raw_role)
-            .map_err(|e| format!("invalid [swarm.pools.{raw_role}] in {}: {e}", cp.display()))?;
-        if out.contains_key(&role) {
-            return Err(format!(
-                "duplicate [swarm.pools.{raw_role}] in {} (case-insensitive collision on '{role}')",
-                cp.display()
-            ));
+    for (name, dep) in &catalog.deployments {
+        if let Some(ref lp) = dep.legacy_pool {
+            let (ws_mode, ws_spec) = dep.resolved_workspace()?;
+            let mut parsed = RolePoolConfig {
+                lifecycle: dep.lifecycle,
+                scope: dep.scope,
+                binding: dep.binding,
+                on_status: dep.on_status.clone(),
+                max_concurrent: dep.max_concurrent,
+                max_forks: dep.max_forks,
+                supports_fork: dep.supports_fork,
+                max_consecutive_failures: dep.max_consecutive_failures,
+                id_prefix: dep.id_prefix.clone(),
+                target_scheme: dep.target_scheme()?,
+                model: lp.model.clone(),
+                model_by_tag: dep.model_by_tag.clone(),
+                system_prompt: lp.system_prompt.clone(),
+                skills: lp.skills.clone(),
+                tools: lp.tools.clone(),
+                stack: lp.stack.clone(),
+                plugins: lp.plugins.clone(),
+                config: lp.config_path.clone(),
+                env: lp.env.clone(),
+                sandbox: dep.sandbox.clone(),
+                read_only: dep.read_only,
+                workspace_mode: ws_mode,
+                workspace: ws_spec,
+                command: lp.command.clone(),
+                args: lp.args.clone(),
+                ..RolePoolConfig::default()
+            };
+            let (role_m, _) = resolve_agent_and_swarm_models(root, cp, Some(&lp.raw_role_key))?;
+            parsed.role_model = role_m;
+            let tmpl = parse_role_template_from_root(root, cp, &lp.raw_role_key)?;
+            parsed.role_skills = tmpl.skills;
+            parsed.role_stack = tmpl.stack;
+            parsed.role_config = tmpl.config;
+            parsed.validate(name)?;
+            out.insert(name.clone(), parsed);
+            continue;
         }
-        let mut parsed: RolePoolConfig = serde_json::from_value(raw_cfg.clone()).map_err(|e| {
-            format!("invalid [swarm.pools.{raw_role}] in {}: {e}", cp.display())
-        })?;
-        let (role_m, _) = resolve_role_and_swarm_models(root, cp, Some(raw_role))?;
-        parsed.role_model = role_m;
-        let tmpl = parse_role_template_from_root(root, cp, raw_role)?;
-        parsed.role_skills = tmpl.skills;
-        parsed.role_stack = tmpl.stack;
-        parsed.role_config = tmpl.config;
-        parsed.validate(&role)?;
-        out.insert(role, parsed);
+
+        let resolved = catalog.resolve_deployment(name, &BundleResolveOptions::default())?;
+        let (ws_mode, ws_spec) = dep.resolved_workspace()?;
+        let target_scheme = dep.target_scheme()?;
+        let target_uri = non_empty_target_uri(dep.target.as_deref());
+        let mut parsed = RolePoolConfig {
+            lifecycle: dep.lifecycle,
+            scope: dep.scope,
+            binding: dep.binding,
+            on_status: dep.on_status.clone(),
+            max_concurrent: dep.max_concurrent,
+            max_forks: dep.max_forks,
+            supports_fork: dep.supports_fork,
+            max_consecutive_failures: dep.max_consecutive_failures,
+            id_prefix: dep.id_prefix.clone(),
+            target_scheme,
+            model_by_tag: dep.model_by_tag.clone(),
+            sandbox: dep.sandbox.clone(),
+            read_only: dep.read_only,
+            workspace_mode: ws_mode,
+            workspace: ws_spec,
+            agent_type: Some(dep.agent_type.as_str().to_string()),
+            target_uri,
+            ..RolePoolConfig::default()
+        };
+        match &resolved.agent.runtime {
+            AgentRuntime::Endpoint(_) => continue,
+            AgentRuntime::Exec(ex) => {
+                parsed.command = ex.command.clone();
+                parsed.args = ex.args.clone();
+                parsed.env = ex.env.clone();
+                parsed.supports_fork |= ex.supports_fork;
+                if parsed.target_scheme.is_none() && ex.protocol == ExecProtocol::StdioV1 {
+                    parsed.target_scheme = Some(STDIO_SCHEME.to_string());
+                }
+            }
+            AgentRuntime::Imp(imp) => {
+                let dep_model = dep
+                    .config
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .and_then(|s| opt_trimmed_str(Some(s)))
+                    .map(str::to_string);
+                let eff_model = resolved
+                    .agent
+                    .config
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .and_then(|s| opt_trimmed_str(Some(s)))
+                    .map(str::to_string);
+                parsed.model = dep_model;
+                parsed.role_model = eff_model;
+                if dep.config.contains_key("system_prompt")
+                    || dep.config.contains_key("system_prompt_path")
+                {
+                    parsed.system_prompt = resolved.agent.system_prompt.clone();
+                }
+                if dep.config.contains_key("skills") {
+                    parsed.skills = parse_role_skills(
+                        dep.config.get("skills"),
+                        &format!("deploy.{name}.config.skills"),
+                        cp,
+                    )?;
+                }
+                parsed.role_skills = parse_role_skills(
+                    resolved.agent.config.get("skills"),
+                    &format!("agents.{}.config.skills", dep.agent_type),
+                    cp,
+                )?;
+                parsed.role_stack = imp.legacy_stack.clone();
+                if let Some(tools_val) = dep.config.get("tools").filter(|v| v.is_array()) {
+                    parsed.tools = parse_string_array(
+                        Some(tools_val),
+                        &format!("deploy.{name}.config.tools"),
+                        cp,
+                    )?;
+                }
+            }
+        }
+        parsed.validate(name)?;
+        out.insert(name.clone(), parsed);
     }
     Ok(out)
 }
@@ -663,9 +773,8 @@ pub fn parse_role_pools_from_root(
 /// fields (`default_worker_role`, `default_worker_model`, `max_concurrent_tasks`,
 /// `worker_target_scheme`, `dev_workspace`, `model_by_tag`).
 pub fn resolve_role_pools(cfg: &TaskDispatchConfig) -> BTreeMap<String, ResolvedRolePool> {
-    let default_role = opt_trimmed_str(Some(&cfg.default_worker_role))
-        .unwrap_or("worker")
-        .to_ascii_lowercase();
+    let default_role =
+        opt_trimmed_str(Some(&cfg.default_worker_role)).unwrap_or("worker").to_ascii_lowercase();
     let mut out = BTreeMap::new();
     for (raw_role, raw) in &cfg.pools {
         let role = raw_role.trim().to_ascii_lowercase();
@@ -702,11 +811,8 @@ pub fn resolve_role_pools(cfg: &TaskDispatchConfig) -> BTreeMap<String, Resolved
         } else {
             clean_vec(&raw.role_skills)
         };
-        let stack = if !raw.stack.is_empty() {
-            clean_vec(&raw.stack)
-        } else {
-            clean_vec(&raw.role_stack)
-        };
+        let stack =
+            if !raw.stack.is_empty() { clean_vec(&raw.stack) } else { clean_vec(&raw.role_stack) };
         let model = opt_trimmed_str(raw.model.as_deref()).map(str::to_string).or_else(|| {
             is_default_claim
                 .then(|| opt_trimmed_str(cfg.default_worker_model.as_deref()).map(str::to_string))
@@ -734,6 +840,8 @@ pub fn resolve_role_pools(cfg: &TaskDispatchConfig) -> BTreeMap<String, Resolved
             role.clone(),
             ResolvedRolePool {
                 role,
+                agent_type: raw.agent_type.clone(),
+                target_uri: raw.target_uri.clone(),
                 lifecycle: raw.lifecycle,
                 scope: raw.scope,
                 binding: raw.binding,
@@ -779,6 +887,8 @@ pub fn resolve_role_pools(cfg: &TaskDispatchConfig) -> BTreeMap<String, Resolved
             default_role.clone(),
             ResolvedRolePool {
                 role: default_role,
+                agent_type: None,
+                target_uri: None,
                 lifecycle: RoleLifecycle::Scoped,
                 scope: PoolScope::Task,
                 binding: PoolBinding::TaskClaim,
@@ -835,7 +945,13 @@ pub fn pool_principal_for_scope(
     let seat = seat.max(1);
     let round = round.max(1);
     let attempt = attempt.max(1);
-    if pool.legacy_id_format && total_seats <= 1 && seat == 1 && pool.lifecycle == RoleLifecycle::Scoped
+    if pool.binding == PoolBinding::GoalShepherd {
+        return crate::goal_pm::task_pm_principal(scope_id);
+    }
+    if pool.legacy_id_format
+        && total_seats <= 1
+        && seat == 1
+        && pool.lifecycle == RoleLifecycle::Scoped
     {
         let base = bounded_slug_with_hash(scope_id, 30, false);
         return format!("w-{base}-a{attempt}");
@@ -986,13 +1102,17 @@ pub struct RoleRunReceipt {
     pub summary: Option<String>,
 }
 
-/// Persistent bookkeeping for non-task (`PoolScope::Thread`) role-pool scopes.
+/// Persistent bookkeeping for non-task (`PoolScope::Thread` / `PoolScope::Goal`) role-pool scopes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeDispatchRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub role_slots: BTreeMap<String, RoleSlotState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<RoleRunReceipt>,
+    /// Set once a terminal `goal.pm_receipt` has been emitted for this goal closure (cleared if
+    /// the goal reopens and a shepherd is re-dispatched).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub receipt_emitted: bool,
 }
 
 /// Summary of a single non-`TaskClaim` role-pool dispatch executed during a sweep.
@@ -1022,19 +1142,27 @@ pub fn push_bounded_receipt(runs: &mut Vec<RoleRunReceipt>, receipt: RoleRunRece
     }
 }
 
-/// Updates the matching `trace_id` receipt in `runs` (and `latest_runs` if it is still newest).
-pub fn finalize_receipt(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiptFinalizeState {
+    NoTrace,
+    TransitionedFromRunning,
+    AlreadyTerminal,
+    MissingReceipt,
+}
+
+fn finalize_receipt_state(
     runs: &mut [RoleRunReceipt],
     latest_runs: &mut BTreeMap<String, RoleRunReceipt>,
     slot: &RoleSlotState,
     outcome: RunOutcome,
     summary: Option<String>,
     now_ms: i64,
-) {
+) -> ReceiptFinalizeState {
     let Some(ref tid) = slot.trace_id else {
-        return;
+        return ReceiptFinalizeState::NoTrace;
     };
     if let Some(r) = runs.iter_mut().rev().find(|r| &r.trace_id == tid) {
+        let was_running = r.outcome == RunOutcome::Running;
         r.outcome = outcome;
         r.finished_at_ms = Some(now_ms);
         if slot.session_id.is_some() {
@@ -1048,6 +1176,163 @@ pub fn finalize_receipt(
         }
         if latest_runs.get(&slot.role).is_some_and(|cur| &cur.trace_id == tid) {
             latest_runs.insert(slot.role.clone(), r.clone());
+        }
+        if was_running {
+            ReceiptFinalizeState::TransitionedFromRunning
+        } else {
+            ReceiptFinalizeState::AlreadyTerminal
+        }
+    } else {
+        ReceiptFinalizeState::MissingReceipt
+    }
+}
+
+/// Updates the matching `trace_id` receipt in `runs` (and `latest_runs` if it is still newest).
+pub fn finalize_receipt(
+    runs: &mut [RoleRunReceipt],
+    latest_runs: &mut BTreeMap<String, RoleRunReceipt>,
+    slot: &RoleSlotState,
+    outcome: RunOutcome,
+    summary: Option<String>,
+    now_ms: i64,
+) {
+    let _ = finalize_receipt_state(runs, latest_runs, slot, outcome, summary, now_ms);
+}
+
+/// Symmetric terminal `role_pool.completed` / `role_pool.failed` Store event for a scoped or
+/// oneshot [`RoleSlotState`] exit (paired 1:1 with [`EVENT_ROLE_DISPATCHED`] by `trace_id`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleSlotTerminalEvent {
+    pub kind: &'static str,
+    pub target: String,
+    pub payload: Value,
+}
+
+impl RoleSlotTerminalEvent {
+    pub fn emit(&self, store: &Store, caller: &Caller) -> Result<u64, String> {
+        store
+            .emit_event(caller, self.kind, &self.target, Some(self.payload.clone()))
+            .map(|ev| ev.seq)
+    }
+
+    pub fn into_commit_op(self, actor: &str) -> CommitOp {
+        CommitOp::EmitEvent {
+            kind: self.kind.to_string(),
+            target: self.target,
+            payload: self.payload,
+            actor: actor.to_string(),
+        }
+    }
+}
+
+/// Emits [`EVENT_ROLE_DISPATCHED`] for a newly started scoped or oneshot pool slot invocation.
+pub fn emit_role_slot_dispatched(
+    store: &Store,
+    caller: &Caller,
+    slot: &RoleSlotState,
+    scope_kind: PoolScope,
+    scope_id: &str,
+    resumed: bool,
+    model: Option<&str>,
+) -> Result<Option<u64>, String> {
+    if !matches!(slot.lifecycle, RoleLifecycle::Scoped | RoleLifecycle::Oneshot) {
+        return Ok(None);
+    }
+    let seq = store.emit_event(
+        caller,
+        EVENT_ROLE_DISPATCHED,
+        &format!("node:{scope_id}"),
+        Some(json!({
+            "role": slot.role,
+            "binding": slot.binding.as_str(),
+            "lifecycle": slot.lifecycle.as_str(),
+            "scope_kind": scope_kind.as_str(),
+            "scope_id": scope_id,
+            "seat": slot.seat,
+            "principal": slot.principal,
+            "round": slot.round,
+            "attempt": slot.attempt,
+            "resumed": resumed,
+            "trace_id": slot.trace_id,
+            "session_id": slot.session_id,
+            "model": model,
+        })),
+    )?;
+    Ok(Some(seq.seq))
+}
+
+fn build_slot_terminal_event(
+    slot: &RoleSlotState,
+    scope_kind: PoolScope,
+    scope_id: &str,
+    outcome: RunOutcome,
+    reason: Option<&str>,
+) -> Option<RoleSlotTerminalEvent> {
+    if !matches!(slot.lifecycle, RoleLifecycle::Scoped | RoleLifecycle::Oneshot) {
+        return None;
+    }
+    let kind = outcome.terminal_event_kind()?;
+    let mut payload = json!({
+        "role": slot.role,
+        "binding": slot.binding.as_str(),
+        "lifecycle": slot.lifecycle.as_str(),
+        "scope_kind": scope_kind.as_str(),
+        "scope_id": scope_id,
+        "seat": slot.seat,
+        "principal": slot.principal,
+        "round": slot.round,
+        "attempt": slot.attempt,
+        "outcome": outcome.as_str(),
+        "trace_id": slot.trace_id,
+        "session_id": slot.session_id,
+    });
+    if let Some(r) = reason.and_then(|s| opt_trimmed_str(Some(s))) {
+        payload["reason"] = json!(r);
+    }
+    Some(RoleSlotTerminalEvent {
+        kind,
+        target: format!("node:{scope_id}"),
+        payload,
+    })
+}
+
+/// Inputs for finalizing a scoped or oneshot role-pool slot invocation.
+pub struct RoleSlotExit<'a> {
+    pub slot: &'a RoleSlotState,
+    pub scope_kind: PoolScope,
+    pub scope_id: &'a str,
+    pub outcome: RunOutcome,
+    pub summary: Option<String>,
+    pub now_ms: i64,
+}
+
+/// Finalizes `exit.slot`'s [`RoleRunReceipt`] and builds the matching terminal
+/// [`EVENT_ROLE_COMPLETED`] / [`EVENT_ROLE_FAILED`] event at most once per `trace_id`.
+pub fn finalize_role_slot_run(
+    runs: &mut [RoleRunReceipt],
+    latest_runs: &mut BTreeMap<String, RoleRunReceipt>,
+    exit: RoleSlotExit<'_>,
+) -> Option<RoleSlotTerminalEvent> {
+    let reason = exit.summary.clone();
+    let state = finalize_receipt_state(
+        runs,
+        latest_runs,
+        exit.slot,
+        exit.outcome,
+        exit.summary,
+        exit.now_ms,
+    );
+    match state {
+        ReceiptFinalizeState::NoTrace | ReceiptFinalizeState::AlreadyTerminal => None,
+        ReceiptFinalizeState::TransitionedFromRunning | ReceiptFinalizeState::MissingReceipt => {
+            let eff_reason = reason.as_deref().or(exit.slot.last_error.as_deref());
+            build_slot_terminal_event(
+                exit.slot,
+                exit.scope_kind,
+                exit.scope_id,
+                exit.outcome,
+                eff_reason,
+            )
         }
     }
 }
@@ -1074,7 +1359,14 @@ pub fn is_context_overflow_error(err: &str) -> bool {
 pub fn is_scope_terminal_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "approved" | "done" | "cancelled" | "canceled" | "closed" | "archived" | "blocked"
+        "approved"
+            | "done"
+            | "shipped"
+            | "cancelled"
+            | "canceled"
+            | "closed"
+            | "archived"
+            | "blocked"
     )
 }
 
@@ -1159,7 +1451,11 @@ pub fn is_live_detached_pool_child_pid(pid: u32, expected_trace_id: Option<&str>
 /// On Linux, verifies `/proc/<pid>/environ` carries `IMP_POOL_TRACE_ID == expected_trace_id`
 /// before signaling so a recycled PID can never be killed. Returns `true` when a matching process
 /// was signaled.
-pub fn terminate_pool_child_pid(pid: u32, expected_trace_id: &str, grace: std::time::Duration) -> bool {
+pub fn terminate_pool_child_pid(
+    pid: u32,
+    expected_trace_id: &str,
+    grace: std::time::Duration,
+) -> bool {
     let want = expected_trace_id.trim();
     if want.is_empty() || !is_live_pool_child_pid(pid, Some(want)) {
         return false;
@@ -1171,11 +1467,7 @@ pub fn terminate_pool_child_pid(pid: u32, expected_trace_id: &str, grace: std::t
         };
         let target_pid = nix::unistd::Pid::from_raw(raw);
         let is_pg_leader = nix::unistd::getpgid(Some(target_pid)).ok() == Some(target_pid);
-        let sig_target = if is_pg_leader {
-            nix::unistd::Pid::from_raw(-raw)
-        } else {
-            target_pid
-        };
+        let sig_target = if is_pg_leader { nix::unistd::Pid::from_raw(-raw) } else { target_pid };
         let _ = nix::sys::signal::kill(sig_target, nix::sys::signal::Signal::SIGTERM);
         let deadline = std::time::Instant::now() + grace;
         while std::time::Instant::now() < deadline && is_live_non_zombie_pid(pid) {
@@ -1400,7 +1692,9 @@ pub fn build_pool_child_spec(req: PoolSpawnRequest<'_>) -> Result<ChildSpec, Str
             let rest = full_cmd[1..].to_vec();
             (format!("{STDIO_SCHEME}://{prog}"), (!rest.is_empty()).then_some(rest), Vec::new())
         } else {
-            (format!("{scheme}://{}", req.principal), Some(full_cmd), Vec::new())
+            let tgt =
+                pool.target_uri.clone().unwrap_or_else(|| format!("{scheme}://{}", req.principal));
+            (tgt, Some(full_cmd), Vec::new())
         }
     } else {
         let mut ea = Vec::new();
@@ -1414,10 +1708,13 @@ pub fn build_pool_child_spec(req: PoolSpawnRequest<'_>) -> Result<ChildSpec, Str
             ea.extend(["--resume".to_string(), resume_ref.to_string()]);
         }
         ea.extend(pool.args.iter().cloned());
-        (format!("{scheme}://{}", req.principal), None, ea)
+        let tgt =
+            pool.target_uri.clone().unwrap_or_else(|| format!("{scheme}://{}", req.principal));
+        (tgt, None, ea)
     };
 
     let tier = pool.sandbox_tier();
+    let eff_agent_type = pool.agent_type.as_deref().unwrap_or(&pool.role);
     let mut env = BTreeMap::new();
     for (k, v) in &pool.env {
         if k != ENV_STORE_ADMIN_TOKEN && k != ENV_STORE_AUTH_TOKEN {
@@ -1426,11 +1723,14 @@ pub fn build_pool_child_spec(req: PoolSpawnRequest<'_>) -> Result<ChildSpec, Str
     }
     env.insert("IMP_TIER".into(), tier.to_string());
     env.insert("IMP_POOL_ROLE".into(), pool.role.clone());
+    env.insert("IMP_AGENT_TYPE".into(), eff_agent_type.to_string());
     env.insert("IMP_POOL_LIFECYCLE".into(), pool.lifecycle.as_str().to_string());
     env.insert("IMP_SCOPE_KIND".into(), req.scope_kind.as_str().to_string());
     env.insert("IMP_SCOPE_ID".into(), req.scope_id.to_string());
     if req.scope_kind == PoolScope::Task {
         env.insert("IMP_TASK_ID".into(), req.scope_id.to_string());
+    } else if req.scope_kind == PoolScope::Goal {
+        env.insert("IMP_GOAL_ID".into(), req.scope_id.to_string());
     }
     env.insert("IMP_SEAT".into(), req.seat.to_string());
     env.insert("IMP_ROUND".into(), req.round.to_string());
@@ -1471,6 +1771,9 @@ pub fn build_pool_child_spec(req: PoolSpawnRequest<'_>) -> Result<ChildSpec, Str
         format!("sandbox:{}", tier.to_ascii_lowercase()),
         format!("{TAG_PREFIX_POOL}{}", pool.role),
     ];
+    if pool.binding == PoolBinding::GoalShepherd {
+        tags.push(crate::goal_pm::TAG_ROLE_PM.to_string());
+    }
     for t in req.extra_tags {
         if !tags.contains(t) {
             tags.push(t.clone());
@@ -1488,6 +1791,7 @@ pub fn build_pool_child_spec(req: PoolSpawnRequest<'_>) -> Result<ChildSpec, Str
         "round": req.round,
         "attempt": req.attempt,
         "trace_id": req.trace_id,
+        "pool_trace_id": req.trace_id,
         "session_id": req.session_id,
         "resumed": req.resume_target.is_some(),
         "ephemeral": true,
@@ -1496,6 +1800,8 @@ pub fn build_pool_child_spec(req: PoolSpawnRequest<'_>) -> Result<ChildSpec, Str
     });
     if req.scope_kind == PoolScope::Task {
         meta["task_id"] = json!(req.scope_id);
+    } else if req.scope_kind == PoolScope::Goal {
+        meta["goal_id"] = json!(req.scope_id);
     }
     if !req.file_scopes.is_empty() || pool.binding == PoolBinding::TaskClaim {
         meta["file_scopes"] = json!(req.file_scopes);
@@ -1528,20 +1834,22 @@ pub fn build_pool_child_spec(req: PoolSpawnRequest<'_>) -> Result<ChildSpec, Str
         meta["command"] = json!(summary);
     }
 
-    let inproc = scheme.eq_ignore_ascii_case(INPROC_SCHEME).then_some(InprocOptions {
-        fork_mode: InprocForkMode::Cold,
-        ..Default::default()
-    });
-    let skills = (!is_custom && !pool.explicit_skills.is_empty())
-        .then(|| pool.explicit_skills.clone());
+    let inproc = scheme
+        .eq_ignore_ascii_case(INPROC_SCHEME)
+        .then_some(InprocOptions { fork_mode: InprocForkMode::Cold, ..Default::default() });
+    let skills =
+        (!is_custom && !pool.explicit_skills.is_empty()).then(|| pool.explicit_skills.clone());
     let tools = (!is_custom && !pool.tools.is_empty()).then(|| pool.tools.clone());
 
     Ok(ChildSpec {
         target,
         principal: req.principal.to_string(),
         inproc,
-        role: Some(pool.role.clone()),
+        role: Some(eff_agent_type.to_string()),
         model: req.model.map(str::to_string),
+        effort: None,
+        token_job: None,
+        allowed_peers: None,
         system_prompt: if is_custom { None } else { pool.system_prompt.clone() },
         skills,
         tools,
@@ -1551,7 +1859,7 @@ pub fn build_pool_child_spec(req: PoolSpawnRequest<'_>) -> Result<ChildSpec, Str
         workspace: req.workspace,
         env,
         extra_args,
-        keep_alive: Some(false),
+        keep_alive: Some(pool.binding == PoolBinding::GoalShepherd),
         channel: req.channel,
         tags,
         meta,
@@ -1570,6 +1878,14 @@ pub struct RolePoolSnapshot {
     pub binding: PoolBinding,
     pub active_count: usize,
     pub max_concurrent: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_max_concurrent: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p0_max_concurrent: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_scale_phase: Option<QuotaScalePhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_scale_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_principals: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1589,6 +1905,9 @@ pub struct RolePoolSnapshot {
     pub workspace_mode: WorkspaceMode,
     #[serde(default, skip_serializing_if = "is_false")]
     pub read_only: bool,
+    /// True when this pool was explicitly stopped by an operator ([`STATE_ROLE_POOL_STOPPED_NODE_ID`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stopped: bool,
     pub paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
@@ -1618,6 +1937,11 @@ pub struct RolePoolsSnapshot {
     pub paused_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub paused_by_external_override: bool,
+    /// True when the global canary/promote circuit breaker is open without an active external
+    /// operator pause (non-P0 `task_claim` dispatch and non-P0 canary/promote are held while P0
+    /// repair dispatch, reviews, and approved submits remain active).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub canary_circuit_open: bool,
     pub config_writable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_writable_reason: Option<String>,
@@ -1664,6 +1988,69 @@ pub struct RolePoolModelUpdate {
     pub updated_role_model: bool,
     pub updated_pool_model: bool,
     pub updated_legacy_default: bool,
+}
+
+/// Persisted operator stop latch for a single ephemeral role pool.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RolePoolStopEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub stopped_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<String>,
+}
+
+/// Store-backed per-pool lifecycle state stored at [`STATE_ROLE_POOL_STOPPED_NODE_ID`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RolePoolControlState {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub stopped: BTreeMap<String, RolePoolStopEntry>,
+    /// Roles whose sole/synthesized `task_claim` pool was deleted while sibling ephemeral pools
+    /// remained enabled; hides only `legacy_id_format` synthesized pools so re-adding an explicit
+    /// `[deploy.<role>]` or `[swarm.pools.<role>]` immediately restores the pool.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub deleted_legacy: BTreeSet<String>,
+}
+
+impl RolePoolControlState {
+    pub fn is_suppressed(&self, pool: &ResolvedRolePool) -> bool {
+        pool.legacy_id_format && self.deleted_legacy.contains(&pool.role)
+    }
+
+    pub fn blocks_pool(&self, pool: &ResolvedRolePool) -> bool {
+        self.is_suppressed(pool) || self.stopped.contains_key(&pool.role)
+    }
+}
+
+/// Request payload for [`set_role_pool_stopped`].
+#[derive(Clone, Copy, Debug)]
+pub struct RolePoolStopReq<'a> {
+    pub config_path: Option<&'a Path>,
+    pub role: &'a str,
+    pub stopped: bool,
+    pub reason: Option<&'a str>,
+    pub now_ms: i64,
+}
+
+/// Outcome of an idempotent [`set_role_pool_stopped`] transition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePoolStopUpdate {
+    pub role: String,
+    pub stopped: bool,
+    pub already_in_state: bool,
+    pub reason: Option<String>,
+}
+
+/// Outcome of deleting an ephemeral role pool definition via [`delete_role_pool`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePoolDeleteUpdate {
+    pub role: String,
+    pub removed_deploy: bool,
+    pub removed_pool: bool,
+    pub disabled_dispatch: bool,
+    pub suppressed_legacy_default: bool,
 }
 
 fn is_json_config_path(path: &Path) -> bool {
@@ -1734,10 +2121,7 @@ fn role_pool_config_unwritable_reason(
         Err(e) => return Some(format!("cannot resolve config path {}: {e}", cp.display())),
     };
     if is_bundle_default_config_path(&resolved, protected_paths) {
-        return Some(format!(
-            "config target {} is a protected bundle default",
-            resolved.display()
-        ));
+        return Some(format!("config target {} is a protected bundle default", resolved.display()));
     }
     let meta = match std::fs::metadata(&resolved) {
         Ok(m) => m,
@@ -1793,49 +2177,122 @@ fn patch_role_pool_toml(
     is_default_worker_role: bool,
     clean_model: &str,
 ) -> Result<(String, bool, bool, bool), RolePoolConfigError> {
-    let mut doc: toml_edit::DocumentMut = raw
-        .parse()
-        .map_err(|e| RolePoolConfigError::Invalid(format!("invalid TOML: {e}")))?;
+    let mut doc: toml_edit::DocumentMut =
+        raw.parse().map_err(|e| RolePoolConfigError::Invalid(format!("invalid TOML: {e}")))?;
 
-    // 1. Patch any case-insensitively matching `[roles.<Role>].model`, or insert `[roles.<role>]`
-    //    if absent so `[roles.<role>].model` stays the single authoritative role model.
-    if doc.get("roles").is_some_and(|item| !item.is_none() && item.as_table_like().is_none()) {
-        return Err(RolePoolConfigError::Invalid("[roles] must be a table".into()));
-    }
-    if doc.get("roles").is_none_or(toml_edit::Item::is_none) {
-        let mut tbl = toml_edit::Table::new();
-        tbl.set_implicit(true);
-        doc.insert("roles", toml_edit::Item::Table(tbl));
-    }
+    // 1. Patch `[agents.<type>.config].model` (and any `[deploy.<name>.config].model`) when the
+    //    config uses `[agents]` / `[deploy]`, avoiding conflicting `[roles.<role>]` insertion.
+    //    Otherwise patch any case-insensitively matching legacy `[roles.<Role>].model`.
+    let deploy_agent_type = doc
+        .get("deploy")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|d| d.get(role))
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|entry| entry.get("type"))
+        .and_then(toml_edit::Item::as_str)
+        .map(str::to_string);
+    let target_agent = deploy_agent_type.as_deref().unwrap_or(role);
+    let has_agent_entry = doc
+        .get("agents")
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|a| a.contains_key(target_agent));
+    let has_legacy_role = doc
+        .get("roles")
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|r| r.iter().any(|(k, _)| k.eq_ignore_ascii_case(target_agent)));
+    let use_agents = has_agent_entry
+        || (!has_legacy_role
+            && (deploy_agent_type.is_some() || doc.get("agents").is_some_and(|i| !i.is_none())));
+
     let mut updated_role_model = false;
-    if let Some(roles_tbl) = doc.get_mut("roles").and_then(toml_edit::Item::as_table_like_mut) {
-        let matching: Vec<String> = roles_tbl
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case(role))
-            .map(|(k, _)| k.to_string())
-            .collect();
-        if matching.is_empty() {
-            let mut rt = toml_edit::Table::new();
-            rt.insert("model", toml_edit::value(clean_model));
-            roles_tbl.insert(role, toml_edit::Item::Table(rt));
+    if use_agents {
+        if doc.get("agents").is_some_and(|item| !item.is_none() && item.as_table_like().is_none()) {
+            return Err(RolePoolConfigError::Invalid("[agents] must be a table".into()));
+        }
+        if doc.get("agents").is_none_or(toml_edit::Item::is_none) {
+            let mut tbl = toml_edit::Table::new();
+            tbl.set_implicit(true);
+            doc.insert("agents", toml_edit::Item::Table(tbl));
+        }
+        if let Some(agents_tbl) = doc.get_mut("agents").and_then(toml_edit::Item::as_table_like_mut)
+        {
+            if agents_tbl.get(target_agent).is_none_or(toml_edit::Item::is_none) {
+                let mut at = toml_edit::Table::new();
+                at.set_implicit(true);
+                agents_tbl.insert(target_agent, toml_edit::Item::Table(at));
+            }
+            let at = agents_tbl
+                .get_mut(target_agent)
+                .and_then(toml_edit::Item::as_table_like_mut)
+                .ok_or_else(|| {
+                    RolePoolConfigError::Invalid(format!("[agents.{target_agent}] must be a table"))
+                })?;
+            if at.get("config").is_none_or(toml_edit::Item::is_none) {
+                at.insert("config", toml_edit::Item::Table(toml_edit::Table::new()));
+            }
+            let ct = at.get_mut("config").and_then(toml_edit::Item::as_table_like_mut).ok_or_else(
+                || {
+                    RolePoolConfigError::Invalid(format!(
+                        "[agents.{target_agent}.config] must be a table"
+                    ))
+                },
+            )?;
+            set_toml_string_in_table(ct, "model", clean_model);
             updated_role_model = true;
-        } else {
-            for key in matching {
-                let role_tbl = roles_tbl
-                    .get_mut(&key)
-                    .and_then(toml_edit::Item::as_table_like_mut)
-                    .ok_or_else(|| {
-                        RolePoolConfigError::Invalid(format!("[roles.{key}] must be a table"))
-                    })?;
-                set_toml_string_in_table(role_tbl, "model", clean_model);
+        }
+    } else {
+        if doc.get("roles").is_some_and(|item| !item.is_none() && item.as_table_like().is_none()) {
+            return Err(RolePoolConfigError::Invalid("[roles] must be a table".into()));
+        }
+        if doc.get("roles").is_none_or(toml_edit::Item::is_none) {
+            let mut tbl = toml_edit::Table::new();
+            tbl.set_implicit(true);
+            doc.insert("roles", toml_edit::Item::Table(tbl));
+        }
+        if let Some(roles_tbl) = doc.get_mut("roles").and_then(toml_edit::Item::as_table_like_mut) {
+            let matching: Vec<String> = roles_tbl
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(target_agent))
+                .map(|(k, _)| k.to_string())
+                .collect();
+            if matching.is_empty() {
+                let mut rt = toml_edit::Table::new();
+                rt.insert("model", toml_edit::value(clean_model));
+                roles_tbl.insert(target_agent, toml_edit::Item::Table(rt));
                 updated_role_model = true;
+            } else {
+                for key in matching {
+                    let role_tbl = roles_tbl
+                        .get_mut(&key)
+                        .and_then(toml_edit::Item::as_table_like_mut)
+                        .ok_or_else(|| {
+                            RolePoolConfigError::Invalid(format!("[roles.{key}] must be a table"))
+                        })?;
+                    set_toml_string_in_table(role_tbl, "model", clean_model);
+                    updated_role_model = true;
+                }
             }
         }
     }
 
-    // 2. Patch any already-present `[swarm.pools.<Role>].model` override in lockstep.
+    // 2. Patch any already-present `[deploy.<name>.config].model` or `[swarm.pools.<Role>].model`
+    //    override in lockstep.
     let mut updated_pool_model = false;
     let mut has_explicit_pool = false;
+    if let Some(dep_tbl) = doc
+        .get_mut("deploy")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|d| d.get_mut(role))
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        has_explicit_pool = true;
+        if let Some(ct) = dep_tbl.get_mut("config").and_then(toml_edit::Item::as_table_like_mut) {
+            if ct.get("model").is_some_and(|item| !item.is_none()) {
+                set_toml_string_in_table(ct, "model", clean_model);
+                updated_pool_model = true;
+            }
+        }
+    }
     if let Some(pools_tbl) = doc
         .get_mut("swarm")
         .and_then(toml_edit::Item::as_table_like_mut)
@@ -1847,7 +2304,7 @@ fn patch_role_pool_toml(
             .filter(|(k, _)| k.eq_ignore_ascii_case(role))
             .map(|(k, _)| k.to_string())
             .collect();
-        has_explicit_pool = !matching.is_empty();
+        has_explicit_pool |= !matching.is_empty();
         for key in matching {
             if let Some(pt) = pools_tbl.get_mut(&key).and_then(toml_edit::Item::as_table_like_mut) {
                 if pt.get("model").is_some_and(|item| !item.is_none()) {
@@ -1896,36 +2353,91 @@ fn patch_role_pool_json(
         .as_object_mut()
         .ok_or_else(|| RolePoolConfigError::Invalid("config root must be an object".into()))?;
 
-    if root.get("roles").is_some_and(|v| !v.is_null() && !v.is_object()) {
-        return Err(RolePoolConfigError::Invalid("roles must be an object".into()));
-    }
-    let roles_entry = root.entry("roles").or_insert_with(|| json!({}));
-    if roles_entry.is_null() {
-        *roles_entry = json!({});
-    }
-    let roles_tbl = roles_entry
-        .as_object_mut()
-        .ok_or_else(|| RolePoolConfigError::Invalid("roles must be an object".into()))?;
+    let deploy_agent_type = root
+        .get("deploy")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get(role))
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let target_agent = deploy_agent_type.as_deref().unwrap_or(role);
+    let has_agent_entry =
+        root.get("agents").and_then(Value::as_object).is_some_and(|a| a.contains_key(target_agent));
+    let has_legacy_role = root
+        .get("roles")
+        .and_then(Value::as_object)
+        .is_some_and(|r| r.keys().any(|k| k.eq_ignore_ascii_case(target_agent)));
+    let use_agents = has_agent_entry
+        || (!has_legacy_role
+            && (deploy_agent_type.is_some() || root.get("agents").is_some_and(|v| !v.is_null())));
+
     let mut updated_role_model = false;
-    let mut matched_role = false;
-    for (name, val) in roles_tbl.iter_mut() {
-        if !name.eq_ignore_ascii_case(role) {
-            continue;
+    if use_agents {
+        if root.get("agents").is_some_and(|v| !v.is_null() && !v.is_object()) {
+            return Err(RolePoolConfigError::Invalid("agents must be an object".into()));
         }
-        matched_role = true;
-        let rt = val
+        let agents_entry = root.entry("agents").or_insert_with(|| json!({}));
+        if agents_entry.is_null() {
+            *agents_entry = json!({});
+        }
+        let agents_tbl = agents_entry
             .as_object_mut()
-            .ok_or_else(|| RolePoolConfigError::Invalid(format!("roles.{name} must be an object")))?;
-        rt.insert("model".into(), Value::String(clean_model.to_string()));
+            .ok_or_else(|| RolePoolConfigError::Invalid("agents must be an object".into()))?;
+        let at_entry = agents_tbl.entry(target_agent.to_string()).or_insert_with(|| json!({}));
+        let at = at_entry.as_object_mut().ok_or_else(|| {
+            RolePoolConfigError::Invalid(format!("agents.{target_agent} must be an object"))
+        })?;
+        let ct_entry = at.entry("config").or_insert_with(|| json!({}));
+        let ct = ct_entry.as_object_mut().ok_or_else(|| {
+            RolePoolConfigError::Invalid(format!("agents.{target_agent}.config must be an object"))
+        })?;
+        ct.insert("model".into(), Value::String(clean_model.to_string()));
         updated_role_model = true;
-    }
-    if !matched_role {
-        roles_tbl.insert(role.to_string(), json!({ "model": clean_model }));
-        updated_role_model = true;
+    } else {
+        if root.get("roles").is_some_and(|v| !v.is_null() && !v.is_object()) {
+            return Err(RolePoolConfigError::Invalid("roles must be an object".into()));
+        }
+        let roles_entry = root.entry("roles").or_insert_with(|| json!({}));
+        if roles_entry.is_null() {
+            *roles_entry = json!({});
+        }
+        let roles_tbl = roles_entry
+            .as_object_mut()
+            .ok_or_else(|| RolePoolConfigError::Invalid("roles must be an object".into()))?;
+        let mut matched_role = false;
+        for (name, val) in roles_tbl.iter_mut() {
+            if !name.eq_ignore_ascii_case(target_agent) {
+                continue;
+            }
+            matched_role = true;
+            let rt = val.as_object_mut().ok_or_else(|| {
+                RolePoolConfigError::Invalid(format!("roles.{name} must be an object"))
+            })?;
+            rt.insert("model".into(), Value::String(clean_model.to_string()));
+            updated_role_model = true;
+        }
+        if !matched_role {
+            roles_tbl.insert(target_agent.to_string(), json!({ "model": clean_model }));
+            updated_role_model = true;
+        }
     }
 
     let mut updated_pool_model = false;
     let mut has_explicit_pool = false;
+    if let Some(dep_tbl) = root
+        .get_mut("deploy")
+        .and_then(Value::as_object_mut)
+        .and_then(|d| d.get_mut(role))
+        .and_then(Value::as_object_mut)
+    {
+        has_explicit_pool = true;
+        if let Some(ct) = dep_tbl.get_mut("config").and_then(Value::as_object_mut) {
+            if ct.get("model").is_some_and(|v| !v.is_null()) {
+                ct.insert("model".into(), Value::String(clean_model.to_string()));
+                updated_pool_model = true;
+            }
+        }
+    }
     if let Some(pools_tbl) = root
         .get_mut("swarm")
         .and_then(Value::as_object_mut)
@@ -1957,7 +2469,8 @@ fn patch_role_pool_json(
             if !has_explicit_pool
                 || td_tbl.get("default_worker_model").is_some_and(|v| !v.is_null())
             {
-                td_tbl.insert("default_worker_model".into(), Value::String(clean_model.to_string()));
+                td_tbl
+                    .insert("default_worker_model".into(), Value::String(clean_model.to_string()));
                 updated_legacy_default = true;
             }
         }
@@ -1968,24 +2481,10 @@ fn patch_role_pool_json(
     Ok((next, updated_role_model, updated_pool_model, updated_legacy_default))
 }
 
-/// Atomically updates `[roles.<role>].model` (case-insensitive match mirroring
-/// `impromptu_core::config::resolve_role_and_swarm_models`) and any configured
-/// `[swarm.pools.<role>].model` override (plus legacy `[swarm.task_dispatch].default_worker_model`
-/// when `role` is the default worker role) in `config_path`.
-///
-/// Preserves TOML comments, formatting, and dotfile symlinks via `toml_edit::DocumentMut` and
-/// [`resolve_symlink_target`], supports JSON/JSONC configs, and fails closed on missing, protected,
-/// read-only (file or parent directory), malformed, disabled, or unknown-role configs.
-pub fn set_role_pool_model(
+fn resolve_writable_role_pool_config(
     config_path: &Path,
     protected_paths: &[PathBuf],
-    role: &str,
-    model: &str,
-) -> Result<RolePoolModelUpdate, RolePoolConfigError> {
-    let norm_role = normalize_pool_role(role).map_err(RolePoolConfigError::Invalid)?;
-    let clean_model = opt_trimmed_str(Some(model))
-        .ok_or_else(|| RolePoolConfigError::Invalid("model must be non-empty".into()))?;
-    let _guard = lock_or_recover(&ROLE_POOL_CONFIG_LOCK);
+) -> Result<PathBuf, RolePoolConfigError> {
     if is_bundle_default_config_path(config_path, protected_paths) {
         return Err(RolePoolConfigError::ReadOnly(format!(
             "refusing to mutate protected config {}",
@@ -2023,6 +2522,46 @@ pub fn set_role_pool_model(
             parent.display()
         )));
     }
+    Ok(resolved)
+}
+
+fn read_role_pool_config_text(
+    config_path: &Path,
+    resolved: &Path,
+) -> Result<String, RolePoolConfigError> {
+    std::fs::read_to_string(resolved).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => RolePoolConfigError::NotFound(format!(
+            "config file {} does not exist",
+            config_path.display()
+        )),
+        std::io::ErrorKind::PermissionDenied => RolePoolConfigError::ReadOnly(format!(
+            "config file {} is not readable: {e}",
+            config_path.display()
+        )),
+        _ => RolePoolConfigError::Io(format!("failed to read {}: {e}", config_path.display())),
+    })
+}
+
+/// Atomically updates `[roles.<role>].model` (case-insensitive match mirroring
+/// `impromptu_core::config::resolve_role_and_swarm_models`) and any configured
+/// `[swarm.pools.<role>].model` override (plus legacy `[swarm.task_dispatch].default_worker_model`
+/// when `role` is the default worker role) in `config_path`.
+///
+/// Preserves TOML comments, formatting, and dotfile symlinks via `toml_edit::DocumentMut` and
+/// [`resolve_symlink_target`], supports JSON/JSONC configs, and fails closed on missing, protected,
+/// read-only (file or parent directory), malformed, disabled, or unknown-role configs.
+pub fn set_role_pool_model(
+    config_path: &Path,
+    protected_paths: &[PathBuf],
+    role: &str,
+    model: &str,
+) -> Result<RolePoolModelUpdate, RolePoolConfigError> {
+    let norm_role = normalize_pool_role(role).map_err(RolePoolConfigError::Invalid)?;
+    let clean_model = opt_trimmed_str(Some(model))
+        .ok_or_else(|| RolePoolConfigError::Invalid("model must be non-empty".into()))?;
+    let _guard = lock_or_recover(&ROLE_POOL_CONFIG_LOCK);
+    let resolved = resolve_writable_role_pool_config(config_path, protected_paths)?;
+    let parent = config_parent_dir(&resolved);
 
     let check_pool = |cur_cfg: &TaskDispatchConfig| -> Result<bool, RolePoolConfigError> {
         if !cur_cfg.enabled {
@@ -2061,17 +2600,7 @@ pub fn set_role_pool_model(
         });
     }
 
-    let raw = std::fs::read_to_string(&resolved).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => RolePoolConfigError::NotFound(format!(
-            "config file {} does not exist",
-            config_path.display()
-        )),
-        std::io::ErrorKind::PermissionDenied => RolePoolConfigError::ReadOnly(format!(
-            "config file {} is not readable: {e}",
-            config_path.display()
-        )),
-        _ => RolePoolConfigError::Io(format!("failed to read {}: {e}", config_path.display())),
-    })?;
+    let raw = read_role_pool_config_text(config_path, &resolved)?;
     let existing: Value = parse_toml_str(&raw).map_err(RolePoolConfigError::Invalid)?;
     let cur_cfg = TaskDispatchConfig::from_config_root(&existing, &resolved)
         .map_err(RolePoolConfigError::Invalid)?;
@@ -2091,9 +2620,406 @@ pub fn set_role_pool_model(
     })
 }
 
+fn parse_role_pool_control_node(node: Option<&Node>) -> Result<RolePoolControlState, String> {
+    let Some(n) = node.filter(|n| !n.deleted && !n.body.is_null()) else {
+        return Ok(RolePoolControlState::default());
+    };
+    serde_json::from_value(n.body.clone())
+        .map_err(|e| format!("corrupt {STATE_ROLE_POOL_STOPPED_NODE_ID}: {e}"))
+}
+
+/// Reads persisted per-pool stop latches and deleted-synthesized-default suppressions from `store`.
+pub fn load_role_pool_control_state(store: &Store) -> Result<RolePoolControlState, String> {
+    let node = store.node_get(STATE_ROLE_POOL_STOPPED_NODE_ID)?;
+    parse_role_pool_control_node(node.as_ref())
+}
+
+/// Extracts [`RolePoolControlState`] from an already-snapshotted slice of Store nodes.
+pub fn role_pool_control_from_nodes(nodes: &[Node]) -> RolePoolControlState {
+    let node = nodes.iter().find(|n| !n.deleted && n.id == STATE_ROLE_POOL_STOPPED_NODE_ID);
+    match parse_role_pool_control_node(node) {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!("[role_pool] warning: {err}");
+            RolePoolControlState::default()
+        }
+    }
+}
+
+fn mutate_role_pool_control_state<R>(
+    store: &Store,
+    mut apply: impl FnMut(&mut RolePoolControlState) -> (bool, R),
+) -> Result<R, String> {
+    let mut last_err = String::new();
+    for _ in 0..ROLE_POOL_CONTROL_CAS_RETRIES {
+        let existing = store.node_get(STATE_ROLE_POOL_STOPPED_NODE_ID)?;
+        let expected_version = existing.as_ref().map(|n| n.version);
+        let mut state = parse_role_pool_control_node(existing.as_ref())?;
+        let (changed, out) = apply(&mut state);
+        if !changed {
+            return Ok(out);
+        }
+        let body = serde_json::to_value(&state)
+            .map_err(|e| format!("serialize {STATE_ROLE_POOL_STOPPED_NODE_ID}: {e}"))?;
+        match store.node_put(
+            &human_caller(),
+            NodePutReq {
+                id: Some(STATE_ROLE_POOL_STOPPED_NODE_ID.to_string()),
+                tags: vec![TAG_STATE.to_string()],
+                body,
+                expected_version,
+            },
+        ) {
+            Ok(_) => return Ok(out),
+            Err(err) if err.to_ascii_lowercase().contains("version") => last_err = err,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
+}
+
+fn require_ephemeral_pool(
+    cfg: &TaskDispatchConfig,
+    norm_role: &str,
+    ctrl: Option<&RolePoolControlState>,
+) -> Result<ResolvedRolePool, RolePoolConfigError> {
+    if !cfg.enabled {
+        return Err(RolePoolConfigError::Disabled);
+    }
+    let mut pools = resolve_role_pools(cfg);
+    let Some(pool) = pools.remove(norm_role) else {
+        return Err(RolePoolConfigError::UnknownRole(norm_role.to_string()));
+    };
+    if !pool.lifecycle.is_ephemeral() {
+        return Err(RolePoolConfigError::Standing(norm_role.to_string()));
+    }
+    if ctrl.is_some_and(|c| c.is_suppressed(&pool)) {
+        return Err(RolePoolConfigError::UnknownRole(norm_role.to_string()));
+    }
+    Ok(pool)
+}
+
+/// Returns `true` when `role` was deleted and only remains as a suppressed synthesized legacy pool.
+pub fn is_role_pool_suppressed(
+    store: &Store,
+    config_path: &Path,
+    role: &str,
+) -> Result<bool, RolePoolConfigError> {
+    let norm_role = normalize_pool_role(role).map_err(RolePoolConfigError::Invalid)?;
+    let ctrl = load_role_pool_control_state(store).map_err(RolePoolConfigError::Io)?;
+    if !ctrl.deleted_legacy.contains(&norm_role) {
+        return Ok(false);
+    }
+    let cfg = TaskDispatchConfig::from_config_path(Some(config_path))
+        .map_err(RolePoolConfigError::Invalid)?;
+    Ok(cfg.enabled && resolve_role_pools(&cfg).get(&norm_role).is_some_and(|p| ctrl.is_suppressed(p)))
+}
+
+/// Idempotently sets or clears the operator stop latch for one configured ephemeral role pool in
+/// [`STATE_ROLE_POOL_STOPPED_NODE_ID`] (works on read-only configs; zero TOML schema changes).
+pub fn set_role_pool_stopped(
+    store: &Store,
+    caller: &Caller,
+    req: RolePoolStopReq<'_>,
+) -> Result<RolePoolStopUpdate, RolePoolConfigError> {
+    let norm_role = normalize_pool_role(req.role).map_err(RolePoolConfigError::Invalid)?;
+    let clean_reason = opt_trimmed_str(req.reason).map(str::to_string);
+    let _guard = lock_or_recover(&ROLE_POOL_CONFIG_LOCK);
+    let cfg = TaskDispatchConfig::from_config_path(req.config_path)
+        .map_err(RolePoolConfigError::Invalid)?;
+    let ctrl = load_role_pool_control_state(store).map_err(RolePoolConfigError::Io)?;
+    let _ = require_ephemeral_pool(&cfg, &norm_role, Some(&ctrl))?;
+    let (already_in_state, reason) = mutate_role_pool_control_state(store, |st| {
+        if req.stopped {
+            if let Some(prev) = st.stopped.get(&norm_role) {
+                return (false, (true, prev.reason.clone()));
+            }
+            st.stopped.insert(
+                norm_role.clone(),
+                RolePoolStopEntry {
+                    reason: clean_reason.clone(),
+                    stopped_at_ms: req.now_ms,
+                    stopped_by: Some(caller.principal.clone()),
+                },
+            );
+            (true, (false, clean_reason.clone()))
+        } else {
+            let removed = st.stopped.remove(&norm_role).is_some();
+            (removed, (!removed, None))
+        }
+    })
+    .map_err(RolePoolConfigError::Io)?;
+    if !already_in_state {
+        let kind = if req.stopped { EVENT_ROLE_POOL_STOPPED } else { EVENT_ROLE_POOL_RESUMED };
+        let _ = store.emit_event(
+            caller,
+            kind,
+            &format!("role:{norm_role}"),
+            Some(json!({
+                "role": norm_role,
+                "stopped": req.stopped,
+                "reason": reason,
+                "updated_at_ms": req.now_ms,
+            })),
+        );
+    }
+    Ok(RolePoolStopUpdate { role: norm_role, stopped: req.stopped, already_in_state, reason })
+}
+
+fn remove_ci_toml_keys(tbl: &mut dyn toml_edit::TableLike, role: &str) -> bool {
+    let keys: Vec<String> =
+        tbl.iter().filter(|(k, _)| k.eq_ignore_ascii_case(role)).map(|(k, _)| k.to_string()).collect();
+    let removed = !keys.is_empty();
+    for k in keys {
+        tbl.remove(&k);
+    }
+    removed
+}
+
+fn remove_ci_json_keys(map: &mut serde_json::Map<String, Value>, role: &str) -> bool {
+    let keys: Vec<String> = map.keys().filter(|k| k.eq_ignore_ascii_case(role)).cloned().collect();
+    let removed = !keys.is_empty();
+    for k in keys {
+        map.remove(&k);
+    }
+    removed
+}
+
+fn has_explicit_ephemeral_pool(root: &Value, resolved: &Path) -> Result<bool, RolePoolConfigError> {
+    let pools = parse_role_pools_from_root(root, resolved).map_err(RolePoolConfigError::Invalid)?;
+    Ok(pools.values().any(|p| p.lifecycle.is_ephemeral()))
+}
+
+fn remove_role_pool_toml(
+    raw: &str,
+    resolved: &Path,
+    role: &str,
+    disable_if_last: bool,
+) -> Result<(String, RolePoolDeleteUpdate), RolePoolConfigError> {
+    let mut doc: toml_edit::DocumentMut =
+        raw.parse().map_err(|e| RolePoolConfigError::Invalid(format!("invalid TOML: {e}")))?;
+    let removed_deploy = doc
+        .get_mut("deploy")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .is_some_and(|d| remove_ci_toml_keys(d, role));
+    let removed_pool = doc
+        .get_mut("swarm")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|s| s.get_mut("pools"))
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .is_some_and(|p| remove_ci_toml_keys(p, role));
+    let mut rendered = doc.to_string();
+    let mut parsed: Value = parse_toml_str(&rendered).map_err(RolePoolConfigError::Invalid)?;
+    let mut disabled_dispatch = false;
+    if disable_if_last && !has_explicit_ephemeral_pool(&parsed, resolved)? {
+        if let Some(td) = doc
+            .get_mut("swarm")
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .and_then(|s| s.get_mut("task_dispatch"))
+            .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            if let Some(val) = td.get_mut("enabled").and_then(toml_edit::Item::as_value_mut) {
+                let decor = val.decor().clone();
+                let mut next = toml_edit::Value::from(false);
+                *next.decor_mut() = decor;
+                *val = next;
+            } else {
+                td.insert("enabled", toml_edit::value(false));
+            }
+            disabled_dispatch = true;
+            rendered = doc.to_string();
+            parsed = parse_toml_str(&rendered).map_err(RolePoolConfigError::Invalid)?;
+        }
+    }
+    let next_cfg =
+        TaskDispatchConfig::from_config_root(&parsed, resolved).map_err(RolePoolConfigError::Invalid)?;
+    let suppressed_legacy_default = next_cfg.enabled
+        && resolve_role_pools(&next_cfg).get(role).is_some_and(|p| p.legacy_id_format);
+    Ok((
+        rendered,
+        RolePoolDeleteUpdate {
+            role: role.to_string(),
+            removed_deploy,
+            removed_pool,
+            disabled_dispatch,
+            suppressed_legacy_default,
+        },
+    ))
+}
+
+fn remove_role_pool_json(
+    existing: &Value,
+    resolved: &Path,
+    role: &str,
+    disable_if_last: bool,
+) -> Result<(Value, RolePoolDeleteUpdate), RolePoolConfigError> {
+    let mut next = existing.clone();
+    let root = next
+        .as_object_mut()
+        .ok_or_else(|| RolePoolConfigError::Invalid("config root must be an object".into()))?;
+    let removed_deploy =
+        root.get_mut("deploy").and_then(Value::as_object_mut).is_some_and(|d| remove_ci_json_keys(d, role));
+    let removed_pool = root
+        .get_mut("swarm")
+        .and_then(Value::as_object_mut)
+        .and_then(|s| s.get_mut("pools"))
+        .and_then(Value::as_object_mut)
+        .is_some_and(|p| remove_ci_json_keys(p, role));
+    let mut disabled_dispatch = false;
+    if disable_if_last && !has_explicit_ephemeral_pool(&next, resolved)? {
+        if let Some(td) = next
+            .as_object_mut()
+            .and_then(|r| r.get_mut("swarm"))
+            .and_then(Value::as_object_mut)
+            .and_then(|s| s.get_mut("task_dispatch"))
+            .and_then(Value::as_object_mut)
+        {
+            td.insert("enabled".into(), Value::Bool(false));
+            disabled_dispatch = true;
+        }
+    }
+    let next_cfg =
+        TaskDispatchConfig::from_config_root(&next, resolved).map_err(RolePoolConfigError::Invalid)?;
+    let suppressed_legacy_default = next_cfg.enabled
+        && resolve_role_pools(&next_cfg).get(role).is_some_and(|p| p.legacy_id_format);
+    Ok((
+        next,
+        RolePoolDeleteUpdate {
+            role: role.to_string(),
+            removed_deploy,
+            removed_pool,
+            disabled_dispatch,
+            suppressed_legacy_default,
+        },
+    ))
+}
+
+fn delete_role_pool_locked(
+    config_path: &Path,
+    protected_paths: &[PathBuf],
+    norm_role: &str,
+    ctrl: Option<&RolePoolControlState>,
+) -> Result<RolePoolDeleteUpdate, RolePoolConfigError> {
+    let resolved = resolve_writable_role_pool_config(config_path, protected_paths)?;
+    let parent = config_parent_dir(&resolved);
+    let check_disable_if_last = |cur_cfg: &TaskDispatchConfig| -> Result<bool, RolePoolConfigError> {
+        let pool = require_ephemeral_pool(cur_cfg, norm_role, ctrl)?;
+        let def_role = opt_trimmed_str(Some(&cur_cfg.default_worker_role))
+            .unwrap_or("worker")
+            .to_ascii_lowercase();
+        Ok(pool.binding == PoolBinding::TaskClaim
+            || def_role == norm_role
+            || ctrl.is_some_and(|c| c.deleted_legacy.contains(&def_role)))
+    };
+    if is_json_config_path(&resolved) {
+        let existing = load_config_json(&resolved).map_err(RolePoolConfigError::Invalid)?;
+        let cur_cfg = TaskDispatchConfig::from_config_root(&existing, &resolved)
+            .map_err(RolePoolConfigError::Invalid)?;
+        let disable_if_last = check_disable_if_last(&cur_cfg)?;
+        let (next, upd) = remove_role_pool_json(&existing, &resolved, norm_role, disable_if_last)?;
+        if next != existing {
+            save_config_json(&resolved, &next, Some(&existing))
+                .map_err(|e| map_atomic_write_err(parent, e))?;
+        }
+        return Ok(upd);
+    }
+    let raw = read_role_pool_config_text(config_path, &resolved)?;
+    let existing: Value = parse_toml_str(&raw).map_err(RolePoolConfigError::Invalid)?;
+    let cur_cfg = TaskDispatchConfig::from_config_root(&existing, &resolved)
+        .map_err(RolePoolConfigError::Invalid)?;
+    let disable_if_last = check_disable_if_last(&cur_cfg)?;
+    let (rendered, upd) = remove_role_pool_toml(&raw, &resolved, norm_role, disable_if_last)?;
+    if rendered != raw {
+        write_file_atomic(&resolved, rendered.as_bytes())
+            .map_err(|e| map_atomic_write_err(parent, e))?;
+    }
+    Ok(upd)
+}
+
+/// Atomically removes an ephemeral `[deploy.<role>]` or `[swarm.pools.<role>]` definition (and its
+/// subtables) without touching `[agents.*]`, `[roles.*]`, or sibling pools, preserving TOML
+/// comments, formatting, and symlinks. Sets `[swarm.task_dispatch].enabled = false` when removing
+/// the final `task_claim`/default worker pool with no remaining explicit ephemeral pools.
+pub fn delete_role_pool(
+    config_path: &Path,
+    protected_paths: &[PathBuf],
+    role: &str,
+) -> Result<RolePoolDeleteUpdate, RolePoolConfigError> {
+    let norm_role = normalize_pool_role(role).map_err(RolePoolConfigError::Invalid)?;
+    let _guard = lock_or_recover(&ROLE_POOL_CONFIG_LOCK);
+    delete_role_pool_locked(config_path, protected_paths, &norm_role, None)
+}
+
+/// Deletes an ephemeral role pool definition and updates [`STATE_ROLE_POOL_STOPPED_NODE_ID`]
+/// (clearing any stale stop latch and suppressing legacy default re-synthesis when needed).
+pub fn delete_role_pool_in_store(
+    store: &Store,
+    config_path: &Path,
+    protected_paths: &[PathBuf],
+    role: &str,
+) -> Result<RolePoolDeleteUpdate, RolePoolConfigError> {
+    let norm_role = normalize_pool_role(role).map_err(RolePoolConfigError::Invalid)?;
+    let _guard = lock_or_recover(&ROLE_POOL_CONFIG_LOCK);
+    let ctrl = load_role_pool_control_state(store).map_err(RolePoolConfigError::Io)?;
+    let upd = delete_role_pool_locked(config_path, protected_paths, &norm_role, Some(&ctrl))?;
+    mutate_role_pool_control_state(store, |st| {
+        let mut changed = st.stopped.remove(&norm_role).is_some();
+        if upd.suppressed_legacy_default {
+            changed |= st.deleted_legacy.insert(norm_role.clone());
+        } else {
+            changed |= st.deleted_legacy.remove(&norm_role);
+        }
+        (changed, ())
+    })
+    .map_err(RolePoolConfigError::Io)?;
+    Ok(upd)
+}
+
+/// Formats an honest warning when a resumed pool remains held by a global pause or canary circuit.
+pub fn role_pool_resume_warning(
+    snap: &RolePoolsSnapshot,
+    pool: &RolePoolSnapshot,
+) -> Option<String> {
+    if !pool.paused {
+        return None;
+    }
+    if snap.paused_by_external_override {
+        let reason = snap.pause_reason.as_deref().unwrap_or("operator pause");
+        return Some(format!(
+            "Global operator pause is active ({reason}). Pool stop latch is cleared; dispatch resumes once the pause is lifted."
+        ));
+    }
+    let reason = snap
+        .pause_reason
+        .as_deref()
+        .or(pool.pause_reason.as_deref())
+        .unwrap_or("canary circuit breaker open");
+    Some(format!(
+        "Global canary circuit breaker is open ({reason}). Pool stop latch is cleared; non-P0 dispatch stays held until it closes."
+    ))
+}
+
+/// Serializes a [`RolePoolsSnapshot`] into the canonical `/api/roles/pools` JSON envelope.
+pub fn role_pools_snapshot_json(store_id: &str, snap: RolePoolsSnapshot) -> Value {
+    let pools: Vec<_> = snap.pools.into_values().collect();
+    json!({
+        "store_id": store_id,
+        "enabled": snap.enabled,
+        "disabled_reason": snap.disabled_reason,
+        "pools": pools,
+        "paused": snap.paused,
+        "pause_reason": snap.pause_reason,
+        "paused_at_ms": snap.paused_at_ms,
+        "paused_by_external_override": snap.paused_by_external_override,
+        "canary_circuit_open": snap.canary_circuit_open,
+        "config_writable": snap.config_writable,
+        "config_writable_reason": snap.config_writable_reason,
+    })
+}
+
 /// Read-only mirror of `TaskDispatcher::apply_external_pause_override` so pause, resume, and fresh
 /// `reset_circuit: true` state nodes reflect immediately in snapshots without mutating Store.
-fn apply_external_pause_snapshot(
+pub(crate) fn apply_external_pause_snapshot(
     store: &Store,
     owner_principal: &str,
     ledger: &mut DispatchLedger,
@@ -2108,16 +3034,16 @@ fn apply_external_pause_snapshot(
         }
         match node.body.get("paused").and_then(Value::as_bool) {
             Some(true) => {
+                let reason = opt_trimmed_str(node.body.get("reason").and_then(Value::as_str))
+                    .unwrap_or("external pause override")
+                    .to_string();
                 if !ledger.circuit_open {
                     ledger.circuit_open = true;
                     ledger.circuit_opened_by_external_pause = true;
                     ledger.circuit_opened_at_ms = Some(node.updated_at);
-                    ledger.circuit_reason = Some(
-                        opt_trimmed_str(node.body.get("reason").and_then(Value::as_str))
-                            .unwrap_or("external pause override")
-                            .to_string(),
-                    );
                 }
+                ledger.external_pause_active = true;
+                ledger.circuit_reason = Some(reason);
                 return Ok(());
             }
             Some(false)
@@ -2136,13 +3062,19 @@ fn apply_external_pause_snapshot(
     if has_fresh_reset || (ledger.circuit_open && ledger.circuit_opened_by_external_pause) {
         ledger.circuit_open = false;
         ledger.circuit_opened_by_external_pause = false;
+        ledger.external_pause_active = false;
         ledger.circuit_opened_at_ms = None;
         ledger.circuit_reason = None;
+        if has_fresh_reset {
+            ledger.global_canary_failures = 0;
+        }
+    } else if ledger.external_pause_active {
+        ledger.external_pause_active = false;
     }
     Ok(())
 }
 
-fn read_latest_dispatch_ledger(
+pub(crate) fn read_latest_dispatch_ledger(
     store: &Store,
     dispatcher_principal: Option<&str>,
 ) -> Result<(DispatchLedger, String), String> {
@@ -2198,11 +3130,7 @@ fn actor_matches_pool(actor: &Actor, pool: &ResolvedRolePool) -> bool {
     pool.legacy_id_format && is_task_dispatch_worker_id(actor.short_id())
 }
 
-fn legacy_latest_run(
-    store: &Store,
-    ledger: &DispatchLedger,
-    role: &str,
-) -> Option<RoleRunReceipt> {
+fn legacy_latest_run(store: &Store, ledger: &DispatchLedger, role: &str) -> Option<RoleRunReceipt> {
     let (task_id, rec) = ledger
         .tasks
         .iter()
@@ -2275,6 +3203,7 @@ pub fn read_role_pools_snapshot(
             pause_reason: None,
             paused_at_ms: None,
             paused_by_external_override: false,
+            canary_circuit_open: false,
             config_writable,
             config_writable_reason,
         });
@@ -2283,7 +3212,8 @@ pub fn read_role_pools_snapshot(
     let eff_dispatcher = dispatcher_principal.or(cfg.dispatcher_principal.as_deref());
     let (mut ledger, owner) = read_latest_dispatch_ledger(store, eff_dispatcher)?;
     apply_external_pause_snapshot(store, &owner, &mut ledger)?;
-    let paused = ledger.circuit_open;
+    let externally_paused = ledger.is_externally_paused();
+    let canary_circuit_open = ledger.is_canary_circuit_open();
     let pause_reason = opt_trimmed_str(ledger.circuit_reason.as_deref()).map(str::to_string);
 
     let agents = agent_list(store, None, None)?;
@@ -2291,16 +3221,19 @@ pub fn read_role_pools_snapshot(
         agents.iter().map(|a| a.short_id().to_string()).collect();
     let active_ephemeral: Vec<&Actor> = agents
         .iter()
-        .filter(|a| classify_actor_lifecycle(a, stale_secs, now_ms) == ActorLifecycle::EphemeralActive)
+        .filter(|a| {
+            classify_actor_lifecycle(a, stale_secs, now_ms) == ActorLifecycle::EphemeralActive
+        })
         .collect();
 
-    let default_role = opt_trimmed_str(Some(&cfg.default_worker_role))
-        .unwrap_or("worker")
-        .to_ascii_lowercase();
+    let default_role =
+        opt_trimmed_str(Some(&cfg.default_worker_role)).unwrap_or("worker").to_ascii_lowercase();
     let resolved = resolve_role_pools(&cfg);
+    let ctrl = load_role_pool_control_state(store)?;
+    let quota_scale = if cfg.quota_scale_disabled { None } else { load_quota_scale_state(store)? };
     let mut pools = BTreeMap::new();
     for (role, pool) in resolved {
-        if !pool.lifecycle.is_ephemeral() {
+        if !pool.lifecycle.is_ephemeral() || ctrl.is_suppressed(&pool) {
             continue;
         }
         let mut active_set: BTreeSet<String> = active_ephemeral
@@ -2314,7 +3247,8 @@ pub fn read_role_pools_snapshot(
             .tasks
             .values()
             .flat_map(|r| r.role_slots.values())
-            .chain(ledger.thread_scopes.values().flat_map(|r| r.role_slots.values()));
+            .chain(ledger.thread_scopes.values().flat_map(|r| r.role_slots.values()))
+            .chain(ledger.goal_scopes.values().flat_map(|r| r.role_slots.values()));
         for slot in all_slots {
             if slot.active
                 && !slot.retired
@@ -2343,6 +3277,44 @@ pub fn read_role_pools_snapshot(
             config_writable_reason.clone()
         };
         let model_editable = model_readonly_reason.is_none();
+        let stop_entry = ctrl.stopped.get(&role);
+        let pool_stopped = stop_entry.is_some();
+        let (pool_paused, pool_pause_reason) = if let Some(entry) = stop_entry {
+            let reason = entry.reason.clone().unwrap_or_else(|| "Stopped by operator".to_string());
+            (true, Some(reason))
+        } else if externally_paused {
+            (true, pause_reason.clone())
+        } else if canary_circuit_open && pool.binding == PoolBinding::TaskClaim {
+            let base = pause_reason.as_deref().unwrap_or("global canary circuit breaker open");
+            (true, Some(format!("{base} (P0 repair dispatch remains active)")))
+        } else {
+            (false, None)
+        };
+        let (effective_max_concurrent, p0_max_concurrent, quota_scale_phase, quota_scale_reason) =
+            match quota_scale.as_ref() {
+                Some(scale) if !external_cmd_only => {
+                    let query = QuotaScaleQuery::for_model(effective_model.as_deref());
+                    let base_class = if crate::spare_quota::is_interactive_role_name(&role) {
+                        QuotaAdmissionClass::Interactive
+                    } else {
+                        QuotaAdmissionClass::Background
+                    };
+                    let p0_class = base_class.min(QuotaAdmissionClass::PriorityZero);
+                    let eff = scale.effective_cap(pool.max_concurrent, &query, base_class);
+                    if eff.is_scaled() {
+                        let p0 = scale.effective_cap(pool.max_concurrent, &query, p0_class);
+                        (
+                            Some(eff.effective_cap),
+                            Some(p0.effective_cap),
+                            Some(eff.phase),
+                            eff.reason,
+                        )
+                    } else {
+                        (None, None, None, None)
+                    }
+                }
+                _ => (None, None, None, None),
+            };
         pools.insert(
             role.clone(),
             RolePoolSnapshot {
@@ -2352,6 +3324,10 @@ pub fn read_role_pools_snapshot(
                 binding: pool.binding,
                 active_count: active_principals.len(),
                 max_concurrent: pool.max_concurrent,
+                effective_max_concurrent,
+                p0_max_concurrent,
+                quota_scale_phase,
+                quota_scale_reason,
                 active_principals,
                 effective_model,
                 command: pool.command_summary(),
@@ -2362,8 +3338,9 @@ pub fn read_role_pools_snapshot(
                 sandbox: pool.sandbox,
                 workspace_mode: pool.workspace_mode,
                 read_only: pool.read_only,
-                paused,
-                pause_reason: pause_reason.clone(),
+                stopped: pool_stopped,
+                paused: pool_paused,
+                pause_reason: pool_pause_reason,
                 latest_run,
                 trace_id,
                 config_writable,
@@ -2378,10 +3355,11 @@ pub fn read_role_pools_snapshot(
         enabled: true,
         disabled_reason: None,
         pools,
-        paused,
+        paused: externally_paused,
         pause_reason,
         paused_at_ms: ledger.circuit_opened_at_ms,
-        paused_by_external_override: ledger.circuit_opened_by_external_pause,
+        paused_by_external_override: externally_paused,
+        canary_circuit_open,
         config_writable,
         config_writable_reason,
     })

@@ -127,8 +127,17 @@ fn nodes_indexes_explain_query_plan_eliminates_temp_btrees_and_table_scans() {
     let tag_idxs: BTreeSet<_> = query_strings(&conn, tag_idx_sql, vec![], 0).into_iter().collect();
     assert!(
         tag_idxs.contains("idx_node_tag_index_node")
+            && tag_idxs.contains("idx_node_tag_index_node_tag")
             && tag_idxs.contains("idx_node_tag_index_feed"),
         "tag_idxs={tag_idxs:?}"
+    );
+    let edge_idx_sql = "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'edges'";
+    let edge_idxs: BTreeSet<_> = query_strings(&conn, edge_idx_sql, vec![], 0).into_iter().collect();
+    assert!(
+        edge_idxs.contains("idx_edges_dst")
+            && edge_idxs.contains("idx_edges_dst_created")
+            && edge_idxs.contains("idx_edges_kind"),
+        "edge_idxs={edge_idxs:?}"
     );
     let ev_idx_sql = "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events'";
     let ev_idxs: BTreeSet<_> = query_strings(&conn, ev_idx_sql, vec![], 0).into_iter().collect();
@@ -168,6 +177,34 @@ fn nodes_indexes_explain_query_plan_eliminates_temp_btrees_and_table_scans() {
     );
     assert!(feed_plan.iter().any(|s| s.contains("USING INDEX idx_node_tag_index_feed")), "{feed_plan:?}");
     assert!(feed_plan.iter().all(|s| !s.to_ascii_uppercase().contains("TEMP B-TREE")), "{feed_plan:?}");
+    let excl_plan = query_strings(
+        &conn,
+        "EXPLAIN QUERY PLAN SELECT m.created_at, m.node_id FROM node_tag_index m WHERE m.tag = ?1 AND m.created_at < ?2 AND NOT EXISTS (SELECT 1 FROM node_tag_index x WHERE x.node_id = m.node_id AND +x.tag IN (?3, ?4)) ORDER BY m.created_at DESC, m.node_id DESC LIMIT ?5",
+        vec![
+            SqlValue::Text("task".into()),
+            SqlValue::Integer(10_000),
+            SqlValue::Text("a".into()),
+            SqlValue::Text("b".into()),
+            SqlValue::Integer(76),
+        ],
+        3,
+    );
+    assert!(excl_plan.iter().any(|s| s.contains("idx_node_tag_index_feed")), "{excl_plan:?}");
+    assert!(excl_plan.iter().any(|s| s.contains("idx_node_tag_index_node_tag")), "{excl_plan:?}");
+    assert!(excl_plan.iter().all(|s| !s.to_ascii_uppercase().contains("TEMP B-TREE")), "{excl_plan:?}");
+    let thread_plan = query_strings(
+        &conn,
+        "EXPLAIN QUERY PLAN SELECT e.src, e.dst, e.kind, e.created_at FROM edges e WHERE e.dst = ?1 AND e.src != ?2 AND +e.kind IN ('', 'reply_to') AND e.created_at < ?3 ORDER BY e.created_at DESC, e.src DESC, e.kind ASC LIMIT ?4",
+        vec![
+            SqlValue::Text("node:root".into()),
+            SqlValue::Text("root".into()),
+            SqlValue::Integer(10_000),
+            SqlValue::Integer(76),
+        ],
+        3,
+    );
+    assert!(thread_plan.iter().any(|s| s.contains("idx_edges_dst_created")), "{thread_plan:?}");
+    assert!(thread_plan.iter().all(|s| !s.to_ascii_uppercase().contains("TEMP B-TREE")), "{thread_plan:?}");
 }
 
 #[test] // allow_core_test
@@ -1192,4 +1229,72 @@ fn reopened_sqlite_table_delete_introspects_non_core_table_and_rejects_core_tabl
             "expected validation error deleting core table {core_tbl}, got: {err:?}"
         );
     }
+}
+
+#[test] // allow_core_test
+fn delete_legacy_nodes_preserves_bare_topic_tagged_and_multi_tagged_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("delete_legacy_safe.db");
+    let st = impromptu_store::open_sqlite_store(&db).unwrap();
+    let owner = cal("human:owner");
+    let lead = cal("agent:lead");
+    let worker = cal("agent:w1");
+
+    let put = |caller: &Caller, id: &str, tags: &[&str], body: serde_json::Value| {
+        st.node_put(
+            caller,
+            NodePutReq {
+                id: Some(id.into()),
+                tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                body,
+                expected_version: None,
+            },
+        )
+        .unwrap()
+    };
+
+    put(&lead, "task-1", &["task", "model", "status:todo"], json!({"title": "v1"}));
+    let task_v2 = put(&lead, "task-1", &["task", "model", "status:in_progress"], json!({"title": "v2"}));
+    assert_eq!(task_v2.version, 2);
+
+    let preserved = vec![
+        task_v2,
+        put(&lead, "goal-1", &["goal", "model"], json!({"title": "Model goal"})),
+        put(&owner, "msg-1", &["message", "model"], json!({"body": "About model"})),
+        put(&lead, "kn-1", &["knowledge", "model"], json!({"title": "Model doc"})),
+        put(&worker, "agent:w1", &["actor", "agent", "model"], json!({"role": "worker"})),
+        put(&owner, "note-model", &["model"], json!({"note": "bare topic tag only"})),
+        put(&owner, "model:tagged-task", &["model", "task"], json!({"title": "multi-tagged"})),
+        put(&owner, "model:other-tag", &["custom"], json!({"note": "unrelated tag"})),
+        put(&owner, "model:", &["model"], json!({"id": "empty-suffix"})),
+    ];
+
+    put(&owner, "model:legacy-tagged", &["model"], json!({"id": "legacy-tagged"}));
+    put(&owner, "model:legacy-untagged", &[], json!({"id": "legacy-untagged"}));
+    put(&lead, "model:legacy-agent-owned", &["model"], json!({"id": "legacy-agent-owned"}));
+
+    st.delete_legacy_nodes("model", "model:").unwrap();
+    for before in &preserved {
+        let after = st
+            .node_get(&before.id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("node '{}' was unexpectedly deleted", before.id));
+        assert_eq!(after.version, before.version, "version changed for {}", before.id);
+        assert_eq!(after.tags, before.tags, "tags changed for {}", before.id);
+        assert_eq!(after.body, before.body, "body changed for {}", before.id);
+        assert_eq!(after.owner, before.owner, "owner changed for {}", before.id);
+    }
+    for id in ["model:legacy-tagged", "model:legacy-untagged", "model:legacy-agent-owned"] {
+        assert!(st.node_get(id).unwrap().is_none(), "legacy node {id} should be deleted");
+    }
+
+    // Empty prefix or empty tag fails closed without deleting anything.
+    assert!(st.delete_legacy_nodes("model", "").is_err());
+    assert!(st.delete_legacy_nodes("model", "   ").is_err());
+    assert!(st.delete_legacy_nodes("   ", "model:").is_err());
+
+    let seq = st.events_since(0, Some(1000)).unwrap().last().map_or(0, |e| e.seq);
+    st.delete_legacy_nodes("MODEL", "model:").unwrap();
+    assert!(st.events_since(seq, Some(100)).unwrap().is_empty());
+    assert!(st.node_get("note-model").unwrap().is_some());
 }

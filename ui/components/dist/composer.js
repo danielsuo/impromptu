@@ -9,7 +9,8 @@ import { presence } from '../core/motion.js';
 import { attachPress } from '../core/press.js';
 import { effect, signal } from '../core/reactive.js';
 import { defineIcon } from './icon.js';
-import { emitImp, hidePopoverSafe, isImeComposing, loadTargetDraft, makeEl, makeIcon, matchTrigger, prefersEnterNewline, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft, scoreFuzzyQuery, setComboboxAria, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps, watchEnterNewline, } from './omnibox.js';
+import { emitImp, hidePopoverSafe, installComposerFocusRestoreGuard, isImeComposing, loadTargetDraft, makeEl, makeIcon, matchTrigger, prefersEnterNewline, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft, scoreFuzzyQuery, setComboboxAria, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps, watchEnterNewline, } from './omnibox.js';
+import { deleteTextareaRange, matchTokenBackspaceRange } from './omnibox_helpers.js';
 const DRAFTS_KEY = 'imp.composer.drafts.v2', DEFAULT_PLACEHOLDER = 'Write a reply…';
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024, MAX_HEIGHT_PX = 200;
 const TRIGGERS = new Set(['@', '/']);
@@ -151,6 +152,7 @@ export class ImpComposer extends HTMLElement {
     clear() { this._closePopup(); this._attachments = []; this._renderChips(); this._setNotice(''); this._setValue('', true, true); this._emitChange(); }
     connectedCallback() {
         defineIcon();
+        installComposerFocusRestoreGuard();
         const initAttr = this.getAttribute('value');
         if (!this._scope)
             this._scope = this.getAttribute('id') || 'default';
@@ -244,6 +246,8 @@ export class ImpComposer extends HTMLElement {
         const rowIdx = (ev) => Number(ev.target?.closest('[data-index]')?.dataset['index'] ?? -1);
         ta.addEventListener('compositionstart', () => { this._composing = true; }, { signal: sig });
         ta.addEventListener('compositionend', () => { this._composing = false; this._evalTrigger(); }, { signal: sig });
+        ta.addEventListener('beforeinput', (ev) => { if (ev.inputType === 'deleteContentBackward' && ev.cancelable && !ev.defaultPrevented && !this._composing && !ev.isComposing)
+            this._deleteToken(ev); }, { signal: sig });
         ta.addEventListener('input', () => { this._dismissed = null; this._setValue(ta.value, true, true); }, { signal: sig });
         ta.addEventListener('keydown', (ev) => this._onKeyDown(ev), { signal: sig });
         ta.addEventListener('focus', () => this._syncEnterHint(), { signal: sig });
@@ -446,6 +450,16 @@ export class ImpComposer extends HTMLElement {
         }
         emitImp(this, 'imp-select', { keys: [m.id], item: m });
     }
+    _deleteToken(ev) {
+        const ta = this._input, del = ta && !this.disabled ? matchTokenBackspaceRange(ta.value, ta.selectionStart ?? 0, ta.selectionEnd ?? 0, TRIGGERS, true) : null;
+        if (!ta || !del)
+            return false;
+        ev.preventDefault();
+        this._dismissed = null;
+        if (!deleteTextareaRange(ta, del.start, del.end) || this._value !== ta.value)
+            this._setValue(ta.value, true, true);
+        return true;
+    }
     _onKeyDown(ev) {
         if (isImeComposing(ev, this._composing))
             return;
@@ -472,6 +486,8 @@ export class ImpComposer extends HTMLElement {
                 return;
             }
         }
+        if (ev.key === 'Backspace' && plain && !ev.shiftKey && !ev.defaultPrevented && this._deleteToken(ev))
+            return;
         if (resolveEnterKeyAction(ev, { enterNewline: this._enterNewline(), composing: this._composing }) === 'submit') {
             ev.preventDefault();
             this.submit();

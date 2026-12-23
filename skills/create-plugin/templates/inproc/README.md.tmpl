@@ -1,0 +1,41 @@
+# {{TITLE}} (`plugins/{{NAME}}`)
+
+{{DESCRIPTION}}
+
+In-process Rust plugin crate (`{{CRATE_NAME}}`) exporting the bare-noun
+`{{PASCAL}}` struct (`impl impromptu_core::Plugin`) and typed
+`{{PASCAL}}Config` with `default = []` features and zero sibling-plugin
+dependencies.
+
+## Layout
+
+-   `Cargo.toml` — workspace-inherited crate manifest (`{{CRATE_NAME}}`).
+-   `src/lib.rs` — `{{PASCAL}}`, `{{PASCAL}}Config`, and `{{SNAKE}}.on_start`
+    `Func` hook registered with `annotate_contract`.
+-   `tests/{{SNAKE}}_test.rs` — install, dispatch, rollback, and disabled-config
+    tests (prefixed with `{{SNAKE}}_` to keep workspace test names unique).
+-   `verifiers/verify.sh` — standalone plugin verifier (manifest/boundary,
+    `cargo clippy --no-deps --all-targets -- -D warnings`, feature-aware
+    `cargo test`, and `imp plugin {check,compat}`).
+-   `plugin.toml` — `rpc_version = 1` manifest, `[capabilities]`, and
+    `[[groups]]` contract + `config_schema`.
+{{OPTIONAL_LAYOUT_BULLETS}}
+## Validate & Register
+
+The root `Cargo.toml` includes `"plugins/*"` automatically. Before landing:
+
+1.  Add a brief `plugins/{{NAME}}` entry to `plugins/README.md` (and
+    `{{CRATE_NAME}} = { path = "plugins/{{NAME}}" }` to root `Cargo.toml` only
+    if another crate imports it).
+2.  Run the standalone plugin verifier (from repo root or this directory):
+
+```bash
+./plugins/{{NAME}}/verifiers/verify.sh
+```
+
+3.  To expose this crate as a standalone stdio plugin, add a
+    `src/bin/{{SNAKE}}.rs` built on `impromptu_core::plugin::PluginBuilder`
+    (never a custom `src/rpc.rs`) and set `cmd = ["{{BIN_NAME}}"]` and
+    `handshake = true` in `plugin.toml`. Wiring into protected
+    `imp/src/builtins.rs` requires explicit owner approval
+    (`IMPROMPTU_OWNER_APPROVED_CORE=1`).

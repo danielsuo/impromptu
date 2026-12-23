@@ -1,7 +1,7 @@
 //! Typed token usage, cost attribution (`CostSource`, `CostSnapshot`), per-turn/session
 //! [`UsageAccumulator`], and `ModelReply.meta` codec helpers.
 
-use impromptu_turn::ModelReply;
+use impromptu_turn::{JsonSchema, ModelReply};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -13,7 +13,7 @@ fn finite_nonneg(v: Option<f64>) -> Option<f64> {
     v.filter(|c| c.is_finite() && *c >= 0.0)
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CostSource {
     ProviderReported,
@@ -39,6 +39,8 @@ pub struct Usage {
     pub tokens_cache_write_5m: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub tokens_cache_write_1h: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tokens_cache_write_other: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,6 +61,7 @@ impl Usage {
             || self.tokens_cached > 0
             || self.tokens_cache_write_5m > 0
             || self.tokens_cache_write_1h > 0
+            || self.tokens_cache_write_other > 0
     }
 
     pub fn add(&mut self, rhs: &Usage) {
@@ -70,6 +73,8 @@ impl Usage {
             self.tokens_cache_write_5m.saturating_add(rhs.tokens_cache_write_5m);
         self.tokens_cache_write_1h =
             self.tokens_cache_write_1h.saturating_add(rhs.tokens_cache_write_1h);
+        self.tokens_cache_write_other =
+            self.tokens_cache_write_other.saturating_add(rhs.tokens_cache_write_other);
         if let Some(c) = finite_nonneg(rhs.cost_usd) {
             self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
         }
@@ -179,6 +184,11 @@ pub fn write_usage_meta(meta: &mut Map<String, Value>, u: &Usage) {
     } else {
         meta.remove("tokens_cache_write_1h");
     }
+    if u.tokens_cache_write_other > 0 {
+        meta.insert("tokens_cache_write_other".into(), json!(u.tokens_cache_write_other));
+    } else {
+        meta.remove("tokens_cache_write_other");
+    }
     if let Some(c) = finite_nonneg(u.cost_usd) {
         meta.insert("cost_usd".into(), json!(c));
     } else {
@@ -229,6 +239,7 @@ pub fn usage_from_map(meta: &Map<String, Value>) -> Usage {
         tokens_cached: get_u("tokens_cached"),
         tokens_cache_write_5m: get_u("tokens_cache_write_5m"),
         tokens_cache_write_1h: get_u("tokens_cache_write_1h"),
+        tokens_cache_write_other: get_u("tokens_cache_write_other"),
         cost_usd: finite_nonneg(meta.get("cost_usd").and_then(Value::as_f64)),
         cost_source: meta.get("cost_source").and_then(Value::as_str).map(parse_cost_source),
         model: get_s("model"),

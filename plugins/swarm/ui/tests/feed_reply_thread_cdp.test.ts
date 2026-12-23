@@ -187,6 +187,7 @@ ${swCss}
     const qp = new URLSearchParams(location.search);
     const usePersist = qp.get('persist') === '1';
     const seedExtra = qp.get('extra') === '1';
+    const seedScroll72 = qp.get('scroll72') === '1';
     const transport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-6342' });
     const storage = usePersist ? createWorkbenchLocalStateStorage(window.localStorage) : null;
     const memState = createState({ storeId: 'default', transport, storage, channelFactory: null, url: null });
@@ -238,6 +239,30 @@ ${swCss}
       addMsg('reply-2-of-compact', 'reviewer', 'Unread reply on compact row', 36 * 60_000 + 2_000, 'msg-compact-one');
     }
 
+    if (seedScroll72) {
+      ops.push({
+        PutNode: {
+          id: 'channel:ops',
+          tags: ['channel', 'user_channel'],
+          body: { source: 'user', name: 'ops', label: 'ops', description: 'Ops channel', created_at: baseTs, updated_at: baseTs },
+        },
+      });
+      for (let i = 1; i <= 40; i++) {
+        addMsg('msg-s72-' + i, i % 2 === 0 ? 'lead' : 'worker1', 'Scroll fixture message #' + i + ' — ' + 'readable context line for variable height wrapping. '.repeat((i % 3) + 1), (40 + i) * 60_000);
+      }
+      addMsg('reply-s72-18', 'reviewer', 'Reply on msg-s72-18', 59 * 60_000, 'msg-s72-18');
+      for (let i = 1; i <= 30; i++) {
+        seq += 1;
+        ops.push({
+          PutNode: {
+            id: 'msg-ops-' + i,
+            tags: ['message', 'channel:ops'],
+            body: { author: 'worker1', channel: 'ops', text: 'Ops channel update #' + i + ' with enough text to overflow vertically.', seq, created_at: baseTs + (90 + i) * 60_000 },
+          },
+        });
+      }
+    }
+
     const pageAc = new AbortController();
     const seedRes = await transport.commit({ storeId: 'default', clientOpId: 'seed-6342', preconditions: [], ops }, pageAc.signal);
     if (!seedRes.ok) throw new Error('seed failed: ' + JSON.stringify(seedRes));
@@ -248,9 +273,8 @@ ${swCss}
     const wb = mountWorkbench(root, {
       connectEvents: false,
       loadPlugins: false,
-      url: createMemoryUrlDriver('/'),
+      ...(seedScroll72 || qp.has('thread') ? {} : { url: createMemoryUrlDriver('/') }),
       draftPersistence: { loadSync: () => ({}), save: () => {} },
-      outboxPersistence: { loadSync: () => [], save: () => {} },
       backend: {
         async commitReply(input) {
           commits.push({ target: input.target, body: input.body, clientOpId: input.clientOpId });
@@ -540,6 +564,7 @@ function assertThreadFocusedNoModal(
   st: OverlayCheck,
   expectedThread: string,
   label: string,
+  expectOmniboxFocused = true,
 ): void {
   assert.equal(st.threadParam, expectedThread, `${label}: thread param`);
   assert.equal(st.target.kind, 'thread', `${label}: omnibox target kind`);
@@ -556,8 +581,10 @@ function assertThreadFocusedNoModal(
   assert.equal(st.threadOpenAttr, 'true', `${label}: swarm.thread data-open`);
   assert.equal(
     st.activeIsOmniboxInput,
-    true,
-    `${label}: expected omnibox input focused, got ${st.activeTag}`,
+    expectOmniboxFocused,
+    expectOmniboxFocused
+      ? `${label}: expected omnibox input focused, got ${st.activeTag}`
+      : `${label}: expected omnibox input unfocused on mobile/coarse viewport, got ${st.activeTag}`,
   );
   assert.equal(st.popupOpen, false, `${label}: omnibox popup must stay closed`);
   assert.equal(st.openPopovers, 0, `${label}: zero open .imp-omnibox-popup`);
@@ -798,6 +825,7 @@ describe(
               headerRowGap: string | null;
               headerSingleLine: boolean;
               emptyRxDisplay: string | null;
+              rowActionsDisplay: string | null;
               emptyRxArticleDelta: number;
               emptyRxHeaderDelta: number;
               rxTriggerOverlapsTime: boolean;
@@ -834,10 +862,11 @@ describe(
             ? true
             : Math.abs((rect(authorEl).top + rect(authorEl).bottom) / 2 - (rect(timeEl).top + rect(timeEl).bottom) / 2) <= 1.5;
           const emptyRx = art.querySelector('.swarm-reactions[data-empty="true"]');
-          const rxTrig = head && emptyRx ? head.querySelector('.swarm-rx-trigger') : null;
+          const rowActions = art.querySelector('.swarm-row-actions');
+          const rxTrig = rowActions ? rowActions.querySelector('.swarm-rx-trigger') : null;
           const rxTrigRendered = Boolean(
-            emptyRx && rxTrig
-            && getComputedStyle(emptyRx).display !== 'none'
+            rowActions && rxTrig
+            && getComputedStyle(rowActions).display !== 'none'
             && getComputedStyle(rxTrig).display !== 'none'
           );
           const rxTriggerOverlapsTime = rxTrigRendered && timeEl ? overlaps(rect(rxTrig), rect(timeEl)) : false;
@@ -878,6 +907,7 @@ describe(
             headerRowGap: head ? getComputedStyle(head).rowGap : null,
             headerSingleLine,
             emptyRxDisplay: emptyRx ? getComputedStyle(emptyRx).display : null,
+            rowActionsDisplay: rowActions ? getComputedStyle(rowActions).display : null,
             emptyRxArticleDelta,
             emptyRxHeaderDelta,
             rxTriggerOverlapsTime,
@@ -1129,8 +1159,13 @@ describe(
           );
           assert.equal(
             r.emptyRxDisplay,
+            'none',
+            `${vp.name} ${id}: empty reaction strip stays hidden`,
+          );
+          assert.equal(
+            r.rowActionsDisplay,
             vp.coarse ? 'none' : 'flex',
-            `${vp.name} ${id}: empty reaction strip display`,
+            `${vp.name} ${id}: row action toolbar display`,
           );
           if (vp.width < 768 && r.headerRowGap !== null) {
             assert.equal(
@@ -1172,7 +1207,7 @@ describe(
     });
 
     it('opens thread & focuses omnibox with zero modal/popup on click, reply-count click, switch, re-click, Enter & Space, and submits/resets cleanly', async () => {
-      // 1. At 851x785 (owner feedback viewport, coarse touch): clicking Reply on 0-reply msg opens thread + focuses omnibox, 0 popup/modal.
+      // 1. At 851x785 (owner feedback viewport, coarse touch): clicking Reply on 0-reply msg opens thread without auto-focusing omnibox, 0 popup/modal.
       await setViewport(cdp!, 851, 785, true);
       await cdp!.eval(
         `document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-action').click()`,
@@ -1182,6 +1217,7 @@ describe(
         await inspectFocusAndOverlays(cdp!),
         'msg-zero',
         '851x785 reply click (0 replies)',
+        false,
       );
       await maybeShot(cdp!, 'thread-open-851x785');
 
@@ -1398,7 +1434,8 @@ describe(
         'reply ID resolves to root ID',
       );
 
-      // 9. Mobile 375x812: clicking replies bar on replied post opens mobile thread view & focuses omnibox with zero modal/popup.
+      // 9. Mobile 375x812 & 443x862: entering/leaving thread or channel views leaves omnibox unfocused (task-50),
+      //    while direct tap/focus and explicit command palette continue working.
       await cdp!.eval(`window.__t6342.wb.closeThread()`);
       await setViewport(cdp!, 375, 812, true);
       await cdp!.eval(
@@ -1409,8 +1446,133 @@ describe(
         await inspectFocusAndOverlays(cdp!),
         'msg-one',
         '375x812 mobile reply click',
+        false,
       );
       await maybeShot(cdp!, 'thread-open-375x812');
+
+      await setViewport(cdp!, 443, 862, true);
+      const mobileFocusCheck = await cdp!.eval<{
+        afterDirectFocus: boolean;
+        afterCloseThread: boolean;
+        afterOpenFromFocused: boolean;
+        afterBackToChannel: boolean;
+        afterChannelSwitch: boolean;
+        afterTabReturnToChat: boolean;
+        afterDialogCloseRestore: boolean;
+        afterInputDialogOpen: boolean;
+        afterPaletteOpen: boolean;
+        afterCompactFineOpen: boolean;
+      }>(`(async () => {
+        const wb = window.__t6342.wb;
+        const inp = wb.omnibox.element.inputElement;
+        const settle = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 20))));
+        const inOmni = () => Boolean(document.activeElement && (document.activeElement === inp || document.activeElement.closest('imp-omnibox, imp-composer')));
+
+        // Direct user focus in thread view works.
+        inp.focus();
+        await settle();
+        const afterDirectFocus = document.activeElement === inp;
+
+        // Closing thread back to channel blurs omnibox.
+        wb.closeThread();
+        await settle();
+        const afterCloseThread = inOmni();
+
+        // Opening thread while omnibox was focused blurs omnibox and skips focusOmnibox.
+        inp.focus();
+        wb.openThread('msg-zero', { focusOmnibox: true });
+        await settle();
+        const afterOpenFromFocused = inOmni();
+
+        // Returning to channel via goBack does not restore focus to the omnibox origin.
+        wb.goBack();
+        await settle();
+        const afterBackToChannel = inOmni();
+
+        // Switching channels while omnibox was focused blurs omnibox.
+        inp.focus();
+        wb.setParams({ view: 'chat', channel: 'imp::flywheel', thread: '' });
+        await settle();
+        const afterChannelSwitch = inOmni();
+        wb.setParams({ view: 'chat', channel: '', thread: '' });
+        await settle();
+
+        // Switching from Agents tab back to Chat while omnibox was focused blurs omnibox.
+        wb.navigateView('agents');
+        await settle();
+        inp.focus();
+        wb.navigateView('chat');
+        await settle();
+        const afterTabReturnToChat = inOmni();
+
+        // Closing a modal dialog opened while omnibox was focused does not restore focus into omnibox.
+        inp.focus();
+        const dlg = document.createElement('imp-dialog');
+        dlg.title = 'Test';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = 'OK';
+        dlg.appendChild(btn);
+        document.body.appendChild(dlg);
+        dlg.show();
+        await settle();
+        dlg.close('programmatic');
+        await new Promise((r) => setTimeout(r, 350));
+        const afterDialogCloseRestore = inOmni();
+        dlg.remove();
+
+        // Direct tap/open of a channel-style input dialog still focuses its input on mobile.
+        const inputDlg = document.createElement('imp-dialog');
+        inputDlg.title = 'New channel';
+        const nameInp = document.createElement('input');
+        nameInp.type = 'text';
+        inputDlg.appendChild(nameInp);
+        document.body.appendChild(inputDlg);
+        inputDlg.show();
+        await settle();
+        const afterInputDialogOpen = document.activeElement === nameInp;
+        inputDlg.close('programmatic');
+        await new Promise((r) => setTimeout(r, 350));
+        inputDlg.remove();
+
+        // Explicit command palette (workbench.omnibox.focus) still focuses omnibox.
+        await wb.dispatcher.dispatch('workbench.omnibox.focus');
+        await settle();
+        const afterPaletteOpen = document.activeElement === inp;
+        wb.omnibox.element.closeModal();
+        wb.omnibox.element.value = '';
+        inp.blur();
+
+        return {
+          afterDirectFocus,
+          afterCloseThread,
+          afterOpenFromFocused,
+          afterBackToChannel,
+          afterChannelSwitch,
+          afterTabReturnToChat,
+          afterDialogCloseRestore,
+          afterInputDialogOpen,
+          afterPaletteOpen,
+          afterCompactFineOpen: false,
+        };
+      })()`);
+      // Compact <= 768px with fine pointer also suppresses auto-focus on thread open.
+      await setViewport(cdp!, 768, 900, false);
+      await cdp!.eval(`window.__t6342.wb.openThread('msg-one', { focusOmnibox: true })`);
+      await waitFrames(cdp!, 6);
+      mobileFocusCheck.afterCompactFineOpen = (await inspectFocusAndOverlays(cdp!)).activeIsOmniboxInput;
+      assert.deepEqual(mobileFocusCheck, {
+        afterDirectFocus: true,
+        afterCloseThread: false,
+        afterOpenFromFocused: false,
+        afterBackToChannel: false,
+        afterChannelSwitch: false,
+        afterTabReturnToChat: false,
+        afterDialogCloseRestore: false,
+        afterInputDialogOpen: true,
+        afterPaletteOpen: true,
+        afterCompactFineOpen: false,
+      });
 
       // 10. Standalone attachResponsiveChatStage drawer at 851px is non-modal (no aria-modal="true").
       const drawerState = await cdp!.eval<{
@@ -1707,7 +1869,7 @@ describe(
       );
     });
 
-    it('distinguishes unread vs. total thread replies, clears on view/scroll-to-bottom, meets WCAG AA, and persists across reload (task-32)', async () => {
+    it('distinguishes unread vs. total thread replies, clears on open, meets WCAG AA, and persists across reload (task-32, task-180)', async () => {
       const waitMounted = async (): Promise<void> => {
         const deadline = Date.now() + 15_000;
         while (Date.now() < deadline) {
@@ -1842,7 +2004,7 @@ describe(
         assert.ok(c.badge >= 4.5 && c.unreadBar >= 4.5 && c.readBar >= 4.5, `${th}/${sc} contrast below AA: ${JSON.stringify(c)}`);
       }
 
-      // 5. Open long unread thread msg-many -> lands on first unread with `New` divider & keeps `15 new` until scrolled to bottom.
+      // 5. Open long unread thread msg-many -> lands on first unread with `New` divider & immediately clears `15 new` without scrolling (task-180).
       await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar').click()`);
       await settle();
       const checkOverflow = () => cdp!.eval<{doc: number; clipped: string[]}>(`(() => {
@@ -1866,25 +2028,33 @@ describe(
           pinned: Boolean(tf?.pinned?.peek()),
         };
       })()`);
-      assert.deepEqual(longOpen, {hdrCount: '143 replies', hdrUnread: '15 new', feedUnread: '15 new', afterKey: 'reply-many-128', divider: true, pinned: false});
+      assert.deepEqual(longOpen, {hdrCount: '143 replies', hdrUnread: '', feedUnread: '', afterKey: 'reply-many-128', divider: true, pinned: false});
       assert.deepEqual(await checkOverflow(), {doc: 0, clipped: []});
       await maybeShot(cdp!, 'unread-thread-1440x900');
 
-      // Mobile 443x862: inspect open unread thread & closed feed overflow/clipping.
+      // Mobile 443x862: close without scrolling to bottom -> msg-many stays read & persisted while msg-compact-one stays unread.
       await setViewport(cdp!, 443, 862, true);
       await settle();
       assert.equal((await checkOverflow()).doc, 0);
       await maybeShot(cdp!, 'unread-thread-443x862');
       await cdp!.eval(`window.__t6342.wb.dispatcher.dispatch('swarm.thread.close')`);
       await settle();
+      const afterCloseNoScroll = await cdp!.eval<{many: string; compact: string; storedSeq: number | null}>(`(() => {
+        const u = (id) => document.querySelector('#pane-feed [data-message-id="' + id + '"] .swarm-reply-unread:not([hidden])')?.textContent ?? '';
+        const raw = JSON.parse(localStorage.getItem('imp.wb.local.v1') || '{}');
+        const tr = raw['widget:swarm.feed:swarm.thread.read'];
+        return { many: u('msg-many'), compact: u('msg-compact-one'), storedSeq: tr?.t?.['msg-many']?.s ?? null };
+      })()`);
+      assert.deepEqual(afterCloseNoScroll, {many: '', compact: '1 new', storedSeq: 150});
       assert.deepEqual(await checkOverflow(), {doc: 0, clipped: []});
       await maybeShot(cdp!, 'unread-feed-443x862');
 
-      // Back to desktop: reopen msg-many, scroll to bottom -> clears; live reply while pinned stays 0; while scrolled up -> 1 new -> clears on bottom.
+      // Back to desktop: reopen msg-many -> New divider cleared & pinned at bottom; live reply while pinned stays 0; while scrolled up -> 1 new -> clears on bottom.
       await setViewport(cdp!, 1440, 900, false);
       await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar').click()`);
       await settle();
       const scrollFlow = await cdp!.eval<{
+        onReopen: {hdrHidden: boolean; feedUnread: boolean; divider: boolean; afterKey: string | null};
         afterBottom: {hdrHidden: boolean; feedUnread: boolean};
         whilePinned: {count: string; feedUnread: boolean};
         whileScrolledUp: {hdrUnread: string; feedUnread: string};
@@ -1897,6 +2067,7 @@ describe(
         const sc = tf.scrollerElement;
         const bar = () => document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar');
         const hdr = () => document.querySelector('#pane-thread .swarm-thread-unread');
+        const onReopen = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread'), divider: Boolean(document.querySelector('#pane-thread .imp-feed-unread')), afterKey: tf.unreadAfterKey ?? null };
         for (let i = 0; i < 4; i++) { sc.scrollTop = sc.scrollHeight; sc.dispatchEvent(new Event('scroll')); await wait(); }
         const afterBottom = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread') };
 
@@ -1917,9 +2088,10 @@ describe(
         tf.jumpToLatest();
         await wait();
         const afterRebottom = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread') };
-        return { afterBottom, whilePinned, whileScrolledUp, afterRebottom };
+        return { onReopen, afterBottom, whilePinned, whileScrolledUp, afterRebottom };
       })()`);
       assert.deepEqual(scrollFlow, {
+        onReopen: {hdrHidden: true, feedUnread: false, divider: false, afterKey: null},
         afterBottom: {hdrHidden: true, feedUnread: false},
         whilePinned: {count: '144 replies', feedUnread: false},
         whileScrolledUp: {hdrUnread: '1 new', feedUnread: '1 new'},
@@ -1935,6 +2107,202 @@ describe(
         return { one: u('msg-one'), many: u('msg-many'), compact: u('msg-compact-one'), widgetErrors: window.__t6342.widgetErrors };
       })()`);
       assert.deepEqual(reloaded, {one: '', many: '', compact: '1 new', widgetErrors: []});
+
+      // 7. Direct ?thread= navigation marks msg-compact-one read on open and persists across reload.
+      await cdp!.send('Page.navigate', {url: `${origin}/?persist=1&extra=1&thread=msg-compact-one`});
+      await waitMounted();
+      const threadDeadline = Date.now() + 10_000;
+      while (Date.now() < threadDeadline) {
+        if (await cdp!.eval<boolean>(`document.querySelector('#pane-thread .swarm-thread')?.dataset?.open === 'true'`).catch(() => false)) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      await settle();
+      const directOpen = await cdp!.eval<{compact: string; open: string; hdrHidden: boolean}>(`(() => ({
+        compact: document.querySelector('#pane-feed [data-message-id="msg-compact-one"] .swarm-reply-unread:not([hidden])')?.textContent ?? '',
+        open: document.querySelector('#pane-thread .swarm-thread')?.dataset?.open ?? '',
+        hdrHidden: Boolean(document.querySelector('#pane-thread .swarm-thread-unread')?.hidden),
+      }))()`);
+      assert.deepEqual(directOpen, {compact: '', open: 'true', hdrHidden: true});
+      await cdp!.send('Page.navigate', {url: `${origin}/?persist=1&extra=1`});
+      await waitMounted();
+      await settle();
+      const compactAfterReload = await cdp!.eval<string>(`document.querySelector('#pane-feed [data-message-id="msg-compact-one"] .swarm-reply-unread:not([hidden])')?.textContent ?? ''`);
+      assert.equal(compactAfterReload, '');
+      assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
+    });
+
+    it('restores exact feed scroll on Back (nav Back, close, popstate, view switch) and pins to bottom on fresh channel entry at 443x862 & 1440x900 (task-72)', async () => {
+      errors.length = 0;
+      const waitUntil = async (expr: string, label: string, timeoutMs = 12_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (await cdp!.eval<boolean>(expr).catch(() => false)) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error(`timed out waiting for ${label}`);
+      };
+      const runForViewport = async (w: number, h: number, mobile: boolean): Promise<void> => {
+        await setViewport(cdp!, w, h, mobile);
+        await cdp!.send('Page.navigate', {url: `${origin}/?scroll72=1`});
+        await waitUntil(
+          `Boolean(window.__t6342 && document.querySelector('#pane-feed imp-feed')?.items?.length >= 40 && document.querySelector('#pane-feed [data-message-id="msg-s72-40"]'))`,
+          `scroll72 mount ${w}x${h}`,
+        );
+        const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
+          const { wb, transport, pageAc } = window.__t6342;
+          const settle = async (n = 5) => {
+            await new Promise((r) => setTimeout(r, 30));
+            for (let i = 0; i < n; i++) await new Promise((r) => requestAnimationFrame(r));
+          };
+          const feed = () => document.querySelector('#pane-feed imp-feed');
+          const sc = () => feed().scrollerElement;
+          const dist = () => Math.max(0, sc().scrollHeight - sc().clientHeight - sc().scrollTop);
+          const relOf = (id) => {
+            const el = feed().querySelector('[data-key="' + id + '"]');
+            return el ? el.getBoundingClientRect().top - sc().getBoundingClientRect().top : null;
+          };
+          const overflow = () => document.documentElement.scrollWidth - document.documentElement.clientWidth;
+          await settle(6);
+          const freshDist = dist();
+          const freshPinned = feed().pinned.value;
+
+          let loadCalls = 0;
+          feed().hasMore = true;
+          feed().onLoadOlder = async () => { loadCalls++; };
+          await settle(2);
+
+          // Scroll mid-feed to msg-s72-18 with a non-zero offset.
+          feed().scrollToItem('msg-s72-18', { align: 'start' });
+          await settle(3);
+          sc().scrollTop += 18;
+          sc().dispatchEvent(new Event('scroll'));
+          await settle(3);
+          const anchor0 = relOf('msg-s72-18');
+          const top0 = sc().scrollTop;
+
+          // (a) Mid-feed -> open thread -> nav Back button (with a new message arriving while open).
+          feed().querySelector('[data-message-id="msg-s72-18"] .swarm-reply-bar').click();
+          await settle(5);
+          const baseTs = Date.UTC(2026, 11, 20, 4, 30, 0);
+          await transport.commit({ storeId: 'default', clientOpId: 's72-live-mid', preconditions: [], ops: [
+            { PutNode: { id: 'msg-s72-41', tags: ['message'], body: { author: 'lead', text: 'Live arrival while mid-feed in thread.', seq: 900, created_at: baseTs + 200 * 60_000 } } },
+          ] }, pageAc.signal);
+          await settle(4);
+          feed().hasMore = true;
+          document.getElementById('imp-wb-btn-back').click();
+          await settle(6);
+          const afterNavBack = relOf('msg-s72-18');
+          const afterNavBackTop = sc().scrollTop;
+          const afterNavBackUnread = feed().unreadCount.value;
+
+          // (b) Mid-feed -> open thread -> browser popstate Back.
+          feed().querySelector('[data-message-id="msg-s72-18"] .swarm-reply-bar').click();
+          await settle(5);
+          history.back();
+          await settle(6);
+          const afterPopBack = relOf('msg-s72-18');
+
+          // (c) Mid-feed -> open thread -> thread close command (Escape / close button).
+          feed().querySelector('[data-message-id="msg-s72-18"] .swarm-reply-bar').click();
+          await settle(5);
+          await wb.dispatcher.dispatch('swarm.thread.close');
+          await settle(6);
+          const afterClose = relOf('msg-s72-18');
+
+          // (d) Chat (mid-feed) -> Settings -> Chat tab, then -> Agents -> nav Back.
+          document.getElementById('imp-wb-btn-settings').click();
+          await settle(5);
+          document.getElementById('imp-wb-btn-chat').click();
+          await settle(6);
+          const afterSettingsTab = relOf('msg-s72-18');
+
+          await wb.dispatcher.dispatch('workbench.navigate', { view: 'agents' });
+          await settle(5);
+          document.getElementById('imp-wb-btn-back').click();
+          await settle(6);
+          const afterAgentsBack = relOf('msg-s72-18');
+
+          // (e) Mid-feed main -> switch to ops (fresh bottom) -> browser Back restores main mid-feed.
+          await wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'ops', thread: '' });
+          await settle(6);
+          const opsFreshDist = dist();
+          const opsHasLast = Boolean(feed().querySelector('[data-message-id="msg-ops-30"]'));
+          history.back();
+          await settle(6);
+          const afterChPopBack = relOf('msg-s72-18');
+
+          // (f) Explicit channel switch main -> ops -> main opens main fresh at bottom.
+          await wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'ops', thread: '' });
+          await settle(5);
+          await wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: '', thread: '' });
+          await settle(6);
+          const mainFreshSwitchDist = dist();
+
+          // (g) Bottom-pinned -> open thread -> new message arrives -> Back stays pinned at bottom.
+          feed().jumpToLatest();
+          await settle(3);
+          await wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: 'msg-s72-18' });
+          await settle(5);
+          await transport.commit({ storeId: 'default', clientOpId: 's72-live-bot', preconditions: [], ops: [
+            { PutNode: { id: 'msg-s72-42', tags: ['message'], body: { author: 'worker1', text: 'Live arrival while bottom-pinned in thread.', seq: 901, created_at: baseTs + 201 * 60_000 } } },
+          ] }, pageAc.signal);
+          await settle(4);
+          document.getElementById('imp-wb-btn-back').click();
+          await settle(6);
+          const pinnedBackDist = dist();
+          const pinnedBackFlag = feed().pinned.value;
+          const pinnedHas42 = Boolean(feed().querySelector('[data-message-id="msg-s72-42"]'));
+
+          const drift = (v) => v === null || anchor0 === null ? 9999 : Math.abs(v - anchor0);
+          return {
+            freshDist, freshPinned, top0, loadCalls, overflow: overflow(),
+            navBackDrift: drift(afterNavBack), afterNavBackTop, afterNavBackUnread,
+            popBackDrift: drift(afterPopBack),
+            closeDrift: drift(afterClose),
+            settingsTabDrift: drift(afterSettingsTab),
+            agentsBackDrift: drift(afterAgentsBack),
+            opsFreshDist, opsHasLast, chPopBackDrift: drift(afterChPopBack),
+            mainFreshSwitchDist,
+            pinnedBackDist, pinnedBackFlag, pinnedHas42,
+            widgetErrors: window.__t6342.widgetErrors,
+          };
+        })()`);
+        const tag = `${w}x${h}`;
+        assert.ok((res['freshDist'] as number) <= 2, `${tag} freshDist=${res['freshDist']}`);
+        assert.equal(res['freshPinned'], true, `${tag} freshPinned`);
+        assert.ok((res['top0'] as number) > 200, `${tag} expected mid-feed scrollTop > 200, got ${res['top0']}`);
+        assert.ok((res['navBackDrift'] as number) <= 1.5, `${tag} navBackDrift=${res['navBackDrift']} top=${res['afterNavBackTop']}`);
+        assert.equal(res['afterNavBackUnread'], 1, `${tag} afterNavBackUnread`);
+        assert.ok((res['popBackDrift'] as number) <= 1.5, `${tag} popBackDrift=${res['popBackDrift']}`);
+        assert.ok((res['closeDrift'] as number) <= 1.5, `${tag} closeDrift=${res['closeDrift']}`);
+        assert.ok((res['settingsTabDrift'] as number) <= 1.5, `${tag} settingsTabDrift=${res['settingsTabDrift']}`);
+        assert.ok((res['agentsBackDrift'] as number) <= 1.5, `${tag} agentsBackDrift=${res['agentsBackDrift']}`);
+        assert.equal(res['opsHasLast'], true, `${tag} opsHasLast`);
+        assert.ok((res['opsFreshDist'] as number) <= 2, `${tag} opsFreshDist=${res['opsFreshDist']}`);
+        assert.ok((res['chPopBackDrift'] as number) <= 1.5, `${tag} chPopBackDrift=${res['chPopBackDrift']}`);
+        assert.ok((res['mainFreshSwitchDist'] as number) <= 2, `${tag} mainFreshSwitchDist=${res['mainFreshSwitchDist']}`);
+        assert.equal(res['pinnedHas42'], true, `${tag} pinnedHas42`);
+        assert.ok((res['pinnedBackDist'] as number) <= 2, `${tag} pinnedBackDist=${res['pinnedBackDist']}`);
+        assert.equal(res['pinnedBackFlag'], true, `${tag} pinnedBackFlag`);
+        assert.equal(res['loadCalls'], 0, `${tag} spurious loadCalls=${res['loadCalls']}`);
+        assert.ok((res['overflow'] as number) <= 0, `${tag} overflow=${res['overflow']}`);
+        assert.deepEqual(res['widgetErrors'], [], `${tag} widgetErrors`);
+
+        // Direct fresh URL entry to ?channel=ops opens pinned at bottom.
+        await cdp!.send('Page.navigate', {url: `${origin}/?scroll72=1&channel=ops`});
+        await waitUntil(
+          `Boolean(window.__t6342 && document.querySelector('#pane-feed [data-message-id="msg-ops-30"]'))`,
+          `scroll72 direct ops ${tag}`,
+        );
+        const directOpsDist = await cdp!.eval<number>(`(async () => {
+          for (let i = 0; i < 6; i++) await new Promise((r) => requestAnimationFrame(r));
+          const sc = document.querySelector('#pane-feed imp-feed').scrollerElement;
+          return Math.max(0, sc.scrollHeight - sc.clientHeight - sc.scrollTop);
+        })()`);
+        assert.ok(directOpsDist <= 2, `${tag} directOpsDist=${directOpsDist}`);
+      };
+      await runForViewport(443, 862, true);
+      await runForViewport(1440, 900, false);
       assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
     });
   },

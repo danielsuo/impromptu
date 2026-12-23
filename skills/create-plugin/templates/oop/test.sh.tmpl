@@ -1,0 +1,57 @@
+#!/bin/sh
+# Behavioral core::rpc v1 stdio contract tests for `{{NAME}}` (`run.sh`).
+set -eu
+
+PLUGIN_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+RUN_SH="${PLUGIN_DIR}/run.sh"
+
+[ -f "$RUN_SH" ] || { echo "FAIL: missing $RUN_SH" >&2; exit 1; }
+[ -x "$RUN_SH" ] || { echo "FAIL: $RUN_SH is not executable" >&2; exit 1; }
+
+assert_contains() {
+  case "$1" in
+    *"$2"*) ;;
+    *)
+      printf 'FAIL (%s): expected substring %s in:\n%s\n' "$3" "$2" "$1" >&2
+      exit 1
+      ;;
+  esac
+}
+
+OUT=$(
+  cd "$PLUGIN_DIR"
+  cat <<'EOF' | sh ./run.sh
+{"jsonrpc":"2.0","id":1,"method":"plugin/hello","params":{"rpc_version":1}}
+{"jsonrpc":"2.0","id":2,"method":"plugin/hello","params":{"rpc_version":99}}
+{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"{{TOOL_NAME}}","args":{"name":"Ada"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"missing_tool","args":{}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"{{TOOL_NAME}}","args":{"unexpected":true}}}
+{"jsonrpc":"2.0","method":"event/observe","params":{"kind":"app.start"}}
+not-json
+{"jsonrpc":"2.0","id":7,"method":"plugin/shutdown","params":{}}
+EOF
+)
+
+LINE_COUNT=$(printf '%s\n' "$OUT" | awk 'NF { c++ } END { print c + 0 }')
+if [ "$LINE_COUNT" -ne 8 ]; then
+  printf 'FAIL: expected 8 JSON-RPC replies (silent observe), got %s:\n%s\n' "$LINE_COUNT" "$OUT" >&2
+  exit 1
+fi
+
+line_n() {
+  printf '%s\n' "$OUT" | sed -n "${1}p"
+}
+
+assert_contains "$(line_n 1)" '"rpc_version":1' "hello rpc_version"
+assert_contains "$(line_n 1)" '"name":"{{NAME}}"' "hello plugin name"
+assert_contains "$(line_n 2)" '"code":-32602' "reject unsupported rpc_version"
+assert_contains "$(line_n 3)" '"name":"{{TOOL_NAME}}"' "tools/list tool name"
+assert_contains "$(line_n 3)" '"door":"read"' "tools/list explicit door"
+assert_contains "$(line_n 4)" 'Hello, Ada (from {{NAME}})!' "tools/call greeting"
+assert_contains "$(line_n 5)" '"code":-32601' "reject unknown tool"
+assert_contains "$(line_n 6)" '"code":-32602' "reject invalid tool args"
+assert_contains "$(line_n 7)" '"code":-32700' "reject malformed JSON"
+assert_contains "$(line_n 8)" '"id":7,"result":{"ok":true}' "clean shutdown"
+
+echo "ok: {{NAME}} stdio contract tests passed"

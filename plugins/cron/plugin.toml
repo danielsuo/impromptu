@@ -36,6 +36,25 @@ state = "none"
 allow = ["events.blocking", "events.observe", "events.emit", "tools"]
 emit_allow = ["cron._fire"]
 
+[[groups]]
+name = "cron"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Scheduled interval and cron-expression triggers plus Store-backed trigger listeners."
+tools = [
+  "cron_trigger_upsert",
+  "cron_trigger_pause",
+  "cron_trigger_resume",
+  "cron_trigger_delete",
+  "cron_trigger_get",
+  "cron_trigger_list",
+]
+on = ["turn.start", "cron._fire", "cron.signal"]
+emits = ["cron._fire"]
+lifecycle_emits = ["cron.tick", "cron._fire", "cron.signal"]
+emit_schemes = ["cron"]
+
 [[tools]]
 name = "cron_trigger_upsert"
 description = "Create or update a Store-backed cron trigger or per-tenant Source listener at runtime."

@@ -23,6 +23,14 @@ path = "tests/rpc_contract_test.rs"
 name = "memory_hydration_test"
 path = "tests/memory_hydration_test.rs"
 
+[[test]]
+name = "knowledge_property_test"
+path = "tests/knowledge_property_test.rs"
+
+[[test]]
+name = "dreaming_test"
+path = "tests/dreaming_test.rs"
+
 [dependencies]
 impromptu_turn.workspace = true
 chrono.workspace = true
@@ -38,4 +46,5 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+proptest = "1.11"
 tempfile.workspace = true

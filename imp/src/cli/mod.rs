@@ -162,6 +162,13 @@ pub enum EngineCommand {
         #[command(subcommand)]
         command: UpgradeCommand,
     },
+    /// Run OSS fast-landing flywheel commands (`diff-stat`, `ui-fast`).
+    #[command(disable_help_flag = true, disable_help_subcommand = true)]
+    Flywheel {
+        /// Arguments forwarded verbatim to the `flywheel` plugin CLI.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
@@ -496,6 +503,7 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
         EngineCommand::Emit { stdio: true, .. }
             | EngineCommand::Serve { .. }
             | EngineCommand::Store { .. }
+            | EngineCommand::Flywheel { .. }
     ) || fmt != OutputFormat::Text
 }
 
@@ -572,6 +580,10 @@ pub async fn dispatch_cli_command(
         EngineCommand::Upgrade { command } => {
             Some(upgrade::run_upgrade_command(command, cli.opts.config.as_deref(), cli.opts.output_format).await)
         }
+        EngineCommand::Flywheel { args } => Some(
+            crate::builtins::run_flywheel_cli(args, cli.opts.output_format == OutputFormat::Json)
+                .await,
+        ),
         _ => None,
     }
 }

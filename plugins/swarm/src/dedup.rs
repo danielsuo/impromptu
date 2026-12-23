@@ -114,6 +114,8 @@ fn merge_tag_rewrite(
     raw_src: &str,
     raw_dst: &str,
 ) -> Result<MergeTagsResult, TagOpError> {
+    crate::waiting::validate_waiting_tag(raw_src).map_err(TagOpError::Invalid)?;
+    crate::waiting::validate_waiting_tag(raw_dst).map_err(TagOpError::Invalid)?;
     let src = normalize_tag(raw_src).map_err(TagOpError::Invalid)?;
     let dst = normalize_tag(raw_dst).map_err(TagOpError::Invalid)?;
     if src == dst {
@@ -138,6 +140,14 @@ fn merge_tag_rewrite(
     for n in &carriers {
         pre.push(Precondition::NodeVersion { id: n.id.clone(), expected: n.version });
         if !n.has_tag(&dst) {
+            if crate::waiting::is_waiting_tag(&dst) {
+                let mut combined = crate::waiting::collect_waiting_tags(&n.tags);
+                combined.remove(&src);
+                combined.insert(dst.clone());
+                let combined_vec: Vec<String> = combined.into_iter().collect();
+                crate::waiting::validate_waiting_tags(&combined_vec)
+                    .map_err(TagOpError::Invalid)?;
+            }
             ops.push(CommitOp::AddTags {
                 id: n.id.clone(),
                 tags: vec![dst.clone()],
@@ -245,6 +255,13 @@ fn merge_nodes(
         src_node.tags.iter().filter(|t| t.as_str() != TAG_SUPERSEDED).cloned().collect();
     let moved_tags = to_strip.len();
     if !to_copy.is_empty() {
+        let mut combined_waits = crate::waiting::collect_waiting_tags(&dst_node.tags);
+        let added_waits = crate::waiting::collect_waiting_tags(&to_copy);
+        if !added_waits.is_empty() {
+            combined_waits.extend(added_waits);
+            let combined: Vec<String> = combined_waits.into_iter().collect();
+            crate::waiting::validate_waiting_tags(&combined).map_err(TagOpError::Invalid)?;
+        }
         ops.push(CommitOp::AddTags { id: dst_id.into(), tags: to_copy, actor: actor.into() });
     }
     if !to_strip.is_empty() {
@@ -286,6 +303,7 @@ fn merge_nodes(
         }),
     });
 
+    crate::waiting::validate_waiting_before_commit(&ops).map_err(TagOpError::Invalid)?;
     store.commit_as(&Caller::raw(actor), &pre, &ops)?;
     Ok(MergeTagsResult {
         mode: "node_merge".into(),
@@ -309,37 +327,39 @@ fn repoint_merged_edges(
     let src_node_handle = format!("node:{src_id}");
     for e in store.edge_list(Some(src_id), None).map_err(TagOpError::Store)? {
         let h = Handle::parse(&e.dst).map_err(TagOpError::Invalid)?;
-        let kind_opt = (!e.kind.is_empty()).then_some(e.kind);
+        let put_kind = crate::schema::canonicalize_write_edge_kind(&e.kind).to_string();
+        let del_kind = (!e.kind.is_empty()).then_some(e.kind);
         ops.push(CommitOp::DeleteEdge {
             actor: actor.into(),
             src: src_id.into(),
             dst: h.clone(),
-            kind: kind_opt.clone(),
+            kind: del_kind,
         });
         if e.dst != dst_node_handle && e.dst != src_node_handle {
             ops.push(CommitOp::PutEdge {
                 actor: actor.into(),
                 src: dst_id.into(),
                 dst: h,
-                kind: kind_opt,
+                kind: Some(put_kind),
             });
             repointed_edges += 1;
         }
     }
     for e in store.edge_list(None, Some(&src_node_handle)).map_err(TagOpError::Store)? {
-        let kind_opt = (!e.kind.is_empty()).then_some(e.kind);
+        let put_kind = crate::schema::canonicalize_write_edge_kind(&e.kind).to_string();
+        let del_kind = (!e.kind.is_empty()).then_some(e.kind);
         ops.push(CommitOp::DeleteEdge {
             actor: actor.into(),
             src: e.src.clone(),
             dst: Handle::Node(src_id.into()),
-            kind: kind_opt.clone(),
+            kind: del_kind,
         });
         if e.src != dst_id && e.src != src_id {
             ops.push(CommitOp::PutEdge {
                 actor: actor.into(),
                 src: e.src,
                 dst: Handle::Node(dst_id.into()),
-                kind: kind_opt,
+                kind: Some(put_kind),
             });
             repointed_edges += 1;
         }

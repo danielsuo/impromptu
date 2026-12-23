@@ -398,11 +398,13 @@ fn imp_links_builtin_plugins_only_through_builtins_module() {
     // Linked 1P OSS runtime plugins are wired strictly via `imp/src/builtins.rs`
     // over `host::rpc` (in-process duplex), never imported across the rest of `imp/src/`.
     let builtins_only = [
+        "impromptu_codemode",
         "impromptu_compaction",
         "impromptu_cron",
         "impromptu_feedback",
         "impromptu_flywheel",
         "impromptu_fs",
+        "impromptu_github",
         "impromptu_knowledge",
         "impromptu_mcp",
         "impromptu_net",
@@ -410,6 +412,7 @@ fn imp_links_builtin_plugins_only_through_builtins_module() {
         "impromptu_skills",
         "impromptu_speech2text",
         "impromptu_store_sqlite",
+        "impromptu_tasks",
         "SqliteStoreOpener",
         "SqliteBackend",
         "DefaultStoreOpener",

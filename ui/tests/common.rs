@@ -56,6 +56,80 @@ pub fn with_builtin_tape_plugin(mut cfg: ServerConfig) -> ServerConfig {
     cfg
 }
 
+fn find_file_under(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let cand = dir.join(name);
+    if cand.is_file() {
+        return Some(cand);
+    }
+    if depth == 0 {
+        return None;
+    }
+    for ent in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            if let Some(found) = find_file_under(&p, name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_plugin_dir_under(dir: &Path, plugin_name: &str, depth: usize) -> Option<PathBuf> {
+    let cand = dir.join("plugins").join(plugin_name);
+    if cand.join("plugin.toml").is_file() {
+        return Some(cand);
+    }
+    if depth == 0 {
+        return None;
+    }
+    for ent in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            if let Some(found) = find_plugin_dir_under(&p, plugin_name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+pub fn with_flywheel_plugin(staging_dir: &Path, mut cfg: ServerConfig) -> ServerConfig {
+    let fw_src_dir = std::env::var_os("TEST_SRCDIR")
+        .and_then(|d| find_plugin_dir_under(&PathBuf::from(d), "flywheel", 5))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugins/flywheel"));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("impromptu-flywheel")));
+    let bin = option_env!("CARGO_BIN_EXE_impromptu-flywheel")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| exe_dir.filter(|p| p.is_file()))
+        .or_else(|| {
+            std::env::var_os("TEST_SRCDIR")
+                .and_then(|d| find_file_under(&PathBuf::from(d), "impromptu-flywheel", 6))
+        })
+        .unwrap_or_else(|| fw_src_dir.join("impromptu-flywheel"));
+    let out_dir = staging_dir.join("flywheel-plugin");
+    std::fs::create_dir_all(&out_dir).expect("mkdir flywheel-plugin");
+    let raw_toml =
+        std::fs::read_to_string(fw_src_dir.join("plugin.toml")).expect("read flywheel plugin.toml");
+    let abs_bin = std::fs::canonicalize(&bin).unwrap_or(bin);
+    let patched = raw_toml.replace(
+        "cmd = [\"impromptu-flywheel\"]",
+        &format!(
+            "cmd = [{}]",
+            serde_json::to_string(&abs_bin.to_string_lossy()).unwrap()
+        ),
+    );
+    std::fs::write(out_dir.join("plugin.toml"), patched).expect("write test flywheel/plugin.toml");
+    if !cfg.plugin_roots.contains(&out_dir) {
+        cfg.plugin_roots.push(out_dir);
+    }
+    cfg
+}
+
 pub fn open_store(db: &str) -> (TempDir, PathBuf, Store) {
     impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let t = tempfile::tempdir().unwrap();

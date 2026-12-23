@@ -27,8 +27,8 @@ pub use sanitize::{
 
 use async_trait::async_trait;
 use impromptu_core::config::{is_loopback_host, opt_trimmed, try_load_config};
-use impromptu_core::redact::redact_secrets;
 use impromptu_core::plugin::resolve_named_plugin_group;
+use impromptu_core::redact::redact_secrets;
 use impromptu_turn::{ChunkSink, JsonSchema, Message, Model, ModelReply, StreamChunk};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::Url;
@@ -119,29 +119,12 @@ pub type GeminiUsageSink = Arc<
 pub enum GeminiError {
     InvalidConfig(String),
     InvalidModelSpec(String),
-    MissingApiKey {
-        env_var: String,
-    },
+    MissingApiKey { env_var: String },
     InsecureTransport(String),
-    HttpStatus {
-        model: String,
-        status: u16,
-        body: String,
-        retry_after_ms: Option<u64>,
-    },
-    Transport {
-        model: String,
-        reason: String,
-    },
-    InvalidFunctionCall {
-        model: String,
-        finish_reason: Option<String>,
-        reason: String,
-    },
-    InvalidResponse {
-        model: String,
-        reason: String,
-    },
+    HttpStatus { model: String, status: u16, body: String, retry_after_ms: Option<u64> },
+    Transport { model: String, reason: String },
+    InvalidFunctionCall { model: String, finish_reason: Option<String>, reason: String },
+    InvalidResponse { model: String, reason: String },
 }
 
 impl GeminiError {
@@ -174,10 +157,19 @@ impl GeminiError {
     }
 
     pub fn is_retryable(&self) -> bool {
-        matches!(
-            self.error_kind(),
-            "rate_limit" | "server_error" | "network"
-        )
+        matches!(self.error_kind(), "rate_limit" | "server_error" | "network")
+    }
+
+    pub fn is_content_safety_block(&self) -> bool {
+        match self {
+            Self::HttpStatus { status: 400, body, .. } => {
+                crate::policy::is_content_safety_block_str(body)
+            }
+            Self::InvalidResponse { reason, .. } => {
+                crate::policy::is_content_safety_block_str(reason)
+            }
+            _ => false,
+        }
     }
 
     /// Structured `model.error` payload fields (`status`, `retry_after_ms`, `error_kind`,
@@ -219,28 +211,16 @@ impl fmt::Display for GeminiError {
             Self::InvalidConfig(msg) => write!(f, "invalid gemini config: {msg}"),
             Self::InvalidModelSpec(spec) => write!(f, "invalid gemini model spec: {spec}"),
             Self::MissingApiKey { env_var } => {
-                write!(
-                    f,
-                    "missing Gemini API key (env {env_var} or GOOGLE_API_KEY unset)"
-                )
+                write!(f, "missing Gemini API key (env {env_var} or GOOGLE_API_KEY unset)")
             }
             Self::InsecureTransport(url) => {
                 write!(f, "https required for non-loopback gemini base_url: {url}")
             }
-            Self::HttpStatus {
-                model,
-                status,
-                body,
-                ..
-            } => {
+            Self::HttpStatus { model, status, body, .. } => {
                 write!(f, "gemini/{model} HTTP {status}: {body}")
             }
             Self::Transport { model, reason } => write!(f, "gemini/{model} transport: {reason}"),
-            Self::InvalidFunctionCall {
-                model,
-                finish_reason,
-                reason,
-            } => {
+            Self::InvalidFunctionCall { model, finish_reason, reason } => {
                 let code = finish_reason.as_deref().unwrap_or("INVALID_FUNCTION_CALL");
                 write!(f, "gemini/{model} invalid function call ({code}): {reason}")
             }
@@ -393,9 +373,7 @@ pub fn effective_tier(cfg: &GeminiConfig) -> String {
 }
 
 pub(crate) fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Loads base [`GeminiConfig`] from `[gemini]` and `[models.gemini]` in a parsed config root
@@ -490,9 +468,7 @@ pub(crate) fn versioned_base_url(cfg: &GeminiConfig) -> String {
 
 fn check_non_empty_opt(name: &str, val: Option<&str>) -> Result<(), GeminiError> {
     if val.is_some_and(|s| s.trim().is_empty()) {
-        return Err(GeminiError::InvalidConfig(format!(
-            "{name} must not be empty"
-        )));
+        return Err(GeminiError::InvalidConfig(format!("{name} must not be empty")));
     }
     Ok(())
 }
@@ -505,21 +481,15 @@ pub fn validate_gemini_config(cfg: &GeminiConfig) -> Result<(), GeminiError> {
     check_non_empty_opt("thinking_level", cfg.thinking_level.as_deref())?;
     check_non_empty_opt("tier", cfg.tier.as_deref())?;
     if cfg.timeout_secs == Some(0) {
-        return Err(GeminiError::InvalidConfig(
-            "timeout_secs must be >= 1".into(),
-        ));
+        return Err(GeminiError::InvalidConfig("timeout_secs must be >= 1".into()));
     }
     if cfg.max_tokens == Some(0) {
-        return Err(GeminiError::InvalidConfig(
-            "max_tokens must be >= 1".into(),
-        ));
+        return Err(GeminiError::InvalidConfig("max_tokens must be >= 1".into()));
     }
     if let Some(raw) = cfg.base_url.as_deref() {
         let trimmed = raw.trim().trim_end_matches('/');
         if trimmed.is_empty() {
-            return Err(GeminiError::InvalidConfig(
-                "base_url must not be empty".into(),
-            ));
+            return Err(GeminiError::InvalidConfig("base_url must not be empty".into()));
         }
         let parsed = Url::parse(trimmed).map_err(|_| {
             GeminiError::InvalidConfig(format!("invalid base_url '{}'", redact_secrets(raw)))
@@ -543,29 +513,21 @@ pub fn validate_gemini_config(cfg: &GeminiConfig) -> Result<(), GeminiError> {
     }
     if let Some(ver) = cfg.api_version.as_deref().map(str::trim) {
         if ver.is_empty()
-            || !ver
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || !ver.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
-            return Err(GeminiError::InvalidConfig(format!(
-                "invalid api_version '{ver}'"
-            )));
+            return Err(GeminiError::InvalidConfig(format!("invalid api_version '{ver}'")));
         }
     }
     for (k, v) in &cfg.headers {
         if k.is_empty()
-            || !k
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             || has_ctl_chars(v)
         {
             return Err(GeminiError::InvalidConfig(format!("invalid header '{k}'")));
         }
     }
     if cfg.temperature.is_some_and(|t| !t.is_finite() || t < 0.0) {
-        return Err(GeminiError::InvalidConfig(
-            "temperature must be finite and >= 0".into(),
-        ));
+        return Err(GeminiError::InvalidConfig("temperature must be finite and >= 0".into()));
     }
     for (prefix, rate) in &cfg.pricing {
         if prefix.trim().is_empty() {
@@ -577,9 +539,7 @@ pub fn validate_gemini_config(cfg: &GeminiConfig) -> Result<(), GeminiError> {
             || rate.input_per_1m < 0.0
             || !rate.output_per_1m.is_finite()
             || rate.output_per_1m < 0.0
-            || rate
-                .cached_input_per_1m
-                .is_some_and(|c| !c.is_finite() || c < 0.0)
+            || rate.cached_input_per_1m.is_some_and(|c| !c.is_finite() || c < 0.0)
         {
             return Err(GeminiError::InvalidConfig(format!(
                 "pricing rates for '{prefix}' must be finite and >= 0"
@@ -600,16 +560,12 @@ pub(crate) fn resolve_api_key(cfg: &GeminiConfig) -> Result<Option<String>, Gemi
     }
     let primary_env =
         opt_trimmed(cfg.api_key_env.as_deref()).unwrap_or_else(|| DEFAULT_API_KEY_ENV.into());
-    if let Some(v) = std::env::var(&primary_env)
-        .ok()
-        .and_then(|s| opt_trimmed(Some(&s)))
-    {
+    if let Some(v) = std::env::var(&primary_env).ok().and_then(|s| opt_trimmed(Some(&s))) {
         return Ok(Some(v));
     }
     if primary_env == DEFAULT_API_KEY_ENV {
-        if let Some(v) = std::env::var(FALLBACK_API_KEY_ENV)
-            .ok()
-            .and_then(|s| opt_trimmed(Some(&s)))
+        if let Some(v) =
+            std::env::var(FALLBACK_API_KEY_ENV).ok().and_then(|s| opt_trimmed(Some(&s)))
         {
             return Ok(Some(v));
         }
@@ -617,9 +573,7 @@ pub(crate) fn resolve_api_key(cfg: &GeminiConfig) -> Result<Option<String>, Gemi
     if cfg.allow_unauthenticated {
         Ok(None)
     } else {
-        Err(GeminiError::MissingApiKey {
-            env_var: primary_env,
-        })
+        Err(GeminiError::MissingApiKey { env_var: primary_env })
     }
 }
 
@@ -666,19 +620,14 @@ pub struct GeminiModel {
 
 impl fmt::Debug for GeminiModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GeminiModel")
-            .field("cfg", &self.cfg)
-            .finish()
+        f.debug_struct("GeminiModel").field("cfg", &self.cfg).finish()
     }
 }
 
 impl GeminiModel {
     pub fn new(cfg: GeminiConfig) -> Result<Self, GeminiError> {
         validate_gemini_config(&cfg)?;
-        Ok(Self {
-            cfg,
-            usage_sink: None,
-        })
+        Ok(Self { cfg, usage_sink: None })
     }
 
     pub fn with_usage_sink(mut self, sink: GeminiUsageSink) -> Self {
@@ -735,26 +684,42 @@ impl GeminiModel {
         tools: &[Value],
         sink: ChunkSink<'_>,
     ) -> Result<ModelReply, GeminiError> {
+        self.complete_model_with_effort(model_id, msgs, tools, None, sink).await
+    }
+
+    pub async fn complete_model_with_effort(
+        &self,
+        model_id: &str,
+        msgs: &[Message],
+        tools: &[Value],
+        effort: Option<impromptu_turn::ReasoningEffort>,
+        sink: ChunkSink<'_>,
+    ) -> Result<ModelReply, GeminiError> {
         let bare = validate_model_name(model_id)?;
-        let key = resolve_api_key(&self.cfg)?;
-        let headers = build_headers(&self.cfg, key.as_deref())?;
-        let stream = self.cfg.stream.unwrap_or(true);
-        let base = versioned_base_url(&self.cfg);
+        let mut eff_cfg = self.cfg.clone();
+        if let Some(ef) = effort {
+            apply_effort_to_gemini_config(&mut eff_cfg, &bare, ef);
+        }
+        let key = resolve_api_key(&eff_cfg)?;
+        let headers = build_headers(&eff_cfg, key.as_deref())?;
+        let stream = eff_cfg.stream.unwrap_or(true);
+        let base = versioned_base_url(&eff_cfg);
         let url = if stream {
             format!("{base}/models/{bare}:streamGenerateContent?alt=sse")
         } else {
             format!("{base}/models/{bare}:generateContent")
         };
-        let timeout = Duration::from_secs(self.cfg.timeout_secs.unwrap_or(120).max(1));
+        let timeout = Duration::from_secs(eff_cfg.timeout_secs.unwrap_or(120).max(1));
         let t0 = Instant::now();
         let deadline = t0 + timeout;
-        let max_retries = self.cfg.retry.max_retries;
+        let max_retries = eff_cfg.retry.max_retries;
         let mut active_msgs: Option<Vec<Message>> = None;
+        let mut safety_retries = 0u32;
 
         for attempt in 0..=max_retries {
             let cur_msgs = active_msgs.as_deref().unwrap_or(msgs);
             let payload =
-                serde_json::to_vec(&build_generate_payload(&self.cfg, &bare, cur_msgs, tools))
+                serde_json::to_vec(&build_generate_payload(&eff_cfg, &bare, cur_msgs, tools))
                     .map_err(|e| GeminiError::InvalidConfig(format!("encode request: {e}")))?;
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(GeminiError::Transport {
@@ -780,11 +745,9 @@ impl GeminiModel {
                         return Err(err);
                     }
                     match &err {
-                        GeminiError::InvalidFunctionCall {
-                            finish_reason,
-                            reason,
-                            ..
-                        } if self.cfg.retry.retry_invalid_function_call => {
+                        GeminiError::InvalidFunctionCall { finish_reason, reason, .. }
+                            if self.cfg.retry.retry_invalid_function_call =>
+                        {
                             let mut next_msgs = active_msgs.take().unwrap_or_else(|| msgs.to_vec());
                             next_msgs.push(retry::build_invalid_function_call_correction(
                                 finish_reason.as_deref(),
@@ -792,11 +755,9 @@ impl GeminiModel {
                             ));
                             active_msgs = Some(next_msgs);
                         }
-                        GeminiError::HttpStatus {
-                            status,
-                            retry_after_ms,
-                            ..
-                        } if *status == 429 || (500..=599).contains(status) => {
+                        GeminiError::HttpStatus { status, retry_after_ms, .. }
+                            if *status == 429 || (500..=599).contains(status) =>
+                        {
                             let Some(delay) = compute_retry_delay(
                                 attempt,
                                 *retry_after_ms,
@@ -805,6 +766,20 @@ impl GeminiModel {
                             ) else {
                                 return Err(err);
                             };
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                return Err(err);
+                            };
+                            if delay > rem {
+                                return Err(err);
+                            }
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
+                        _ if err.is_content_safety_block() && safety_retries < 1 => {
+                            safety_retries += 1;
+                            let delay =
+                                Duration::from_millis(self.cfg.retry.base_delay_ms.min(250));
                             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                                 return Err(err);
                             };
@@ -895,16 +870,14 @@ impl GeminiModel {
                 let mut reply = dec.finish(&mut sink)?;
                 let ms = t0.elapsed().as_millis() as u64;
                 reply.ms = ms;
-                self.emit_usage(bare, status, &resp_headers, None, Some(&mut reply), ms)
-                    .await;
+                self.emit_usage(bare, status, &resp_headers, None, Some(&mut reply), ms).await;
                 return Ok(reply);
             }
             let text = String::from_utf8_lossy(&buf);
             if !(200..300).contains(&status) {
                 let elapsed = t0.elapsed().as_millis() as u64;
                 if status == 429 || self.usage_sink.is_some() {
-                    self.emit_usage(bare, status, &resp_headers, Some(&text), None, elapsed)
-                        .await;
+                    self.emit_usage(bare, status, &resp_headers, Some(&text), None, elapsed).await;
                 }
                 let retry_after_ms =
                     parse_retry_after_ms(&resp_headers, Some(&text), retry::current_epoch_secs());
@@ -924,18 +897,49 @@ impl GeminiModel {
             }
             let ms = t0.elapsed().as_millis() as u64;
             reply.ms = ms;
-            self.emit_usage(bare, status, &resp_headers, None, Some(&mut reply), ms)
-                .await;
+            self.emit_usage(bare, status, &resp_headers, None, Some(&mut reply), ms).await;
             Ok(reply)
         };
 
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| GeminiError::Transport {
-                model: bare.to_string(),
-                reason: format!("timed out after {}s", timeout.as_secs()),
-            })?
+        tokio::time::timeout(timeout, fut).await.map_err(|_| GeminiError::Transport {
+            model: bare.to_string(),
+            reason: format!("timed out after {}s", timeout.as_secs()),
+        })?
     }
+}
+
+/// Applies an optional per-call [`impromptu_turn::ReasoningEffort`] onto `cfg` using model-aware
+/// Gemini thinking controls:
+/// - `gemini-2.0-*` / `gemini-1.*`: non-thinking models (no-op).
+/// - `gemini-2.5-*`: sets `thinking_budget` (`1024` / `4096` / `16384`) and clears `thinking_level`.
+/// - `gemini-3*` and newer thinking models: sets `thinking_level` (`LOW` / `MEDIUM` / `HIGH`) and
+///   clears `thinking_budget`.
+pub(crate) fn apply_effort_to_gemini_config(
+    cfg: &mut GeminiConfig,
+    bare_model: &str,
+    effort: impromptu_turn::ReasoningEffort,
+) {
+    let m = bare_model.trim().to_ascii_lowercase();
+    let m = m.strip_prefix("gemini:").or_else(|| m.strip_prefix("gemini/")).unwrap_or(m.as_str());
+    let m = m.strip_prefix("models/").unwrap_or(m);
+    if m.starts_with("gemini-2.0-") || m.starts_with("gemini-1.") {
+        return;
+    }
+    if m.starts_with("gemini-2.5-") {
+        cfg.thinking_level = None;
+        cfg.thinking_budget = Some(match effort {
+            impromptu_turn::ReasoningEffort::Low => 1024,
+            impromptu_turn::ReasoningEffort::Medium => 4096,
+            impromptu_turn::ReasoningEffort::High => 16384,
+        });
+        return;
+    }
+    cfg.thinking_budget = None;
+    cfg.thinking_level = Some(match effort {
+        impromptu_turn::ReasoningEffort::Low => "LOW".into(),
+        impromptu_turn::ReasoningEffort::Medium => "MEDIUM".into(),
+        impromptu_turn::ReasoningEffort::High => "HIGH".into(),
+    });
 }
 
 #[async_trait]
@@ -952,13 +956,44 @@ impl Model for GeminiModel {
         tools: &[Value],
         sink: ChunkSink<'_>,
     ) -> Result<ModelReply, String> {
+        self.complete_with_effort(
+            msgs,
+            tools,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            sink,
+        )
+        .await
+    }
+
+    async fn complete_cancellable(
+        &self,
+        msgs: &[Message],
+        tools: &[Value],
+        cancel: tokio_util::sync::CancellationToken,
+        sink: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
+        self.complete_with_effort(msgs, tools, None, cancel, sink).await
+    }
+
+    async fn complete_with_effort(
+        &self,
+        msgs: &[Message],
+        tools: &[Value],
+        effort: Option<impromptu_turn::ReasoningEffort>,
+        cancel: tokio_util::sync::CancellationToken,
+        sink: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
         let model = self
             .cfg
             .effective_default_model()
             .ok_or_else(|| "gemini default_model not configured".to_string())?;
-        self.complete_model(&model, msgs, tools, sink)
-            .await
-            .map_err(|e| e.to_model_error_string())
+        tokio::select! {
+            _ = cancel.cancelled() => Err("cancelled".to_string()),
+            res = self.complete_model_with_effort(&model, msgs, tools, effort, sink) => {
+                res.map_err(|e| e.to_model_error_string())
+            }
+        }
     }
 }
 
@@ -998,13 +1033,9 @@ impl Gemini {
                 impromptu_core::Func::tool(schema, move |_inp| {
                     let cfg = cfg.clone();
                     async move {
-                        let report = discover_gemini_models(&cfg)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok(impromptu_core::Output {
-                            value: json!(report),
-                            ..Default::default()
-                        })
+                        let report =
+                            discover_gemini_models(&cfg).await.map_err(|e| e.to_string())?;
+                        Ok(impromptu_core::Output { value: json!(report), ..Default::default() })
                     }
                 }),
                 "agent",

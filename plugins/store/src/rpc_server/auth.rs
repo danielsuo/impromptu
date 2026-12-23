@@ -1,0 +1,1502 @@
+//! Server-side HMAC-SHA256 authentication, per-session caller authorization,
+//! [`SessionReadPolicy`] visibility/table scoping, and `SessionScopedBackend` for
+//! [`super`] (`store/*` RPC server).
+
+use crate::backend::{
+    canonical_caller_principal, is_actor_principal, is_human_principal, validate_sibling_filename,
+    validate_store_relative_path, Caller, CommitError, CommitOp, Handle, IncomingSummary,
+    IncomingTreeQuery, IncomingTreeResult, Node, Precondition, StoreBackend, StoreEvent,
+    StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, StoreSubscription, TableSchema,
+    TaggedPageQuery, TaggedPageResult, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, STORE_PRINCIPAL,
+};
+use crate::hooks::StoreHooks;
+use crate::policy::{
+    ct_eq_32, decode_hex_32, generate_store_secret, read_admin_token_env, read_admin_token_file,
+    socket_admin_token_path, verify_store_auth_token, write_admin_token_file,
+};
+use crate::rpc::commit_error_to_rpc;
+use crate::scratch::ScratchCommitRequest;
+use crate::Store;
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+pub const STORE_AUTH_SCOPE_ENV: &str = "IMP_STORE_AUTH_SCOPE";
+pub const STORE_ALLOWED_SIBLINGS_ENV: &str = "IMP_STORE_ALLOWED_SIBLINGS";
+pub const STORE_RESTRICTED_TABLES_ENV: &str = "IMP_STORE_RESTRICTED_TABLES";
+pub const DEFAULT_ALLOWED_SIBLING_DB: &str = "telemetry.db";
+/// Default periodic `cron.tick` cadence on live non-readonly authoritative stores that have at
+/// least one installed store hook subscribing to `"cron.tick"` (e.g. `AttentionCap` coalesced wake
+/// flush, `ActorLiveness` stale-heartbeat sweep, and `PathLocks` lease TTL sweep). Idle ticks emit
+/// zero writes; stores with no `"cron.tick"` subscribers spawn no background task.
+pub const DEFAULT_STORE_CRON_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Server-side HMAC-SHA256 authentication & OOP store-plugin hosting configuration shared by
+/// `impromptu-store` (SQLite/memory) and external store servers.
+#[derive(Clone, Default)]
+pub struct StoreServerAuth {
+    secret: Option<[u8; 32]>,
+    scope: Option<String>,
+    config_path: Option<PathBuf>,
+    plugin_roots: Vec<PathBuf>,
+    preinstalled_hooks: Option<Arc<StoreHooks>>,
+    cron_tick_interval: Option<Duration>,
+    shutdown: Option<CancellationToken>,
+    allowed_siblings: Option<BTreeSet<String>>,
+    restricted_tables: Option<BTreeSet<String>>,
+    primary_target: Option<String>,
+    primary_scope: Option<String>,
+}
+
+pub(super) fn read_store_path_from_config(cfg_path: &Path) -> Option<String> {
+    if !cfg_path.is_file() {
+        return None;
+    }
+    let sc: crate::adapter::StoreConfig =
+        impromptu_core::config::try_load_config_section(cfg_path, "store").ok()?;
+    let raw = sc.path.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let low = raw.to_ascii_lowercase();
+    if matches!(low.as_str(), "memory" | "memory://" | ":memory:" | "noop" | "noop://" | ":noop:")
+        || raw.contains("://")
+    {
+        return Some(raw.to_string());
+    }
+    let resolved = impromptu_core::config::resolve_path(raw)?;
+    if resolved.is_relative() {
+        if let Some(parent) = cfg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            return Some(parent.join(resolved).to_string_lossy().into_owned());
+        }
+    }
+    Some(resolved.to_string_lossy().into_owned())
+}
+
+impl StoreServerAuth {
+    /// Local/in-process unarmed configuration (still rejects external `"store"` principal
+    /// unconditionally).
+    pub fn unarmed() -> Self {
+        Self::default()
+    }
+
+    pub fn with_secret(secret: [u8; 32], scope: Option<String>) -> Self {
+        Self { secret: Some(secret), scope, ..Self::default() }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_env_map(&std::collections::BTreeMap::new())
+    }
+
+    pub fn from_env_map(env: &std::collections::BTreeMap<String, String>) -> Self {
+        use impromptu_core::plugin::env_or_process;
+        let scope = env_or_process(env, STORE_AUTH_SCOPE_ENV)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let config_path = env_or_process(env, "IMP_CONFIG_PATH")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let plugin_roots = env
+            .get("IMP_STORE_PLUGIN_ROOTS")
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("IMP_STORE_PLUGIN_ROOTS"))
+            .map(|raw| {
+                std::env::split_paths(&raw)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect::<Vec<PathBuf>>()
+            })
+            .unwrap_or_default();
+        let secret = match env.get(crate::policy::STORE_ADMIN_TOKEN_ENV) {
+            Some(raw) => crate::policy::decode_hex_32(raw),
+            None => read_admin_token_env(),
+        };
+        let allowed_siblings = env_or_process(env, STORE_ALLOWED_SIBLINGS_ENV).map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<BTreeSet<String>>()
+        });
+        let restricted_tables = env_or_process(env, STORE_RESTRICTED_TABLES_ENV).map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+                .collect::<BTreeSet<String>>()
+        });
+        let primary_target = env_or_process(env, "IMP_STORE_TARGET")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                env_or_process(env, "IMP_STORE_PATH")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| config_path.as_deref().and_then(read_store_path_from_config));
+        Self {
+            secret,
+            scope,
+            config_path,
+            plugin_roots,
+            preinstalled_hooks: None,
+            cron_tick_interval: None,
+            shutdown: None,
+            allowed_siblings,
+            restricted_tables,
+            primary_target,
+            primary_scope: None,
+        }
+    }
+
+    /// Loads `IMP_STORE_ADMIN_TOKEN` or creates/reads the `0600 <socket_path>.token` sidecar.
+    /// Returns `(auth, created_token_file)` so the server cleans up only token files it created.
+    pub fn for_unix_socket(socket_path: &Path) -> Result<(Self, Option<PathBuf>), String> {
+        let mut auth = Self::from_env();
+        if auth.secret.is_some() {
+            return Ok((auth, None));
+        }
+        let tok_path = socket_admin_token_path(socket_path);
+        if let Some(existing) = read_admin_token_file(&tok_path) {
+            auth.secret = Some(existing);
+            return Ok((auth, None));
+        }
+        let fresh = generate_store_secret()?;
+        write_admin_token_file(&tok_path, &fresh)?;
+        auth.secret = Some(fresh);
+        Ok((auth, Some(tok_path)))
+    }
+
+    pub fn with_config_path(mut self, cfg: Option<PathBuf>) -> Self {
+        self.config_path = cfg;
+        self
+    }
+
+    pub fn with_plugin_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.plugin_roots = roots;
+        self
+    }
+
+    pub fn with_preinstalled_hooks(mut self, hooks: Arc<StoreHooks>) -> Self {
+        self.preinstalled_hooks = Some(hooks);
+        self
+    }
+
+    pub fn with_cron_tick_interval(mut self, interval: Duration) -> Self {
+        self.cron_tick_interval = Some(interval);
+        self
+    }
+
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Attaches `shutdown` only if no server-scoped shutdown token was already configured (so
+    /// multi-client Unix-socket servers preserve their server-wide token across per-client closes).
+    pub fn with_default_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        if self.shutdown.is_none() {
+            self.shutdown = Some(shutdown);
+        }
+        self
+    }
+
+    pub fn cron_tick_interval(&self) -> Duration {
+        self.cron_tick_interval.unwrap_or(DEFAULT_STORE_CRON_TICK_INTERVAL)
+    }
+
+    pub fn shutdown(&self) -> Option<&CancellationToken> {
+        self.shutdown.as_ref()
+    }
+
+    pub fn secret(&self) -> Option<&[u8; 32]> {
+        self.secret.as_ref()
+    }
+
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.secret.is_some()
+    }
+
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
+    }
+
+    pub fn plugin_roots(&self) -> &[PathBuf] {
+        &self.plugin_roots
+    }
+
+    pub fn preinstalled_hooks(&self) -> Option<&Arc<StoreHooks>> {
+        self.preinstalled_hooks.as_ref()
+    }
+
+    pub fn with_allowed_siblings<I, S>(mut self, siblings: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_siblings = Some(
+            siblings
+                .into_iter()
+                .map(Into::into)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+        self
+    }
+
+    pub fn allowed_siblings(&self) -> BTreeSet<String> {
+        self.allowed_siblings
+            .clone()
+            .unwrap_or_else(|| [DEFAULT_ALLOWED_SIBLING_DB.to_string()].into_iter().collect())
+    }
+
+    /// Configures the restricted table set denied to non-admin `agent:*` / `human:*` sessions
+    /// (replacing the default [`RESTRICTED_AGENT_TABLES`] list when supplied).
+    pub fn with_restricted_tables<I, S>(mut self, tables: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.restricted_tables = Some(
+            tables
+                .into_iter()
+                .map(Into::into)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+        self
+    }
+
+    pub fn restricted_tables(&self) -> BTreeSet<String> {
+        self.restricted_tables
+            .clone()
+            .unwrap_or_else(|| RESTRICTED_AGENT_TABLES.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    /// Anchors this armed store server to a single primary target (`sqlite` path, `:memory:`, or
+    /// remote store URI) so non-admin sessions can open that target (and allowlisted siblings)
+    /// even when `StoreServerOpener::default_store()` returns `None`.
+    pub fn with_primary_target(mut self, target: impl Into<String>) -> Self {
+        let t = target.into().trim().to_string();
+        self.primary_target = (!t.is_empty()).then_some(t);
+        self
+    }
+
+    pub fn primary_target(&self) -> Option<&str> {
+        self.primary_target.as_deref()
+    }
+
+    /// Optional backend scope/namespace anchored alongside [`Self::primary_target`].
+    pub fn with_primary_scope(mut self, scope: impl Into<String>) -> Self {
+        let s = scope.into().trim().to_string();
+        self.primary_scope = (!s.is_empty()).then_some(s);
+        self
+    }
+
+    pub fn primary_scope(&self) -> Option<&str> {
+        self.primary_scope.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionIdentity {
+    /// Armed server, client did not present a valid `HelloParams.auth_token`.
+    Unauthenticated,
+    /// Armed server, client presented a valid HMAC-SHA256 token scoped to one canonical principal.
+    Principal(String),
+    /// Armed server, client presented the `0600` admin token (local host/UI supervisor).
+    Admin,
+    /// Unarmed in-process test harness (still forbids external `"store"`).
+    Unarmed,
+}
+
+/// Per-connection authenticated caller state populated on `plugin/hello` and enforced on every
+/// mutating RPC (`store/commit`, `store/ensure_table`, and non-read `tools/call`).
+#[derive(Clone)]
+pub struct StoreSessionAuth {
+    server: StoreServerAuth,
+    identity: Arc<Mutex<SessionIdentity>>,
+}
+
+impl StoreSessionAuth {
+    pub fn new(server: StoreServerAuth) -> Self {
+        let initial = if server.is_armed() {
+            SessionIdentity::Unauthenticated
+        } else {
+            SessionIdentity::Unarmed
+        };
+        Self { server, identity: Arc::new(Mutex::new(initial)) }
+    }
+
+    pub fn server(&self) -> &StoreServerAuth {
+        &self.server
+    }
+
+    /// Validates `HelloParams.auth_token` (plus optional `store_scope` hint) using constant-time
+    /// HMAC-SHA256 verification. Never logs or echoes token contents.
+    pub fn verify_hello(
+        &self,
+        auth_token: Option<&str>,
+        _scope_override: Option<&str>,
+    ) -> Result<(), RpcError> {
+        let token = auth_token.map(str::trim).filter(|s| !s.is_empty());
+        let Some(secret) = self.server.secret() else {
+            *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = SessionIdentity::Unarmed;
+            return Ok(());
+        };
+        let Some(raw) = token else {
+            *self.identity.lock().unwrap_or_else(|e| e.into_inner()) =
+                SessionIdentity::Unauthenticated;
+            return Ok(());
+        };
+        if let Some(candidate) = decode_hex_32(raw) {
+            if ct_eq_32(&candidate, secret) {
+                *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = SessionIdentity::Admin;
+                return Ok(());
+            }
+        }
+        let eff_scope = self.server.scope();
+        if let Ok(principal) = verify_store_auth_token(secret, eff_scope, raw) {
+            if principal == STORE_PRINCIPAL {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    "permission denied: external caller cannot authenticate as 'store'",
+                ));
+            }
+            *self.identity.lock().unwrap_or_else(|e| e.into_inner()) =
+                SessionIdentity::Principal(principal);
+            return Ok(());
+        }
+        *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = SessionIdentity::Unauthenticated;
+        Err(RpcError::new(
+            RpcErrorCode::Forbidden,
+            "permission denied: invalid store auth_token",
+        ))
+    }
+
+    pub fn allows_admin_config(&self) -> bool {
+        matches!(
+            *self.identity.lock().unwrap_or_else(|e| e.into_inner()),
+            SessionIdentity::Admin | SessionIdentity::Unarmed
+        )
+    }
+
+    pub fn is_unauthenticated(&self) -> bool {
+        matches!(
+            *self.identity.lock().unwrap_or_else(|e| e.into_inner()),
+            SessionIdentity::Unauthenticated
+        )
+    }
+
+    pub fn require_write_session(&self) -> Result<(), RpcError> {
+        let id = self.identity.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if matches!(id, SessionIdentity::Unauthenticated) {
+            return Err(commit_error_to_rpc(CommitError::PermissionDenied(
+                "permission denied: unauthenticated store client cannot mutate store".into(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Resolves and authorizes the `(Caller, delegated_tags)` for an incoming `store/commit`.
+    /// Unconditionally rejects external `"store"` claims regardless of token tier.
+    pub fn is_admin_or_unarmed(&self) -> bool {
+        matches!(
+            *self.identity.lock().unwrap_or_else(|e| e.into_inner()),
+            SessionIdentity::Admin | SessionIdentity::Unarmed
+        )
+    }
+
+    pub fn authorize_commit(
+        &self,
+        requested_caller: Option<&str>,
+        ops: &[CommitOp],
+        delegated_tags: &[String],
+    ) -> Result<(Caller, Vec<String>), CommitError> {
+        let req_trimmed = requested_caller.map(str::trim).filter(|s| !s.is_empty());
+        if req_trimmed == Some(STORE_PRINCIPAL) || ops_claim_reserved_store(ops) {
+            return Err(CommitError::PermissionDenied(
+                "permission denied: external caller cannot authenticate as reserved principal 'store'"
+                    .into(),
+            ));
+        }
+        let id = self.identity.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match id {
+            SessionIdentity::Unauthenticated => Err(CommitError::PermissionDenied(
+                "permission denied: unauthenticated store client cannot commit".into(),
+            )),
+            SessionIdentity::Principal(bound) => {
+                if !delegated_tags.is_empty() {
+                    return Err(CommitError::PermissionDenied(format!(
+                        "permission denied: principal '{bound}' cannot pass delegated_tags"
+                    )));
+                }
+                if let Some(req) = req_trimmed {
+                    let canon =
+                        canonical_caller_principal(req).map_err(CommitError::Validation)?;
+                    if canon != bound {
+                        return Err(CommitError::PermissionDenied(format!(
+                            "permission denied: session bound to '{bound}' cannot commit as '{canon}'"
+                        )));
+                    }
+                }
+                Ok((Caller::raw(bound), Vec::new()))
+            }
+            SessionIdentity::Admin | SessionIdentity::Unarmed => {
+                let principal = match req_trimmed {
+                    Some(req) => {
+                        canonical_caller_principal(req).map_err(CommitError::Validation)?
+                    }
+                    None => infer_ops_actor(ops)
+                        .unwrap_or_else(|| DEFAULT_HUMAN_PRINCIPAL.to_string()),
+                };
+                if principal == STORE_PRINCIPAL {
+                    return Err(CommitError::PermissionDenied(
+                        "permission denied: external caller cannot authenticate as reserved principal 'store'"
+                            .into(),
+                    ));
+                }
+                Ok((Caller::raw(principal), delegated_tags.to_vec()))
+            }
+        }
+    }
+
+    /// Authorizes the effective `Caller` for a write `tools/call`.
+    pub fn authorize_tool_caller(&self, fallback: &Caller) -> Result<Caller, RpcError> {
+        let (caller, _) = self
+            .authorize_commit(Some(&fallback.principal), &[], &[])
+            .map_err(commit_error_to_rpc)?;
+        Ok(caller)
+    }
+
+    pub fn read_policy(&self) -> SessionReadPolicy {
+        match self.identity.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            SessionIdentity::Admin | SessionIdentity::Unarmed => SessionReadPolicy::AllowAll,
+            SessionIdentity::Unauthenticated => SessionReadPolicy::DenyAll,
+            SessionIdentity::Principal(bound) => {
+                let is_human = is_human_principal(&bound);
+                SessionReadPolicy::Principal {
+                    bound,
+                    is_human,
+                    restricted_tables: self.server.restricted_tables(),
+                }
+            }
+        }
+    }
+}
+
+const RESTRICTED_AGENT_TABLES: &[&str] =
+    &["devices", "pairings", "device_auth", "sessions", "access_tokens", "op_dedupe"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionReadPolicy {
+    AllowAll,
+    DenyAll,
+    Principal {
+        bound: String,
+        is_human: bool,
+        restricted_tables: BTreeSet<String>,
+    },
+}
+
+fn has_visibility_marker(node: &Node, marker: &str) -> bool {
+    crate::policy::node_has_visibility_marker(node, marker)
+}
+
+fn payload_has_visibility_marker(payload: &Value, marker: &str) -> bool {
+    let tagged = format!("visibility:{marker}");
+    if payload
+        .get("visibility")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(marker))
+    {
+        return true;
+    }
+    payload
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|t| t.trim().eq_ignore_ascii_case(&tagged))
+        })
+}
+
+fn backend_node_visible(
+    policy: &SessionReadPolicy,
+    backend: &dyn StoreBackend,
+    node_id: &str,
+    cache: &mut HashMap<String, bool>,
+) -> Result<bool, RpcError> {
+    if matches!(policy, SessionReadPolicy::AllowAll) {
+        return Ok(true);
+    }
+    if matches!(policy, SessionReadPolicy::DenyAll) {
+        return Ok(false);
+    }
+    let clean = node_id.strip_prefix("node:").unwrap_or(node_id);
+    if let Some(&cached) = cache.get(clean) {
+        return Ok(cached);
+    }
+    let visible = match backend.read(StoreRead::Node { id: clean.to_string() }) {
+        Ok(StoreReadResult::Node(Some(node))) => policy.is_node_visible(&node),
+        Ok(StoreReadResult::Node(None)) => true,
+        Ok(_) => false,
+        Err(e) => return Err(RpcError::new(RpcErrorCode::InternalError, e)),
+    };
+    cache.insert(clean.to_string(), visible);
+    Ok(visible)
+}
+
+impl SessionReadPolicy {
+    pub(crate) fn allows_owner_only(&self) -> bool {
+        match self {
+            Self::AllowAll => true,
+            Self::DenyAll => false,
+            Self::Principal { is_human, .. } => *is_human,
+        }
+    }
+
+    pub(crate) fn is_node_visible(&self, node: &Node) -> bool {
+        match self {
+            Self::AllowAll => true,
+            Self::DenyAll => false,
+            Self::Principal { bound, is_human, .. } => {
+                if has_visibility_marker(node, "owner_only") && !*is_human {
+                    return false;
+                }
+                if (has_visibility_marker(node, "private") || has_visibility_marker(node, "self"))
+                    && node.owner != *bound
+                {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    pub(crate) fn is_table_readable(&self, table: &str) -> bool {
+        match self {
+            Self::AllowAll => true,
+            Self::DenyAll => false,
+            Self::Principal { restricted_tables, .. } => {
+                let low = table.trim().to_ascii_lowercase();
+                !restricted_tables.contains(&low)
+            }
+        }
+    }
+
+    pub fn authorize_ensure_table(&self, table: &str) -> Result<(), RpcError> {
+        match self {
+            Self::AllowAll => Ok(()),
+            Self::DenyAll => Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                "permission denied: unauthenticated store client cannot mutate table schemas",
+            )),
+            Self::Principal { bound, .. } => {
+                if self.is_table_readable(table) {
+                    Ok(())
+                } else {
+                    Err(RpcError::new(
+                        RpcErrorCode::Forbidden,
+                        format!(
+                            "permission denied: principal '{bound}' cannot create or modify restricted table '{table}'"
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+
+    pub fn authorize_commit_tables(
+        &self,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<(), CommitError> {
+        if matches!(self, Self::AllowAll) {
+            return Ok(());
+        }
+        let who = match self {
+            Self::Principal { bound, .. } => bound.as_str(),
+            Self::DenyAll => "unauthenticated",
+            Self::AllowAll => unreachable!(),
+        };
+        for p in preconditions {
+            if let Precondition::TableVersion { table, .. } = p {
+                if !self.is_table_readable(table) {
+                    return Err(CommitError::PermissionDenied(format!(
+                        "permission denied: '{who}' cannot check precondition on restricted table '{table}'"
+                    )));
+                }
+            }
+        }
+        for op in ops {
+            let table = match op {
+                CommitOp::TablePut { table, .. }
+                | CommitOp::TablePatch { table, .. }
+                | CommitOp::TableDelete { table, .. } => Some(table.as_str()),
+                _ => None,
+            };
+            if let Some(table) = table {
+                if !self.is_table_readable(table) {
+                    return Err(CommitError::PermissionDenied(format!(
+                        "permission denied: '{who}' cannot mutate restricted table '{table}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects commits whose `PutNode`/`PatchNode`/`DeleteNode`/`AddTags`/`RemoveTags` ops or
+    /// `Precondition::NodeVersion`/`Precondition::EdgeExists` preconditions reference an existing
+    /// active node invisible to this session (`visibility:owner_only` or foreign
+    /// `visibility:private`/`visibility:self`), preventing exfiltration, declassification,
+    /// overwrite, deletion, and existence/version probing.
+    pub fn authorize_commit_nodes(
+        &self,
+        backend: &dyn StoreBackend,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<(), CommitError> {
+        if matches!(self, Self::AllowAll) {
+            return Ok(());
+        }
+        let who = match self {
+            Self::Principal { bound, .. } => bound.as_str(),
+            Self::DenyAll => {
+                return Err(CommitError::PermissionDenied(
+                    "permission denied: unauthenticated store client cannot commit".into(),
+                ));
+            }
+            Self::AllowAll => unreachable!(),
+        };
+        let mut checked = BTreeSet::new();
+        let mut check_id = |raw: &str| -> Result<(), CommitError> {
+            let nid = raw.trim().strip_prefix("node:").unwrap_or(raw.trim());
+            if nid.is_empty() || !checked.insert(nid.to_string()) {
+                return Ok(());
+            }
+            match backend.read(StoreRead::Node { id: nid.to_string() }) {
+                Ok(StoreReadResult::Node(Some(node))) => {
+                    if !self.is_node_visible(&node) {
+                        return Err(CommitError::PermissionDenied(format!(
+                            "permission denied: '{who}' cannot access restricted node '{nid}'"
+                        )));
+                    }
+                    Ok(())
+                }
+                Ok(StoreReadResult::Node(None)) | Ok(_) => Ok(()),
+                Err(e) => Err(CommitError::Backend(e)),
+            }
+        };
+        for p in preconditions {
+            match p {
+                Precondition::NodeVersion { id, .. } => check_id(id)?,
+                Precondition::EdgeExists { src, dst, .. } => {
+                    check_id(src)?;
+                    if let Handle::Node(id) = dst {
+                        check_id(id)?;
+                    }
+                }
+                Precondition::TableVersion { .. } => {}
+            }
+        }
+        for op in ops {
+            match op {
+                CommitOp::PutNode { id: Some(id), .. }
+                | CommitOp::PatchNode { id, .. }
+                | CommitOp::DeleteNode { id, .. }
+                | CommitOp::AddTags { id, .. }
+                | CommitOp::RemoveTags { id, .. } => check_id(id)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn authorize_scratch_request(
+        &self,
+        req: &ScratchCommitRequest,
+    ) -> Result<(), RpcError> {
+        if matches!(self, Self::DenyAll) {
+            return Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                "permission denied: unauthenticated store client cannot run scratch simulations",
+            ));
+        }
+        if matches!(self, Self::AllowAll) {
+            return Ok(());
+        }
+        self.authorize_commit_tables(&req.preconditions, &req.ops)
+            .map_err(commit_error_to_rpc)?;
+        for spec in &req.tables {
+            if !self.is_table_readable(&spec.name) {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    format!(
+                        "permission denied: cannot access restricted table '{}' in scratch",
+                        spec.name
+                    ),
+                ));
+            }
+        }
+        for rd in &req.reads {
+            self.authorize_read_req(rd)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn authorize_open_sibling(
+        &self,
+        allowed: &BTreeSet<String>,
+        clean_filename: &str,
+    ) -> Result<(), RpcError> {
+        match self {
+            Self::AllowAll => Ok(()),
+            Self::DenyAll => Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                "permission denied: unauthenticated store client cannot open sibling stores",
+            )),
+            Self::Principal { bound, .. } => {
+                if allowed.contains(clean_filename) {
+                    Ok(())
+                } else {
+                    Err(RpcError::new(
+                        RpcErrorCode::Forbidden,
+                        format!(
+                            "permission denied: principal '{bound}' cannot open sibling store '{clean_filename}'"
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn authorize_file_read(&self, rel: &str) -> Result<(), RpcError> {
+        match self {
+            Self::AllowAll => Ok(()),
+            Self::DenyAll => Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                "permission denied: unauthenticated store client cannot read store files",
+            )),
+            Self::Principal { is_human, bound, .. } => {
+                if *is_human || rel.starts_with("blobs/") || rel.starts_with("artifacts/") {
+                    Ok(())
+                } else {
+                    Err(RpcError::new(
+                        RpcErrorCode::Forbidden,
+                        format!(
+                            "permission denied: principal '{bound}' cannot read store file '{rel}'"
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn authorize_file_write_noclobber(&self, rel: &str) -> Result<(), RpcError> {
+        match self {
+            Self::AllowAll => Ok(()),
+            Self::DenyAll => Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                "permission denied: unauthenticated store client cannot write store files",
+            )),
+            Self::Principal { is_human, bound, .. } => {
+                if *is_human || rel.starts_with("blobs/") || rel.starts_with("artifacts/") {
+                    Ok(())
+                } else {
+                    Err(RpcError::new(
+                        RpcErrorCode::Forbidden,
+                        format!(
+                            "permission denied: principal '{bound}' cannot write store file '{rel}'"
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+
+    pub fn authorize_read_req(&self, req: &StoreRead) -> Result<(), RpcError> {
+        match self {
+            Self::AllowAll => Ok(()),
+            Self::DenyAll => match req {
+                StoreRead::HeadSeq => Ok(()),
+                _ => Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    "permission denied: unauthenticated store client cannot read store data",
+                )),
+            },
+            Self::Principal { bound, .. } => match req {
+                StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. } => {
+                    if self.is_table_readable(table) {
+                        Ok(())
+                    } else {
+                        Err(RpcError::new(
+                            RpcErrorCode::Forbidden,
+                            format!(
+                                "permission denied: principal '{bound}' cannot read restricted table '{table}'"
+                            ),
+                        ))
+                    }
+                }
+                StoreRead::Snapshot { reads } => {
+                    for r in reads {
+                        self.authorize_read_req(r)?;
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            },
+        }
+    }
+
+    pub fn is_event_visible(
+        &self,
+        backend: &dyn StoreBackend,
+        ev: &StoreEvent,
+        cache: &mut HashMap<String, bool>,
+    ) -> Result<bool, RpcError> {
+        match self {
+            Self::AllowAll => Ok(true),
+            Self::DenyAll => Ok(false),
+            Self::Principal { bound, is_human, .. } => {
+                if ev.kind.starts_with("node.") {
+                    if !ev.target.trim().is_empty() {
+                        let clean = ev.target.strip_prefix("node:").unwrap_or(&ev.target);
+                        cache.remove(clean);
+                    }
+                    for key in ["id", "node_id"] {
+                        if let Some(id) = ev.payload.get(key).and_then(Value::as_str) {
+                            let clean = id.strip_prefix("node:").unwrap_or(id);
+                            cache.remove(clean);
+                        }
+                    }
+                }
+                if let Some(rest) = ev.target.trim().strip_prefix("table:") {
+                    let tbl = rest.split(':').next().unwrap_or("").trim();
+                    if !tbl.is_empty() && !self.is_table_readable(tbl) {
+                        return Ok(false);
+                    }
+                }
+                if let Some(tbl) = ev.payload.get("table").and_then(Value::as_str) {
+                    if !tbl.trim().is_empty() && !self.is_table_readable(tbl) {
+                        return Ok(false);
+                    }
+                }
+                if payload_has_visibility_marker(&ev.payload, "owner_only") && !*is_human {
+                    return Ok(false);
+                }
+                if (payload_has_visibility_marker(&ev.payload, "private")
+                    || payload_has_visibility_marker(&ev.payload, "self"))
+                    && ev.actor != *bound
+                {
+                    return Ok(false);
+                }
+                if !ev.target.trim().is_empty()
+                    && !backend_node_visible(self, backend, &ev.target, cache)?
+                {
+                    return Ok(false);
+                }
+                for key in ["id", "node_id", "src", "dst", "root_id"] {
+                    if let Some(id) = ev.payload.get(key).and_then(Value::as_str) {
+                        if !id.trim().is_empty() && !backend_node_visible(self, backend, id, cache)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    pub(crate) fn filter_read_result(
+        &self,
+        backend: &dyn StoreBackend,
+        req: &StoreRead,
+        res: StoreReadResult,
+        cache: &mut HashMap<String, bool>,
+    ) -> Result<StoreReadResult, RpcError> {
+        if matches!(self, Self::AllowAll) {
+            return Ok(res);
+        }
+        match res {
+            StoreReadResult::Node(Some(node)) => {
+                if self.is_node_visible(&node) {
+                    Ok(StoreReadResult::Node(Some(node)))
+                } else {
+                    let who = match self {
+                        Self::Principal { bound, .. } => bound.as_str(),
+                        _ => "unauthenticated",
+                    };
+                    Err(RpcError::new(
+                        RpcErrorCode::Forbidden,
+                        format!(
+                            "permission denied: '{who}' cannot read restricted node '{}'",
+                            node.id
+                        ),
+                    ))
+                }
+            }
+            StoreReadResult::Nodes(nodes) => Ok(StoreReadResult::Nodes(
+                nodes.into_iter().filter(|n| self.is_node_visible(n)).collect(),
+            )),
+            StoreReadResult::TagCounts(counts) => {
+                if self.allows_owner_only() {
+                    Ok(StoreReadResult::TagCounts(counts))
+                } else {
+                    // Strip `visibility:owner_only` marker itself; aggregate counts for ordinary
+                    // tags avoid full-table scans here while `Nodes`/`NodeTagEntries` filter per-node.
+                    Ok(StoreReadResult::TagCounts(
+                        counts
+                            .into_iter()
+                            .filter(|tc| !tc.tag.eq_ignore_ascii_case("visibility:owner_only"))
+                            .collect(),
+                    ))
+                }
+            }
+            StoreReadResult::NodeTagEntries(entries) => {
+                let mut out = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    if !self.allows_owner_only()
+                        && entry.tag.eq_ignore_ascii_case("visibility:owner_only")
+                    {
+                        continue;
+                    }
+                    if backend_node_visible(self, backend, &entry.node_id, cache)? {
+                        out.push(entry);
+                    }
+                }
+                Ok(StoreReadResult::NodeTagEntries(out))
+            }
+            StoreReadResult::Edges(edges) => {
+                let mut out = Vec::with_capacity(edges.len());
+                for e in edges {
+                    if backend_node_visible(self, backend, &e.src, cache)?
+                        && backend_node_visible(self, backend, &e.dst, cache)?
+                    {
+                        out.push(e);
+                    }
+                }
+                Ok(StoreReadResult::Edges(out))
+            }
+            StoreReadResult::Events(events) => {
+                let mut out = Vec::with_capacity(events.len());
+                for ev in events {
+                    if self.is_event_visible(backend, &ev, cache)? {
+                        out.push(ev);
+                    }
+                }
+                Ok(StoreReadResult::Events(out))
+            }
+            StoreReadResult::Snapshot(mut snap) => {
+                let reqs = match req {
+                    StoreRead::Snapshot { reads } => reads.as_slice(),
+                    _ => &[],
+                };
+                let mut filtered = Vec::with_capacity(snap.results.len());
+                for (idx, item) in snap.results.into_iter().enumerate() {
+                    let sub_req = reqs.get(idx).unwrap_or(&StoreRead::HeadSeq);
+                    filtered.push(self.filter_read_result(backend, sub_req, item, cache)?);
+                }
+                snap.results = filtered;
+                Ok(StoreReadResult::Snapshot(snap))
+            }
+            other => Ok(other),
+        }
+    }
+
+    pub fn execute_read(
+        &self,
+        backend: &dyn StoreBackend,
+        req: StoreRead,
+    ) -> Result<StoreReadResult, RpcError> {
+        self.authorize_read_req(&req)?;
+        let res = backend
+            .read(req.clone())
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+        let mut cache = HashMap::new();
+        self.filter_read_result(backend, &req, res, &mut cache)
+    }
+
+    pub(crate) fn execute_tagged_page(
+        &self,
+        backend: &dyn StoreBackend,
+        req: &TaggedPageQuery,
+    ) -> Result<TaggedPageResult, RpcError> {
+        if matches!(self, Self::DenyAll) {
+            return Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                "permission denied: unauthenticated store client cannot query tagged pages",
+            ));
+        }
+        if matches!(self, Self::AllowAll) {
+            return backend
+                .query_tagged_page(req)
+                .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e));
+        }
+        let want = req.limit.unwrap_or(100).clamp(1, 500);
+        let mut cur_ts = req.before_ts;
+        let mut cur_id = req.before_id.clone();
+        let mut visible = Vec::with_capacity(want + 1);
+        let mut cache = HashMap::new();
+        let mut backend_exhausted = false;
+
+        while visible.len() <= want {
+            let batch_lim = (want + 1 - visible.len()).clamp(32, 500);
+            let batch_req = TaggedPageQuery {
+                before_ts: cur_ts,
+                before_id: cur_id.clone(),
+                limit: Some(batch_lim),
+                ..req.clone()
+            };
+            let raw_page = backend
+                .query_tagged_page(&batch_req)
+                .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+            let raw_empty = raw_page.items.is_empty();
+            let next_cursor = (
+                raw_page.next_before_ts.or_else(|| raw_page.items.last().map(|it| it.created_at)),
+                raw_page
+                    .next_before_id
+                    .clone()
+                    .or_else(|| raw_page.items.last().map(|it| it.node.id.clone())),
+            );
+
+            for mut item in raw_page.items {
+                if !self.is_node_visible(&item.node) {
+                    continue;
+                }
+                if !self.allows_owner_only() {
+                    item.tag_entries
+                        .retain(|e| !e.tag.eq_ignore_ascii_case("visibility:owner_only"));
+                }
+                let mut filtered_edges = Vec::with_capacity(item.out_edges.len());
+                for edge in item.out_edges {
+                    if backend_node_visible(self, backend, &edge.dst, &mut cache)? {
+                        filtered_edges.push(edge);
+                    }
+                }
+                item.out_edges = filtered_edges;
+                if let Some(spec) = req.incoming_summary.as_ref().filter(|_| item.incoming_summary.is_some()) {
+                    let tree = self.execute_incoming_tree(
+                        backend,
+                        &IncomingTreeQuery {
+                            root_id: item.node.id.clone(),
+                            edge_kinds: spec.edge_kinds.clone(),
+                            exclusion: spec.exclusion.clone(),
+                            max_nodes: spec.max_descendants,
+                            limit: Some(500),
+                            ..Default::default()
+                        },
+                    )?;
+                    if tree.items.is_empty() {
+                        item.incoming_summary = None;
+                    } else {
+                        let max_owners = spec.max_owners.min(16);
+                        let mut owners = Vec::new();
+                        for it in &tree.items {
+                            if owners.len() >= max_owners {
+                                break;
+                            }
+                            if !owners.contains(&it.node.owner) {
+                                owners.push(it.node.owner.clone());
+                            }
+                        }
+                        let last = tree.items.last();
+                        item.incoming_summary = Some(IncomingSummary {
+                            count: tree.items.len(),
+                            last_created_at: last.map(|it| it.edge.created_at),
+                            last_id: last.map(|it| it.node.id.clone()),
+                            owners,
+                        });
+                    }
+                }
+                visible.push(item);
+                if visible.len() > want {
+                    break;
+                }
+            }
+
+            if raw_page.exhausted || raw_empty {
+                backend_exhausted = true;
+                break;
+            }
+            if visible.len() > want {
+                break;
+            }
+            if next_cursor.0.is_none()
+                || next_cursor.1.is_none()
+                || (next_cursor.0 == cur_ts && next_cursor.1 == cur_id)
+            {
+                backend_exhausted = true;
+                break;
+            }
+            cur_ts = next_cursor.0;
+            cur_id = next_cursor.1;
+        }
+
+        let has_more = visible.len() > want;
+        if has_more {
+            visible.truncate(want);
+        }
+        let exhausted = !has_more && backend_exhausted;
+        let (next_before_ts, next_before_id) = if exhausted {
+            (None, None)
+        } else {
+            visible
+                .last()
+                .map(|it| (Some(it.created_at), Some(it.node.id.clone())))
+                .unwrap_or((None, None))
+        };
+        Ok(TaggedPageResult { items: visible, exhausted, next_before_ts, next_before_id })
+    }
+
+    pub(crate) fn execute_incoming_tree(
+        &self,
+        backend: &dyn StoreBackend,
+        req: &IncomingTreeQuery,
+    ) -> Result<IncomingTreeResult, RpcError> {
+        if matches!(self, Self::DenyAll) {
+            return Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                "permission denied: unauthenticated store client cannot query incoming trees",
+            ));
+        }
+        let mut cache = HashMap::new();
+        if !matches!(self, Self::AllowAll)
+            && !backend_node_visible(self, backend, &req.root_id, &mut cache)?
+        {
+            let who = match self {
+                Self::Principal { bound, .. } => bound.as_str(),
+                _ => "unauthenticated",
+            };
+            return Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                format!(
+                    "permission denied: '{who}' cannot read restricted root node '{}'",
+                    req.root_id
+                ),
+            ));
+        }
+        let mut tree = backend
+            .query_incoming_tree(req)
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+        if matches!(self, Self::AllowAll) {
+            return Ok(tree);
+        }
+        tree.items.retain(|item| self.is_node_visible(&item.node));
+        let mut visible_tags = Vec::with_capacity(tree.tag_entries.len());
+        for entry in tree.tag_entries {
+            if !self.allows_owner_only() && entry.tag.eq_ignore_ascii_case("visibility:owner_only")
+            {
+                continue;
+            }
+            if backend_node_visible(self, backend, &entry.node_id, &mut cache)? {
+                visible_tags.push(entry);
+            }
+        }
+        tree.tag_entries = visible_tags;
+        Ok(tree)
+    }
+
+    pub fn execute_try_read_table(
+        &self,
+        backend: &dyn StoreBackend,
+        spec: &crate::backend::TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, RpcError> {
+        if matches!(self, Self::DenyAll) {
+            return Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                "permission denied: unauthenticated store client cannot read tables",
+            ));
+        }
+        if !self.is_table_readable(&spec.name) {
+            let who = match self {
+                Self::Principal { bound, .. } => bound.as_str(),
+                _ => "unauthenticated",
+            };
+            return Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                format!(
+                    "permission denied: '{who}' cannot read restricted table '{}'",
+                    spec.name
+                ),
+            ));
+        }
+        self.authorize_read_req(&req)?;
+        backend
+            .try_read_table_spec(spec, req)
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
+    }
+}
+
+pub(super) struct SessionScopedBackend {
+    pub(super) inner: Arc<dyn StoreBackend>,
+    pub(super) policy: SessionReadPolicy,
+    pub(super) allowed_siblings: BTreeSet<String>,
+}
+
+impl SessionScopedBackend {
+    pub(super) fn wrap_store(
+        store: Store,
+        policy: SessionReadPolicy,
+        allowed_siblings: BTreeSet<String>,
+    ) -> Store {
+        if matches!(policy, SessionReadPolicy::AllowAll) {
+            return store;
+        }
+        let pw = store.protected_writes().clone();
+        let hooks = store.hooks().cloned();
+        let scoped: Arc<dyn StoreBackend> = Arc::new(Self {
+            inner: store.backend().clone(),
+            policy,
+            allowed_siblings,
+        });
+        let wrapped = Store::from_backend_unhooked(scoped).with_protected_writes(pw);
+        match hooks {
+            Some(h) => wrapped.with_hooks(h),
+            None => wrapped,
+        }
+    }
+}
+
+impl StoreBackend for SessionScopedBackend {
+    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+        self.policy
+            .execute_read(self.inner.as_ref(), req)
+            .map_err(|e| e.message)
+    }
+    fn commit(
+        &self,
+        preconditions: &[crate::backend::Precondition],
+        ops: &[CommitOp],
+    ) -> Result<crate::backend::CommitResult, CommitError> {
+        self.policy.authorize_commit_tables(preconditions, ops)?;
+        self.policy.authorize_commit_nodes(self.inner.as_ref(), preconditions, ops)?;
+        self.inner.commit(preconditions, ops)
+    }
+    fn commit_with_meta(
+        &self,
+        caller: &str,
+        preconditions: &[crate::backend::Precondition],
+        ops: &[CommitOp],
+        meta: &crate::backend::CommitMeta,
+    ) -> Result<crate::backend::CommitResult, CommitError> {
+        self.policy.authorize_commit_tables(preconditions, ops)?;
+        self.policy.authorize_commit_nodes(self.inner.as_ref(), preconditions, ops)?;
+        self.inner.commit_with_meta(caller, preconditions, ops, meta)
+    }
+    fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+        self.policy.authorize_ensure_table(schema.name).map_err(|e| e.message)?;
+        self.inner.ensure_table(schema)
+    }
+    fn ensure_table_spec(&self, spec: &crate::backend::TableSpec) -> Result<(), String> {
+        self.policy.authorize_ensure_table(&spec.name).map_err(|e| e.message)?;
+        self.inner.ensure_table_spec(spec)
+    }
+    fn try_read_table(
+        &self,
+        schema: &TableSchema,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        if matches!(self.policy, SessionReadPolicy::DenyAll) {
+            return Err("permission denied: unauthenticated store client cannot read tables".into());
+        }
+        if !self.policy.is_table_readable(schema.name) {
+            return Err(format!("permission denied: cannot read restricted table '{}'", schema.name));
+        }
+        self.policy.authorize_read_req(&req).map_err(|e| e.message)?;
+        self.inner.try_read_table(schema, req)
+    }
+    fn try_read_table_spec(
+        &self,
+        spec: &crate::backend::TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        self.policy
+            .execute_try_read_table(self.inner.as_ref(), spec, req)
+            .map_err(|e| e.message)
+    }
+    fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
+        self.policy
+            .execute_tagged_page(self.inner.as_ref(), req)
+            .map_err(|e| e.message)
+    }
+    fn query_incoming_tree(&self, req: &IncomingTreeQuery) -> Result<IncomingTreeResult, String> {
+        self.policy
+            .execute_incoming_tree(self.inner.as_ref(), req)
+            .map_err(|e| e.message)
+    }
+    fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+        self.inner.subscribe(handles)
+    }
+    fn subscribe_all(&self) -> StoreSubscription {
+        self.inner.subscribe_all()
+    }
+    fn path(&self) -> Option<&Path> {
+        self.inner.path()
+    }
+    fn after_cursor(&self) -> Result<u64, String> {
+        self.inner.after_cursor()
+    }
+    fn advance_after_cursor(&self, seq: u64) -> Result<u64, String> {
+        self.inner.advance_after_cursor(seq)
+    }
+    fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
+        let rel = validate_store_relative_path(path)?;
+        match action {
+            StoreFileAction::Write { overwrite: true, .. } | StoreFileAction::Delete => {
+                return Err(
+                    "permission denied: file overwrite/delete requires admin or unarmed session"
+                        .into(),
+                );
+            }
+            StoreFileAction::Write { overwrite: false, .. } => {
+                self.policy.authorize_file_write_noclobber(&rel).map_err(|e| e.message)?;
+            }
+            StoreFileAction::Read | StoreFileAction::Exists => {
+                self.policy.authorize_file_read(&rel).map_err(|e| e.message)?;
+            }
+        }
+        self.inner.file_action(&rel, action)
+    }
+    fn open_sibling(&self, filename: &str) -> Result<Option<Arc<dyn StoreBackend>>, String> {
+        let primary_base = self
+            .inner
+            .path()
+            .and_then(|pp| pp.file_name())
+            .and_then(|n| n.to_str());
+        let clean = validate_sibling_filename(filename, primary_base)?;
+        self.policy
+            .authorize_open_sibling(&self.allowed_siblings, &clean)
+            .map_err(|e| e.message)?;
+        Ok(self
+            .inner
+            .open_sibling(&clean)?
+            .map(|b| Arc::new(Self {
+                inner: b,
+                policy: self.policy.clone(),
+                allowed_siblings: self.allowed_siblings.clone(),
+            }) as Arc<dyn StoreBackend>))
+    }
+}
+
+fn ops_claim_reserved_store(ops: &[CommitOp]) -> bool {
+    ops.iter().any(|op| {
+        let raw = match op {
+            CommitOp::PutNode { owner, .. } => owner.as_str(),
+            CommitOp::PatchNode { actor, .. }
+            | CommitOp::DeleteNode { actor, .. }
+            | CommitOp::AddTags { actor, .. }
+            | CommitOp::RemoveTags { actor, .. }
+            | CommitOp::PutEdge { actor, .. }
+            | CommitOp::DeleteEdge { actor, .. }
+            | CommitOp::EmitEvent { actor, .. }
+            | CommitOp::TablePut { actor, .. }
+            | CommitOp::TablePatch { actor, .. }
+            | CommitOp::TableDelete { actor, .. } => actor.as_str(),
+        };
+        raw.trim() == STORE_PRINCIPAL
+    })
+}
+
+fn infer_ops_actor(ops: &[CommitOp]) -> Option<String> {
+    let mut seen: Option<String> = None;
+    for op in ops {
+        let raw = match op {
+            CommitOp::PutNode { owner, .. } => owner.as_str(),
+            CommitOp::PatchNode { actor, .. }
+            | CommitOp::DeleteNode { actor, .. }
+            | CommitOp::AddTags { actor, .. }
+            | CommitOp::RemoveTags { actor, .. }
+            | CommitOp::PutEdge { actor, .. }
+            | CommitOp::DeleteEdge { actor, .. }
+            | CommitOp::EmitEvent { actor, .. }
+            | CommitOp::TablePut { actor, .. }
+            | CommitOp::TablePatch { actor, .. }
+            | CommitOp::TableDelete { actor, .. } => actor.as_str(),
+        };
+        let t = raw.trim();
+        if t.is_empty() || t == OMITTED_ACTOR || t == STORE_PRINCIPAL || t == "human" {
+            return None;
+        }
+        let canon = if is_actor_principal(t) {
+            t.to_string()
+        } else if !t.contains(':') && crate::backend::validate_id("principal", t).is_ok() {
+            format!("agent:{t}")
+        } else {
+            return None;
+        };
+        match &seen {
+            None => seen = Some(canon),
+            Some(prev) if prev == &canon => {}
+            Some(_) => return None,
+        }
+    }
+    seen
+}
+
+#[cfg(test)]
+mod session_scoped_backend_tests {
+    use super::{SessionReadPolicy, SessionScopedBackend};
+    use crate::backend::{StoreBackend, StoreFileAction};
+    use crate::{MemoryBackend, Store};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    #[test]
+    fn session_scoped_backend_enforces_file_action_authz() {
+        let inner: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+        inner.file_action("blobs/existing.txt", StoreFileAction::Write {
+            data: b"orig".to_vec(),
+            overwrite: false,
+        }).unwrap();
+        let store = Store::from_backend_unhooked(inner);
+        let policy = SessionReadPolicy::Principal {
+            bound: "agent:w1".into(),
+            is_human: false,
+            restricted_tables: BTreeSet::new(),
+        };
+        let wrapped = SessionScopedBackend::wrap_store(store, policy, BTreeSet::new());
+
+        let err_ow = wrapped
+            .backend()
+            .file_action("blobs/existing.txt", StoreFileAction::Write {
+                data: b"clobber".to_vec(),
+                overwrite: true,
+            })
+            .unwrap_err();
+        assert!(err_ow.contains("permission denied"), "err={err_ow}");
+
+        let err_del = wrapped
+            .backend()
+            .file_action("blobs/existing.txt", StoreFileAction::Delete)
+            .unwrap_err();
+        assert!(err_del.contains("permission denied"), "err={err_del}");
+
+        let err_secret = wrapped
+            .backend()
+            .file_action("secrets/key.txt", StoreFileAction::Write {
+                data: b"bad".to_vec(),
+                overwrite: false,
+            })
+            .unwrap_err();
+        assert!(err_secret.contains("permission denied"), "err={err_secret}");
+
+        assert!(wrapped
+            .backend()
+            .file_action("blobs/new.txt", StoreFileAction::Write {
+                data: b"ok".to_vec(),
+                overwrite: false,
+            })
+            .is_ok());
+    }
+}

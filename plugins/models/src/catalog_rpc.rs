@@ -83,25 +83,14 @@ pub struct CatalogBucketEntry {
     pub meta: Value,
 }
 
-/// Quota sample row inside a typed [`CatalogDelta`].
+/// Turn-level model health / cooldown / quota-header update inside a typed [`CatalogDelta`].
+///
+/// Token accounting lives exclusively in `impromptu_telemetry::UsageEvent` (`telemetry.ingest_usage`);
+/// `CatalogHealthEvent` carries only availability, HTTP status, cooldown, and bucket-level quota
+/// fractions.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
-pub struct CatalogSampleEntry {
-    pub id: String,
-    pub bucket_key: String,
-    pub ts_ms: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remaining_fraction: Option<f64>,
-    pub errors_429: i64,
-    pub tokens_in: i64,
-    pub tokens_cached: i64,
-    pub tokens_out: i64,
-}
-
-/// Turn-level status/cooldown/usage update inside a typed [`CatalogDelta`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct CatalogUsageEvent {
+pub struct CatalogHealthEvent {
     pub model_id: String,
     pub bare_model: String,
     pub provider: String,
@@ -112,9 +101,6 @@ pub struct CatalogUsageEvent {
     pub is_429: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    pub tokens_in: i64,
-    pub tokens_cached: i64,
-    pub tokens_out: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,7 +109,7 @@ pub struct CatalogUsageEvent {
     pub quota: Option<CatalogBucketEntry>,
 }
 
-/// Unified typed discovery & turn-usage delta emitted by model plugins and consumed by
+/// Unified typed discovery & turn-health delta emitted by model plugins and consumed by
 /// `impromptu_models::apply_catalog_delta`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -133,6 +119,5 @@ pub struct CatalogDelta {
     pub replace_provider_models: bool,
     pub models: Vec<CatalogModelEntry>,
     pub buckets: Vec<CatalogBucketEntry>,
-    pub samples: Vec<CatalogSampleEntry>,
-    pub usage_events: Vec<CatalogUsageEvent>,
+    pub health_events: Vec<CatalogHealthEvent>,
 }

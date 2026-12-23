@@ -108,6 +108,11 @@ impl SafeShell {
     }
 
     pub fn from_shell(shell: &Shell) -> Self {
+        let sandbox = if shell.sandbox.is_empty() {
+            SandboxConfig::default()
+        } else {
+            shell.sandbox.clone()
+        };
         Self {
             root_dir: shell.root_dir.clone(),
             protected_pids: shell.protected_pids.clone(),
@@ -117,7 +122,7 @@ impl SafeShell {
             deny_credentials: true,
             allow_prefixes: Vec::new(),
             deny_prefixes: Vec::new(),
-            sandbox: shell.sandbox.clone(),
+            sandbox,
         }
     }
 
@@ -296,7 +301,8 @@ impl SafeShell {
             }
         }
 
-        if self.sandbox.strict && !self.sandbox.is_empty() {
+        if (self.sandbox.strict || self.sandbox.require_network_namespace) && !self.sandbox.is_empty()
+        {
             checks.push("sandbox".into());
             let caps = cached_sandbox_capabilities();
             if let Err(err) =

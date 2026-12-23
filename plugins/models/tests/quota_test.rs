@@ -247,7 +247,8 @@ fn model_meta_quota_buckets_and_bounded_sample_history() {
             }
             .normalized()
             .unwrap();
-            multi_ops.push(impromptu_store::CommitOp::table_put(&caller.principal, &s, true).unwrap());
+            multi_ops
+                .push(impromptu_store::CommitOp::table_put(&caller.principal, &s, true).unwrap());
         }
     }
     ts.commit(&[], &multi_ops).unwrap();
@@ -296,8 +297,14 @@ fn model_meta_quota_buckets_and_bounded_sample_history() {
     assert_eq!(openai_hist.first().unwrap().ts_ms, now_ms + 21);
     assert_eq!(openai_hist.last().unwrap().ts_ms, final_ts);
     // Verify other buckets remained intact.
-    assert_eq!(query_quota_history(&store, Some("anthropic:unthrottled"), 0, None).unwrap().len(), 1);
-    assert_eq!(query_quota_history(&store, Some("cloud_a:prod:bucket-00"), 0, None).unwrap().len(), 500);
+    assert_eq!(
+        query_quota_history(&store, Some("anthropic:unthrottled"), 0, None).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        query_quota_history(&store, Some("cloud_a:prod:bucket-00"), 0, None).unwrap().len(),
+        500
+    );
 }
 
 #[test]
@@ -454,7 +461,8 @@ fn upsert_models_for_provider_preserves_enrichment_meta_when_omitted() {
         meta: json!({ "surface": "example:daily", "cost_shorthand": "1.0x" }),
         ..Default::default()
     };
-    upsert_models_for_provider(&store, &caller, "example", &[bare_refresh], now_ms + 1_000).unwrap();
+    upsert_models_for_provider(&store, &caller, "example", &[bare_refresh], now_ms + 1_000)
+        .unwrap();
 
     let saved = store.table_query_versioned::<Model>(impromptu_store::TableQuery::new()).unwrap();
     assert_eq!(saved.len(), 1);
@@ -553,7 +561,10 @@ fn migrate_legacy_quota_from_primary_moves_rows_preserves_newer_and_drops_empty(
     let kept = buckets.iter().find(|b| b.record.bucket_key == "gemini:keep-newer").unwrap();
     assert_eq!(kept.record.remaining_fraction, Some(0.95));
     assert_eq!(kept.record.updated_ms, 2_000);
-    assert_eq!(query_quota_history(&store, Some("gemini:legacy-only"), 0, None).unwrap().len(), 550);
+    assert_eq!(
+        query_quota_history(&store, Some("gemini:legacy-only"), 0, None).unwrap().len(),
+        550
+    );
 
     // Idempotent second run.
     assert_eq!(migrate_legacy_quota_from_primary(&store, &caller).unwrap(), (0, 0));
@@ -615,12 +626,12 @@ fn migrate_legacy_quota_works_on_reopened_store_without_ensure_table() {
 
 #[test]
 fn quota_bucket_meta_round_trip_and_strict_validation() {
-    use impromptu_models::{CatalogBucketEntry, CatalogDelta, CatalogUsageEvent};
     use impromptu_models::{
         apply_catalog_delta, ensure_quota_tables, GuardrailDim, QuotaBucketMeta, QuotaGuardrail,
         QuotaGuardrailDims, QuotaPoolKind, QuotaRegime, QuotaSharingScope,
         COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS,
     };
+    use impromptu_models::{CatalogBucketEntry, CatalogDelta, CatalogHealthEvent};
 
     let tmp = tempfile::tempdir().unwrap();
     let s = impromptu_store::open_store_path(tmp.path().join("store.db")).unwrap();
@@ -789,7 +800,7 @@ fn quota_bucket_meta_round_trip_and_strict_validation() {
                 remaining_fraction: Some(0.10),
                 ..Default::default()
             }],
-            usage_events: vec![CatalogUsageEvent {
+            health_events: vec![CatalogHealthEvent {
                 provider: "foundry".into(),
                 model_id: "foundry/alpha".into(),
                 ts_ms: now_ms + 600,
@@ -883,7 +894,10 @@ fn quota_bucket_meta_round_trip_and_strict_validation() {
         .normalized();
         if let Ok(nb) = res {
             if let Some(rf) = nb.remaining_fraction {
-                assert!(rf.is_finite() && (0.0..=1.0).contains(&rf), "leaked bad {bad_frac} -> {rf}");
+                assert!(
+                    rf.is_finite() && (0.0..=1.0).contains(&rf),
+                    "leaked bad {bad_frac} -> {rf}"
+                );
             }
         }
     }
@@ -892,12 +906,12 @@ fn quota_bucket_meta_round_trip_and_strict_validation() {
 #[tokio::test]
 async fn decoupled_quota_guard_normalized_store_predispatch_reset_and_429_tracking() {
     use impromptu_core::{Context, Event, Input, Output};
-    use impromptu_turn::{OutputTurnExt, StepDecision};
+    use impromptu_models::Model as StoreModel;
     use impromptu_models::{
         ensure_quota_tables, ModelMeta, QuotaBucketMeta, QuotaGuard, QuotaGuardrail, QuotaPoolKind,
         QuotaRegime, DEFAULT_QUOTA_STALE_AFTER_MS, EVENT_TRACE_QUOTA_COOLDOWN, QUOTA_GUARD_NAME,
     };
-    use impromptu_models::Model as StoreModel;
+    use impromptu_turn::{OutputTurnExt, StepDecision};
 
     let tmp = tempfile::tempdir().unwrap();
     let s = impromptu_store::open_store_path(tmp.path().join("store.db")).unwrap();
@@ -911,11 +925,9 @@ async fn decoupled_quota_guard_normalized_store_predispatch_reset_and_429_tracki
     let register_pair = |model: &str, provider: &str, bucket: QuotaBucket| {
         let bkey = bucket.bucket_key.clone();
         upsert_quota_bucket(&s, &caller, bucket.normalized().unwrap()).unwrap();
-        let meta_val = serde_json::to_value(ModelMeta {
-            bucket_key: Some(bkey),
-            ..Default::default()
-        })
-        .unwrap();
+        let meta_val =
+            serde_json::to_value(ModelMeta { bucket_key: Some(bkey), ..Default::default() })
+                .unwrap();
         let sm = StoreModel {
             id: model.into(),
             provider: provider.into(),
@@ -1080,20 +1092,14 @@ async fn decoupled_quota_guard_normalized_store_predispatch_reset_and_429_tracki
 #[tokio::test]
 async fn consolidated_models_groups_independent_disable_and_strict_config() {
     use impromptu_core::plugin::{
-        EventParams,
-        GroupConfigEntry,
-        HelloParams,
-        HelloReply,
-        PluginManifest,
-        CORE_PLUGIN_RPC_VERSION,
-        METHOD_EVENT_HANDLE,
-        METHOD_PLUGIN_HELLO,
+        EventParams, GroupConfigEntry, HelloParams, HelloReply, PluginManifest,
+        CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
     };
-    use impromptu_turn::plugin::EventHandleResult;
     use impromptu_core::rpc::{RpcPeer, RpcRegistry};
     use impromptu_models::gemini::GeminiRuntime;
     use impromptu_models::oop_bin::build_models_plugin;
     use impromptu_models::QuotaGuard;
+    use impromptu_turn::plugin::EventHandleResult;
     use std::collections::BTreeMap;
 
     let manifest: PluginManifest =
@@ -1197,10 +1203,7 @@ async fn consolidated_models_groups_independent_disable_and_strict_config() {
     //    `models` provider / `advisor` while `gemini` + `quota_guard` stay active.
     let (r3, p3) =
         hello_and_probe(BTreeMap::from([("models".into(), GroupConfigEntry::disabled())])).await;
-    assert_eq!(
-        r3.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
-        vec!["gemini"]
-    );
+    assert_eq!(r3.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["gemini"]);
     assert!(r3.tools.iter().any(|t| t.name == "gemini_discover"));
     assert!(!r3.tools.iter().any(|t| t.name == "advisor"));
     assert!(!p3.emit.is_empty() && !p3.state_patch.is_empty(), "quota_guard must stay active");
@@ -1219,36 +1222,28 @@ async fn consolidated_models_groups_independent_disable_and_strict_config() {
     assert!(rt.apply_group_config(&json!({"timeout_secs": -1})).is_err());
     assert!(rt.apply_group_config(&json!({"unknown_gemini_knob": true})).is_err());
     assert!(QuotaGuard::from_config_value(&json!({"default_cooldown_ms": "fast"})).is_err());
-    assert!(
-        QuotaGuard::from_config_value(&json!({"default_cooldown_ms": 60_000, "max_cooldown_ms": 1_000}))
-            .is_err()
-    );
+    assert!(QuotaGuard::from_config_value(
+        &json!({"default_cooldown_ms": 60_000, "max_cooldown_ms": 1_000})
+    )
+    .is_err());
 }
 
 #[tokio::test] // allow_core_test
 async fn oop_quota_guard_cleared_watermark_unblocks_pre_clear_bucket_and_candidate() {
     use impromptu_core::plugin::{
-        EventParams,
-        GroupConfigEntry,
-        HelloParams,
-        HelloReply,
-        HostContext,
-        StateGetParams,
-        StateGetResult,
-        CORE_PLUGIN_RPC_VERSION,
-        METHOD_EVENT_HANDLE,
-        METHOD_PLUGIN_HELLO,
+        EventParams, GroupConfigEntry, HelloParams, HelloReply, HostContext, StateGetParams,
+        StateGetResult, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
         METHOD_STATE_GET,
     };
-    use impromptu_turn::plugin::EventHandleResult;
     use impromptu_core::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_turn::StepDecision;
     use impromptu_models::oop_bin::build_models_plugin;
     use impromptu_models::{
         upsert_models_for_provider, upsert_quota_bucket, Model, QuotaBucket, QuotaBucketMeta,
         QuotaPoolKind, QuotaRegime, DEFAULT_QUOTA_STALE_AFTER_MS,
     };
     use impromptu_store::{epoch_now_ms, open_store_path};
+    use impromptu_turn::plugin::EventHandleResult;
+    use impromptu_turn::StepDecision;
     use serde_json::Value;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
@@ -1333,10 +1328,7 @@ async fn oop_quota_guard_cleared_watermark_unblocks_pre_clear_bucket_and_candida
             }),
         },
     );
-    group_configs.insert(
-        "gemini".into(),
-        GroupConfigEntry { enabled: false, config: Value::Null },
-    );
+    group_configs.insert("gemini".into(), GroupConfigEntry { enabled: false, config: Value::Null });
 
     let _hello: HelloReply = serde_json::from_value(
         peer.call(
@@ -1434,11 +1426,9 @@ async fn oop_quota_guard_cleared_watermark_unblocks_pre_clear_bucket_and_candida
 
     // Clear `acme:primary` at `t0 + 1_000` -> direct `model.call` on `acme:primary` proceeds
     // without re-parking on the pre-clear `QuotaBucket` or rewriting `model_hint`.
-    let _ = send_ev(
-        "quota.cleared",
-        json!({"model": "acme:primary", "cleared_at_ms": t0_u64 + 1_000}),
-    )
-    .await;
+    let _ =
+        send_ev("quota.cleared", json!({"model": "acme:primary", "cleared_at_ms": t0_u64 + 1_000}))
+            .await;
     let post = send_ev("model.call", json!({"model": "acme:primary"})).await;
     assert!(post.decision.is_none(), "expected unblocked call, got {:?}", post.decision);
     assert!(
@@ -1454,22 +1444,14 @@ async fn oop_quota_guard_cleared_watermark_unblocks_pre_clear_bucket_and_candida
 #[tokio::test] // allow_core_test
 async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_atomically() {
     use impromptu_core::plugin::{
-        ConfigReloadParams,
-        ConfigReloadResult,
-        GroupConfigEntry,
-        HelloParams,
-        HelloReply,
-        HostContext,
-        PluginManifest,
-        CORE_PLUGIN_RPC_VERSION,
-        METHOD_CONFIG_RELOAD,
-        METHOD_PLUGIN_HELLO,
-        PLUGIN_POLICY_KEYS,
+        ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, HelloParams, HelloReply,
+        HostContext, PluginManifest, CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD,
+        METHOD_PLUGIN_HELLO, PLUGIN_POLICY_KEYS,
     };
-    use impromptu_turn::plugin::{ModelCompleteParams, ModelCompleteResult, METHOD_MODEL_COMPLETE};
     use impromptu_core::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_turn::Message;
     use impromptu_models::oop_bin::build_models_plugin;
+    use impromptu_turn::plugin::{ModelCompleteParams, ModelCompleteResult, METHOD_MODEL_COMPLETE};
+    use impromptu_turn::Message;
     use serde_json::Value;
     use std::collections::BTreeMap;
 
@@ -1492,13 +1474,11 @@ async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_
             );
         }
     }
-    let models_props = manifest.groups[0].config_schema.as_ref().unwrap()["properties"]
-        .as_object()
-        .unwrap();
+    let models_props =
+        manifest.groups[0].config_schema.as_ref().unwrap()["properties"].as_object().unwrap();
     assert!(models_props.contains_key("exec_cmd"));
-    let gem_props = manifest.groups[1].config_schema.as_ref().unwrap()["properties"]
-        .as_object()
-        .unwrap();
+    let gem_props =
+        manifest.groups[1].config_schema.as_ref().unwrap()["properties"].as_object().unwrap();
     assert_eq!(gem_props["timeout_secs"]["maximum"], 3600);
     assert_eq!(gem_props["temperature"]["maximum"], 2.0);
     assert_eq!(gem_props["thinking_budget"]["minimum"], -1);
@@ -1539,10 +1519,7 @@ async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_
                     "events.observe".into(),
                     "events.emit".into(),
                 ],
-                host: HostContext {
-                    config_path: Some(cfg_path),
-                    ..Default::default()
-                },
+                host: HostContext { config_path: Some(cfg_path), ..Default::default() },
                 group_configs: init_groups,
                 ..Default::default()
             })
@@ -1567,6 +1544,7 @@ async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_
                         messages: vec![Message::user("ping")],
                         tool_specs: vec![],
                         stream: false,
+                        effort: None,
                     })
                     .unwrap(),
                     to,
@@ -1651,8 +1629,7 @@ async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_
     let mut gem_only = BTreeMap::new();
     gem_only.insert("models".into(), GroupConfigEntry { enabled: false, config: Value::Null });
     gem_only.insert("gemini".into(), GroupConfigEntry { enabled: true, config: Value::Null });
-    gem_only
-        .insert("quota_guard".into(), GroupConfigEntry { enabled: false, config: Value::Null });
+    gem_only.insert("quota_guard".into(), GroupConfigEntry { enabled: false, config: Value::Null });
     let gem_res: ConfigReloadResult = serde_json::from_value(
         peer.call(
             METHOD_CONFIG_RELOAD,
@@ -1677,13 +1654,13 @@ async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_
 
 #[test]
 fn bucket_meta_null_overlay_guardrail_freshness_link_scheme_and_gemini_nan_capacity() {
-    use impromptu_models::{CatalogBucketEntry, CatalogDelta};
     use impromptu_models::gemini::plugin::{is_gemini_model_spec, usage_to_catalog_delta};
     use impromptu_models::gemini::{GeminiQuotaHint, GeminiUsage, GeminiUsageEvent};
     use impromptu_models::{
         apply_catalog_delta, list_quota_buckets, QuotaBucketMeta, QuotaGuardrail, QuotaPoolKind,
         QuotaRegime, QuotaSourceLink, DEFAULT_QUOTA_STALE_AFTER_MS,
     };
+    use impromptu_models::{CatalogBucketEntry, CatalogDelta};
     use impromptu_store::open_store_path;
 
     // (a) `verified_user_quota_429_count_1h` never fabricates `Some(0)` when unset.
@@ -1835,10 +1812,211 @@ fn bucket_meta_null_overlay_guardrail_freshness_link_scheme_and_gemini_nan_capac
             reset_after_ms: None,
         }),
     });
-    let gem_meta = QuotaBucketMeta::from_value(&delta.usage_events[0].quota.as_ref().unwrap().meta);
+    let gem_meta =
+        QuotaBucketMeta::from_value(&delta.health_events[0].quota.as_ref().unwrap().meta);
     assert_eq!(gem_meta.pool_kind, Some(QuotaPoolKind::Model));
     assert_eq!(gem_meta.stale_after_ms, Some(DEFAULT_QUOTA_STALE_AFTER_MS));
     assert_eq!(gem_meta.errors_429_tracked, Some(true));
     assert_eq!(gem_meta.circuit_open_until_ms, Some(t0 + 60_000));
     assert_eq!(gem_meta.rpm_limit, None);
+}
+
+#[test]
+fn effective_headroom_fraction_tightest_bucket_selection_and_solo_preset_quota_guard() {
+    use impromptu_core::config::parse_toml_str;
+    use impromptu_models::policy::{
+        QuotaBudget, QuotaEvalCtx, QuotaGuard, EVENT_TRACE_QUOTA_COOLDOWN,
+    };
+    use impromptu_models::{
+        read_normalized_store_buckets, GuardrailDim, QuotaBucketMeta, QuotaDialSignal,
+        QuotaGuardrail, QuotaGuardrailDims, QuotaMetric5m, QuotaRegime,
+        DEFAULT_QUOTA_STALE_AFTER_MS,
+    };
+    use std::collections::BTreeMap;
+
+    let now_ms = 1_797_900_000_000i64;
+    let approx = |got: Option<f64>, want: f64| {
+        let v = got.unwrap_or_else(|| panic!("expected Some({want}), got None"));
+        assert!((v - want).abs() < 1e-9, "expected {want}, got {v}");
+    };
+
+    // Unmetered, no_limit, empty, stale, and expired-reset buckets never fabricate 0% or 100%.
+    let mut b = QuotaBucket {
+        bucket_key: "prov:unmetered".into(),
+        provider: "prov".into(),
+        no_limit: true,
+        remaining_fraction: Some(0.1),
+        reset_time_ms: Some(now_ms + 60_000),
+        updated_ms: now_ms,
+        ..Default::default()
+    };
+    assert_eq!(b.effective_headroom_fraction(now_ms), None);
+    b.no_limit = false;
+    b.set_typed_meta(&QuotaBucketMeta {
+        regime: Some(QuotaRegime::Unmetered),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(b.effective_headroom_fraction(now_ms), None);
+
+    let expired = QuotaBucket {
+        bucket_key: "prov:expired".into(),
+        provider: "prov".into(),
+        remaining_fraction: Some(0.0),
+        reset_time_ms: Some(now_ms - 1_000),
+        updated_ms: now_ms - 2_000,
+        ..Default::default()
+    };
+    assert_eq!(expired.effective_headroom_fraction(now_ms), None);
+
+    let stale = QuotaBucket {
+        bucket_key: "prov:stale".into(),
+        provider: "prov".into(),
+        remaining_fraction: Some(0.05),
+        updated_ms: now_ms - DEFAULT_QUOTA_STALE_AFTER_MS - 1,
+        ..Default::default()
+    };
+    assert_eq!(stale.effective_headroom_fraction(now_ms), None);
+
+    // Multi-signal bucket picks the tightest fresh reading across remaining_fraction, guardrail,
+    // utilizationPct15m, dial, and metrics5m.
+    let mut multi = QuotaBucket {
+        bucket_key: "slot:shared-a".into(),
+        provider: "prov".into(),
+        surface: "prov:prod".into(),
+        bucket_id: "shared-a".into(),
+        remaining_fraction: Some(0.80),
+        reset_time_ms: Some(now_ms + 300_000),
+        updated_ms: now_ms,
+        ..Default::default()
+    };
+    let mut meta = QuotaBucketMeta {
+        regime: Some(QuotaRegime::SharedGuardrail),
+        errors_429_tracked: Some(true),
+        utilization_pct_15m: Some(40.0), // 0.60 headroom
+        guardrail: Some(QuotaGuardrail {
+            slot_id: "shared-a".into(),
+            updated_ms: now_ms,
+            dims: QuotaGuardrailDims {
+                qps: GuardrailDim::compute(3.0, 16.0, 1.0, 0.25).unwrap(), // 0.75 prox -> 0.25 headroom
+                input_tps: GuardrailDim::compute(10.0, 400.0, 10.0, 0.25).unwrap(),
+                uncached_input_tps: Some(
+                    GuardrailDim::compute(80.0, 400.0, 10.0, 0.25).unwrap(), // 0.80 prox -> 0.20 headroom
+                ),
+                output_tps: GuardrailDim::compute(1.0, 100.0, 10.0, 0.25).unwrap(),
+            },
+            ..Default::default()
+        }),
+        dial: Some(QuotaDialSignal {
+            source: "pool".into(),
+            ratio: Some(0.82), // 0.18 headroom
+            ts_ms: Some(now_ms),
+            ..Default::default()
+        }),
+        metrics_5m: vec![QuotaMetric5m {
+            id: "uncached_input_tps".into(),
+            usage: Some(88.0),
+            level: Some(100.0), // 0.12 headroom
+            ts_ms: Some(now_ms),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    multi.set_typed_meta(&meta).unwrap();
+    approx(multi.effective_headroom_fraction(now_ms), 0.12);
+    assert_eq!(multi.active_block_until_ms(now_ms, 30_000), None);
+
+    // Stale metric falls back to dial (0.18); stale dial falls back to guardrail
+    // uncached_input_tps (0.20), and clearing it falls back to guardrail QPS (0.25).
+    meta.metrics_5m[0].ts_ms = Some(now_ms - DEFAULT_QUOTA_STALE_AFTER_MS - 1);
+    multi.set_typed_meta(&meta).unwrap();
+    approx(multi.effective_headroom_fraction(now_ms), 0.18);
+    meta.dial.as_mut().unwrap().ts_ms = Some(now_ms - DEFAULT_QUOTA_STALE_AFTER_MS - 1);
+    multi.set_typed_meta(&meta).unwrap();
+    approx(multi.effective_headroom_fraction(now_ms), 0.20);
+    meta.guardrail.as_mut().unwrap().dims.uncached_input_tps = None;
+    multi.set_typed_meta(&meta).unwrap();
+    approx(multi.effective_headroom_fraction(now_ms), 0.25);
+
+    // `read_normalized_store_buckets` prefers the tightest metered bucket (e.g. `slot:shared-a`)
+    // over an unmetered primary bucket when neither is blocking, and prefers blocking over both.
+    let store = impromptu_store::in_memory_store();
+    let caller = Caller::new("test");
+    let model = Model {
+        id: "shared-a-high".into(),
+        provider: "prov".into(),
+        bucket_id: Some("internal".into()),
+        ..Default::default()
+    }
+    .with_typed_meta(&ModelMeta {
+        bucket_key: Some("prov:internal".into()),
+        slot_id: Some("shared-a".into()),
+        ..Default::default()
+    });
+    upsert_models_for_provider(&store, &caller, "prov", &[model], now_ms).unwrap();
+    upsert_quota_bucket(
+        &store,
+        &caller,
+        QuotaBucket {
+            bucket_key: "prov:internal".into(),
+            provider: "prov".into(),
+            bucket_id: "internal".into(),
+            no_limit: true,
+            updated_ms: now_ms,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    upsert_quota_bucket(&store, &caller, multi.clone()).unwrap();
+    let resolved = read_normalized_store_buckets(
+        Some(&store),
+        &["shared-a-high".to_string()],
+        now_ms as u64,
+        30_000,
+    );
+    assert_eq!(resolved.get("shared-a-high").unwrap().bucket_key, "slot:shared-a");
+
+    // Blocking bucket reports 0.0 headroom and enriches `trace.quota_cooldown` with `headroom_fraction`.
+    meta.circuit_open_until_ms = Some(now_ms + 45_000);
+    multi.set_typed_meta(&meta).unwrap();
+    approx(multi.effective_headroom_fraction(now_ms), 0.0);
+    assert_eq!(multi.active_block_until_ms(now_ms, 30_000), Some(now_ms + 45_000));
+    let mut buckets = BTreeMap::new();
+    buckets.insert("shared-a-high".to_string(), multi);
+    let empty_marks = BTreeMap::new();
+    let empty_cleared = BTreeMap::new();
+    let dec = QuotaGuard::default()
+        .evaluate_with_buckets(
+            "model.call",
+            &json!({ "model": "shared-a-high" }),
+            QuotaBudget::default(),
+            QuotaEvalCtx {
+                marks: &empty_marks,
+                buckets: &buckets,
+                cleared: &empty_cleared,
+                now_ms: now_ms as u64,
+            },
+        )
+        .unwrap();
+    assert!(dec.is_park());
+    let trace = dec
+        .emit
+        .iter()
+        .find(|e| e.kind == EVENT_TRACE_QUOTA_COOLDOWN)
+        .expect("trace.quota_cooldown emitted");
+    assert_eq!(trace.payload["headroom_fraction"], json!(0.0));
+
+    // Checked-in `specs/user-docs.md` solo preset `[plugins.quota_guard]` parses strictly.
+    let doc = include_str!("../../../specs/user-docs.md");
+    let marker = "```toml\n# solo-tight-budget.toml\n";
+    let start = doc.find(marker).expect("solo-tight-budget.toml block in specs/user-docs.md")
+        + "```toml\n".len();
+    let end = doc[start..].find("\n```").expect("closing fence") + start;
+    let preset: serde_json::Value = parse_toml_str(&doc[start..end]).unwrap();
+    let qg = QuotaGuard::from_config_value(&preset["plugins"]["quota_guard"]).unwrap();
+    assert_eq!(qg.default_cooldown_ms, 60_000);
+    assert_eq!(qg.max_cooldown_ms, 600_000);
+    assert!(qg.park_on_exhausted);
+    assert_eq!(qg.max_total_tokens, Some(2_000_000));
+    assert!((qg.warn_at_ratio - 0.75).abs() < 1e-9);
 }

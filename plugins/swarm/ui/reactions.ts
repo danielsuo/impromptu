@@ -1,12 +1,17 @@
 // swarm reactions — Tap-and-hold quick-reaction pill, categorized searchable emoji picker
 // (popover / mobile bottom-sheet), and inline timestamp-adjacent reaction chips (100% OSS-pure).
 
+import type { ImpClient } from '@imp/core/client.js';
 import { attachFloating } from '@imp/core/floating.js';
 import { formatDate } from '@imp/core/format.js';
 import { type ReadonlySignal, computed, effect, reconcileKeyed } from '@imp/core/reactive.js';
-import type { CommitOp, QueryResult, TableRowRecord, UiState as FullUiState } from '@imp/core/state.js';
+import type { CommitOp, QueryResult, TableRowRecord } from '@imp/core/state.js';
+import { type SurfaceLongPressHandle, attachSurfaceLongPress, isUnoccupiedSurface } from '@imp/components/message_helpers.js';
+import { attachKeyboardScrollAnchor, readVisualViewportInsets } from '@imp/components/scroll_helpers.js';
 import { showToast } from '@imp/components/toast.js';
 import { type AnyUiState, type OptimisticSlotStore, createOptimisticSlotStore, queryTableSafe } from './bus.js';
+import { bindClientImage } from './history.js';
+import { submitReactionTx } from './outbox.js';
 import {
   MAX_RECENT_REACTIONS,
   type MergedReactionCatalog,
@@ -44,26 +49,20 @@ const SHEET_MAX_WIDTH_PX = 600;
 const GRID_COLS = 8;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-const INTERACTIVE_IGNORE_SELECTOR = [
-  'a[href]',
-  'button',
-  'imp-button',
-  'input',
-  'textarea',
-  'select',
-  'summary',
-  '[contenteditable="true"]',
-  '[contenteditable=""]',
-  '.swarm-rx-chip',
-  '.swarm-rx-trigger',
-  '.swarm-rx-bar',
-  '.swarm-rx-picker',
-  '.swarm-reply-bar',
-  '.swarm-entry-actions',
-  '[data-action]',
-  'imp-frame',
-  'iframe',
-].join(',');
+const ROW_PROSE_SELECTOR = 'imp-markdown,.imp-message-body,.swarm-msg-md,.swarm-msg-body';
+const ROW_IGNORE_SELECTOR =
+  '.swarm-mention-chip,.swarm-link-chip,.swarm-aux-chip,' +
+  '.swarm-att-thumb,.swarm-msg-attachments>*,.swarm-embed-frame,' +
+  '.swarm-rx-chip,.swarm-rx-trigger,.swarm-rx-bar,.swarm-rx-picker,.swarm-row-actions,' +
+  '.swarm-reply-bar,.swarm-reply-action,.swarm-entry-actions,.swarm-entry-status,.swarm-fail-bar';
+
+/** True when `(x, y)` hits unoccupied `.swarm-entry` chrome rather than text glyphs or sub-elements. */
+export function isRowLongPressSurface(article: Element, target: EventTarget | null, x: number, y: number): boolean {
+  return isUnoccupiedSurface(article, target, x, y, {
+    ignoreSelector: ROW_IGNORE_SELECTOR,
+    proseSelector: ROW_PROSE_SELECTOR,
+  });
+}
 
 interface SharedReactionStore {
   readonly rxQuery: ReadonlySignal<QueryResult<TableRowRecord>>;
@@ -159,30 +158,22 @@ function createReactionGlyph(
   kind: 'unicode' | 'custom',
   label: string,
   imageUrl: string,
+  client?: ImpClient,
+  signal?: AbortSignal,
 ): HTMLElement {
   if (kind === 'custom') {
     const alt = label || defaultCustomShortcode(key);
+    const mkFb = (): HTMLSpanElement => Object.assign(doc.createElement('span'), { className: 'swarm-rx-fallback', textContent: alt });
     const safe = sanitizeReactionImageUrl(imageUrl);
     if (safe) {
-      const img = doc.createElement('img');
-      img.className = 'swarm-rx-img';
-      img.src = safe;
-      img.alt = alt;
-      img.loading = 'lazy';
-      img.decoding = 'async';
-      img.draggable = false;
-      img.addEventListener('error', () => {
-        const fb = doc.createElement('span');
-        fb.className = 'swarm-rx-fallback';
-        fb.textContent = alt;
-        img.replaceWith(fb);
-      }, { once: true });
-      return img;
+      const img = Object.assign(doc.createElement('img'), {
+        className: 'swarm-rx-img', alt, loading: 'lazy' as const, decoding: 'async' as const, draggable: false,
+      });
+      const onErr = (): void => img.replaceWith(mkFb());
+      img.addEventListener('error', onErr, { once: true });
+      if (bindClientImage(img, safe, client, signal, undefined, onErr)) return img;
     }
-    const fb = doc.createElement('span');
-    fb.className = 'swarm-rx-fallback';
-    fb.textContent = alt;
-    return fb;
+    return mkFb();
   }
   const span = doc.createElement('span');
   span.className = 'swarm-rx-glyph';
@@ -241,6 +232,7 @@ export interface CreateReactionsOptions {
   readonly state: AnyUiState;
   readonly getSelfId: () => string;
   readonly selfIdSignal?: ReadonlySignal<string>;
+  readonly client?: ImpClient;
   readonly signal: AbortSignal;
 }
 
@@ -334,8 +326,9 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     opt.set(slotKey, { messageId: msgId, key, kind, actor, desired, label, imageUrl, createdAt });
 
     const prev = opt.queues.get(slotKey) ?? Promise.resolve();
+    let markEnqueued: () => void = () => {};
+    const enqueued = new Promise<void>((r) => { markEnqueued = r; });
     const run = prev.then(async (): Promise<boolean> => {
-      if (opt.generations.get(slotKey) !== gen) return desired;
       const pk = reactionRowPk(msgId, actor, key);
       const ops: CommitOp[] = [];
       if (desired) {
@@ -364,46 +357,31 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
           ops.push({ TableDelete: { table: TABLE_MESSAGE_REACTIONS, pk: delPk, silent: false } });
         }
       }
-      const nonce = Math.random().toString(36).slice(2, 8);
-      const clientOpId = `rx-${createdAt}-${++opt.opSeq}-${nonce}`;
-      const fullState = state as FullUiState;
-      const notifyFailure = (): void => {
-        if (typeof doc.createElement === 'function' && doc.body) {
-          showToast({ message: 'Could not update reaction', tone: 'warn', durationMs: 2_500, document: doc });
-        }
-      };
-      try {
-        // Explicit `preconditions: []` disables auto-injected `TableVersion` CAS checks:
-        // reaction puts preserve `created_at` idempotently and deletes are 0-row no-ops when absent.
-        const res = await fullState.mutate({ clientOpId, door: 'two-way', preconditions: [], ops });
-        const status = res && typeof res === 'object' && 'status' in res ? String(res.status) : 'acked';
-        if (status !== 'acked') {
-          try {
-            if (status === 'conflict') {
-              await fullState.resolveConflict?.(clientOpId, 'take-server');
-              fullState.dismissOp?.(clientOpId);
-            } else if (status === 'failed' || status === 'unknown') {
-              fullState.dismissOp?.(clientOpId);
-            }
-          } catch { /* slot already cleared or restricted */ }
+      const ok = await submitReactionTx({
+        state,
+        msgId,
+        reactionKey: key,
+        ops,
+        createdAt,
+        onEnqueued: markEnqueued,
+        onAcked: (res) => {
+          if (desired && opt.generations.get(slotKey) === gen) recordRecent(key);
+          opt.settle(slotKey, gen, (findExistingViewerPks(msgId, key, selfId).length > 0) === desired, res, shared.rxQuery.peek());
+        },
+        onFailed: () => {
           if (opt.generations.get(slotKey) === gen) opt.set(slotKey, null);
-          notifyFailure();
-          return !desired;
-        }
-        if (desired) recordRecent(key);
-        opt.settle(slotKey, gen, (findExistingViewerPks(msgId, key, selfId).length > 0) === desired, res, shared.rxQuery.peek());
-        return desired;
-      } catch {
-        if (opt.generations.get(slotKey) === gen) opt.set(slotKey, null);
-        notifyFailure();
-        return !desired;
-      }
+          if (typeof doc.createElement === 'function' && doc.body) {
+            showToast({ message: 'Could not update reaction', tone: 'warn', durationMs: 2_500, document: doc });
+          }
+        },
+      });
+      return ok ? desired : !desired;
     });
 
-    const settled = run.then(() => undefined, () => undefined);
-    opt.queues.set(slotKey, settled);
-    void settled.finally(() => {
-      if (opt.queues.get(slotKey) === settled) {
+    opt.queues.set(slotKey, enqueued);
+    void run.finally(() => {
+      markEnqueued();
+      if (opt.queues.get(slotKey) === enqueued) {
         opt.queues.delete(slotKey);
         if (!sig.aborted) reconcileOptimistic(shared.rxQuery.peek(), opts.selfIdSignal ? opts.selfIdSignal.peek() : opts.getSelfId());
       }
@@ -438,7 +416,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
       const gSig = `${r.kind}\0${r.label}\0${r.imageUrl}`;
       if (btn.dataset['glyphSig'] !== gSig) {
         btn.dataset['glyphSig'] = gSig;
-        btn.replaceChildren(createReactionGlyph(doc, r.key, r.kind, r.label, r.imageUrl));
+        btn.replaceChildren(createReactionGlyph(doc, r.key, r.kind, r.label, r.imageUrl, opts.client, sig));
       }
       let cnt = btn.querySelector<HTMLSpanElement>('.swarm-rx-count');
       if (r.count > 1) {
@@ -492,18 +470,24 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
   let activePointAnchor: HTMLElement | null = null;
   let activeArticle: HTMLElement | null = null;
   let activeReturnFocus: HTMLElement | null = null;
-  let suppressContextUntil = 0;
-  let suppressClickUntil = 0;
+  let longPress: SurfaceLongPressHandle | null = null;
+
+  const setOpenAttr = (art: HTMLElement | null, open: boolean): void => {
+    if (!art) return;
+    if (open) art.dataset['rxOpen'] = 'true';
+    else delete art.dataset['rxOpen'];
+    art.querySelector('.swarm-rx-trigger')?.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
 
   const close = (restoreFocus = false): void => {
     if (!overlayAc && !activeOverlayEl) return;
-    suppressClickUntil = 0;
+    longPress?.clearClickSuppression();
     overlayAc?.abort();
     overlayAc = null;
     if (activeOverlayEl) { topOff(activeOverlayEl); activeOverlayEl.remove(); activeOverlayEl = null; }
     if (activeScrimEl) { activeScrimEl.remove(); activeScrimEl = null; }
     if (activePointAnchor) { activePointAnchor.remove(); activePointAnchor = null; }
-    if (activeArticle) { delete activeArticle.dataset['rxOpen']; activeArticle = null; }
+    if (activeArticle) { setOpenAttr(activeArticle, false); activeArticle = null; }
     const rf = activeReturnFocus;
     activeReturnFocus = null;
     if (restoreFocus && rf?.isConnected) {
@@ -561,7 +545,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     close(false);
     const ac = (overlayAc = new AbortController());
     const article = findArticle(messageId, anchor);
-    if (article) { article.dataset['rxOpen'] = 'true'; activeArticle = article; }
+    if (article) { setOpenAttr(article, true); activeArticle = article; }
     activeReturnFocus = pOpts?.returnFocus ?? anchor;
 
     const isSheet = (win?.innerWidth ?? 1024) <= SHEET_MAX_WIDTH_PX;
@@ -674,7 +658,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     const setPreview = (item: ReactionCatalogItem | null, key?: string): void => {
       if (!item) { preview.textContent = 'Pick a reaction'; return; }
       preview.replaceChildren(
-        createReactionGlyph(doc, key ?? item.key, item.kind, item.shortcode, item.imageUrl),
+        createReactionGlyph(doc, key ?? item.key, item.kind, item.shortcode, item.imageUrl, opts.client, ac.signal),
         Object.assign(doc.createElement('span'), { className: 'swarm-rx-preview-name', textContent: item.label }),
         Object.assign(doc.createElement('span'), { className: 'swarm-rx-preview-code', textContent: item.shortcode }),
       );
@@ -690,7 +674,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
       b.setAttribute('aria-pressed', reacted.has(key) ? 'true' : 'false');
       b.setAttribute('aria-label', item.label || item.shortcode || key);
       b.title = item.shortcode || item.label || key;
-      b.appendChild(createReactionGlyph(doc, key, item.kind, item.shortcode, item.imageUrl));
+      b.appendChild(createReactionGlyph(doc, key, item.kind, item.shortcode, item.imageUrl, opts.client, ac.signal));
       b.addEventListener('pointerenter', () => setPreview(item, key), { signal: ac.signal });
       b.addEventListener('focus', () => setPreview(item, key), { signal: ac.signal });
       b.addEventListener('click', () => {
@@ -850,16 +834,35 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     picker.append(head, tonesRow, tabsBar, scroll, preview);
     doc.body.appendChild(picker);
     topOn(picker);
-    if (!isSheet) {
-      const targetAnchor = anchor.isConnected ? anchor : (article ?? host);
+    if (isSheet) {
+      let sheetVvOpen = false;
+      const syncSheetVv = (): void => {
+        const st = picker.style;
+        const ins = readVisualViewportInsets(doc, win, sheetVvOpen, host);
+        sheetVvOpen = ins.top > 0 || ins.bottom > 0;
+        picker.toggleAttribute('data-kb-open', ins.keyboardOpen);
+        st.insetBlockEnd = sheetVvOpen ? `${ins.bottom}px` : '';
+        st.maxBlockSize = `calc(${sheetVvOpen ? `${ins.height}px` : '100dvh'} - var(--imp-inset-top, 0px) - var(--imp-space-3))`;
+        st.paddingBlockEnd = ins.keyboardOpen
+          ? '0px'
+          : ins.bottom > 0
+            ? `max(0px, var(--imp-inset-bottom, 0px) - ${ins.bottom}px)`
+            : '';
+      };
+      syncSheetVv();
+      win?.addEventListener('resize', syncSheetVv, { passive: true, signal: ac.signal });
+      for (const ev of ['resize', 'scroll'] as const) win?.visualViewport?.addEventListener(ev, syncSheetVv, { passive: true, signal: ac.signal });
+    } else {
+      const targetAnchor = anchor.isConnected && anchor.getClientRects().length > 0 ? anchor : (article ?? host);
       attachFloating(targetAnchor, picker, {
-        placement: 'bottom-start',
+        placement: 'bottom-end',
         offset: 6,
         flip: true,
         shift: true,
         signal: ac.signal,
       });
     }
+    attachKeyboardScrollAnchor(scroll, { signal: ac.signal });
     bindOverlayDismiss(picker, ac);
     searchInput.focus({ preventScroll: true });
   };
@@ -873,7 +876,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     close(false);
     const ac = (overlayAc = new AbortController());
     const article = findArticle(messageId, anchor);
-    if (article) { article.dataset['rxOpen'] = 'true'; activeArticle = article; }
+    if (article) { setOpenAttr(article, true); activeArticle = article; }
     const returnFocus = qOpts?.returnFocus ?? anchor;
     activeReturnFocus = returnFocus;
 
@@ -905,7 +908,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
       const name = item?.label || label || key;
       b.setAttribute('aria-label', active ? `Remove ${name} reaction` : `React with ${name}`);
       b.title = name;
-      b.appendChild(createReactionGlyph(doc, key, kind, label, imageUrl));
+      b.appendChild(createReactionGlyph(doc, key, kind, label, imageUrl, opts.client, ac.signal));
       b.addEventListener('click', () => {
         void toggle(messageId, key, { label, imageUrl });
         close(true);
@@ -947,9 +950,9 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     topOn(bar);
     const floatAnchor = qOpts?.point
       ? (activePointAnchor = makePointAnchor(qOpts.point.x, qOpts.point.y))
-      : (anchor.isConnected ? anchor : (article ?? host));
+      : (anchor.isConnected && anchor.getClientRects().length > 0 ? anchor : (article ?? host));
     attachFloating(floatAnchor, bar, {
-      placement: qOpts?.point ? 'top' : 'top-start',
+      placement: qOpts?.point ? 'top' : 'top-end',
       offset: 8,
       flip: true,
       shift: true,
@@ -960,86 +963,24 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
   };
 
   // --- Delegated click, keyboard & passive touch tap-and-hold on `host` ---
-  let pressTimer: ReturnType<typeof setTimeout> | null = null;
-  let pressPointerId: number | null = null;
-  let pressStartX = 0;
-  let pressStartY = 0;
-  let pressStartedAt = 0;
-  let pressArticle: HTMLElement | null = null;
-
-  const nowMs = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
-  const hasTextSelection = (): boolean => {
-    const sel = win?.getSelection?.();
-    return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
-  };
-  const cancelPress = (): void => {
-    if (pressTimer !== null) { clearTimeout(pressTimer); pressTimer = null; }
-    pressPointerId = null;
-    pressArticle = null;
-    pressStartedAt = 0;
-  };
-
-  host.addEventListener('pointerdown', (ev: PointerEvent) => {
-    suppressClickUntil = 0;
-    if (ev.pointerType !== 'touch' && ev.pointerType !== 'pen') return;
-    if (pressPointerId !== null) { cancelPress(); return; }
-    if (!ev.isPrimary) return;
-    const target = ev.target as HTMLElement | null;
-    if (!target || target.closest(INTERACTIVE_IGNORE_SELECTOR)) return;
-    const article = target.closest<HTMLElement>('.swarm-entry');
-    if (!article || !host.contains(article)) return;
-    const msgId = article.dataset['messageId']?.trim();
-    if (!msgId || article.dataset['pending'] === 'true' || article.dataset['status'] === 'failed') return;
-    if (hasTextSelection()) return;
-
-    pressPointerId = ev.pointerId;
-    pressStartX = ev.clientX;
-    pressStartY = ev.clientY;
-    pressStartedAt = nowMs();
-    pressArticle = article;
-    const px = ev.clientX;
-    const py = ev.clientY;
-    pressTimer = setTimeout(() => {
-      const art = pressArticle;
-      cancelPress();
-      if (!art || !art.isConnected || sig.aborted || hasTextSelection()) return;
-      openQuickBar(msgId, art, { point: { x: px, y: py }, focusFirst: false, returnFocus: art });
-      const t = nowMs();
-      suppressContextUntil = t + POST_PRESS_SUPPRESS_MS;
-      suppressClickUntil = t + POST_PRESS_SUPPRESS_MS;
-    }, LONG_PRESS_MS);
-  }, { passive: true, signal: sig });
-
-  host.addEventListener('pointermove', (ev: PointerEvent) => {
-    if (pressPointerId === null || ev.pointerId !== pressPointerId) return;
-    if (Math.hypot(ev.clientX - pressStartX, ev.clientY - pressStartY) > LONG_PRESS_MOVE_PX) {
-      cancelPress();
-    }
-  }, { passive: true, signal: sig });
-
-  const endPress = (ev: PointerEvent): void => {
-    if (pressPointerId !== null && ev.pointerId === pressPointerId) cancelPress();
-  };
-  host.addEventListener('pointerup', endPress, { passive: true, signal: sig });
-  host.addEventListener('pointercancel', endPress, { passive: true, signal: sig });
-  doc.addEventListener('scroll', () => { if (pressPointerId !== null) cancelPress(); }, { capture: true, passive: true, signal: sig });
-
-  host.addEventListener('contextmenu', (ev: MouseEvent) => {
-    const t = nowMs();
-    const holding = pressArticle !== null && (t - pressStartedAt) >= CONTEXT_MENU_GUARD_MS && !hasTextSelection();
-    if (t < suppressContextUntil || holding) {
-      ev.preventDefault();
-      ev.stopPropagation();
-    }
-  }, { signal: sig });
+  longPress = attachSurfaceLongPress(host, {
+    signal: sig,
+    rowSelector: '.swarm-entry',
+    ignoreSelector: ROW_IGNORE_SELECTOR,
+    proseSelector: ROW_PROSE_SELECTOR,
+    pressingDataKey: 'rxPressing',
+    delayMs: LONG_PRESS_MS,
+    moveSlopPx: LONG_PRESS_MOVE_PX,
+    contextMenuGuardMs: CONTEXT_MENU_GUARD_MS,
+    postSuppressMs: POST_PRESS_SUPPRESS_MS,
+    canStart: (row) => Boolean(row.dataset['messageId']?.trim()) && row.dataset['pending'] !== 'true' && row.dataset['status'] !== 'failed',
+    onLongPress: ({ row, clientX, clientY }) => {
+      const msgId = row.dataset['messageId']?.trim();
+      if (msgId) openQuickBar(msgId, row, { point: { x: clientX, y: clientY }, focusFirst: false, returnFocus: row });
+    },
+  });
 
   host.addEventListener('click', (ev: MouseEvent) => {
-    if (nowMs() < suppressClickUntil) {
-      suppressClickUntil = 0;
-      ev.preventDefault();
-      ev.stopPropagation();
-      return;
-    }
     const target = ev.target as HTMLElement | null;
     if (!target) return;
     const chip = target.closest<HTMLButtonElement>('.swarm-rx-chip');
@@ -1079,7 +1020,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     openQuickBar(msgId, trig, { focusFirst: true, returnFocus: target });
   }, { signal: sig });
 
-  sig.addEventListener('abort', () => { cancelPress(); close(false); }, { once: true });
+  sig.addEventListener('abort', () => { longPress?.cancel(); close(false); }, { once: true });
 
   const placeInMessageHeader = (im: HTMLElement, strip: HTMLElement): boolean => {
     const header = im.querySelector<HTMLElement>(':scope > .imp-message-header');
@@ -1138,8 +1079,9 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
       t.dataset['action'] = 'add-reaction';
       t.setAttribute('aria-label', 'Add reaction');
       t.setAttribute('aria-haspopup', 'true');
+      t.setAttribute('aria-expanded', 'false');
       t.title = 'Add reaction';
-      t.appendChild(makeSvgIcon(doc, SMILE_PLUS_PATHS, 13));
+      t.appendChild(makeSvgIcon(doc, SMILE_PLUS_PATHS, 14));
       triggerTemplate = t;
     }
     return triggerTemplate.cloneNode(true) as HTMLButtonElement;
@@ -1163,22 +1105,30 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
 
     const chipsHost = doc.createElement('span');
     chipsHost.className = 'swarm-rx-chips';
+    strip.appendChild(chipsHost);
 
-    const trigger = cloneTrigger();
-
-    strip.append(chipsHost, trigger);
+    const im = info.compact ? null : article.querySelector<HTMLElement>(':scope > imp-message');
+    const actionHost = im ?? article;
+    let bar = actionHost.querySelector<HTMLElement>(':scope > .swarm-row-actions');
+    if (!bar) {
+      bar = doc.createElement('div');
+      bar.className = 'swarm-row-actions';
+      bar.dataset['part'] = 'row-actions';
+      bar.dataset['impChrome'] = '';
+      bar.setAttribute('role', 'toolbar');
+      bar.setAttribute('aria-label', 'Message actions');
+      actionHost.insertBefore(bar, actionHost.querySelector(':scope > .swarm-entry-actions'));
+    }
+    const trigger = bar.querySelector<HTMLButtonElement>(':scope > .swarm-rx-trigger') ?? cloneTrigger();
+    if (!trigger.parentNode) bar.appendChild(trigger);
+    if (activeOverlayEl?.dataset['messageId'] === info.id) { setOpenAttr(article, true); activeArticle = article; }
 
     let deferIm: HTMLElement | null = null;
-    if (info.compact) {
+    if (!im) {
       article.appendChild(strip);
-    } else {
-      const im = article.querySelector<HTMLElement>(':scope > imp-message');
-      if (!im) {
-        article.appendChild(strip);
-      } else if (!placeInMessageHeader(im, strip)) {
-        // `<imp-message>` creates `.imp-message-header` synchronously in `connectedCallback()`.
-        deferIm = im;
-      }
+    } else if (!placeInMessageHeader(im, strip)) {
+      // `<imp-message>` creates `.imp-message-header` synchronously in `connectedCallback()`.
+      deferIm = im;
     }
 
     const slot: MountedRowSlot = {

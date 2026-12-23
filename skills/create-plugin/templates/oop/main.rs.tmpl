@@ -1,0 +1,215 @@
+//! Out-of-process Impromptu plugin (`{{NAME}}`) speaking `core::rpc` v1 over stdio.
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+
+const PLUGIN_NAME: &str = "{{NAME}}";
+const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
+const RPC_VERSION: u32 = 1;
+const TOOL_NAME: &str = "{{TOOL_NAME}}";
+const TOOL_DESCRIPTION: &str = "{{TOOL_DESCRIPTION_TOML}}";
+
+#[derive(Debug, Deserialize)]
+struct RpcRequest {
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct HelloParams {
+    rpc_version: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolCallParams {
+    name: String,
+    #[serde(default)]
+    args: Value,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PingArgs {
+    name: Option<String>,
+}
+
+fn tool_declarations() -> Value {
+    json!([{
+        "name": TOOL_NAME,
+        "description": TOOL_DESCRIPTION,
+        "door": "read",
+        "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Name to greet."
+                }
+            }
+        }
+    }])
+}
+
+fn event_declarations() -> Value {
+    json!([{
+        "pattern": "app.start",
+        "mode": "observe",
+        "state": "none"
+    }])
+}
+
+fn dispatch(method: &str, params: Value) -> (Result<Value, (i64, String)>, bool) {
+    match method {
+        "plugin/hello" => {
+            let hello = if params.is_null() {
+                Ok(HelloParams::default())
+            } else {
+                serde_json::from_value::<HelloParams>(params)
+            };
+            let res = match hello {
+                Ok(h) if h.rpc_version.is_none_or(|v| v == RPC_VERSION) => Ok(json!({
+                    "rpc_version": RPC_VERSION,
+                    "name": PLUGIN_NAME,
+                    "version": PLUGIN_VERSION,
+                    "tools": tool_declarations(),
+                    "events": event_declarations(),
+                })),
+                Ok(h) => Err((
+                    -32602,
+                    format!(
+                        "unsupported rpc_version {:?} (expected {RPC_VERSION})",
+                        h.rpc_version
+                    ),
+                )),
+                Err(e) => Err((-32602, format!("invalid plugin/hello params: {e}"))),
+            };
+            (res, false)
+        }
+        "tools/list" => (Ok(json!({ "tools": tool_declarations() })), false),
+        "tools/call" => {
+            let call: ToolCallParams = match serde_json::from_value(params) {
+                Ok(c) => c,
+                Err(e) => return (Err((-32602, format!("invalid tools/call params: {e}"))), false),
+            };
+            if call.name != TOOL_NAME {
+                return (Err((-32601, format!("unknown tool: {}", call.name))), false);
+            }
+            let args = if call.args.is_null() {
+                Ok(PingArgs::default())
+            } else {
+                serde_json::from_value::<PingArgs>(call.args)
+            };
+            let res = match args {
+                Ok(a) => {
+                    let who = a.name.as_deref().filter(|s| !s.is_empty()).unwrap_or("world");
+                    Ok(json!({ "text": format!("Hello, {who} (from {PLUGIN_NAME})!") }))
+                }
+                Err(e) => Err((-32602, format!("invalid tool arguments: {e}"))),
+            };
+            (res, false)
+        }
+        "event/handle" | "event/observe" => (Ok(json!({})), false),
+        "config/reload" => (Ok(json!({ "ok": true, "tools": tool_declarations() })), false),
+        "rpc/methods" => (Ok(json!([])), false),
+        "plugin/shutdown" => (Ok(json!({ "ok": true })), true),
+        other => (Err((-32601, format!("unknown method: {other}"))), false),
+    }
+}
+
+fn handle_line(line: &str) -> (Option<Value>, bool) {
+    let req: RpcRequest = match serde_json::from_str(line) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                })),
+                false,
+            );
+        }
+    };
+    let id = req.id.filter(|v| v.is_string() || v.is_number());
+    if let Some(ver) = req.jsonrpc.as_deref().filter(|v| *v != "2.0") {
+        let reply = id.map(|req_id| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32600, "message": format!("unsupported jsonrpc version: {ver}") }
+            })
+        });
+        return (reply, false);
+    }
+    let (outcome, should_stop) = dispatch(&req.method, req.params);
+    let reply = id.map(|req_id| match outcome {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
+        Err((code, message)) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": code, "message": message }
+        }),
+    });
+    (reply, should_stop)
+}
+
+fn main() -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (reply, should_stop) = handle_line(&line);
+        if let Some(msg) = reply {
+            serde_json::to_writer(&mut out, &msg)?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+        }
+        if should_stop {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn {{SNAKE}}_hello_and_ping_round_trip() {
+        let (hello, stop) = handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"plugin/hello","params":{"rpc_version":1}}"#);
+        assert!(!stop);
+        assert_eq!(hello.expect("hello reply")["result"]["rpc_version"], 1);
+
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": TOOL_NAME, "args": { "name": "Ada" } }
+        });
+        let (resp, stop) = handle_line(&call.to_string());
+        assert!(!stop);
+        assert_eq!(
+            resp.expect("tool reply")["result"]["text"],
+            format!("Hello, Ada (from {PLUGIN_NAME})!")
+        );
+
+        let (obs, stop) = handle_line(r#"{"jsonrpc":"2.0","method":"event/observe","params":{"kind":"app.start"}}"#);
+        assert!(!stop);
+        assert!(obs.is_none());
+
+        let (bye, stop) = handle_line(r#"{"jsonrpc":"2.0","method":"plugin/shutdown","params":{}}"#);
+        assert!(stop);
+        assert!(bye.is_none());
+    }
+}

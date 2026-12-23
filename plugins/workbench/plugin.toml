@@ -28,7 +28,7 @@ additionalProperties = false
 
 [groups.config_schema.properties.default_view]
 type = "string"
-enum = ["chat", "quota", "agents", "settings"]
+enum = ["chat", "tasks", "flywheel", "quota", "agents", "settings"]
 default = "chat"
 title = "Default view"
 description = "Initial Workbench view opened when no explicit ?view= URL parameter is set."
@@ -87,6 +87,22 @@ description = "Open chronological Omni-Chat stream."
 command = "workbench.view.chat"
 icon = "message-circle"
 requires_plugin = "swarm"
+
+[[ui.layouts]]
+id = "tasks"
+title = "Tasks"
+description = "Open Tasks board & decision queue."
+command = "workbench.view.tasks"
+icon = "check-square"
+requires_plugin = "tasks"
+
+[[ui.layouts]]
+id = "flywheel"
+title = "Flywheel"
+description = "Open Flywheel queueing pressure & landing throughput view."
+command = "workbench.view.flywheel"
+icon = "pinwheel"
+requires_plugin = "flywheel"
 
 [[ui.layouts]]
 id = "quota"

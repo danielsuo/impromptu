@@ -1,19 +1,22 @@
 //! Pluggable graph [`Store`] facade, [`StoreError`], steer/ID helpers, and ORM convenience methods.
 
 use crate::backend::{
-    canonical_caller_principal, epoch_now_ms, is_actor_principal, next_node_id, normalize_tags,
-    opt_trimmed, resolve_put_node_owner, stamp_ops_for_caller, validate_commit_inputs,
-    validate_edge_kind, validate_id, validate_snapshot_reads, Caller, ClockFn, CommitError,
-    CommitMeta, CommitOp, CommitResult, Edge, Handle, Node, NodePutReq, NodeQuery, NodeTagEntry,
-    OpCompletion, OpReserveResult, OpStatusRecord, Precondition, StoreBackend, StoreEvent,
-    StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, StoreSnapshot, StoreSubscription,
-    StoreSyncMeta, TagCount, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, STORE_PRINCIPAL,
+    canonical_caller_principal, epoch_now_ms, is_actor_principal, next_node_id, normalize_tag,
+    normalize_tags, opt_trimmed, resolve_put_node_owner, stamp_ops_for_caller, validate_commit_inputs,
+    validate_edge_kind, validate_id, validate_put_edge_kind, validate_snapshot_reads, Caller,
+    ClockFn, CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, IncomingTreeQuery,
+    IncomingTreeResult, Node, NodePutReq, NodeQuery, NodeTagEntry, OpCompletion, OpReserveResult,
+    OpStatusRecord, Precondition, StoreBackend, StoreEvent, StoreFileAction, StoreFileResult,
+    StoreRead, StoreReadResult, StoreSnapshot, StoreSubscription, StoreSyncMeta, TagCount,
+    TaggedPageQuery, TaggedPageResult, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use crate::hooks::{
     current_commit_meta, store_read_state_fn, store_write_state_fn, StoreHooks,
 };
 use crate::orm::{
-    Filter, RowData, SqlVal, StoreRecord, TableQuery, TableSchema, TableSpec, VersionedRow,
+    prepare_typed_node, EdgeBackfillReport, EdgeBackfillRule, EdgeKind, EdgeSchema, Filter,
+    GraphSchemaProvider, GraphSchemaRegistry, NodeSchema, RowData, SqlVal, StoreRecord, TableQuery,
+    TableSchema, TableSpec, TypedEdge, TypedEdgeRecord, TypedNode, VersionedNode, VersionedRow,
 };
 use crate::policy::{ProtectedWrites, PROTECTED_WRITES_PLUGIN};
 use crate::pubsub::PublishHub;
@@ -58,6 +61,7 @@ pub struct Store {
     protected_writes: ProtectedWrites,
     hooks: Option<Arc<StoreHooks>>,
     plugin_opts: StorePluginOpts,
+    sibling_name: Option<String>,
 }
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -125,7 +129,8 @@ impl Store {
                 .path()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "local".to_string());
-            StoreHooks::with_default_policy(store_id, Arc::clone(&backend), policy.clone()).ok()
+            StoreHooks::with_default_policy(store_id, Arc::clone(&backend), policy.shared_clone())
+                .ok()
         };
         Self {
             backend,
@@ -134,6 +139,7 @@ impl Store {
             protected_writes: policy,
             hooks,
             plugin_opts: StorePluginOpts::default(),
+            sibling_name: None,
         }
     }
     /// Wraps `backend` with zero local hook engine (sync commits hit `backend.commit` directly).
@@ -145,6 +151,7 @@ impl Store {
             protected_writes: ProtectedWrites::default(),
             hooks: None,
             plugin_opts: StorePluginOpts::default(),
+            sibling_name: None,
         }
     }
     pub fn with_hooks(mut self, hooks: Arc<StoreHooks>) -> Self {
@@ -160,7 +167,7 @@ impl Store {
             self.hooks = Some(StoreHooks::with_default_policy(
                 store_id,
                 Arc::clone(&self.backend),
-                self.protected_writes.clone(),
+                self.protected_writes.shared_clone(),
             )?);
         }
         Ok(self)
@@ -201,6 +208,54 @@ impl Store {
             .as_ref()
             .ok_or_else(|| "cannot install store hook plugin on unhooked/remote Store".to_string())?;
         hooks.install_plugin(plugin)
+    }
+    /// Snapshots the active [`GraphSchemaRegistry`] enforced by [`ProtectedWrites`].
+    pub fn graph_schema_registry(&self) -> GraphSchemaRegistry {
+        match &self.hooks {
+            Some(h) => h.graph_schema_registry(),
+            None => self.protected_writes.schema_registry(),
+        }
+    }
+    /// Registers [`NodeSchema`]s / [`EdgeSchema`]s enforced in O(1) inside [`ProtectedWrites`]
+    /// without adding any extra `store.commit.before` hooks.
+    pub fn register_graph_schemas(
+        &self,
+        f: impl FnOnce(&mut GraphSchemaRegistry) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let hooks = self.hooks.as_ref().ok_or_else(|| {
+            "cannot register graph schema on unhooked/remote Store".to_string()
+        })?;
+        hooks.register_graph_schemas(f)
+    }
+    pub fn register_schema_provider<P: GraphSchemaProvider>(
+        &self,
+        provider: &P,
+    ) -> Result<(), String> {
+        self.register_graph_schemas(|reg| provider.register_graph_schemas(reg))
+    }
+    pub fn register_node_schema(&self, schema: NodeSchema) -> Result<(), String> {
+        self.register_graph_schemas(|reg| reg.register_node(schema))
+    }
+    pub fn register_edge_schema(&self, schema: EdgeSchema) -> Result<(), String> {
+        self.register_graph_schemas(|reg| reg.register_edge(schema))
+    }
+    pub fn register_typed_node<T: TypedNode>(&self) -> Result<(), String> {
+        self.register_graph_schemas(GraphSchemaRegistry::register_typed_node::<T>)
+    }
+    pub fn register_typed_edge<E: TypedEdge>(&self) -> Result<(), String> {
+        self.register_graph_schemas(GraphSchemaRegistry::register_typed_edge::<E>)
+    }
+    pub fn set_enforce_registered_schemas(&self, enforce: bool) -> Result<(), String> {
+        let hooks = self.hooks.as_ref().ok_or_else(|| {
+            "cannot toggle enforce_registered_schemas on unhooked/remote Store".to_string()
+        })?;
+        hooks.set_enforce_registered_schemas(enforce)
+    }
+    pub fn set_require_non_empty_edge_kinds(&self, require: bool) -> Result<(), String> {
+        let hooks = self.hooks.as_ref().ok_or_else(|| {
+            "cannot toggle require_non_empty_edge_kinds on unhooked/remote Store".to_string()
+        })?;
+        hooks.set_require_non_empty_edge_kinds(require)
     }
     /// Mutates this store's commit-hook `Context` (e.g. registering `store.commit.before`/`.after`
     /// `Func`s or tuning `max_event_depth`).
@@ -308,12 +363,17 @@ impl Store {
     /// directory, separate connection/WAL), or `Ok(None)` when the backend shares a single
     /// distributed or noop namespace.
     pub fn open_sibling(&self, filename: &str) -> Result<Option<Store>, String> {
+        let clean = crate::backend::validate_sibling_filename(filename, None)?;
+        if self.sibling_name.as_deref() == Some(clean.as_str()) {
+            return Ok(Some(self.clone()));
+        }
         let Some(sib_backend) = self.backend.open_sibling(filename)? else {
             return Ok(None);
         };
-        Ok(Some(
-            Store::from_backend(sib_backend).with_protected_writes(self.protected_writes.clone()),
-        ))
+        let mut sib =
+            Store::from_backend(sib_backend).with_protected_writes(self.protected_writes.clone());
+        sib.sibling_name = Some(clean);
+        Ok(Some(sib))
     }
     pub fn with_caller(mut self, c: Caller) -> Self {
         self.default_caller = c;
@@ -335,9 +395,12 @@ impl Store {
                     next.func(f.clone());
                 }
             }
-            if let Ok(rebuilt) =
-                StoreHooks::new(existing.store_id().to_string(), Arc::clone(&self.backend), next)
-            {
+            if let Ok(rebuilt) = StoreHooks::new_with_schema_handle(
+                existing.store_id().to_string(),
+                Arc::clone(&self.backend),
+                next,
+                Some(policy.schema_handle()),
+            ) {
                 self.hooks = Some(rebuilt);
             }
         }
@@ -347,6 +410,7 @@ impl Store {
     pub fn without_protected_writes(mut self) -> Self {
         self.protected_writes = ProtectedWrites::empty();
         if let Some(ref existing) = self.hooks {
+            existing.clear_schema_handle();
             let _ = existing.mutate_context(|ctx| {
                 ctx.funcs.retain(|f| {
                     f.name != PROTECTED_WRITES_PLUGIN
@@ -635,6 +699,15 @@ impl Store {
     rd_fn!(HeadSeq, head_seq() -> u64 => StoreRead::HeadSeq);
     rd_fn!(SyncMeta, sync_meta() -> StoreSyncMeta => StoreRead::SyncMeta);
     rd_fn!(Snapshot, read_snapshot(reads: Vec<StoreRead>) -> StoreSnapshot => StoreRead::Snapshot { reads });
+    pub fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
+        self.backend.query_tagged_page(req)
+    }
+    pub fn query_incoming_tree(
+        &self,
+        req: &IncomingTreeQuery,
+    ) -> Result<IncomingTreeResult, String> {
+        self.backend.query_incoming_tree(req)
+    }
     /// Applies an RFC 7396 JSON Merge Patch to `id`'s body with optional `NodeVersion` CAS
     /// (`Some(0)` for create-if-absent, `Some(v)` for optimistic CAS, `None` for existing node).
     pub fn node_patch(
@@ -774,13 +847,259 @@ impl Store {
         kind: &str,
     ) -> Result<Edge, String> {
         let (actor, src) = self.act_id(c, "edge src", src)?;
-        let kind = validate_edge_kind(Some(kind))?;
-        let kind = (!kind.is_empty()).then_some(kind);
+        let kind = validate_put_edge_kind(Some(kind))?;
         let caller = Caller::raw(actor.clone());
         first_of(
-            self.c1(&caller, &[], CommitOp::PutEdge { actor, src, dst: dst.clone(), kind })?.edges,
+            self.c1(
+                &caller,
+                &[],
+                CommitOp::PutEdge { actor, src, dst: dst.clone(), kind: Some(kind) },
+            )?
+            .edges,
             "edge",
         )
+    }
+    pub fn edge_put_typed(
+        &self,
+        c: &Caller,
+        src: &str,
+        dst: &Handle,
+        kind: &EdgeKind,
+    ) -> Result<Edge, String> {
+        self.edge_put_kind(c, src, dst, kind.as_str())
+    }
+    /// Writes a strongly typed [`TypedNode`], automatically attaching its canonical `T::KIND`
+    /// tag alongside `T::extra_tags(&self)`.
+    pub fn put_typed<T: TypedNode>(
+        &self,
+        c: &Caller,
+        id: Option<&str>,
+        value: &T,
+    ) -> Result<VersionedNode<T>, String> {
+        self.put_typed_cas(c, id, value, &[], None)
+    }
+    /// Optimistic-concurrency and extra-tag variant of [`Store::put_typed`].
+    pub fn put_typed_cas<T: TypedNode>(
+        &self,
+        c: &Caller,
+        id: Option<&str>,
+        value: &T,
+        extra_tags: &[String],
+        expected_version: Option<u64>,
+    ) -> Result<VersionedNode<T>, String> {
+        let (tags, body) = prepare_typed_node(value, extra_tags)?;
+        let node = self.node_put(
+            c,
+            NodePutReq {
+                id: id.map(str::to_string),
+                tags,
+                body,
+                expected_version,
+            },
+        )?;
+        VersionedNode::from_node(node)
+    }
+    /// Fetches node `id` and decodes it as `T`, returning `Ok(None)` when absent and `Err` when
+    /// the stored node lacks `T::KIND` or fails to deserialize into `T`.
+    pub fn get_typed<T: TypedNode>(&self, id: &str) -> Result<Option<VersionedNode<T>>, String> {
+        match self.node_get(id)? {
+            Some(node) => VersionedNode::from_node(node).map(Some),
+            None => Ok(None),
+        }
+    }
+    /// Queries active nodes carrying `T::KIND` (merged with any additional filters in `query`)
+    /// decoded as `T`.
+    pub fn query_typed<T: TypedNode>(
+        &self,
+        mut query: NodeQuery,
+    ) -> Result<Vec<VersionedNode<T>>, String> {
+        let kind = String::from(T::kind()?);
+        if !query.tags.iter().any(|t| t == &kind) {
+            query.tags.push(kind);
+        }
+        self.node_query(query)?
+            .into_iter()
+            .map(VersionedNode::from_node)
+            .collect()
+    }
+    /// Writes a strongly typed [`TypedEdge`] between `src` and `dst`.
+    pub fn link_typed<E: TypedEdge>(
+        &self,
+        c: &Caller,
+        src: &str,
+        dst: &Handle,
+    ) -> Result<TypedEdgeRecord<E>, String> {
+        let kind = crate::orm::validated_typed_edge_kind::<E>()?;
+        let edge = self.edge_put_kind(c, src, dst, kind.as_str())?;
+        TypedEdgeRecord::try_from_edge(edge)
+    }
+    /// Deletes the [`TypedEdge`] `(src, dst, E::KIND)` if present.
+    pub fn unlink_typed<E: TypedEdge>(
+        &self,
+        c: &Caller,
+        src: &str,
+        dst: &Handle,
+    ) -> Result<bool, String> {
+        let kind = E::kind()?;
+        self.edge_delete_kind(c, src, dst, kind.as_str())
+    }
+    /// Queries edges of kind `E::KIND`, optionally filtered by `src` and/or `dst`.
+    pub fn edges_typed<E: TypedEdge>(
+        &self,
+        src: Option<&str>,
+        dst: Option<&Handle>,
+    ) -> Result<Vec<TypedEdgeRecord<E>>, String> {
+        let kind = E::kind()?;
+        let dst_s = dst.map(Handle::as_str);
+        self.edge_list_kind(src, dst_s.as_deref(), Some(kind.as_str()))?
+            .into_iter()
+            .map(TypedEdgeRecord::try_from_edge)
+            .collect()
+    }
+    /// Idempotently migrates legacy edges (including `kind == ""` and deprecated alias kinds) to
+    /// canonical [`EdgeKind`]s according to caller-supplied, domain-agnostic `rules`.
+    ///
+    /// Each edge rewrite executes `DeleteEdge(old)` + `PutEdge(new)` inside a single atomic
+    /// commit guarded by `Precondition::EdgeExists`; if `(src, dst, to_kind)` already exists, the
+    /// legacy duplicate is deleted without re-inserting and counted under `deduplicated`.
+    pub fn backfill_typed_edges(
+        &self,
+        c: &Caller,
+        rules: &[EdgeBackfillRule],
+    ) -> Result<EdgeBackfillReport, String> {
+        const CHUNK_EDGES: usize = 128;
+        let actor = self.actor(c)?;
+        let caller = Caller::raw(actor.clone());
+        if rules.is_empty() {
+            return Ok(EdgeBackfillReport::default());
+        }
+
+        let mut from_kinds = std::collections::BTreeSet::new();
+        let mut to_kinds = std::collections::BTreeSet::new();
+        for r in rules {
+            let fk = validate_edge_kind(Some(&r.from_kind))?;
+            if fk != r.from_kind {
+                return Err(format!("invalid backfill from_kind '{}'", r.from_kind));
+            }
+            from_kinds.insert(fk);
+            to_kinds.insert(r.to_kind.as_str().to_string());
+        }
+        if let Some(overlap) = from_kinds.intersection(&to_kinds).next() {
+            return Err(format!(
+                "chained backfill edge kind '{overlap}' appears as both from_kind and to_kind; collapse rules into single-hop mappings"
+            ));
+        }
+
+        let mut candidates = Vec::new();
+        for fk in &from_kinds {
+            candidates.extend(self.edge_list_kind(None, None, Some(fk.as_str()))?);
+        }
+        let mut report = EdgeBackfillReport {
+            scanned: candidates.len(),
+            ..EdgeBackfillReport::default()
+        };
+        if candidates.is_empty() {
+            return Ok(report);
+        }
+
+        let mut existing_targets: std::collections::HashSet<(String, String, String)> =
+            std::collections::HashSet::new();
+        for tk in &to_kinds {
+            for e in self.edge_list_kind(None, None, Some(tk.as_str()))? {
+                existing_targets.insert((e.src, e.dst, e.kind));
+            }
+        }
+
+        let mut tag_cache: std::collections::HashMap<String, Option<Vec<String>>> =
+            std::collections::HashMap::new();
+        let mut load_tags = |id: &str| -> Result<Option<Vec<String>>, String> {
+            if let Some(cached) = tag_cache.get(id) {
+                return Ok(cached.clone());
+            }
+            let fetched = self.node_get(id)?.map(|n| n.tags);
+            tag_cache.insert(id.to_string(), fetched.clone());
+            Ok(fetched)
+        };
+
+        let mut pre_batch: Vec<Precondition> = Vec::new();
+        let mut op_batch: Vec<CommitOp> = Vec::new();
+        let mut batched_edges = 0usize;
+
+        for edge in candidates {
+            let dst_handle = Handle::parse(&edge.dst)?;
+            let needs_src = rules
+                .iter()
+                .any(|r| r.from_kind == edge.kind && !r.from_node_kinds.is_empty());
+            let needs_dst = rules
+                .iter()
+                .any(|r| r.from_kind == edge.kind && !r.to_node_kinds.is_empty());
+            let src_tags = if needs_src { load_tags(&edge.src)? } else { None };
+            let dst_tags = if needs_dst {
+                match &dst_handle {
+                    Handle::Node(nid) => load_tags(nid)?,
+                    Handle::Human(_) | Handle::Agent(_) => load_tags(&edge.dst)?,
+                    Handle::Role(_) => None,
+                }
+            } else {
+                None
+            };
+
+            let matched = rules.iter().find(|r| {
+                r.matches(&edge.kind, src_tags.as_deref(), &dst_handle, dst_tags.as_deref())
+            });
+            let Some(rule) = matched else {
+                report.unmatched += 1;
+                continue;
+            };
+            let target_kind = rule.to_kind.as_str();
+            if edge.kind == target_kind {
+                report.unmatched += 1;
+                continue;
+            }
+
+            let old_kind = (!edge.kind.is_empty()).then(|| edge.kind.clone());
+            pre_batch.push(Precondition::EdgeExists {
+                src: edge.src.clone(),
+                dst: dst_handle.clone(),
+                kind: old_kind.clone(),
+                exists: true,
+            });
+            op_batch.push(CommitOp::DeleteEdge {
+                actor: actor.clone(),
+                src: edge.src.clone(),
+                dst: dst_handle.clone(),
+                kind: old_kind,
+            });
+
+            let dst_str = dst_handle.as_str();
+            existing_targets.remove(&(edge.src.clone(), dst_str.clone(), edge.kind.clone()));
+            let key = (edge.src.clone(), dst_str, target_kind.to_string());
+            if existing_targets.insert(key) {
+                op_batch.push(CommitOp::PutEdge {
+                    actor: actor.clone(),
+                    src: edge.src,
+                    dst: dst_handle,
+                    kind: Some(target_kind.to_string()),
+                });
+                report.migrated += 1;
+                *report.per_kind.entry(rule.to_kind.clone()).or_insert(0) += 1;
+            } else {
+                report.deduplicated += 1;
+            }
+
+            batched_edges += 1;
+            if batched_edges >= CHUNK_EDGES {
+                self.commit_as(&caller, &pre_batch, &op_batch).map_err(|e| e.to_string())?;
+                pre_batch.clear();
+                op_batch.clear();
+                batched_edges = 0;
+            }
+        }
+
+        if !op_batch.is_empty() {
+            self.commit_as(&caller, &pre_batch, &op_batch).map_err(|e| e.to_string())?;
+        }
+        Ok(report)
     }
     pub fn edge_delete(&self, c: &Caller, src: &str, dst: &Handle) -> Result<bool, String> {
         let (actor, src) = self.act_id(c, "edge src", src)?;
@@ -963,30 +1282,39 @@ impl Store {
             other => Err(format!("unexpected file_exists result: {other:?}")),
         }
     }
+    /// Deletes legacy pre-ORM nodes whose ID starts with `id_prefix` (with a non-empty suffix) and
+    /// whose tags are a subset of `{tag}` (either untagged `[]` or solely `[tag]`).
+    ///
+    /// Requiring both prevents bare topic-tag collisions and multi-tagged nodes from being deleted
+    /// during startup cleanup.
     pub fn delete_legacy_nodes(&self, tag: &str, id_prefix: &str) -> Result<(), String> {
+        let norm_tag = normalize_tag(tag)?;
+        let prefix = validate_id("id_prefix", id_prefix)?;
+        let is_legacy_node = |n: &Node| {
+            !n.deleted
+                && n.id.strip_prefix(prefix).is_some_and(|rest| !rest.trim().is_empty())
+                && n.tags.iter().all(|t| t == &norm_tag)
+        };
         let mut by_owner: std::collections::BTreeMap<String, Vec<CommitOp>> =
             std::collections::BTreeMap::new();
         let mut seen = std::collections::BTreeSet::new();
         for n in self
             .node_query(NodeQuery {
-                tags: vec![tag.into()],
+                tags: vec![norm_tag.clone()],
                 limit: Some(500),
                 ..Default::default()
             })?
             .into_iter()
-            .chain(
-                self.node_query(NodeQuery { limit: Some(500), ..Default::default() })?
-                    .into_iter()
-                    .filter(|n| n.id.starts_with(id_prefix)),
-            )
+            .chain(self.node_query(NodeQuery { limit: Some(500), ..Default::default() })?)
+            .filter(is_legacy_node)
         {
             if seen.insert(n.id.clone()) {
                 let actor =
                     if n.owner.trim().is_empty() || crate::backend::is_store_principal(&n.owner) {
-                    DEFAULT_HUMAN_PRINCIPAL.to_string()
-                } else {
-                    Caller::new(&n.owner).principal
-                };
+                        DEFAULT_HUMAN_PRINCIPAL.to_string()
+                    } else {
+                        Caller::new(&n.owner).principal
+                    };
                 by_owner
                     .entry(actor.clone())
                     .or_default()
@@ -1358,6 +1686,15 @@ impl From<StoreError> for String {
 pub fn human_caller() -> Caller {
     Caller::new(DEFAULT_HUMAN_PRINCIPAL)
 }
+/// Idempotently migrates legacy edges on `store` using caller-supplied, domain-free `rules`.
+pub fn backfill_typed_edges(
+    store: &Store,
+    caller: &Caller,
+    rules: &[EdgeBackfillRule],
+) -> Result<EdgeBackfillReport, String> {
+    store.backfill_typed_edges(caller, rules)
+}
+
 pub fn store_caller() -> Caller {
     Caller::store()
 }

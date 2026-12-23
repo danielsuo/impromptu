@@ -18,7 +18,7 @@ use impromptu_core::{
 };
 use crate::{
     install_host_hooks, output_to_tool_text, ContextToolExt, ContextTurnExt, EventPartsExt,
-    FuncToolExt, Message, StepDecision,
+    Message, StepDecision,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -247,9 +247,10 @@ async fn step_start_turn_event(
     let num = ctx.turn_state().turns + 1;
     (t.num, t.step, t.text) = (Some(num), 0, String::new());
     t.reset_turn_guards(read_compaction_count(ctx).await);
+    let turn_tools = ctx.pinned_wire_tool_specs().map_or_else(|| bt.to_vec(), |p| (*p).clone());
     ctx.update_turn_state(|s| {
         s.system_prompt = bp.into();
-        s.tool_specs = bt.to_vec();
+        s.tool_specs = turn_tools;
     });
     let names: Vec<_> = bt.iter().filter_map(|s| s["name"].as_str()).collect();
     emit_tr(ctx, t, "config", json!({"turn": num}), json!({"prompt": bp, "tools": names}), 0).await;
@@ -635,12 +636,13 @@ async fn drive_turn_loop(
         last_tool_batch_sig: None,
         identical_tool_streak: 0,
     };
-    let bt: Vec<_> = ctx.funcs.iter().filter_map(|f| f.tool_schema().cloned()).collect();
+    let bt = ctx.base_tool_specs();
+    let initial_tools = ctx.pinned_wire_tool_specs().map_or_else(|| bt.clone(), |p| (*p).clone());
     let sys0 = ctx.system_prompt();
     ctx.update_turn_state(|s| {
         s.shutting_down = false;
         s.system_prompt = sys0;
-        s.tool_specs = bt.clone();
+        s.tool_specs = initial_tools;
     });
     if let Err((plugin, reason)) = ctx
         .dispatch_turn_event(
