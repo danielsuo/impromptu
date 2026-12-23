@@ -220,8 +220,11 @@ async fn imp_store_listen_hosts_rbac_swarm_and_feedback_in_process_with_zero_plu
     fs::create_dir_all(&state_dir).unwrap();
 
     // Copy `imp` alone into an isolated directory so no standalone `impromptu-*` binaries exist.
+    let imp_src = option_env!("CARGO_BIN_EXE_imp")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| find_runfile("imp"));
     let imp_iso = iso_dir.join("imp");
-    copy_executable(&find_runfile("imp"), &imp_iso);
+    copy_executable(&imp_src, &imp_iso);
 
     let cfg_path = tmp.path().join("live_like.toml");
     fs::write(

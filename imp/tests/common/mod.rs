@@ -74,21 +74,23 @@ fn walk_find(dir: &Path, pred: &impl Fn(&Path) -> bool) -> Vec<PathBuf> {
 pub fn find_runfile_any(names: &[&str]) -> PathBuf {
     let matches_name =
         |p: &Path| p.file_name().and_then(|s| s.to_str()).is_some_and(|n| names.contains(&n));
-    let bin =
-        option_env!("CARGO_BIN_EXE_imp").filter(|_| names.contains(&"imp")).map(PathBuf::from);
+    let bin = option_env!("CARGO_BIN_EXE_imp")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CARGO_BIN_EXE_imp").map(PathBuf::from))
+        .filter(|_| names.contains(&"imp"));
     let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
-    let exe_parent = exe.as_deref().and_then(Path::parent).map(PathBuf::from);
+    let exe_dirs: Vec<PathBuf> =
+        exe.iter().flat_map(|d| d.ancestors().take(6).map(PathBuf::from)).collect();
     let md = option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from);
     let ws =
         md.as_deref().and_then(|p| p.parent()?.parent()?.parent()?.parent()).map(PathBuf::from);
     let sub = ["imp/recipes", "imp/examples", "examples"];
     bin.into_iter()
-        .chain(exe.into_iter().flat_map(|d| names.iter().map(move |n| d.join(n))))
-        .chain(exe_parent.into_iter().flat_map(|d| names.iter().map(move |n| d.join(n))))
+        .chain(exe_dirs.into_iter().flat_map(|d| names.iter().map(move |n| d.join(n))))
         .chain(md.iter().chain(ws.iter()).flat_map(|m| {
             sub.into_iter().flat_map(move |s| names.iter().map(move |n| m.join(s).join(n)))
         }))
-        .find(|p| p.exists())
+        .find(|p| p.is_file())
         .or_else(|| {
             let td = std::env::var("TEST_SRCDIR").ok()?;
             walk_find(Path::new(&td), &matches_name).into_iter().next()

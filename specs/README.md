@@ -87,6 +87,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | Spec | Summary | Updated |
 |---|---|---|
 | [`blocks.md`](blocks.md) | Peer-actor blocks, negotiated UI paradigms, widgets, and UX backlog. | 2026-12-22 |
+| [`tailscale.md`](tailscale.md) | Private Tailscale HTTPS setup, Rex UX analysis, and phone onboarding. | 2026-12-22 |
 | [`tasks.md`](tasks.md) | Unified recursive tasks plugin, provenance, nav tab, badge, and DAG. | 2026-12-22 |
 
 <!-- mdformat on -->
